@@ -662,9 +662,17 @@ func (test *snapshotTest) checkEqual(state, checkstate *StateDB) error {
 		return fmt.Errorf("got GetRefund() == %d, want GetRefund() == %d",
 			state.GetRefund(), checkstate.GetRefund())
 	}
-	if !reflect.DeepEqual(state.GetLogs(common.Hash{}, 0, common.Hash{}, 0), checkstate.GetLogs(common.Hash{}, 0, common.Hash{}, 0)) {
+	if !reflect.DeepEqual(state.GetLogs(common.Hash{}), checkstate.GetLogs(common.Hash{})) {
 		return fmt.Errorf("got GetLogs(common.Hash{}) == %v, want GetLogs(common.Hash{}) == %v",
-			state.GetLogs(common.Hash{}, 0, common.Hash{}, 0), checkstate.GetLogs(common.Hash{}, 0, common.Hash{}, 0))
+			state.GetLogs(common.Hash{}), checkstate.GetLogs(common.Hash{}))
+	}
+	if state.LogCount() != checkstate.LogCount() {
+		return fmt.Errorf("got LogCount() == %d, want LogCount() == %d",
+			state.LogCount(), checkstate.LogCount())
+	}
+	if state.LogCount() != uint(len(state.Logs())) {
+		return fmt.Errorf("got LogCount() == %d, want len(Logs()) == %d",
+			state.LogCount(), len(state.Logs()))
 	}
 	if !equalMutationSets(state.journal.mutations, checkstate.journal.mutations) {
 		return fmt.Errorf("journal mutation set mismatch.\nhave:\n%v\nwant:\n%v\n", state.journal.mutations, checkstate.journal.mutations)

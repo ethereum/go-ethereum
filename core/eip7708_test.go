@@ -36,7 +36,7 @@ import (
 // programs to pin the normative edge cases independently.
 
 func transferLogs7708(sdb *state.StateDB) []*types.Log {
-	return sdb.GetLogs(common.Hash{}, 0, common.Hash{}, 0)
+	return sdb.GetLogs(common.Hash{})
 }
 
 func assertTransfer7708(t *testing.T, log *types.Log, from, to common.Address, value uint64) {

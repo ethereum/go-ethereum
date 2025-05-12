@@ -22,6 +22,7 @@ import (
 	"errors"
 	"math"
 	"math/big"
+	"reflect"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -44,6 +45,94 @@ import (
 )
 
 func u64(val uint64) *uint64 { return &val }
+
+// TestApplyTransactionReceiptFields checks that execution leaves metadata out of
+// mining receipts, while both transaction-end hooks receive fully derived logs.
+func TestApplyTransactionReceiptFields(t *testing.T) {
+	for _, mode := range []string{"consensus", "trace", "traceV2"} {
+		t.Run(mode, func(t *testing.T) {
+			config := params.MergedTestChainConfig
+			key, _ := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+			from := crypto.PubkeyToAddress(key.PublicKey)
+			to := common.HexToAddress("0xc0de")
+			statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+			if err != nil {
+				t.Fatal(err)
+			}
+			statedb.SetBalance(from, uint256.NewInt(1_000_000_000), tracing.BalanceChangeUnspecified)
+			statedb.SetCode(to, common.FromHex("0x60006000a000"), tracing.CodeChangeUnspecified)
+			header := &types.Header{
+				Number: big.NewInt(1), Time: 1, GasLimit: 1_000_000,
+				BaseFee: big.NewInt(1), Difficulty: new(big.Int),
+			}
+			blockHash := common.Hash{1}
+			signer := types.MakeSigner(config, header.Number, header.Time)
+			var (
+				hooks  *tracing.Hooks
+				traced []*types.Receipt
+			)
+			onEnd := func(receipt *types.Receipt, err error) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				traced = append(traced, receipt)
+			}
+			switch mode {
+			case "trace":
+				hooks = &tracing.Hooks{OnTxEnd: onEnd}
+			case "traceV2":
+				hooks = &tracing.Hooks{OnTxEndV2: func(receipt *types.Receipt, _ *tracing.TxGasUsage, err error) {
+					onEnd(receipt, err)
+				}}
+			}
+			blockContext := NewEVMBlockContext(header, &BlockChain{chainConfig: config}, new(common.Address))
+			evm := vm.NewEVM(blockContext, statedb, config, vm.Config{Tracer: hooks})
+			defer evm.Release()
+			gp := NewGasPool(header.GasLimit)
+			for i := range 2 {
+				tx := types.MustSignNewTx(key, signer, &types.LegacyTx{
+					Nonce: uint64(i), To: &to, Gas: 100_000, GasPrice: big.NewInt(2),
+				})
+				msg, err := TransactionToMessage(tx, signer, header.BaseFee)
+				if err != nil {
+					t.Fatal(err)
+				}
+				statedb.SetTxContext(tx.Hash(), i, uint32(i+1))
+				receipt, _, err := ApplyTransactionWithEVM(t.Context(), msg, gp, statedb, header.Number, blockHash, header.Time, tx, evm)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Intrinsic gas, two PUSH1s and one empty LOG0.
+				const gasUsed = 21_000 + 6 + 375
+				want := &types.Receipt{
+					Type: types.LegacyTxType, Status: types.ReceiptStatusSuccessful,
+					CumulativeGasUsed: uint64(i+1) * gasUsed,
+					Logs:              []*types.Log{{Address: to}},
+				}
+				want.Bloom = types.CreateBloom(want)
+				if mode != "consensus" {
+					want.DeriveFields(signer, types.DeriveReceiptContext{
+						BlockHash: blockHash, BlockNumber: 1, BlockTime: header.Time,
+						BaseFee: header.BaseFee, GasUsed: gasUsed, LogIndex: uint(i), Tx: tx, TxIndex: uint(i),
+					})
+					if len(traced) != i+1 || traced[i] != receipt {
+						t.Fatal("transaction-end hook did not receive the completed receipt")
+					}
+				}
+				if len(receipt.Logs) != 1 || len(receipt.Logs[0].Topics) != 0 || len(receipt.Logs[0].Data) != 0 {
+					t.Fatalf("receipt %d does not contain one empty LOG0: %+v", i, receipt.Logs)
+				}
+				// Empty topics and data have the same encoding whether nil or allocated.
+				have, haveLog := *receipt, *receipt.Logs[0]
+				haveLog.Topics, haveLog.Data = nil, nil
+				have.Logs = []*types.Log{&haveLog}
+				if !reflect.DeepEqual(&have, want) {
+					t.Fatalf("receipt %d mismatch:\nhave %+v, log %+v\nwant %+v, log %+v", i, have, haveLog, want, want.Logs[0])
+				}
+			}
+		})
+	}
+}
 
 // TestStateProcessorErrors tests the output from the 'core' errors
 // as defined in core/error.go. These errors are generated when the

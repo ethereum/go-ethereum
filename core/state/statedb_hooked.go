@@ -234,10 +234,14 @@ func (s *hookedStateDB) SelfDestruct(address common.Address) {
 }
 
 func (s *hookedStateDB) AddLog(log *types.Log) {
-	// The inner will modify the log (add fields), so invoke that first
 	s.inner.AddLog(log)
 	if s.hooks.OnLog != nil {
-		s.hooks.OnLog(log)
+		// Tracers need transaction metadata, but the stored log stays unannotated.
+		traced := *log
+		traced.TxHash = s.inner.thash
+		traced.TxIndex = uint(s.inner.txIndex)
+		traced.Index = s.inner.logSize - 1
+		s.hooks.OnLog(&traced)
 	}
 }
 
