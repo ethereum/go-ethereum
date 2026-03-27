@@ -29,7 +29,7 @@ func TestResolve(t *testing.T) {
 	if err != nil {
 		t.Fatalf("KeepAll: %v", err)
 	}
-	if p.Mode != KeepAll || p.Target != nil {
+	if p.Mode != KeepAll || p.Target != nil || p.Window != 0 {
 		t.Errorf("KeepAll: unexpected policy %+v", p)
 	}
 
@@ -58,6 +58,20 @@ func TestResolve(t *testing.T) {
 	// PostMerge on unknown network: error.
 	if _, err = (HistoryPolicy{Mode: KeepPostMerge}).Resolve(common.HexToHash("0xdeadbeef")); err == nil {
 		t.Fatal("PostMerge unknown network: expected error")
+	}
+
+	// KeepRecent: valid window.
+	p, err = HistoryPolicy{Mode: KeepRecent, Window: 200000}.Resolve(params.MainnetGenesisHash)
+	if err != nil {
+		t.Fatalf("KeepRecent: %v", err)
+	}
+	if p.Window != 200000 {
+		t.Errorf("KeepRecent: window got %d, want 200000", p.Window)
+	}
+
+	// KeepRecent below minimum: error.
+	if _, err = (HistoryPolicy{Mode: KeepRecent, Window: 50000}).Resolve(params.MainnetGenesisHash); err == nil {
+		t.Fatal("KeepRecent below minimum: expected error")
 	}
 }
 
@@ -96,7 +110,7 @@ func TestResolveCustom(t *testing.T) {
 		}
 	}
 	// A point that differs from the mode's own is a mistake worth reporting.
-	for _, mode := range []HistoryMode{KeepAll, KeepPostMerge, KeepPostPrague, KeepPostOsaka} {
+	for _, mode := range []HistoryMode{KeepAll, KeepPostMerge, KeepPostPrague, KeepPostOsaka, KeepRecent} {
 		if _, err := (HistoryPolicy{Mode: mode, Target: customPoint}).Resolve(params.MainnetGenesisHash); err == nil {
 			t.Errorf("%s with a custom point: expected error", mode)
 		}
@@ -114,6 +128,7 @@ func TestHistoryModeText(t *testing.T) {
 		{KeepPostPrague, "postprague", nil},
 		{KeepPostOsaka, "postosaka", nil},
 		{KeepCustom, "custom", nil},
+		{KeepRecent, "recent", nil},
 	} {
 		if got := tt.mode.String(); got != tt.text {
 			t.Errorf("String of %d: got %q want %q", tt.mode, got, tt.text)
@@ -142,8 +157,8 @@ func TestHistoryModeText(t *testing.T) {
 	// The name list used for flag help must cover every valid mode, and every name in
 	// it must resolve back to a distinct mode.
 	names := HistoryModeNames()
-	if len(names) != int(KeepCustom)+1 {
-		t.Errorf("HistoryModeNames lists %d names for %d modes", len(names), int(KeepCustom)+1)
+	if len(names) != int(KeepRecent)+1 {
+		t.Errorf("HistoryModeNames lists %d names for %d modes", len(names), int(KeepRecent)+1)
 	}
 	seen := make(map[HistoryMode]bool)
 	for _, name := range names {
@@ -157,7 +172,7 @@ func TestHistoryModeText(t *testing.T) {
 		}
 		seen[got] = true
 	}
-	for mode := KeepAll; mode <= KeepCustom; mode++ {
+	for mode := KeepAll; mode <= KeepRecent; mode++ {
 		if !seen[mode] {
 			t.Errorf("HistoryModeNames is missing mode %d (%q)", mode, mode)
 		}
@@ -205,7 +220,7 @@ func TestParsePrunePoint(t *testing.T) {
 // TestHistoryPolicyText checks the text form shared by --history.chain and the
 // config file, so that a dumped config can be fed back in unchanged.
 func TestHistoryPolicyText(t *testing.T) {
-	for _, mode := range []HistoryMode{KeepAll, KeepPostMerge, KeepPostPrague, KeepPostOsaka} {
+	for _, mode := range []HistoryMode{KeepAll, KeepPostMerge, KeepPostPrague, KeepPostOsaka, KeepRecent} {
 		var got HistoryPolicy
 		if err := got.UnmarshalText([]byte(mode.String())); err != nil || got != (HistoryPolicy{Mode: mode}) {
 			t.Errorf("%q: got %+v, %v", mode, got, err)

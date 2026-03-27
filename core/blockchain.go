@@ -213,7 +213,7 @@ type BlockChainConfig struct {
 	SnapshotNoBuild bool // Whether the background generation is allowed
 	SnapshotWait    bool // Wait for snapshot construction on startup. TODO(karalabe): This is a dirty hack for testing, nuke it
 
-	// HistoryPolicy defines the chain history pruning intent.
+	// HistoryPolicy defines the chain history pruning intent from user.
 	HistoryPolicy history.HistoryPolicy
 
 	// Misc options
@@ -344,6 +344,7 @@ type BlockChain struct {
 	jumpDestCache   vm.JumpDestCache                 // Shared JUMPDEST analysis cache for block processing
 	precompileCache *vm.PrecompileCache              // Shared precompile result cache for block processing, nil when disabled
 	txIndexer       *txIndexer                       // Transaction indexer, might be nil if not enabled
+	histPruner      *historyPruner                   // Rolling history pruner, might be nil if not enabled
 
 	hc               *HeaderChain
 	rmLogsFeed       event.Feed
@@ -590,6 +591,11 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 	if bc.cfg.TxLookupLimit >= 0 {
 		bc.txIndexer = newTxIndexer(uint64(bc.cfg.TxLookupLimit), bc)
 	}
+
+	// Start rolling history pruner if configured.
+	if bc.cfg.HistoryPolicy.Mode == history.KeepRecent && bc.cfg.HistoryPolicy.Window > 0 {
+		bc.histPruner = newHistoryPruner(bc.cfg.HistoryPolicy.Window, bc)
+	}
 	return bc, nil
 }
 
@@ -739,7 +745,7 @@ func (bc *BlockChain) loadLastState() error {
 	return nil
 }
 
-// initializeHistoryPruning sets bc.historyPrunePoint.
+// initializeHistoryPruning sets bc.historyPrunePoint based on actual DB state.
 func (bc *BlockChain) initializeHistoryPruning(latest uint64) error {
 	freezerTail, _ := bc.db.Tail(rawdb.ChainFreezerBlockDataGroup)
 	policy := bc.cfg.HistoryPolicy
@@ -749,10 +755,7 @@ func (bc *BlockChain) initializeHistoryPruning(latest uint64) error {
 		if freezerTail > 0 {
 			// Database was pruned externally. Record the actual state.
 			log.Warn("Chain history database is pruned", "tail", freezerTail, "mode", policy.Mode)
-			bc.historyPrunePoint.Store(&history.PrunePoint{
-				BlockNumber: freezerTail,
-				BlockHash:   bc.GetCanonicalHash(freezerTail),
-			})
+			bc.updateHistoryPrunePoint(freezerTail)
 		}
 		return nil
 
@@ -815,6 +818,28 @@ func (bc *BlockChain) initializeHistoryPruning(latest uint64) error {
 		// Fresh database (latest == 0), will sync from target point.
 		bc.historyPrunePoint.Store(target)
 		return nil
+
+	case history.KeepRecent:
+		head := bc.CurrentBlock()
+		if head == nil || head.Number.Uint64() <= policy.Window {
+			if freezerTail > 0 {
+				// Chain too short for pruning. Record actual DB state.
+				log.Warn("Chain too short for pruning", "tail", freezerTail, "window", policy.Window)
+				bc.updateHistoryPrunePoint(freezerTail)
+			}
+			return nil
+		}
+		// A tail at or beyond the target is benign (e.g. window was expanded after
+		// previously running with a smaller one). Accept the actual tail.
+		target := head.Number.Uint64() - policy.Window
+		if freezerTail >= target {
+			bc.updateHistoryPrunePoint(freezerTail)
+			return nil
+		}
+		// Need to prune (freezerTail < target). Large-scale pruning is not
+		// performed at startup to avoid blocking the node for hours (tx index
+		// pruning is particularly slow).
+		return fmt.Errorf("history not pruned to target block %d (current tail %d), run 'geth prune-history' first", target, freezerTail)
 
 	default:
 		return fmt.Errorf("invalid history mode: %d", policy.Mode)
@@ -1409,6 +1434,10 @@ func (bc *BlockChain) writeHeadBlock(block *types.Block) {
 func (bc *BlockChain) stopWithoutSaving() {
 	if !bc.stopping.CompareAndSwap(false, true) {
 		return
+	}
+	// Signal shutdown history pruner.
+	if bc.histPruner != nil {
+		bc.histPruner.close()
 	}
 	// Signal shutdown tx indexer.
 	if bc.txIndexer != nil {

@@ -197,6 +197,7 @@ This command dumps out the state for a given block (or latest, if none provided)
 		ArgsUsage: "",
 		Flags: slices.Concat(utils.DatabaseFlags, []cli.Flag{
 			utils.ChainHistoryFlag,
+			utils.HistoryBlocksFlag,
 		}),
 		Description: `
 The prune-history command removes historical block bodies and receipts from the
@@ -208,6 +209,7 @@ The --history.chain flag is required to specify the pruning target:
   - postmerge:  Prune up to the merge block. The node will keep the merge block and everything thereafter.
   - postprague: Prune up to the Prague (Pectra) upgrade block. The node will keep the prague block and everything thereafter.
   - postosaka:  Prune up to the Osaka upgrade block. The node will keep the osaka block and everything thereafter.
+  - recent:     Prune to keep only the last N blocks (set N with --history.blocks).
   - <block number>:<block hash>:
                 Prune up to a block of your choosing, e.g.
                 "25182208:0x6f7c16414e091d817bdbb0e1d0a17f74cd2b42d1a734d9864a7cd37a32514aad".
@@ -728,18 +730,40 @@ func pruneHistory(ctx *cli.Context) error {
 	defer chaindb.Close()
 	defer chain.Stop()
 
+	currentHeader := chain.CurrentHeader()
+	if currentHeader == nil {
+		return errors.New("current header not found")
+	}
 	// Determine the prune point based on the history mode.
+	if mode == history.KeepRecent {
+		retention.Window = utils.HistoryBlocksFlag.Value
+		if ctx.IsSet(utils.HistoryBlocksFlag.Name) {
+			retention.Window = ctx.Uint64(utils.HistoryBlocksFlag.Name)
+		}
+	}
 	policy, err := retention.Resolve(chain.Genesis().Hash())
 	if err != nil {
 		return err
 	}
-	if policy.Target == nil {
-		return fmt.Errorf("prune point for %q not found for this network", mode.String())
-	}
 	var (
-		targetBlock     = policy.Target.BlockNumber
-		targetBlockHash = policy.Target.BlockHash
+		targetBlock     uint64
+		targetBlockHash common.Hash
 	)
+	switch {
+	case mode == history.KeepRecent:
+		head := currentHeader.Number.Uint64()
+		if head <= policy.Window {
+			log.Info("Chain too short for pruning", "head", head, "window", policy.Window)
+			return nil
+		}
+		targetBlock = head - policy.Window
+
+	case policy.Target == nil:
+		return fmt.Errorf("prune point for %q not found for this network", mode.String())
+
+	default:
+		targetBlock, targetBlockHash = policy.Target.BlockNumber, policy.Target.BlockHash
+	}
 
 	// Check the current freezer tail to see if pruning is needed/possible.
 	freezerTail, _ := chaindb.Tail(rawdb.ChainFreezerBlockDataGroup)
@@ -749,29 +773,33 @@ func pruneHistory(ctx *cli.Context) error {
 			return nil
 		}
 		if freezerTail > targetBlock {
-			// Database is pruned beyond the target - can't unprune.
+			// A rolling window is benign to have been pruned further (e.g. it was
+			// shrunk since the last run), but a fixed target can't be unpruned.
+			if mode == history.KeepRecent {
+				log.Info("Database already pruned beyond target", "tail", freezerTail, "target", targetBlock)
+				return nil
+			}
 			return fmt.Errorf("database is already pruned to block %d, which is beyond target %d. Cannot unprune. To restore history, use 'geth import-history'", freezerTail, targetBlock)
 		}
 		// freezerTail < targetBlock: we can prune further, continue below.
 	}
 
 	// Check we're far enough past the target to ensure all data is in freezer.
-	currentHeader := chain.CurrentHeader()
-	if currentHeader == nil {
-		return errors.New("current header not found")
-	}
 	if currentHeader.Number.Uint64() < targetBlock+params.FullImmutabilityThreshold {
 		return fmt.Errorf("chain not far enough past target block %d, need %d more blocks",
 			targetBlock, targetBlock+params.FullImmutabilityThreshold-currentHeader.Number.Uint64())
 	}
 
-	// Double-check the target block in db has the expected hash.
-	hash := rawdb.ReadCanonicalHash(chaindb, targetBlock)
-	if hash != targetBlockHash {
-		return fmt.Errorf("target block hash mismatch: got %s, want %s", hash.Hex(), targetBlockHash.Hex())
+	// Double-check the target block in db has the expected hash. A rolling target
+	// is derived from the local chain, so there's nothing to check it against.
+	if targetBlockHash != (common.Hash{}) {
+		hash := rawdb.ReadCanonicalHash(chaindb, targetBlock)
+		if hash != targetBlockHash {
+			return fmt.Errorf("target block hash mismatch: got %s, want %s", hash.Hex(), targetBlockHash.Hex())
+		}
 	}
 
-	log.Info("Starting history pruning", "head", currentHeader.Number, "target", targetBlock, "targetHash", targetBlockHash.Hex())
+	log.Info("Starting history pruning", "head", currentHeader.Number, "target", targetBlock)
 	start := time.Now()
 	rawdb.PruneTransactionIndex(chaindb, targetBlock)
 	if _, err := chaindb.TruncateTail(rawdb.ChainFreezerBlockDataGroup, targetBlock); err != nil {
