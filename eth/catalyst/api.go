@@ -416,7 +416,9 @@ func (api *ConsensusAPI) forkchoiceUpdated(ctx context.Context, update engine.Fo
 	if err != nil {
 		return engine.STATUS_INVALID, err
 	}
-	if moveHead {
+	// The head update is queued behind the block write if it can be, otherwise
+	// the chain moves to the head right away.
+	if moveHead && !chain.QueueHead(block) {
 		if latestValid, err := chain.SetCanonical(block); err != nil {
 			log.Error("Error setting canonical", "number", block.NumberU64(), "hash", update.HeadBlockHash, "error", err)
 			return engine.ForkChoiceResponse{PayloadStatus: engine.PayloadStatusV1{Status: engine.INVALID, LatestValidHash: &latestValid}}, err
@@ -425,9 +427,11 @@ func (api *ConsensusAPI) forkchoiceUpdated(ctx context.Context, update engine.Fo
 	api.eth.SetSynced()
 
 	if finalBlock != nil {
+		api.waitWritten(finalBlock)
 		chain.SetFinalized(finalBlock.Header())
 	}
 	if safeBlock != nil {
+		api.waitWritten(safeBlock)
 		chain.SetSafe(safeBlock.Header())
 	}
 	// If payload generation was requested, create a new block to be potentially
@@ -499,6 +503,14 @@ func blockOnChain(chain *core.BlockChain, head, block *types.Block) bool {
 	maxNonCanonical := distance
 	hash, _ := chain.GetAncestor(head.ParentHash(), parentNumber, distance, &maxNonCanonical)
 	return hash == block.Hash()
+}
+
+// waitWritten waits for the queued writes if the block's canonical marker isn't
+// on disk yet, so the finalized and safe blocks never point past them.
+func (api *ConsensusAPI) waitWritten(block *types.Block) {
+	if rawdb.ReadCanonicalHash(api.eth.ChainDb(), block.NumberU64()) != block.Hash() {
+		api.eth.BlockChain().WaitWrites()
+	}
 }
 
 // ExchangeTransitionConfigurationV1 checks the given configuration against
