@@ -35,9 +35,8 @@ import (
 	"github.com/ethereum/go-ethereum/trie/trienode"
 )
 
-// layer is the interface implemented by all state layers which includes some
-// public methods and some additional methods for internal usage.
-type layer interface {
+// trieNodeReader provides access to trie nodes.
+type trieNodeReader interface {
 	// node retrieves the trie node with the node info. An error will be returned
 	// if the read operation exits abnormally. Specifically, if the layer is
 	// already stale.
@@ -46,7 +45,10 @@ type layer interface {
 	// - the returned node is not a copy, please don't modify it.
 	// - no error will be returned if the requested node is not found in database.
 	node(owner common.Hash, path []byte, depth int) ([]byte, common.Hash, nodeLoc, error)
+}
 
+// flatStateReader provides access to flat accounts and storage slots.
+type flatStateReader interface {
 	// account directly retrieves the account RLP associated with a particular
 	// hash in the slim data format. An error will be returned if the read
 	// operation exits abnormally. Specifically, if the layer is already stale.
@@ -64,6 +66,12 @@ type layer interface {
 	// - the returned storage data is not a copy, please don't modify it.
 	// - no error will be returned if the requested slot is not found in database.
 	storage(accountHash, storageHash common.Hash, depth int) ([]byte, error)
+}
+
+// layer combines trie nodes and flat state at a common state root.
+type layer interface {
+	trieNodeReader
+	flatStateReader
 
 	// rootHash returns the root hash for which this layer was made.
 	rootHash() common.Hash
@@ -97,6 +105,27 @@ func merkleNodeHasher(blob []byte) (common.Hash, error) {
 	return crypto.Keccak256Hash(blob), nil
 }
 
+type freezerOpener func(ancientDir string, readOnly bool) (ethdb.ResettableAncientStore, error)
+
+// trieConfig describes the storage layout and capabilities of a trie.
+type trieConfig struct {
+	name             string
+	namespace        []byte // Key prefix for nodes, flat state and metadata
+	journalName      string
+	openStateHistory freezerOpener
+	openNodeHistory  freezerOpener // Nil if trie node history is unsupported
+	hashRoot         nodeHasher
+	emptyRoot        common.Hash
+
+	// Flat state can be rebuilt from the trie. Deprecate it once the SNAP/1
+	// is removed. SNAP/2 doesn't require the snapshot generation.
+	generateState bool
+
+	// State history can be replayed to revert the trie. The PBT revert is not
+	// yet supported, remove this field once it lands.
+	recoverState bool
+}
+
 // Database is a multiple-layered structure for maintaining in-memory states
 // along with its dirty trie nodes. It consists of one persistent base layer
 // backed by a key-value store, on top of which arbitrarily many in-memory diff
@@ -113,14 +142,14 @@ type Database struct {
 	// readOnly is the flag whether the mutation is allowed to be applied.
 	// It will be set automatically when the database is journaled during
 	// the shutdown to reject all following unexpected mutations.
-	readOnly bool       // Flag if database is opened in read only mode
-	waitSync bool       // Flag if database is deactivated due to initial state sync
-	isPBT    bool       // Flag if database is used for partitioned binary tree
-	hasher   nodeHasher // Trie node hasher
+	readOnly bool // Flag if database is opened in read only mode
+	waitSync bool // Flag if database is deactivated due to initial state sync
 
-	config *Config        // Configuration for database
-	diskdb ethdb.Database // Persistent storage for matured trie nodes
-	tree   *layerTree     // The group for all known layers
+	config  *Config        // Configuration for database
+	chaindb ethdb.Reader   // Unprefixed chain metadata and contract code
+	diskdb  ethdb.Database // Nodes, flat state and metadata in the trie's namespace
+	trie    *trieConfig    // Trie-specific storage and hashing behavior
+	tree    *layerTree     // The group for all known layers
 
 	stateFreezer ethdb.ResettableAncientStore // Freezer for storing state histories, nil possible in tests
 	stateIndexer *historyIndexer              // History indexer historical state data, nil possible
@@ -136,56 +165,68 @@ type Database struct {
 // store (with a number of memory layers from a journal). If the journal is not
 // matched with the base persistent layer, all the recorded diff layers are discarded.
 func New(diskdb ethdb.Database, config *Config) *Database {
-	return newDatabase(diskdb, config, false)
+	return newDatabase(diskdb, config, &trieConfig{
+		name:             "mpt",
+		journalName:      "merkle.journal",
+		openStateHistory: rawdb.NewStateFreezer,
+		openNodeHistory:  rawdb.NewTrienodeFreezer,
+		hashRoot:         merkleNodeHasher,
+		emptyRoot:        types.EmptyRootHash,
+		generateState:    true,
+		recoverState:     true,
+	})
 }
 
 // NewPBT is New for an EIP-8297 partitioned binary tree, kept in its own
 // namespace.
 func NewPBT(diskdb ethdb.Database, config *Config) *Database {
-	return newDatabase(diskdb, config, true)
+	return newDatabase(diskdb, config, &trieConfig{
+		name:             "pbt",
+		namespace:        rawdb.PBTPrefix,
+		journalName:      "pbt.journal",
+		openStateHistory: rawdb.NewPBTStateFreezer,
+		hashRoot:         pbt.DeserializeAndHash,
+		emptyRoot:        types.EmptyBinaryHash,
+	})
 }
 
-func newDatabase(diskdb ethdb.Database, config *Config, isPBT bool) *Database {
+func newDatabase(diskdb ethdb.Database, config *Config, trie *trieConfig) *Database {
 	if config == nil {
 		config = Defaults
 	}
 	config = config.sanitize()
+	if trie.openNodeHistory == nil {
+		config.TrienodeHistory = -1
+	}
+	if !trie.generateState {
+		config.SnapshotNoBuild = true
+	}
 
 	db := &Database{
 		readOnly: config.ReadOnly,
-		isPBT:    isPBT,
 		config:   config,
+		trie:     trie,
+		chaindb:  diskdb,
 		diskdb:   diskdb,
-		hasher:   merkleNodeHasher,
 		writer:   newAsyncWriter(),
 	}
-	// Establish a dedicated database namespace tailored for the partitioned
-	// binary tree data, ensuring the isolation of both binary and merkle tree
-	// data. It's important to note that the introduction of a prefix won't lead
-	// to substantial storage overhead, as the underlying database will
-	// efficiently compress the shared key prefix.
-	if isPBT {
-		db.diskdb = rawdb.NewTable(diskdb, string(rawdb.PBTPrefix))
-		db.hasher = pbt.DeserializeAndHash
+	if len(trie.namespace) != 0 {
+		db.diskdb = rawdb.NewTable(diskdb, string(trie.namespace))
 	}
 	// Construct the layer tree by resolving the in-disk singleton state
 	// and in-memory layer journal.
 	db.tree = newLayerTree(db.loadLayers())
 
 	// Repair the history, which might not be aligned with the persistent
-	// state in the key-value store due to an unclean shutdown. The partitioned
-	// binary tree keeps none: rolling back replays history through a
-	// merkle-patricia trie, which cannot revert it.
-	if !isPBT {
-		states, trienodes, err := repairHistory(db.diskdb, db.config.ReadOnly, db.tree.bottom().stateID(), db.config.TrienodeHistory >= 0)
-		if err != nil {
-			log.Crit("Failed to repair history", "err", err)
-		}
-		db.stateFreezer, db.trienodeFreezer = states, trienodes
+	// state in the key-value store due to an unclean shutdown.
+	states, trienodes, err := repairHistory(db.diskdb, db.tree.bottom().stateID(), config, trie)
+	if err != nil {
+		log.Crit("Failed to repair history", "err", err)
 	}
+	db.stateFreezer, db.trienodeFreezer = states, trienodes
 
-	// Disable database in case node is still in the initial state sync stage.
-	if rawdb.ReadSnapSyncStatusFlag(diskdb) == rawdb.StateSyncRunning && !db.readOnly {
+	// Restore this database's paused state if initial state sync is incomplete.
+	if rawdb.ReadSnapSyncStatusFlag(db.diskdb) == rawdb.StateSyncRunning && !db.readOnly {
 		if err := db.Disable(); err != nil {
 			log.Crit("Failed to disable database", "err", err) // impossible to happen
 		}
@@ -199,10 +240,7 @@ func newDatabase(diskdb ethdb.Database, config *Config, isPBT bool) *Database {
 	}
 	db.setHistoryIndexer()
 
-	fields := config.fields()
-	if db.isPBT {
-		fields = append(fields, "pbt", true)
-	}
+	fields := append(config.fields(), "trie", trie.name)
 	log.Info("Initialized path database", fields...)
 	return db
 }
@@ -228,18 +266,22 @@ func (db *Database) setHistoryIndexer() {
 	if !db.config.EnableStateIndexing {
 		return
 	}
+	var (
+		stateID = db.tree.bottom().stateID()
+		noWait  = db.config.NoHistoryIndexDelay
+	)
 	if db.stateFreezer != nil {
 		if db.stateIndexer != nil {
 			db.stateIndexer.close()
 		}
-		db.stateIndexer = newHistoryIndexer(db.diskdb, db.stateFreezer, db.tree.bottom().stateID(), typeStateHistory, db.config.NoHistoryIndexDelay)
+		db.stateIndexer = newHistoryIndexer(db.diskdb, db.chaindb, db.stateFreezer, stateID, typeStateHistory, noWait)
 		log.Info("Enabled state history indexing")
 	}
 	if db.trienodeFreezer != nil {
 		if db.trienodeIndexer != nil {
 			db.trienodeIndexer.close()
 		}
-		db.trienodeIndexer = newHistoryIndexer(db.diskdb, db.trienodeFreezer, db.tree.bottom().stateID(), typeTrienodeHistory, db.config.NoHistoryIndexDelay)
+		db.trienodeIndexer = newHistoryIndexer(db.diskdb, db.chaindb, db.trienodeFreezer, stateID, typeTrienodeHistory, noWait)
 		log.Info("Enabled trienode history indexing")
 	}
 }
@@ -249,13 +291,12 @@ func (db *Database) setHistoryIndexer() {
 func (db *Database) setStateGenerator() error {
 	// Load the state snapshot generation progress marker to prevent access
 	// to uncovered states.
-	generator, root, err := loadGenerator(db.diskdb, db.hasher)
+	generator, root, err := loadGenerator(db.diskdb, db.trie.hashRoot)
 	if err != nil {
 		return err
 	}
-	// The partitioned binary tree cannot be walked back into flat state: it is
-	// complete only if accumulated from the empty tree, so mark that as done.
-	if generator == nil && db.isPBT && root == types.EmptyBinaryHash {
+	// Tries without a snapshot builder accumulate flat state from the empty trie.
+	if generator == nil && !db.trie.generateState && root == db.trie.emptyRoot {
 		generator = &journalGenerator{Done: true}
 		if !db.readOnly {
 			journalProgress(db.diskdb, nil, nil)
@@ -286,11 +327,7 @@ func (db *Database) setStateGenerator() error {
 	}
 	dl := db.tree.bottom()
 
-	// Disable the background snapshot building in these circumstances:
-	// - the database is opened in read only mode
-	// - the snapshot build is explicitly disabled
-	// - the database is opened in partitioned binary tree mode
-	noBuild := db.readOnly || db.config.SnapshotNoBuild || db.isPBT
+	noBuild := db.readOnly || db.config.SnapshotNoBuild
 
 	// Construct the generator and link it to the disk layer, ensuring that the
 	// generation progress is resolved to prevent accessing uncovered states
@@ -401,7 +438,7 @@ func (db *Database) Disable() error {
 // Enable and AdoptSyncedState.
 func (db *Database) resetForReactivation(root common.Hash) error {
 	// Ensure the provided state root matches the stored one.
-	stored, err := db.hasher(rawdb.ReadAccountTrieNode(db.diskdb, nil))
+	stored, err := db.trie.hashRoot(rawdb.ReadAccountTrieNode(db.diskdb, nil))
 	if err != nil {
 		return err
 	}
@@ -459,7 +496,7 @@ func (db *Database) Enable(root common.Hash) error {
 	}
 	// Re-construct a new disk layer backed by persistent state and schedule
 	// the state snapshot generation if it's permitted.
-	db.tree.init(generateSnapshot(db, root, db.isPBT || db.config.SnapshotNoBuild))
+	db.tree.init(generateSnapshot(db, root, db.config.SnapshotNoBuild))
 
 	// After snap sync, the state of the database may have changed completely.
 	// The indexers of the old state were stopped before the purge: start new
@@ -519,6 +556,9 @@ func (db *Database) Recover(root common.Hash) error {
 	// Short circuit if rollback operation is not supported
 	if err := db.modifyAllowed(); err != nil {
 		return err
+	}
+	if !db.trie.recoverState {
+		return errStateUnrecoverable
 	}
 	if db.stateFreezer == nil {
 		return errors.New("state rollback is non-supported")
@@ -585,6 +625,9 @@ func (db *Database) Recover(root common.Hash) error {
 func (db *Database) Recoverable(root common.Hash) bool {
 	// Nothing is recoverable while a state sync is in progress.
 	if db.waitSync {
+		return false
+	}
+	if !db.trie.recoverState {
 		return false
 	}
 	// Ensure the requested state is a known state. The lookup and the history
@@ -695,13 +738,7 @@ func (db *Database) journalPath() string {
 	if db.config.JournalDirectory == "" {
 		return ""
 	}
-	var fname string
-	if db.isPBT {
-		fname = "pbt.journal"
-	} else {
-		fname = fmt.Sprintf("merkle.journal")
-	}
-	return filepath.Join(db.config.JournalDirectory, fname)
+	return filepath.Join(db.config.JournalDirectory, db.trie.journalName)
 }
 
 // AccountHistory inspects the account history within the specified range.
