@@ -25,6 +25,8 @@ import (
 	"math"
 	"math/big"
 	"math/bits"
+	"slices"
+	"sync"
 
 	"github.com/consensys/gnark-crypto/ecc"
 	bls12381 "github.com/consensys/gnark-crypto/ecc/bls12-381"
@@ -175,38 +177,25 @@ var PrecompiledContractsP256Verify = PrecompiledContracts{
 	common.BytesToAddress([]byte{0x1, 0x00}): &p256Verify{},
 }
 
+// The precompile addresses of each fork, in no particular order, computed
+// from the contract sets the first time they are needed: iterating every set
+// at package init is work a process that runs under one fork never uses.
 var (
-	PrecompiledAddressesOsaka     []common.Address
-	PrecompiledAddressesPrague    []common.Address
-	PrecompiledAddressesCancun    []common.Address
-	PrecompiledAddressesBerlin    []common.Address
-	PrecompiledAddressesIstanbul  []common.Address
-	PrecompiledAddressesByzantium []common.Address
-	PrecompiledAddressesHomestead []common.Address
+	precompiledAddressesOsaka     = precompiledAddresses(&PrecompiledContractsOsaka)
+	precompiledAddressesPrague    = precompiledAddresses(&PrecompiledContractsPrague)
+	precompiledAddressesCancun    = precompiledAddresses(&PrecompiledContractsCancun)
+	precompiledAddressesBerlin    = precompiledAddresses(&PrecompiledContractsBerlin)
+	precompiledAddressesIstanbul  = precompiledAddresses(&PrecompiledContractsIstanbul)
+	precompiledAddressesByzantium = precompiledAddresses(&PrecompiledContractsByzantium)
+	precompiledAddressesHomestead = precompiledAddresses(&PrecompiledContractsHomestead)
 )
 
-func init() {
-	for k := range PrecompiledContractsHomestead {
-		PrecompiledAddressesHomestead = append(PrecompiledAddressesHomestead, k)
-	}
-	for k := range PrecompiledContractsByzantium {
-		PrecompiledAddressesByzantium = append(PrecompiledAddressesByzantium, k)
-	}
-	for k := range PrecompiledContractsIstanbul {
-		PrecompiledAddressesIstanbul = append(PrecompiledAddressesIstanbul, k)
-	}
-	for k := range PrecompiledContractsBerlin {
-		PrecompiledAddressesBerlin = append(PrecompiledAddressesBerlin, k)
-	}
-	for k := range PrecompiledContractsCancun {
-		PrecompiledAddressesCancun = append(PrecompiledAddressesCancun, k)
-	}
-	for k := range PrecompiledContractsPrague {
-		PrecompiledAddressesPrague = append(PrecompiledAddressesPrague, k)
-	}
-	for k := range PrecompiledContractsOsaka {
-		PrecompiledAddressesOsaka = append(PrecompiledAddressesOsaka, k)
-	}
+// precompiledAddresses returns a function that lists the addresses of set,
+// computing them once.
+func precompiledAddresses(set *PrecompiledContracts) func() []common.Address {
+	return sync.OnceValue(func() []common.Address {
+		return slices.Collect(maps.Keys(*set))
+	})
 }
 
 // activePrecompiledContracts returns a pointer to the precompile set variable
@@ -238,25 +227,26 @@ func ActivePrecompiledContracts(rules params.Rules) PrecompiledContracts {
 	return maps.Clone(*activePrecompiledContracts(rules))
 }
 
-// ActivePrecompiles returns the precompile addresses enabled with the current configuration.
+// ActivePrecompiles returns the precompile addresses enabled with the current
+// configuration. The slice is shared: callers must not modify it.
 func ActivePrecompiles(rules params.Rules) []common.Address {
 	switch {
 	case rules.IsBogota:
-		return PrecompiledAddressesOsaka
+		return precompiledAddressesOsaka()
 	case rules.IsOsaka:
-		return PrecompiledAddressesOsaka
+		return precompiledAddressesOsaka()
 	case rules.IsPrague:
-		return PrecompiledAddressesPrague
+		return precompiledAddressesPrague()
 	case rules.IsCancun:
-		return PrecompiledAddressesCancun
+		return precompiledAddressesCancun()
 	case rules.IsBerlin:
-		return PrecompiledAddressesBerlin
+		return precompiledAddressesBerlin()
 	case rules.IsIstanbul:
-		return PrecompiledAddressesIstanbul
+		return precompiledAddressesIstanbul()
 	case rules.IsByzantium:
-		return PrecompiledAddressesByzantium
+		return precompiledAddressesByzantium()
 	default:
-		return PrecompiledAddressesHomestead
+		return precompiledAddressesHomestead()
 	}
 }
 
