@@ -19,12 +19,10 @@ package legacypool
 import (
 	"crypto/ecdsa"
 	"fmt"
-	"maps"
 	"math/big"
 	"math/rand"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
@@ -332,8 +330,8 @@ func TestDelayedAnnouncement(t *testing.T) {
 			},
 		},
 		{
-			// A rising base fee doesn't take back what was announced, and what
-			// follows an announced transaction is judged by its own fee cap
+			// A rising base fee withholds again what it leaves out of reach, and
+			// what follows it, and a falling one announces them again
 			name: "rising base fee",
 			steps: []announceStep{
 				{basefee: 900},
@@ -344,12 +342,16 @@ func TestDelayedAnnouncement(t *testing.T) {
 				},
 				{
 					basefee:  2000,
-					withheld: nil,
+					withheld: []announceTx{{0, 0, 900}, {0, 1, 900}},
 				},
 				{
 					add:      []announceTx{{0, 2, 2000}, {0, 3, 1000}, {1, 0, 1000}},
-					announce: []announceTx{{0, 2, 2000}},
-					withheld: []announceTx{{0, 3, 1000}, {1, 0, 1000}},
+					withheld: []announceTx{{0, 0, 900}, {0, 1, 900}, {0, 2, 2000}, {0, 3, 1000}, {1, 0, 1000}},
+				},
+				{
+					basefee:  900,
+					announce: []announceTx{{0, 0, 900}, {0, 1, 900}, {0, 2, 2000}, {0, 3, 1000}, {1, 0, 1000}},
+					withheld: nil,
 				},
 			},
 		},
@@ -387,21 +389,20 @@ func TestDelayedAnnouncement(t *testing.T) {
 				},
 				{
 					basefee:  2000,
-					withheld: nil,
+					withheld: []announceTx{{0, 0, 900}, {0, 1, 900}},
 				},
 				{
 					add:      []announceTx{{0, 0, 1000}},
-					withheld: []announceTx{{0, 0, 1000}},
+					withheld: []announceTx{{0, 0, 1000}, {0, 1, 900}},
 				},
 				{
 					add:      []announceTx{{0, 2, 2000}},
-					announce: []announceTx{{0, 2, 2000}},
-					withheld: []announceTx{{0, 0, 1000}},
+					withheld: []announceTx{{0, 0, 1000}, {0, 1, 900}, {0, 2, 2000}},
 				},
 				{
 					basefee:  1125,
 					announce: []announceTx{{0, 0, 1000}},
-					withheld: nil,
+					withheld: []announceTx{{0, 1, 900}, {0, 2, 2000}},
 				},
 			},
 		},
@@ -491,16 +492,17 @@ func (test *announceTest) run(steps []announceStep) {
 			test.t.Errorf("step %d: withheld mismatch: have %v, want %v", i, withheld, want)
 		}
 		// A peer that joins now is told of all that is pending, or with delay,
-		// of an account's transactions up to the first withheld one. Those
-		// were all announced.
+		// of an account's transactions up to the first withheld one: of all
+		// that isn't withheld, as what follows a withheld one is withheld too.
+		// Those were all announced.
 		synced, pending := test.synced()
 		if !test.pool.config.DelayAnnounce {
 			if len(synced) != pending {
 				test.t.Errorf("step %d: peer sync mismatch: have %d transactions, want %d", i, len(synced), pending)
 			}
 		} else {
-			if len(synced)+len(withheld) > pending {
-				test.t.Errorf("step %d: peer sync mismatch: have %d transactions, want at most %d", i, len(synced), pending-len(withheld))
+			if len(synced)+len(withheld) != pending {
+				test.t.Errorf("step %d: peer sync mismatch: have %d transactions, want %d", i, len(synced), pending-len(withheld))
 			}
 			for _, name := range synced {
 				if slices.Contains(withheld, name) {
@@ -573,7 +575,7 @@ func TestDelayedAnnouncementGauges(t *testing.T) {
 	test.head(100, nil, nil)
 	check("base fee fallen", 0, 0, 5)
 	test.head(900, nil, nil)
-	check("base fee risen again", 0, 0, 5)
+	check("base fee risen again", 2, 1, 2)
 }
 
 // Tests that transactions evicted from a full pool are no longer tracked as
@@ -615,8 +617,8 @@ func TestDelayedAnnouncementEviction(t *testing.T) {
 // transactions, replacements, gapped ones and heads that move the base fee
 // and the accounts' nonces, so that the pool evicts, truncates and demotes
 // along the way. After every step:
-//   - a pending transaction is withheld only for a cause: its own fee cap is
-//     out of reach, or the transaction before it is withheld;
+//   - a pending transaction is withheld exactly when its own fee cap is out of
+//     reach or the transaction before it is withheld;
 //   - a pending transaction that is not withheld was announced;
 //   - what the step announced is pending, and not withheld.
 func TestDelayedAnnouncementRandom(t *testing.T) {
@@ -698,24 +700,6 @@ func TestDelayedAnnouncementRandom(t *testing.T) {
 			if err := validatePoolInternals(test.pool); err != nil {
 				t.Fatalf("delay %v, step %d: pool internal state corrupted: %v", delay, step, err)
 			}
-			// Between heads the pool looks only at what can have changed: a look at
-			// every pending transaction must find nothing more to do
-			if delay {
-				test.pool.mu.Lock()
-				marks := maps.Clone(test.pool.all.unannounced)
-				r := &review{now: time.Now()}
-				for _, list := range test.pool.pending {
-					prev := true
-					for _, tx := range list.txs.flatten() {
-						prev, _ = test.pool.reviewTx(tx, prev, r)
-					}
-				}
-				same := maps.Equal(marks, test.pool.all.unannounced)
-				test.pool.mu.Unlock()
-				if len(r.announce) > 0 || !same {
-					t.Fatalf("step %d: a full review changed the marks", step)
-				}
-			}
 			test.pool.mu.RLock()
 			pending := make(map[common.Hash]bool)
 			for _, list := range test.pool.pending {
@@ -725,11 +709,14 @@ func TestDelayedAnnouncementRandom(t *testing.T) {
 					pending[hash] = true
 
 					since, held := test.pool.all.unannounced[hash]
+					cause := delay && (behind || !test.pool.withinReach(tx))
 					switch {
 					case held && since.IsZero():
 						t.Errorf("delay %v, step %d: transaction %v was not looked at", delay, step, test.names[hash])
-					case held && !behind && test.pool.withinReach(tx):
+					case held && !cause:
 						t.Errorf("delay %v, step %d: transaction %v withheld without a cause", delay, step, test.names[hash])
+					case !held && cause:
+						t.Errorf("delay %v, step %d: transaction %v not withheld despite a cause", delay, step, test.names[hash])
 					case !held && !announced[hash]:
 						t.Errorf("delay %v, step %d: transaction %v neither withheld nor announced", delay, step, test.names[hash])
 					}
