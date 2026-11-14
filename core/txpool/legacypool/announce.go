@@ -27,16 +27,6 @@ import (
 )
 
 var (
-	// New pending transactions: announcable at once, withheld for their fee cap,
-	// or withheld behind an earlier one of their account.
-	announceReadyMeter   = metrics.NewRegisteredMeter("txpool/announce/feed/ready", nil)
-	announceLowFeeMeter  = metrics.NewRegisteredMeter("txpool/announce/feed/lowfee", nil)
-	announceBlockedMeter = metrics.NewRegisteredMeter("txpool/announce/feed/blocked", nil)
-
-	// Pending transactions listed to a joining peer, and those left out.
-	syncReadyMeter    = metrics.NewRegisteredMeter("txpool/announce/sync/ready", nil)
-	syncWithheldMeter = metrics.NewRegisteredMeter("txpool/announce/sync/withheld", nil)
-
 	// At the last head: the pending transactions withheld, by cause, and
 	// announced, and how many it released.
 	withheldLowFeeGauge  = metrics.NewRegisteredGauge("txpool/announce/withheld/lowfee", nil)
@@ -44,13 +34,11 @@ var (
 	announcedGauge       = metrics.NewRegisteredGauge("txpool/announce/announced", nil)
 	releaseHistogram     = metrics.NewRegisteredHistogram("txpool/announce/release", nil, metrics.NewExpDecaySample(1028, 0.015))
 
-	// How long withheld transactions waited, by how the wait ended.
+	// How long withheld transactions waited before their release, and before
+	// they went stale: a block took their nonce, or their sender can no longer
+	// send.
 	waitReleasedTimer = metrics.NewRegisteredTimer("txpool/announce/wait/released", nil)
-	waitReplacedTimer = metrics.NewRegisteredTimer("txpool/announce/wait/replaced", nil)
-	waitEvictedTimer  = metrics.NewRegisteredTimer("txpool/announce/wait/evicted", nil)
 	waitStaleTimer    = metrics.NewRegisteredTimer("txpool/announce/wait/stale", nil)
-	waitDemotedTimer  = metrics.NewRegisteredTimer("txpool/announce/wait/demoted", nil)
-	waitDroppedTimer  = metrics.NewRegisteredTimer("txpool/announce/wait/dropped", nil)
 )
 
 // announceThreshold is how many fee jumps, factors of 1.125, a transaction's
@@ -81,12 +69,12 @@ func (pool *LegacyPool) track(hash common.Hash) {
 }
 
 // settle forgets the mark of a transaction that leaves the pending set,
-// noting on the timer how long it was withheld.
+// noting on the timer, if any, how long it was withheld.
 func (pool *LegacyPool) settle(hash common.Hash, timer *metrics.Timer) {
 	if !pool.config.DelayAnnounce {
 		return
 	}
-	if since, ok := pool.all.release(hash); ok && !since.IsZero() {
+	if since, ok := pool.all.release(hash); ok && !since.IsZero() && timer != nil {
 		timer.UpdateSince(since)
 	}
 }
@@ -110,9 +98,7 @@ func (pool *LegacyPool) reviewTx(tx *types.Transaction, prev bool, r *review) (b
 	reach := pool.withinReach(tx)
 	if prev && reach {
 		pool.all.release(hash)
-		if since.IsZero() {
-			announceReadyMeter.Mark(1)
-		} else {
+		if !since.IsZero() {
 			waitReleasedTimer.UpdateSince(since)
 			r.released++
 		}
@@ -129,11 +115,6 @@ func (pool *LegacyPool) reviewTx(tx *types.Transaction, prev bool, r *review) (b
 	}
 	// First look at the transaction, start the clock
 	pool.all.withhold(hash, r.now)
-	if reach {
-		announceBlockedMeter.Mark(1)
-	} else {
-		announceLowFeeMeter.Mark(1)
-	}
 	return false, true
 }
 
