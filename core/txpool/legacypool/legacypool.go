@@ -537,11 +537,7 @@ func (pool *LegacyPool) Pending(filter txpool.PendingFilter) (map[common.Address
 		// the ones that were not announced to the others. A head changes the
 		// marks but not the list, so the cut is made here, not cached.
 		if filter.OnlyAnnounced && pool.config.DelayAnnounce {
-			announced := pool.announcedPrefix(txs)
-			syncReadyMeter.Mark(int64(announced))
-			syncWithheldMeter.Mark(int64(len(txs) - announced))
-
-			txs = txs[:announced]
+			txs = txs[:pool.announcedPrefix(txs)]
 		}
 		if len(txs) > 0 {
 			pending[addr] = txs
@@ -760,7 +756,6 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 			underpricedTxMeter.Mark(1)
 
 			sender, _ := types.Sender(pool.signer, tx)
-			pool.settle(tx.Hash(), waitEvictedTimer)
 			dropped := pool.removeTx(tx.Hash(), false, sender != from) // Don't unreserve the sender of the tx being added if last from the acc
 
 			pool.changesSinceReorg += dropped
@@ -777,7 +772,6 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 		}
 		// New transaction is better, replace old one
 		if old != nil {
-			pool.settle(old.Hash(), waitReplacedTimer)
 			pool.all.Remove(old.Hash())
 			pool.priced.Removed(1)
 			pendingReplaceMeter.Mark(1)
@@ -847,7 +841,7 @@ func (pool *LegacyPool) enqueueTx(hash common.Hash, tx *types.Transaction, addAl
 		pool.priced.Put(tx)
 	} else {
 		// A pending transaction is moved back, it is no longer up for announcement
-		pool.settle(hash, waitDemotedTimer)
+		pool.settle(hash, nil)
 	}
 	return replaced != nil, nil
 }
@@ -874,7 +868,6 @@ func (pool *LegacyPool) promoteTx(addr common.Address, hash common.Hash, tx *typ
 	}
 	// Otherwise discard any previous transaction and mark this
 	if old != nil {
-		pool.settle(old.Hash(), waitReplacedTimer)
 		pool.all.Remove(old.Hash())
 		pool.priced.Removed(1)
 		pendingReplaceMeter.Mark(1)
@@ -1503,7 +1496,6 @@ func (pool *LegacyPool) truncatePending() {
 					for _, tx := range caps {
 						// Drop the transaction from the global pools too
 						hash := tx.Hash()
-						pool.settle(hash, waitEvictedTimer)
 						pool.all.Remove(hash)
 
 						// Update the account nonce to the dropped transaction
@@ -1529,7 +1521,6 @@ func (pool *LegacyPool) truncatePending() {
 				for _, tx := range caps {
 					// Drop the transaction from the global pools too
 					hash := tx.Hash()
-					pool.settle(hash, waitEvictedTimer)
 					pool.all.Remove(hash)
 
 					// Update the account nonce to the dropped transaction
@@ -1774,15 +1765,7 @@ func (t *lookup) Remove(hash common.Hash) {
 	slotsGauge.Update(int64(t.slots))
 
 	delete(t.txs, hash)
-
-	// If the transaction was withheld, and the caller did not say why it is
-	// removed, it counts as dropped.
-	if since, ok := t.unannounced[hash]; ok {
-		delete(t.unannounced, hash)
-		if !since.IsZero() {
-			waitDroppedTimer.UpdateSince(since)
-		}
-	}
+	delete(t.unannounced, hash)
 }
 
 // Clear resets the lookup structure, removing all stored entries.
