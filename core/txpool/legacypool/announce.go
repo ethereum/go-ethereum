@@ -87,16 +87,18 @@ type review struct {
 }
 
 // reviewTx releases a withheld transaction whose fee cap is within reach and
-// whose predecessor is announced, and withholds a new one otherwise. It returns
-// whether the transaction is announced, and whether its mark changed.
+// whose predecessor is announced, and withholds one otherwise: a new one, or
+// an announced one, which is then announced again once it is back within
+// reach. It returns whether the transaction is announced, and whether its mark
+// changed.
 func (pool *LegacyPool) reviewTx(tx *types.Transaction, prev bool, r *review) (bool, bool) {
 	hash := tx.Hash()
 	since, withheld := pool.all.withheldSince(hash)
-	if !withheld {
-		return true, false
-	}
 	reach := pool.withinReach(tx)
 	if prev && reach {
+		if !withheld {
+			return true, false
+		}
 		pool.all.release(hash)
 		if !since.IsZero() {
 			waitReleasedTimer.UpdateSince(since)
@@ -110,10 +112,11 @@ func (pool *LegacyPool) reviewTx(tx *types.Transaction, prev bool, r *review) (b
 	} else {
 		r.lowfee++
 	}
-	if !since.IsZero() {
+	if withheld && !since.IsZero() {
 		return false, false
 	}
-	// First look at the transaction, start the clock
+	// First look at the transaction, or it was announced and is held back now:
+	// start the clock
 	pool.all.withhold(hash, r.now)
 	return false, true
 }
