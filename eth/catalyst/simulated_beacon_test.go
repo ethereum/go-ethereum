@@ -233,14 +233,14 @@ func TestSimulatedBeaconPauseForClone(t *testing.T) {
 
 	head := mock.Commit()
 	var pause eth.ClonePauseResult
-	if err := client.Call(&pause, "admin_pauseForClone", nil); err != nil {
+	if err := client.Call(&pause, "admin_pauseForClone"); err != nil {
 		t.Fatalf("Failed to pause: %v", err)
 	}
 	if pause.Hash != head {
 		t.Fatalf("Unexpected head of the pause: %x, want %x", pause.Hash, head)
 	}
-	var resumed eth.CloneResumeResult
-	if err := client.Call(&resumed, "admin_resumeAfterClone", pause.ID); err != nil || !resumed.Intact {
+	var resumed bool
+	if err := client.Call(&resumed, "admin_resumeAfterClone"); err != nil || !resumed {
 		t.Fatalf("Failed to resume: %v %v", resumed, err)
 	}
 	block := ethService.BlockChain().GetBlockByHash(mock.Commit())

@@ -166,8 +166,7 @@ web3._extend({
 		}),
 		new web3._extend.Method({
 			name: 'resumeAfterClone',
-			call: 'admin_resumeAfterClone',
-			params: 1
+			call: 'admin_resumeAfterClone'
 		}),
 	],
 	properties: [

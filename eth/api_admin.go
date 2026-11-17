@@ -145,61 +145,48 @@ func (api *AdminAPI) ImportChain(file string) (bool, error) {
 	return true, nil
 }
 
-// PauseForCloneArgs are the arguments of admin_pauseForClone.
-type PauseForCloneArgs struct {
-	Timeout   *string `json:"timeout"`   // How long the pause may last, as a duration such as "30s"
-	AfterHead bool    `json:"afterHead"` // Whether to wait for a new head before pausing
-}
-
 // PauseForClone holds the chain writes and makes the database consistent on
 // disk at the current head, for a copy of the data directory to be taken in the
-// meantime. Other writers keep running, so the copy must capture every store
-// reported at one instant, as a filesystem snapshot of the data directory does.
-// It then opens at the head reported, without the rewind that follows an
-// unclean shutdown.
+// meantime. Other writers keep running, so the copy must capture all of the
+// database's stores at one instant, as a filesystem snapshot of the data
+// directory does. It then opens at the head reported, without the rewind that
+// follows an unclean shutdown.
 //
-// The timeout (20s by default, 2m at most) applies to getting the pause ready:
-// the wait for a new head if asked, for the chain writes to stop, and making the
-// database consistent. A pause ready only after the timeout is given up. Once
-// ready, the pause ends with ResumeAfterClone, or by itself when the timeout
-// passes again. Writing the journal and the syncs aren't interrupted, so they
-// can overrun the timeout.
-// One pause is held at a time. A copy is good only if ResumeAfterClone reports
-// the pause intact, which says that the pause lasted, not that the copy holds
-// every store.
+// The timeout, a duration such as "30s" (20s by default, 2m at most), applies
+// to getting the pause ready: the wait for the chain writes to stop and making
+// the database consistent. A pause ready only after the timeout is given up;
+// writing the journal and the syncs aren't interrupted, so they can overrun it.
+// Once ready, the pause ends with ResumeAfterClone, or by itself when the
+// timeout passes again, so that a client that dies doesn't stall the node.
+// One pause is held at a time, and a resume ends whichever is held: with two
+// clients, one whose pause expired could end the other's, and be told it held.
 //
 // It's only served over IPC.
-func (api *AdminAPI) PauseForClone(ctx context.Context, args *PauseForCloneArgs) (*ClonePauseResult, error) {
+func (api *AdminAPI) PauseForClone(ctx context.Context, timeout *string) (*ClonePauseResult, error) {
 	if err := ipcOnly(ctx); err != nil {
 		return nil, err
 	}
-	var (
-		timeout   = defaultCloneTimeout
-		afterHead bool
-	)
-	if args != nil {
-		if args.Timeout != nil {
-			var err error
-			if timeout, err = time.ParseDuration(*args.Timeout); err != nil {
-				return nil, err
-			}
-			if timeout <= 0 || timeout > maxCloneTimeout {
-				return nil, fmt.Errorf("timeout %v out of range, at most %v", timeout, maxCloneTimeout)
-			}
+	limit := defaultCloneTimeout
+	if timeout != nil {
+		var err error
+		if limit, err = time.ParseDuration(*timeout); err != nil {
+			return nil, err
 		}
-		afterHead = args.AfterHead
+		if limit <= 0 || limit > maxCloneTimeout {
+			return nil, fmt.Errorf("timeout %v out of range, at most %v", limit, maxCloneTimeout)
+		}
 	}
-	return api.eth.clonePauser.pause(ctx, timeout, timeout, afterHead)
+	return api.eth.clonePauser.pause(ctx, limit, limit)
 }
 
-// ResumeAfterClone ends the pause for a clone with the given id, and tells
-// whether it lasted until then: a copy taken during it is good only if so. It's
-// only served over IPC.
-func (api *AdminAPI) ResumeAfterClone(ctx context.Context, id string) (*CloneResumeResult, error) {
+// ResumeAfterClone ends the pause for a clone, and tells whether it was still
+// held: a copy taken during the pause is good only if so. It's only served over
+// IPC.
+func (api *AdminAPI) ResumeAfterClone(ctx context.Context) (bool, error) {
 	if err := ipcOnly(ctx); err != nil {
-		return nil, err
+		return false, err
 	}
-	return api.eth.clonePauser.resume(id)
+	return api.eth.clonePauser.resume(), nil
 }
 
 // ipcOnly refuses the calls that didn't come over IPC. In-process calls, the

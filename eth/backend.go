@@ -297,7 +297,7 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	if err != nil {
 		return nil, err
 	}
-	eth.clonePauser = newClonePauser(eth.blockchain, clonePaths(stack.ResolvePath("chaindata"), chainDb, options.TrieJournalDirectory, config.DatabaseEra))
+	eth.clonePauser = newClonePauser(eth.blockchain, stack.Config().DataDir == "")
 
 	// Initialize filtermaps log index.
 	fmConfig := filtermaps.Config{
