@@ -426,8 +426,13 @@ func (t *tester) generate(parent common.Hash, rawStorageKey bool) (common.Hash, 
 			}
 			dirties[addrHash] = struct{}{}
 
+			// Leave the storage of some accounts unchanged, as a balance
+			// or nonce change does.
 			acct, _ := types.FullAccount(account)
-			stRoot := t.mutateStorage(ctx, addr, acct.Root)
+			stRoot := acct.Root
+			if rand.Intn(2) == 0 {
+				stRoot = t.mutateStorage(ctx, addr, acct.Root)
+			}
 			newAccount := types.SlimAccountRLP(generateAccount(stRoot))
 
 			ctx.accounts[addrHash] = newAccount
