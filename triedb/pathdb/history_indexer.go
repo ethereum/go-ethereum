@@ -495,9 +495,10 @@ func (i *indexIniter) run(recover bool) {
 					signal.result <- err
 					continue
 				}
+				i.indexed.Store(newLastID)
 			}
-			// Shut down the initializer if the remaining histories are all indexed.
-			if checkDone() {
+			// Shut down the initializer if the initial indexing has completed.
+			if canExit() {
 				close(i.done)
 				signal.result <- nil
 				i.log.Info("Histories have been fully indexed", "last", i.last.Load())

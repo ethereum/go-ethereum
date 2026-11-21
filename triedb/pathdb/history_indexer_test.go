@@ -117,6 +117,13 @@ func TestHistoryIndexerShortenAcrossIndexed(t *testing.T) {
 	if metadata := loadIndexMetadata(db, typeStateHistory); metadata == nil || metadata.Last != 5 {
 		t.Fatalf("Unexpected index position after the rollback: %+v, want 5", metadata)
 	}
+	// The initer keeps waiting for the sync to complete
+	if indexer.inited() {
+		t.Fatal("The initer exited during the sync")
+	}
+	if remain, err := indexer.progress(); err != nil || remain != 0 {
+		t.Fatalf("Unexpected indexing progress: %d, %v, want 0", remain, err)
+	}
 }
 
 // TestHistoryIndexerShortenFullyIndexed tests a rollback while all histories
