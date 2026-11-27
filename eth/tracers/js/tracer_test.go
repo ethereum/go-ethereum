@@ -67,7 +67,7 @@ func runTrace(tracer *tracers.Tracer, vmctx *vmContext, chaincfg *params.ChainCo
 	tracer.OnTxStart(evm.GetVMContext(), types.NewTx(&types.LegacyTx{Gas: gasLimit, GasPrice: vmctx.txCtx.GasPrice.ToBig()}), contract.Caller())
 	tracer.OnEnterV2(0, byte(vm.CALL), contract.Caller(), contract.Address(), []byte{}, tracing.Gas{Execution: startGas}, value.ToBig())
 	ret, err := evm.Run(contract, []byte{}, false)
-	tracer.OnExitV2(0, ret, tracing.Gas{Execution: contract.Gas.ExecutionGas}, err, true)
+	tracer.OnExitV2(0, ret, tracing.Gas{Execution: contract.Gas.ExecutionGas}, tracing.FrameGasUsage{}, err, true)
 	// Rest gas assumes no refund
 	tracer.OnTxEnd(&types.Receipt{GasUsed: gasLimit - contract.Gas.ExecutionGas}, nil)
 	if err != nil {
@@ -240,7 +240,7 @@ func TestNoStepExec(t *testing.T) {
 		evm.SetTxContext(vm.TxContext{GasPrice: uint256.NewInt(100)})
 		tracer.OnTxStart(evm.GetVMContext(), types.NewTx(&types.LegacyTx{}), common.Address{})
 		tracer.OnEnterV2(0, byte(vm.CALL), common.Address{}, common.Address{}, []byte{}, tracing.Gas{Execution: 1000}, big.NewInt(0))
-		tracer.OnExitV2(0, nil, tracing.Gas{Execution: 1000}, nil, false)
+		tracer.OnExitV2(0, nil, tracing.Gas{Execution: 1000}, tracing.FrameGasUsage{}, nil, false)
 		ret, err := tracer.GetResult()
 		if err != nil {
 			t.Fatal(err)
@@ -311,7 +311,7 @@ func TestEnterExit(t *testing.T) {
 		Contract: vm.NewContract(common.Address{}, common.Address{}, uint256.NewInt(0), vm.GasBudget{}, nil),
 	}
 	tracer.OnEnterV2(1, byte(vm.CALL), scope.Contract.Caller(), scope.Contract.Address(), []byte{}, tracing.Gas{Execution: 1000}, new(big.Int))
-	tracer.OnExitV2(1, []byte{}, tracing.Gas{Execution: 600}, nil, false)
+	tracer.OnExitV2(1, []byte{}, tracing.Gas{Execution: 600}, tracing.FrameGasUsage{}, nil, false)
 
 	have, err := tracer.GetResult()
 	if err != nil {

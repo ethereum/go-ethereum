@@ -70,7 +70,7 @@ func (p *gasPrinter) hooks() *tracing.Hooks {
 			fmt.Printf("d%d enter %s gas=%s\n", p.depth, vm.OpCode(typ), gasStr(gas))
 			p.depth++
 		},
-		OnExitV2: func(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+		OnExitV2: func(depth int, output []byte, gasLeft tracing.Gas, _ tracing.FrameGasUsage, err error, reverted bool) {
 			p.flush()
 			p.depth--
 			fmt.Printf("d%d exit gasLeft=%s\n", p.depth, gasStr(gasLeft))

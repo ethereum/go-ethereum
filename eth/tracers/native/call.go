@@ -202,7 +202,7 @@ func (t *callTracer) OnEnter(depth int, typ byte, from common.Address, to common
 
 // OnExit is called when EVM exits a scope, even if the scope didn't
 // execute any code.
-func (t *callTracer) OnExit(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+func (t *callTracer) OnExit(depth int, output []byte, gasLeft tracing.Gas, _ tracing.FrameGasUsage, err error, reverted bool) {
 	if depth == 0 {
 		t.captureEnd(output, err, reverted)
 		return
