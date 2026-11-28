@@ -256,12 +256,14 @@ func TestForkchoiceAppliedOnBadAttributes(t *testing.T) {
 		amsterdam  bool // attributes timestamp is in amsterdam, otherwise osaka
 		beaconRoot bool
 		slot       bool
+		noTarget   bool // leave out the target gas limit even when the slot is set
 		want       *engine.EngineAPIError
 	}{
 		{name: "v2 osaka", fcu: v2, want: engine.UnsupportedFork},
 		{name: "v3 amsterdam", fcu: fcuV3, amsterdam: true, beaconRoot: true, want: engine.UnsupportedFork},
 		{name: "v3 no beacon root", fcu: fcuV3, want: engine.InvalidPayloadAttributes},
 		{name: "v4 osaka", fcu: v4, beaconRoot: true, slot: true, want: engine.UnsupportedFork},
+		{name: "v4 no target gas limit", fcu: v4, amsterdam: true, beaconRoot: true, slot: true, noTarget: true, want: engine.InvalidPayloadAttributes},
 		{name: "witness v2 osaka", fcu: witnessV2, want: engine.UnsupportedFork},
 		{name: "witness v3 amsterdam", fcu: witnessV3, amsterdam: true, beaconRoot: true, want: engine.UnsupportedFork},
 		{name: "witness v4 osaka", fcu: witnessV4, beaconRoot: true, slot: true, want: engine.UnsupportedFork},
@@ -313,7 +315,9 @@ func TestForkchoiceAppliedOnBadAttributes(t *testing.T) {
 			}
 			if tt.slot {
 				attrs.SlotNumber = &witnessSlotNumber
-				attrs.TargetGasLimit = &witnessGasTarget
+				if !tt.noTarget {
+					attrs.TargetGasLimit = &witnessGasTarget
+				}
 			}
 			_, err = tt.fcu(api, engine.ForkchoiceStateV1{HeadBlockHash: block}, attrs)
 			var apiErr *engine.EngineAPIError

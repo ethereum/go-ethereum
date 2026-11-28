@@ -266,6 +266,8 @@ func (api *ConsensusAPI) verifyAttributesV4(params *engine.PayloadAttributes) er
 		return attributesErr("missing beacon root")
 	case params.SlotNumber == nil:
 		return attributesErr("missing slot number")
+	case params.TargetGasLimit == nil:
+		return attributesErr("missing target gas limit")
 	case !api.checkFork(params.Timestamp, forks.Amsterdam, forks.BPO3, forks.BPO4, forks.BPO5, forks.Bogota):
 		return unsupportedForkErr("fcuV4 must only be called for amsterdam payloads")
 	}
