@@ -852,6 +852,7 @@ func DoCall(ctx context.Context, b Backend, args TransactionArgs, blockNrOrHash 
 }
 
 // Call executes the given transaction on the state for the given block number.
+// If no block number or hash is specified, the latest block is used.
 //
 // Additionally, the caller can specify a batch of contract for fields overriding.
 //
@@ -1251,8 +1252,13 @@ type accessListResult struct {
 }
 
 // CreateAccessList creates an EIP-2930 type AccessList for the given transaction.
-// Reexec and BlockNrOrHash can be specified to create the accessList on top of a certain state.
+// BlockNrOrHash can be specified to create the accessList on top of a certain state,
+// it defaults to the latest block if omitted.
 // StateOverrides can be used to create the accessList while taking into account state changes from previous transactions.
+//
+// The returned list never contains the sender, the recipient (or the created contract
+// address), precompiles, or the authorities of valid EIP-7702 authorizations, since
+// these are warm regardless and listing them would only increase the intrinsic gas.
 func (api *BlockChainAPI) CreateAccessList(ctx context.Context, args TransactionArgs, blockNrOrHash *rpc.BlockNumberOrHash, stateOverrides *override.StateOverride) (*accessListResult, error) {
 	if err := args.checkBlobFeeCap(); err != nil {
 		return nil, err
@@ -1350,6 +1356,8 @@ func (api *BlockChainAPI) Config(ctx context.Context) (*configResponse, error) {
 }
 
 // AccessList creates an access list for the given transaction.
+// The sender, recipient (or created contract), precompiles and valid EIP-7702
+// authorities are excluded from the result.
 // If the accesslist creation fails an error is returned.
 // If the transaction itself fails, an vmErr is returned.
 func AccessList(ctx context.Context, b Backend, blockNrOrHash rpc.BlockNumberOrHash, args TransactionArgs, stateOverrides *override.StateOverride) (acl types.AccessList, gasUsed uint64, vmErr error, err error) {
@@ -1910,6 +1918,10 @@ type SignTransactionResult struct {
 // SignTransaction will sign the given transaction with the from account.
 // The node needs to have the private key of the account corresponding with
 // the given from address and it needs to be unlocked.
+//
+// Unlike SendTransaction, the gas, nonce and fee fields are not filled in and
+// must be provided by the caller. The result contains both the RLP-encoded
+// signed transaction (raw) and its decoded form (tx).
 func (api *TransactionAPI) SignTransaction(ctx context.Context, args TransactionArgs) (*SignTransactionResult, error) {
 	if args.Gas == nil {
 		return nil, errors.New("gas not specified")

@@ -142,7 +142,8 @@ func (api *FilterAPI) timeoutLoop(timeout time.Duration) {
 }
 
 // NewPendingTransactionFilter creates a filter that fetches pending transactions
-// as transactions enter the pending state.
+// as transactions enter the pending state. If the optional fullTx argument is
+// true, eth_getFilterChanges returns full transaction objects instead of hashes.
 //
 // It is part of the filter package because this filter can be used through the
 // `eth_getFilterChanges` polling method that is also used for log filters.
