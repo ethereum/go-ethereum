@@ -192,6 +192,12 @@ func resolveChainFreezerDir(ancient string) string {
 	return freezer
 }
 
+// ResolveChainDirs returns the chain freezer and era directories used for the given ancient root.
+func ResolveChainDirs(ancient string, era string) (string, string) {
+	freezer := resolveChainFreezerDir(ancient)
+	return freezer, resolveChainEraDir(freezer, era)
+}
+
 // resolveChainEraDir is a helper function which resolves the absolute path of era database.
 func resolveChainEraDir(chainFreezerDir string, era string) string {
 	switch {
