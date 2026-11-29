@@ -148,7 +148,7 @@ func (api *FilterAPI) timeoutLoop(timeout time.Duration) {
 // `eth_getFilterChanges` polling method that is also used for log filters.
 func (api *FilterAPI) NewPendingTransactionFilter(fullTx *bool) rpc.ID {
 	var (
-		pendingTxs   = make(chan []*types.Transaction)
+		pendingTxs   = make(chan []*types.Transaction, subscriptionQueueSize)
 		pendingTxSub = api.events.SubscribePendingTxs(pendingTxs)
 	)
 
@@ -189,7 +189,7 @@ func (api *FilterAPI) NewPendingTransactions(ctx context.Context, fullTx *bool) 
 
 	var (
 		rpcSub       = notifier.CreateSubscription()
-		txs          = make(chan []*types.Transaction, 128)
+		txs          = make(chan []*types.Transaction, subscriptionQueueSize)
 		pendingTxSub = api.events.SubscribePendingTxs(txs)
 	)
 
@@ -225,7 +225,7 @@ func (api *FilterAPI) NewPendingTransactions(ctx context.Context, fullTx *bool) 
 // It is part of the filter package since polling goes with eth_getFilterChanges.
 func (api *FilterAPI) NewBlockFilter() rpc.ID {
 	var (
-		headers   = make(chan *types.Header)
+		headers   = make(chan *types.Header, subscriptionQueueSize)
 		headerSub = api.events.SubscribeNewHeads(headers)
 	)
 
@@ -264,7 +264,7 @@ func (api *FilterAPI) NewHeads(ctx context.Context) (*rpc.Subscription, error) {
 
 	var (
 		rpcSub     = notifier.CreateSubscription()
-		headers    = make(chan *types.Header)
+		headers    = make(chan *types.Header, subscriptionQueueSize)
 		headersSub = api.events.SubscribeNewHeads(headers)
 	)
 
@@ -293,7 +293,7 @@ func (api *FilterAPI) Logs(ctx context.Context, crit FilterCriteria) (*rpc.Subsc
 
 	var (
 		rpcSub      = notifier.CreateSubscription()
-		matchedLogs = make(chan []*types.Log)
+		matchedLogs = make(chan []*types.Log, subscriptionQueueSize)
 	)
 
 	logsSub, err := api.events.SubscribeLogs(ethereum.FilterQuery(crit), matchedLogs)
@@ -351,7 +351,7 @@ func (api *FilterAPI) TransactionReceipts(ctx context.Context, filter *Transacti
 
 	var (
 		rpcSub          = notifier.CreateSubscription()
-		matchedReceipts = make(chan []*ReceiptWithTx)
+		matchedReceipts = make(chan []*ReceiptWithTx, subscriptionQueueSize)
 		txHashes        []common.Hash
 	)
 
@@ -411,7 +411,7 @@ type FilterCriteria ethereum.FilterQuery
 //
 // In case "fromBlock" > "toBlock" an error is returned.
 func (api *FilterAPI) NewFilter(crit FilterCriteria) (rpc.ID, error) {
-	logs := make(chan []*types.Log)
+	logs := make(chan []*types.Log, subscriptionQueueSize)
 	logsSub, err := api.events.SubscribeLogs(ethereum.FilterQuery(crit), logs)
 	if err != nil {
 		return "", err
