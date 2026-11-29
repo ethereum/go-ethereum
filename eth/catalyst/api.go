@@ -1049,8 +1049,23 @@ func (api *ConsensusAPI) newPayload(ctx context.Context, params engine.Executabl
 		}
 	}
 	if !api.eth.BlockChain().HasBlockAndState(block.ParentHash(), block.NumberU64()-1) {
+		// The parent state is not live. If the fork point is still within the
+		// EIP-8252 reorg retention window (its post-state is recoverable from
+		// retained reverse diffs), stash the full block so a later
+		// forkchoiceUpdated can reconstruct the fork-point state and reorg to it
+		// locally, instead of deferring to a network sync. Reconstruction is driven
+		// by forkchoiceUpdated (SetCanonical), not here, so newPayload stays
+		// non-destructive to the current head's state.
+		stashed, err := api.eth.BlockChain().StashReconstructableBlock(block)
+		if err != nil {
+			log.Warn("NewPayload: failed to stash in-window reorg block", "number", block.NumberU64(), "hash", block.Hash(), "err", err)
+		}
 		api.remoteBlocks.put(block.Hash(), block.Header())
-		log.Warn("State not available, ignoring new payload")
+		if stashed {
+			log.Info("Stashed in-window reorg block for local reconstruction", "number", block.NumberU64(), "hash", block.Hash())
+		} else {
+			log.Warn("State not available, ignoring new payload")
+		}
 		return engine.PayloadStatusV1{Status: engine.ACCEPTED}, nil
 	}
 	log.Trace("Inserting block without sethead", "hash", block.Hash(), "number", block.Number())

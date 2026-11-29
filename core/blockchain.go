@@ -2892,6 +2892,35 @@ func (bc *BlockChain) InsertBlockWithoutSetHead(ctx context.Context, block *type
 	return
 }
 
+// StashReconstructableBlock persists the body of a side block whose parent state
+// is not currently live but is recoverable from retained reverse diffs (the
+// EIP-8252 reorg retention window), so that a later SetCanonical (driven by
+// forkchoiceUpdated) can reconstruct the fork-point state and reorg to it locally
+// instead of deferring to a network sync.
+//
+// It only stores the block; it does not execute it, recover any state, or move the
+// head, so it is safe to call from newPayload without mutating the current head's
+// state. It reports whether the block was stashed, which is true only when the
+// parent block is known and its post-state lies within the recoverable window (so
+// the eventual reorg is bounded by that window). A false return means the caller
+// should fall back to its normal "state not available" handling.
+func (bc *BlockChain) StashReconstructableBlock(block *types.Block) (bool, error) {
+	parent := bc.GetHeader(block.ParentHash(), block.NumberU64()-1)
+	if parent == nil {
+		return false, nil
+	}
+	// Only stash when the parent state is not live but is recoverable: a live
+	// parent takes the normal insert path, and a non-recoverable parent is out of
+	// the retention window and must be served by sync.
+	if bc.HasState(parent.Root) || !bc.StateRecoverable(parent.Root) {
+		return false, nil
+	}
+	if err := bc.writeBlockWithoutState(block); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // SetCanonical rewinds the chain to set the new head block as the specified
 // block. It's possible that the state of the new head is missing, and it will
 // be recovered in this function as well.
