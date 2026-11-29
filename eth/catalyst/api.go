@@ -33,6 +33,7 @@ import (
 	"github.com/ethereum/go-ethereum/beacon/engine"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/txpool"
@@ -1058,6 +1059,12 @@ func (api *ConsensusAPI) newPayload(ctx context.Context, params engine.Executabl
 	proofs, err := api.eth.BlockChain().InsertBlockWithoutSetHead(ctx, block, witness)
 	processingTime := time.Since(start)
 	if err != nil {
+		// If the parent block was removed concurrently (e.g. by a SetHead
+		// rewind while waiting for the blockchain lock), defer import instead
+		// of marking the payload invalid.
+		if errors.Is(err, consensus.ErrUnknownAncestor) {
+			return api.delayPayloadImport(block), nil
+		}
 		log.Warn("NewPayload: inserting block failed", "error", err)
 
 		// If this block was also built locally, its local build succeeded while
