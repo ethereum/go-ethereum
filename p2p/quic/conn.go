@@ -17,7 +17,6 @@
 package quic
 
 import (
-	"crypto/ecdsa"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -26,17 +25,13 @@ import (
 	"net"
 	"time"
 
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/p2p/enode"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/golang/snappy"
 	"github.com/quic-go/webtransport-go"
 )
 
-const (
-	quicMaxMsgSize = (1 << 24) - 1
-	quicProofLabel = "ENR-key-proof-v1"
-)
+const quicMaxMsgSize = (1 << 24) - 1
 
 var errQUICMsgTooLarge = errors.New("quic: message too large")
 
@@ -46,7 +41,6 @@ type Conn struct {
 	*webtransport.Stream
 	session *webtransport.Session
 
-	nonce  []byte   // id-proof challenge from CONNECT
 	caps   []string // capabilities announced in CONNECT, replaced by the chosen ones in the handshake
 	nodeID enode.ID // random peer identity assigned by the handshake
 
@@ -70,8 +64,8 @@ func (c *Conn) LocalAddr() net.Addr  { return c.session.LocalAddr() }
 func (c *Conn) RemoteAddr() net.Addr { return c.session.RemoteAddr() }
 
 // NewConn wraps a WebTransport session and its first bidirectional stream.
-func NewConn(session *webtransport.Session, str *webtransport.Stream, nonce []byte, caps []string) *Conn {
-	return &Conn{Stream: str, session: session, nonce: nonce, caps: caps}
+func NewConn(session *webtransport.Session, str *webtransport.Stream, caps []string) *Conn {
+	return &Conn{Stream: str, session: session, caps: caps}
 }
 
 func (c *Conn) Caps() []string { return c.caps }
@@ -82,36 +76,8 @@ func (c *Conn) NodeID() enode.ID { return c.nodeID }
 // Handshake establishes connection over the QUIC stream. This must be called
 // before any data is written or read from the connection. caps are the
 // capabilities chosen by the server.
-func (c *Conn) Handshake(prv *ecdsa.PrivateKey, caps []string) error {
-	if c.nonce == nil {
-		return errors.New("not supported")
-	}
-	if err := c.writeProof(prv, c.nonce, caps); err != nil {
-		return err
-	}
-	// assign random node id
-	rand.Read(c.nodeID[:])
-	return nil
-}
-
-func proofDigest(challenge []byte) []byte {
-	return crypto.Keccak256([]byte(quicProofLabel), challenge)
-}
-
-// handshake is the first message the server sends on the stream.
-type handshake struct {
-	Proof []byte
-	Caps  []string
-}
-
-// writeProof writes `id-proof` and chosen capabilities. Only called when
-// serving as a server.
-func (c *Conn) writeProof(prv *ecdsa.PrivateKey, challenge []byte, caps []string) error {
-	sig, err := crypto.Sign(proofDigest(challenge), prv)
-	if err != nil {
-		return err
-	}
-	enc, err := rlp.EncodeToBytes(&handshake{Proof: sig, Caps: caps})
+func (c *Conn) Handshake(caps []string) error {
+	enc, err := rlp.EncodeToBytes(caps)
 	if err != nil {
 		return err
 	}
@@ -119,6 +85,8 @@ func (c *Conn) writeProof(prv *ecdsa.PrivateKey, challenge []byte, caps []string
 		return err
 	}
 	c.caps = caps
+	// assign random node id
+	rand.Read(c.nodeID[:])
 	return nil
 }
 
