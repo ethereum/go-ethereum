@@ -45,6 +45,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/eth"
+	"github.com/ethereum/go-ethereum/eth/downloader"
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/internal/testrand"
 	"github.com/ethereum/go-ethereum/internal/version"
@@ -630,6 +631,112 @@ func TestForkchoiceUpdatedAncestry(t *testing.T) {
 		t.Fatalf("valid forkchoice update: status %s, error %v", resp.PayloadStatus.Status, err)
 	}
 	checkState(valid)
+}
+
+// setHeadBeforeInsertBackend wraps a Backend and triggers a SetHead rewind
+// immediately before newPayload calls InsertBlockWithoutSetHead, simulating a
+// concurrent debug_setHead completing while newPayload waits for chainmu.
+type setHeadBeforeInsertBackend struct {
+	Backend
+	rewindTo        uint64
+	rewindErr       error
+	armed           bool
+	rewound         bool
+	afterDownloader bool
+	bcAfterDownload int
+}
+
+func (b *setHeadBeforeInsertBackend) Downloader() *downloader.Downloader {
+	if b.armed {
+		b.afterDownloader = true
+	}
+	return b.Backend.Downloader()
+}
+
+func (b *setHeadBeforeInsertBackend) BlockChain() *core.BlockChain {
+	if b.armed && b.afterDownloader && !b.rewound {
+		b.bcAfterDownload++
+		// Call 1 after Downloader() is HasBlockAndState; call 2 is InsertBlockWithoutSetHead.
+		if b.bcAfterDownload == 2 {
+			b.rewound = true
+			b.rewindErr = b.Backend.BlockChain().SetHead(b.rewindTo)
+		}
+	}
+	return b.Backend.BlockChain()
+}
+
+// TestNewPayloadDuringSetHead verifies that a concurrent SetHead rewinding past
+// a payload's parent while newPayload is about to insert it does not mark the
+// payload as INVALID or poison the bad-block caches, and instead defers import
+// as SYNCING so the payload succeeds once the chain catches up.
+func TestNewPayloadDuringSetHead(t *testing.T) {
+	genesis, blocks := generateMergeChain(10, true)
+	n, ethservice := startEthService(t, genesis, blocks)
+	defer n.Close()
+
+	// Build a valid child payload on top of block 10 without importing it.
+	buildAPI := newConsensusAPIWithoutHeartbeat(ethservice)
+	parent := ethservice.BlockChain().CurrentBlock()
+	payload, err := assembleBlock(buildAPI, parent.Hash(), &engine.PayloadAttributes{
+		Timestamp:             parent.Time + 1,
+		Random:                common.Hash{1},
+		SuggestedFeeRecipient: parent.Coinbase,
+	})
+	if err != nil {
+		t.Fatalf("failed to assemble payload: %v", err)
+	}
+
+	// Rewind to block 5 right after newPayload's parent/state pre-checks pass
+	// and right before InsertBlockWithoutSetHead runs.
+	wrapper := &setHeadBeforeInsertBackend{
+		Backend:  ethservice,
+		rewindTo: 5,
+	}
+	api := newConsensusAPIWithoutHeartbeat(wrapper)
+	wrapper.armed = true
+
+	resp, err := api.NewPayloadV1(context.Background(), *payload)
+	if err != nil {
+		t.Fatalf("NewPayloadV1 returned unexpected error: %v", err)
+	}
+	if !wrapper.rewound {
+		t.Fatal("expected SetHead hook to trigger before InsertBlockWithoutSetHead")
+	}
+	if wrapper.rewindErr != nil {
+		t.Fatalf("SetHead failed: %v", wrapper.rewindErr)
+	}
+	if resp.Status != engine.SYNCING {
+		var valErr string
+		if resp.ValidationError != nil {
+			valErr = *resp.ValidationError
+		}
+		t.Fatalf("unexpected payload status after concurrent SetHead: have %v (err=%q), want %v", resp.Status, valErr, engine.SYNCING)
+	}
+	if res := api.checkInvalidAncestor(payload.BlockHash, payload.BlockHash); res != nil {
+		t.Fatalf("payload was erroneously marked invalid: %+v", res)
+	}
+	if api.remoteBlocks.get(payload.BlockHash) == nil {
+		t.Fatal("expected deferred payload to be stashed in remoteBlocks")
+	}
+	if bad := rawdb.ReadBadBlock(ethservice.ChainDb(), payload.BlockHash); bad != nil {
+		t.Fatalf("payload with unknown ancestor was erroneously recorded as a bad block: #%d %x", bad.NumberU64(), bad.Hash())
+	}
+
+	// Once the chain catches back up to block 10, the same payload must import cleanly.
+	if _, err := ethservice.BlockChain().InsertChain(blocks[5:]); err != nil {
+		t.Fatalf("failed to re-import rewound blocks: %v", err)
+	}
+	resp, err = api.NewPayloadV1(context.Background(), *payload)
+	if err != nil {
+		t.Fatalf("NewPayloadV1 retry returned unexpected error: %v", err)
+	}
+	if resp.Status != engine.VALID {
+		var valErr string
+		if resp.ValidationError != nil {
+			valErr = *resp.ValidationError
+		}
+		t.Fatalf("unexpected payload status after chain catch-up: have %v (err=%q), want %v", resp.Status, valErr, engine.VALID)
+	}
 }
 
 func TestFullAPI(t *testing.T) {
