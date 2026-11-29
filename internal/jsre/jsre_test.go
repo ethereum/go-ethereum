@@ -136,3 +136,24 @@ func TestLoadScript(t *testing.T) {
 	}
 	jsre.Stop(false)
 }
+
+func TestTimerArguments(t *testing.T) {
+	t.Parallel()
+
+	re := New("", os.Stdout)
+	_, err := re.Run(`
+		var ran = false, threw = false;
+		setTimeout(function() { ran = true });
+		try { setTimeout("x", 1) } catch (e) { threw = e instanceof TypeError }
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	re.Stop(true)
+	if !re.vm.Get("ran").ToBoolean() {
+		t.Error("timer without a delay did not run")
+	}
+	if !re.vm.Get("threw").ToBoolean() {
+		t.Error("non-function callback did not throw a TypeError")
+	}
+}

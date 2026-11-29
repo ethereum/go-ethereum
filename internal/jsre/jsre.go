@@ -126,6 +126,9 @@ func (re *JSRE) runEventLoop() {
 	ready := make(chan *jsTimer)
 
 	newTimer := func(call goja.FunctionCall, interval bool) (*jsTimer, goja.Value) {
+		if _, isFunc := goja.AssertFunction(call.Argument(0)); !isFunc {
+			panic(re.vm.NewTypeError("timer/timeout callback is not a function"))
+		}
 		delay := call.Argument(1).ToInteger()
 		if 0 >= delay {
 			delay = 1
@@ -201,7 +204,7 @@ loop:
 			if !isFunc {
 				panic(re.vm.ToValue("js error: timer/timeout callback is not a function"))
 			}
-			call(goja.Null(), timer.call.Arguments[2:]...)
+			call(goja.Null(), timer.call.Arguments[min(2, len(timer.call.Arguments)):]...)
 
 			_, inreg := registry[timer] // when clearInterval is called from within the callback don't reset it
 			if timer.interval && inreg {
