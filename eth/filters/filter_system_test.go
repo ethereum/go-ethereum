@@ -226,9 +226,9 @@ func TestBlockSubscription(t *testing.T) {
 		chainEvents = append(chainEvents, core.ChainEvent{Header: blk.Header()})
 	}
 
-	chan0 := make(chan *types.Header)
+	chan0 := make(chan *types.Header, len(chainEvents))
 	sub0 := api.events.SubscribeNewHeads(chan0)
-	chan1 := make(chan *types.Header)
+	chan1 := make(chan *types.Header, len(chainEvents))
 	sub1 := api.events.SubscribeNewHeads(chan1)
 
 	go func() { // simulate client
@@ -880,7 +880,7 @@ func TestTransactionReceiptsSubscription(t *testing.T) {
 	// Run test cases
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			receiptsChan := make(chan []*ReceiptWithTx)
+			receiptsChan := make(chan []*ReceiptWithTx, 1)
 			sub := api.events.SubscribeTransactionReceipts(tc.filterTxHashes, receiptsChan)
 
 			// Send chain event
@@ -926,5 +926,59 @@ func TestTransactionReceiptsSubscription(t *testing.T) {
 			sub.Unsubscribe()
 			<-sub.Err()
 		})
+	}
+}
+
+// TestSlowSubscriberDoesNotStallEventLoop ensures a full subscription channel
+// cannot block chainFeed.Send (and therefore block import). See #36249.
+func TestSlowSubscriberDoesNotStallEventLoop(t *testing.T) {
+	t.Parallel()
+
+	var (
+		db           = rawdb.NewMemoryDatabase()
+		backend, sys = newTestFilterSystem(db, Config{})
+		api          = NewFilterAPI(sys)
+		genesis      = &core.Genesis{
+			Config:  params.TestChainConfig,
+			BaseFee: big.NewInt(params.InitialBaseFee),
+		}
+		_, chain, _ = core.GenerateChainWithGenesis(genesis, ethash.NewFaker(), 3, func(i int, gen *core.BlockGen) {})
+	)
+
+	// Unbuffered channel with no receiver: every deliver would block if it were
+	// a plain send, which previously stalled eventLoop / chainFeed.Send.
+	slow := make(chan *types.Header)
+	slowSub := api.events.SubscribeNewHeads(slow)
+	defer slowSub.Unsubscribe()
+
+	fast := make(chan *types.Header, len(chain))
+	fastSub := api.events.SubscribeNewHeads(fast)
+	defer fastSub.Unsubscribe()
+
+	time.Sleep(50 * time.Millisecond) // let subscriptions install
+
+	done := make(chan struct{})
+	go func() {
+		for _, blk := range chain {
+			backend.chainFeed.Send(core.ChainEvent{Header: blk.Header()})
+		}
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("chainFeed.Send stalled behind a slow newHeads subscriber")
+	}
+
+	for i := 0; i < len(chain); i++ {
+		select {
+		case header := <-fast:
+			if header.Hash() != chain[i].Hash() {
+				t.Fatalf("fast subscriber got hash %x, want %x", header.Hash(), chain[i].Hash())
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("fast subscriber missed header %d", i)
+		}
 	}
 }
