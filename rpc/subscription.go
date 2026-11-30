@@ -145,6 +145,14 @@ func (n *Notifier) Notify(id ID, data any) error {
 	return nil
 }
 
+// Close closes the RPC connection the notifier is tied to. Server callbacks use it
+// when they cannot keep up with a client's subscription and cannot tell it so.
+func (n *Notifier) Close() {
+	if c, ok := n.h.conn.(interface{ close() }); ok {
+		c.close()
+	}
+}
+
 // takeSubscription returns the subscription (if one has been created). No subscription can
 // be created after this call.
 func (n *Notifier) takeSubscription() *Subscription {
