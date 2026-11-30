@@ -208,6 +208,8 @@ const (
 
 	P256VerifyGas uint64 = 6900 // secp256r1 elliptic curve signature verifier gas price
 
+	LeanSphincsVerifyGas uint64 = 13200 // leanSPHINCS signature verifier gas price (EIP-8141)
+
 	// The Refund Quotient is the cap on how much of the used gas can be refunded. Before EIP-3529,
 	// up to half the consumed gas could be refunded. Redefined as 1/5th in EIP-3529
 	RefundQuotient        uint64 = 2
@@ -282,6 +284,12 @@ var (
 	// NonceManagerCode is the canonical nonce manager runtime code, which
 	// reverts on every call (EIP-8250).
 	NonceManagerCode = common.FromHex("0x60006000fd")
+
+	// Claim-only addresses of the EIP-8141 protocol verifiers. These are
+	// provisional devnet assignments.
+	Secp256k1VerifierAddress   = common.HexToAddress("0x81a1")
+	P256VerifierAddress        = common.HexToAddress("0x81a2")
+	LeanSphincsVerifierAddress = common.HexToAddress("0x81a3")
 
 	// RecentRootAddress is the recent root contract address (EIP-8272). It
 	// is an ordinary contract deployed by a keyless transaction.
