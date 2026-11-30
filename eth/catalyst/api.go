@@ -180,9 +180,9 @@ type headFetch struct {
 	epoch           uint64 // fetchEpoch of the forkchoice update that requested it
 }
 
-// fetchHead resolves an unknown forkchoice head from the network in the background and
+// startHeaderFetch resolves an unknown forkchoice head from the network in the background and
 // starts syncing to it. Only the latest request waits while one is in flight.
-func (api *ConsensusAPI) fetchHead(req *headFetch) {
+func (api *ConsensusAPI) startHeaderFetch(req *headFetch) {
 	api.headFetchLock.Lock()
 	defer api.headFetchLock.Unlock()
 
@@ -387,7 +387,7 @@ func (api *ConsensusAPI) forkchoiceUpdated(ctx context.Context, update engine.Fo
 			// the consensus client waits for this call), then sync to it.
 			log.Debug("Fetching the unknown forkchoice head from network", "hash", update.HeadBlockHash)
 			fetching = true
-			api.fetchHead(&headFetch{head: update.HeadBlockHash, finalized: update.FinalizedBlockHash, epoch: api.fetchEpoch})
+			api.startHeaderFetch(&headFetch{head: update.HeadBlockHash, finalized: update.FinalizedBlockHash, epoch: api.fetchEpoch})
 			return engine.STATUS_SYNCING, nil
 		}
 		// Header advertised via a past newPayload request. Start syncing to it.
