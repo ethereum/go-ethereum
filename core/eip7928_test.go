@@ -2287,3 +2287,99 @@ func TestBALDelegatedSender(t *testing.T) {
 	assertPresent(t, b, env.from)
 	assertAbsent(t, b, implementation)
 }
+
+// TestBALPostExecutionNetZeroStorage verifies that when two post-execution system
+// calls sharing the same block access index toggle a storage slot back to its
+// index-start value (0 -> 1 -> 0), the net-zero write is demoted to a storage read.
+func TestBALPostExecutionNetZeroStorage(t *testing.T) {
+	// Toggle slot 0 between 0 and 1:
+	// PUSH1 0, SLOAD, ISZERO, PUSH1 0, SSTORE, STOP
+	toggleCode := []byte{0x60, 0x00, 0x54, 0x15, 0x60, 0x00, 0x55, 0x00}
+	// WithdrawalQueueAddress calls ConsolidationQueueAddress (toggling slot 0: 0 -> 1);
+	// then ConsolidationQueueAddress runs directly in the next post-execution call (1 -> 0).
+	env := newBALTestEnv(types.GenesisAlloc{
+		params.WithdrawalQueueAddress:    {Nonce: 1, Code: makeStubCaller(0xf1 /* CALL */, params.ConsolidationQueueAddress), Balance: common.Big0},
+		params.ConsolidationQueueAddress: {Nonce: 1, Code: toggleCode, Balance: common.Big0},
+	})
+
+	b, _ := env.run(t, func(_ *BlockGen) {})
+
+	slot0 := common.Hash{}
+	aa := assertPresent(t, b, params.ConsolidationQueueAddress)
+	if hasStorageWrite(b, params.ConsolidationQueueAddress, slot0) {
+		t.Fatalf("net-zero post-execution storage write must be demoted to a read\n%s", b.PrettyPrint())
+	}
+	if !hasSlotIn(aa.StorageReads, slot0) {
+		t.Fatalf("net-zero post-execution storage slot must appear in StorageReads\n%s", b.PrettyPrint())
+	}
+}
+
+// TestBALPostExecutionNetZeroBalance verifies that when a withdrawal credits a
+// system contract and a post-execution system call at the same block access index
+// forwards that full balance away (net-zero balance change), no balance change is
+// recorded for the contract while the recipient records its increase.
+func TestBALPostExecutionNetZeroBalance(t *testing.T) {
+	sink := common.HexToAddress("0x51a0")
+	// Forward SELFBALANCE to sink:
+	// PUSH1 0, PUSH1 0, PUSH1 0, PUSH1 0, SELFBALANCE, PUSH20 <sink>, GAS, CALL, POP, STOP
+	forwardCode := []byte{0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x47, 0x73}
+	forwardCode = append(forwardCode, sink.Bytes()...)
+	forwardCode = append(forwardCode, 0x5a, 0xf1, 0x50, 0x00)
+
+	env := newBALTestEnv(types.GenesisAlloc{
+		params.WithdrawalQueueAddress: {Nonce: 1, Code: forwardCode, Balance: common.Big0},
+	})
+
+	b, _ := env.run(t, func(g *BlockGen) {
+		g.AddWithdrawal(&types.Withdrawal{
+			Index:     0,
+			Validator: 0,
+			Address:   params.WithdrawalQueueAddress,
+			Amount:    1, // 1 gwei
+		})
+	})
+
+	// Per EIP-7928, the accessed withdrawal queue remains in the BAL with an
+	// empty change set (no balance change recorded), matching read-only accounts.
+	wq := assertPresent(t, b, params.WithdrawalQueueAddress)
+	assertEmpty(t, wq)
+	sinkAcc := assertPresent(t, b, sink)
+	if len(sinkAcc.BalanceChanges) != 1 || sinkAcc.BalanceChanges[0].BlockAccessIndex != 1 || sinkAcc.BalanceChanges[0].PostBalance.Uint64() != 1_000_000_000 {
+		t.Fatalf("sink balance changes mismatch: got %+v, want index 1 balance 1000000000\n%s", sinkAcc.BalanceChanges, b.PrettyPrint())
+	}
+}
+
+// TestBALPostExecutionPartialBalance verifies the non-zero netting control case:
+// when a withdrawal credits 2 gwei and a post-execution system call at the same
+// block access index forwards 1 gwei away, the contract records its net 1 gwei
+// post-balance rather than dropping the balance change.
+func TestBALPostExecutionPartialBalance(t *testing.T) {
+	sink := common.HexToAddress("0x51a1")
+	// Forward SELFBALANCE/2 (PUSH1 2, SELFBALANCE, DIV) to sink:
+	// PUSH1 0, PUSH1 0, PUSH1 0, PUSH1 0, PUSH1 2, SELFBALANCE, DIV, PUSH20 <sink>, GAS, CALL, POP, STOP
+	forwardHalf := []byte{0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x02, 0x47, 0x04, 0x73}
+	forwardHalf = append(forwardHalf, sink.Bytes()...)
+	forwardHalf = append(forwardHalf, 0x5a, 0xf1, 0x50, 0x00)
+
+	env := newBALTestEnv(types.GenesisAlloc{
+		params.WithdrawalQueueAddress: {Nonce: 1, Code: forwardHalf, Balance: common.Big0},
+	})
+
+	b, _ := env.run(t, func(g *BlockGen) {
+		g.AddWithdrawal(&types.Withdrawal{
+			Index:     0,
+			Validator: 0,
+			Address:   params.WithdrawalQueueAddress,
+			Amount:    2, // 2 gwei
+		})
+	})
+
+	wq := assertPresent(t, b, params.WithdrawalQueueAddress)
+	if len(wq.BalanceChanges) != 1 || wq.BalanceChanges[0].BlockAccessIndex != 1 || wq.BalanceChanges[0].PostBalance.Uint64() != 1_000_000_000 {
+		t.Fatalf("withdrawal queue balance changes mismatch: got %+v, want index 1 balance 1000000000\n%s", wq.BalanceChanges, b.PrettyPrint())
+	}
+	sinkAcc := assertPresent(t, b, sink)
+	if len(sinkAcc.BalanceChanges) != 1 || sinkAcc.BalanceChanges[0].BlockAccessIndex != 1 || sinkAcc.BalanceChanges[0].PostBalance.Uint64() != 1_000_000_000 {
+		t.Fatalf("sink balance changes mismatch: got %+v, want index 1 balance 1000000000\n%s", sinkAcc.BalanceChanges, b.PrettyPrint())
+	}
+}

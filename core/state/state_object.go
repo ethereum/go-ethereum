@@ -254,6 +254,10 @@ func (s *stateObject) setState(key common.Hash, value common.Hash, origin common
 func (s *stateObject) finalise() {
 	slotsToPrefetch := make([]common.Hash, 0, len(s.dirtyStorage))
 	for key, value := range s.dirtyStorage {
+		var pre common.Hash
+		if s.db.stateAccessList != nil {
+			pre = s.GetCommittedState(key)
+		}
 		if origin, exist := s.uncommittedStorage[key]; exist && origin == value {
 			// The slot is reverted to its original value, delete the entry
 			// to avoid thrashing the data structures.
@@ -264,7 +268,10 @@ func (s *stateObject) finalise() {
 		} else {
 			// The slot is different from its original value and hasn't been
 			// tracked for commit yet.
-			s.uncommittedStorage[key] = s.GetCommittedState(key)
+			if s.db.stateAccessList == nil {
+				pre = s.GetCommittedState(key)
+			}
+			s.uncommittedStorage[key] = pre
 			slotsToPrefetch = append(slotsToPrefetch, key) // Copy needed for closure
 		}
 		// Aggregate the dirty storage slots into the pending area. It might
@@ -279,7 +286,7 @@ func (s *stateObject) finalise() {
 		// All slots in the dirtyStorage set must have post-transaction
 		// values that differ from their pre-transaction values.
 		if s.db.stateAccessList != nil {
-			s.db.stateAccessList.StorageWrite(s.db.blockAccessIndex, s.address, key, value)
+			s.db.stateAccessList.StorageWriteWithPrior(s.db.blockAccessIndex, s.address, key, pre, value)
 		}
 	}
 	if s.db.prefetcher != nil && len(slotsToPrefetch) > 0 && s.data.Root != types.EmptyRootHash {

@@ -159,6 +159,128 @@ func TestConstructionBALMerge(t *testing.T) {
 	}
 }
 
+func TestConstructionBALMergeNetting(t *testing.T) {
+	var (
+		addr  = common.BytesToAddress([]byte{0xAA})
+		slot1 = common.BytesToHash([]byte{0x01})
+		slot2 = common.BytesToHash([]byte{0x02})
+		slot3 = common.BytesToHash([]byte{0x03})
+		v0    = common.Hash{}
+		v1    = common.BytesToHash([]byte{0x01})
+		v2    = common.BytesToHash([]byte{0x02})
+	)
+
+	// Earlier tx at index 1 writes slot3: 0 -> 1.
+	base := NewConstructionBlockAccessList()
+	base.StorageWriteWithPrior(1, addr, slot3, v0, v1)
+
+	// Post-execution commit 1 at index 2:
+	// - slot1: 0 -> 1 (will net to 0 in commit 2)
+	// - slot2: 0 -> 1 (will advance to 2 in commit 2, then back to 0 in commit 3)
+	// - slot3: 1 -> 2 (will net back to 1 in commit 2, while keeping tx 1's write)
+	// - balance: 0 -> 100 (will net to 0 in commit 2)
+	// - nonce: 5 -> 6 (will net to 5 in commit 2)
+	// - code: nil -> 0xdead (will net to nil in commit 2)
+	c1 := NewConstructionBlockAccessList()
+	c1.StorageWriteWithPrior(2, addr, slot1, v0, v1)
+	c1.StorageWriteWithPrior(2, addr, slot2, v0, v1)
+	c1.StorageWriteWithPrior(2, addr, slot3, v1, v2)
+	c1.BalanceChangeWithPrior(2, addr, uint256.NewInt(0), uint256.NewInt(100))
+	c1.NonceChangeWithPrior(addr, 2, 5, 6)
+	c1.CodeChangeWithPrior(addr, 2, nil, []byte{0xde, 0xad})
+
+	c2 := NewConstructionBlockAccessList()
+	c2.StorageWriteWithPrior(2, addr, slot1, v1, v0)
+	c2.StorageWriteWithPrior(2, addr, slot2, v1, v2)
+	c2.StorageWriteWithPrior(2, addr, slot3, v2, v1)
+	c2.BalanceChangeWithPrior(2, addr, uint256.NewInt(100), uint256.NewInt(0))
+	c2.NonceChangeWithPrior(addr, 2, 6, 5)
+	c2.CodeChangeWithPrior(addr, 2, []byte{0xde, 0xad}, nil)
+
+	c3 := NewConstructionBlockAccessList()
+	c3.StorageWriteWithPrior(2, addr, slot2, v2, v0)
+
+	base.Merge(c1)
+	base.Merge(c2)
+	// Copy must preserve index-start prior for slot2 so c3 still nets to zero.
+	copied := base.Copy()
+	copied.Merge(c3)
+
+	acc := copied.Accounts[addr]
+	if _, ok := acc.StorageWrites[slot1]; ok {
+		t.Fatalf("slot1 net-zero write must be removed: %v", acc.StorageWrites[slot1])
+	}
+	if _, ok := acc.StorageReads[slot1]; !ok {
+		t.Fatalf("slot1 net-zero write must be demoted to StorageReads")
+	}
+	if _, ok := acc.StorageWrites[slot2]; ok {
+		t.Fatalf("slot2 3-step net-zero write must be removed: %v", acc.StorageWrites[slot2])
+	}
+	if _, ok := acc.StorageReads[slot2]; !ok {
+		t.Fatalf("slot2 3-step net-zero write must be demoted to StorageReads")
+	}
+	wantSlot3 := map[uint32]common.Hash{1: v1}
+	if !reflect.DeepEqual(acc.StorageWrites[slot3], wantSlot3) {
+		t.Fatalf("slot3 writes mismatch: got %v, want %v", acc.StorageWrites[slot3], wantSlot3)
+	}
+	if _, ok := acc.StorageReads[slot3]; ok {
+		t.Fatalf("slot3 still has tx 1 write and must not appear in StorageReads")
+	}
+	if len(acc.BalanceChanges) != 0 {
+		t.Fatalf("net-zero balance change must be dropped: %v", acc.BalanceChanges)
+	}
+	if len(acc.NonceChanges) != 0 {
+		t.Fatalf("net-zero nonce change must be dropped: %v", acc.NonceChanges)
+	}
+	if len(acc.CodeChange) != 0 {
+		t.Fatalf("net-zero code change must be dropped: %v", acc.CodeChange)
+	}
+
+	// Encoded BAL hash must match an equivalent list without the netted-out writes.
+	expected := NewConstructionBlockAccessList()
+	expected.StorageWrite(1, addr, slot3, v1)
+	expected.StorageRead(addr, slot1)
+	expected.StorageRead(addr, slot2)
+	if got, want := copied.ToEncodingObj().Hash(), expected.ToEncodingObj().Hash(); got != want {
+		t.Fatalf("encoded BAL hash mismatch: got %x, want %x", got, want)
+	}
+
+	// Rewriting after netting to zero (V0 -> V1 -> V0 -> V2) must restore the write,
+	// remove the read, and preserve V0 as the prior so a later V2 -> V0 nets again.
+	c4 := NewConstructionBlockAccessList()
+	c4.StorageWriteWithPrior(2, addr, slot1, v0, v2)
+	c4.BalanceChangeWithPrior(2, addr, uint256.NewInt(0), uint256.NewInt(100))
+	copied.Merge(c4)
+	if got := acc.StorageWrites[slot1][2]; got != v2 {
+		t.Fatalf("slot1 rewrite after zero mismatch: got %x, want %x", got, v2)
+	}
+	if _, ok := acc.StorageReads[slot1]; ok {
+		t.Fatalf("slot1 rewrite after zero must remove StorageReads entry")
+	}
+
+	// Partial balance change (0 -> 100 -> 50) stays recorded with 50, then 50 -> 0
+	// nets against the original prior 0 and drops the entry.
+	c5 := NewConstructionBlockAccessList()
+	c5.BalanceChangeWithPrior(2, addr, uint256.NewInt(100), uint256.NewInt(50))
+	copied.Merge(c5)
+	if got := acc.BalanceChanges[2]; got == nil || got.Uint64() != 50 {
+		t.Fatalf("partial balance change mismatch: got %v, want 50", got)
+	}
+	c6 := NewConstructionBlockAccessList()
+	c6.StorageWriteWithPrior(2, addr, slot1, v2, v0)
+	c6.BalanceChangeWithPrior(2, addr, uint256.NewInt(50), uint256.NewInt(0))
+	copied.Merge(c6)
+	if _, ok := acc.StorageWrites[slot1]; ok {
+		t.Fatalf("slot1 second net-zero write must be removed: %v", acc.StorageWrites[slot1])
+	}
+	if _, ok := acc.StorageReads[slot1]; !ok {
+		t.Fatalf("slot1 second net-zero write must be demoted to StorageReads")
+	}
+	if len(acc.BalanceChanges) != 0 {
+		t.Fatalf("3-step net-zero balance change must be dropped: %v", acc.BalanceChanges)
+	}
+}
+
 func makeTestAccountAccess(sort bool) AccountAccess {
 	var (
 		storageWrites []encodingSlotChanges

@@ -833,10 +833,10 @@ func (s *StateDB) recordAccessListChanges(addr common.Address, state *journalMut
 		balance, nonce = obj.Balance(), obj.Nonce()
 	}
 	if state.balanceSet && balance.Cmp(state.balance) != 0 {
-		s.stateAccessList.BalanceChange(s.blockAccessIndex, addr, balance)
+		s.stateAccessList.BalanceChangeWithPrior(s.blockAccessIndex, addr, state.balance, balance)
 	}
 	if state.nonceSet && nonce != state.nonce {
-		s.stateAccessList.NonceChange(addr, s.blockAccessIndex, nonce)
+		s.stateAccessList.NonceChangeWithPrior(addr, s.blockAccessIndex, state.nonce, nonce)
 	}
 	if state.codeSet {
 		var code []byte
@@ -844,7 +844,7 @@ func (s *StateDB) recordAccessListChanges(addr common.Address, state *journalMut
 			code = obj.Code()
 		}
 		if !bytes.Equal(code, state.code) {
-			s.stateAccessList.CodeChange(addr, s.blockAccessIndex, code)
+			s.stateAccessList.CodeChangeWithPrior(addr, s.blockAccessIndex, state.code, code)
 		}
 	}
 }
