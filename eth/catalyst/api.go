@@ -137,8 +137,10 @@ type ConsensusAPI struct {
 	headFetchNext *headFetch
 	fetchEpoch    uint64 // forkchoice updates handled without a fetch; protected by forkchoiceLock
 
-	syncTo    func(head, finalized *types.Header) error     // starts a beacon sync (replaced in tests)
-	getHeader func(hash common.Hash) (*types.Header, error) // fetches a header from peers (replaced in tests)
+	// Callbacks for triggering sync and head fetching.
+	// These are replaced in some unit tests.
+	startBeaconSync func(head, finalized *types.Header) error     // starts a beacon sync
+	fetchHeader     func(hash common.Hash) (*types.Header, error) // fetches a header from peers
 }
 
 // NewConsensusAPI creates a new consensus api for the given backend.
@@ -164,6 +166,9 @@ func newConsensusAPIWithoutHeartbeat(eth *eth.Ethereum) *ConsensusAPI {
 		localBlocks:       newPayloadQueue(),
 		invalidBlocksHits: make(map[common.Hash]int),
 		invalidTipsets:    make(map[common.Hash]*types.Header),
+		// default callbacks
+		startBeaconSync: eth.Downloader().BeaconSync,
+		fetchHeader:     eth.Downloader().GetHeader,
 	}
 	eth.Downloader().SetBadBlockCallback(api.setInvalidAncestor)
 	return api
@@ -214,14 +219,6 @@ func (api *ConsensusAPI) fetchHead(req *headFetch) {
 	}()
 }
 
-// fetchHeader retrieves a header from the network.
-func (api *ConsensusAPI) fetchHeader(hash common.Hash) (*types.Header, error) {
-	if api.getHeader != nil {
-		return api.getHeader(hash)
-	}
-	return api.eth.Downloader().GetHeader(hash)
-}
-
 // syncFetchedHead syncs to a head fetched in the background, unless a forkchoice update has
 // been handled without a fetch since it was requested (applied, ignored or rejected): the
 // consensus client has moved on, maybe to another branch, and syncing to the old head would
@@ -261,10 +258,7 @@ func (api *ConsensusAPI) beaconSync(header *types.Header, finalizedHash common.H
 		}
 	}
 	log.Info("Forkchoice requested sync to new head", context...)
-	if api.syncTo != nil {
-		return api.syncTo(header, finalized)
-	}
-	return api.eth.Downloader().BeaconSync(header, finalized)
+	return api.startBeaconSync(header, finalized)
 }
 
 // ForkchoiceUpdatedV1 has several responsibilities:

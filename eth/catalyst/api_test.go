@@ -2284,7 +2284,7 @@ func TestSyncFetchedHeadSuperseded(t *testing.T) {
 
 	api := newConsensusAPIWithoutHeartbeat(ethservice)
 	var synced []common.Hash
-	api.syncTo = func(head, finalized *types.Header) error {
+	api.startBeaconSync = func(head, finalized *types.Header) error {
 		synced = append(synced, head.Hash())
 		return nil
 	}
@@ -2342,7 +2342,7 @@ func TestForkchoiceHeadFetchQueue(t *testing.T) {
 			}
 		}
 	}()
-	api.getHeader = func(hash common.Hash) (*types.Header, error) {
+	api.fetchHeader = func(hash common.Hash) (*types.Header, error) {
 		select {
 		case fetching <- hash:
 		case <-done:
@@ -2354,7 +2354,7 @@ func TestForkchoiceHeadFetchQueue(t *testing.T) {
 			return nil, errors.New("test ended")
 		}
 	}
-	api.syncTo = func(head, finalized *types.Header) error {
+	api.startBeaconSync = func(head, finalized *types.Header) error {
 		select {
 		case synced <- head.Hash():
 		case <-done:
