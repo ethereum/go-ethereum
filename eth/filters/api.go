@@ -31,6 +31,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/history"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/internal/ethapi"
+	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
@@ -141,6 +142,16 @@ func (api *FilterAPI) timeoutLoop(timeout time.Duration) {
 	}
 }
 
+// closeIfDropped closes the connection of a push subscription whose events were
+// dropped because the client was too slow. Notifications carry no way to say that
+// some were lost, and a client that silently misses blocks or logs cannot recover.
+func closeIfDropped(notifier *rpc.Notifier, sub *Subscription) {
+	if sub.Dropped() {
+		log.Warn("Closing connection of slow subscriber, events were dropped")
+		notifier.Close()
+	}
+}
+
 // NewPendingTransactionFilter creates a filter that fetches pending transactions
 // as transactions enter the pending state.
 //
@@ -192,6 +203,7 @@ func (api *FilterAPI) NewPendingTransactions(ctx context.Context, fullTx *bool) 
 		txs          = make(chan []*types.Transaction, subscriptionQueueSize)
 		pendingTxSub = api.events.SubscribePendingTxs(txs)
 	)
+	pendingTxSub.ReportDrops()
 
 	go func() {
 		defer pendingTxSub.Unsubscribe()
@@ -213,6 +225,9 @@ func (api *FilterAPI) NewPendingTransactions(ctx context.Context, fullTx *bool) 
 					}
 				}
 			case <-rpcSub.Err():
+				return
+			case <-pendingTxSub.Err():
+				closeIfDropped(notifier, pendingTxSub)
 				return
 			}
 		}
@@ -267,6 +282,7 @@ func (api *FilterAPI) NewHeads(ctx context.Context) (*rpc.Subscription, error) {
 		headers    = make(chan *types.Header, subscriptionQueueSize)
 		headersSub = api.events.SubscribeNewHeads(headers)
 	)
+	headersSub.ReportDrops()
 
 	go func() {
 		defer headersSub.Unsubscribe()
@@ -276,6 +292,9 @@ func (api *FilterAPI) NewHeads(ctx context.Context) (*rpc.Subscription, error) {
 			case h := <-headers:
 				notifier.Notify(rpcSub.ID, h)
 			case <-rpcSub.Err():
+				return
+			case <-headersSub.Err():
+				closeIfDropped(notifier, headersSub)
 				return
 			}
 		}
@@ -301,6 +320,8 @@ func (api *FilterAPI) Logs(ctx context.Context, crit FilterCriteria) (*rpc.Subsc
 		return nil, err
 	}
 
+	logsSub.ReportDrops()
+
 	go func() {
 		defer logsSub.Unsubscribe()
 		for {
@@ -310,6 +331,9 @@ func (api *FilterAPI) Logs(ctx context.Context, crit FilterCriteria) (*rpc.Subsc
 					notifier.Notify(rpcSub.ID, &log)
 				}
 			case <-rpcSub.Err(): // client send an unsubscribe request
+				return
+			case <-logsSub.Err():
+				closeIfDropped(notifier, logsSub)
 				return
 			}
 		}
@@ -360,6 +384,7 @@ func (api *FilterAPI) TransactionReceipts(ctx context.Context, filter *Transacti
 	}
 
 	receiptsSub := api.events.SubscribeTransactionReceipts(txHashes, matchedReceipts)
+	receiptsSub.ReportDrops()
 
 	go func() {
 		defer receiptsSub.Unsubscribe()
@@ -387,6 +412,9 @@ func (api *FilterAPI) TransactionReceipts(ctx context.Context, filter *Transacti
 					notifier.Notify(rpcSub.ID, marshaledReceipts)
 				}
 			case <-rpcSub.Err():
+				return
+			case <-receiptsSub.Err():
+				closeIfDropped(notifier, receiptsSub)
 				return
 			}
 		}

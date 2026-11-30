@@ -194,6 +194,11 @@ type subscription struct {
 	txHashes  map[common.Hash]struct{} // contains transaction hashes for transactionReceipts subscription filtering
 	installed chan struct{}            // closed when the filter is installed
 	err       chan error               // closed when the filter is uninstalled
+	dropped   bool                     // set by the event loop, before err is closed, when the subscriber was too slow
+	// reportDrop makes the event loop uninstall the subscription when its channel is
+	// full, instead of only skipping the event. Set by push subscriptions, which can tell
+	// their client; polled filters keep running and only miss the event.
+	reportDrop atomic.Bool
 }
 
 // EventSystem creates subscriptions, processes events and broadcasts them to the
@@ -261,6 +266,25 @@ type Subscription struct {
 // Err returns a channel that is closed when unsubscribed.
 func (sub *Subscription) Err() <-chan error {
 	return sub.f.err
+}
+
+// ReportDrops makes the event loop uninstall this subscription, and close Err, when
+// its channel is full. Without it a full channel only loses the event. Call it right
+// after subscribing, from the goroutine that owns the subscription and can tell its
+// client about the gap.
+func (sub *Subscription) ReportDrops() {
+	sub.f.reportDrop.Store(true)
+}
+
+// Dropped reports whether the event loop uninstalled the subscription because its
+// channel was full. It is only meaningful once Err is closed.
+func (sub *Subscription) Dropped() bool {
+	select {
+	case <-sub.f.err:
+		return sub.f.dropped
+	default:
+		return false
+	}
 }
 
 // Unsubscribe uninstalls the subscription from the event broadcast loop.
@@ -448,40 +472,55 @@ func (es *EventSystem) handleLogs(filters filterIndex, ev []*types.Log) {
 	}
 	for _, f := range filters[LogsSubscription] {
 		matchedLogs := filterLogs(ev, f.logsCrit.FromBlock, f.logsCrit.ToBlock, f.logsCrit.Addresses, f.logsCrit.Topics)
-		if len(matchedLogs) > 0 {
-			deliver(f.logs, matchedLogs)
+		if len(matchedLogs) > 0 && !deliver(f.logs, matchedLogs) && f.reportDrop.Load() {
+			es.drop(filters, f)
 		}
 	}
 }
 
 func (es *EventSystem) handleTxsEvent(filters filterIndex, ev core.NewTxsEvent) {
 	for _, f := range filters[PendingTransactionsSubscription] {
-		deliver(f.txs, ev.Txs)
+		if !deliver(f.txs, ev.Txs) && f.reportDrop.Load() {
+			es.drop(filters, f)
+		}
 	}
 }
 
 func (es *EventSystem) handleChainEvent(filters filterIndex, ev core.ChainEvent) {
 	for _, f := range filters[BlocksSubscription] {
-		deliver(f.headers, ev.Header)
+		if !deliver(f.headers, ev.Header) && f.reportDrop.Load() {
+			es.drop(filters, f)
+		}
 	}
 
 	// Handle transaction receipts subscriptions when a new block is added
 	for _, f := range filters[TransactionReceiptsSubscription] {
 		matchedReceipts := filterReceipts(f.txHashes, ev)
-		if len(matchedReceipts) > 0 {
-			deliver(f.receipts, matchedReceipts)
+		if len(matchedReceipts) > 0 && !deliver(f.receipts, matchedReceipts) && f.reportDrop.Load() {
+			es.drop(filters, f)
 		}
 	}
 }
 
-// deliver sends v to ch without blocking. A full or unread channel means the
-// subscriber is slow; dropping keeps eventLoop (and therefore chainFeed.Send /
-// block import) moving for everyone else.
-func deliver[T any](ch chan<- T, v T) {
+// deliver sends v to ch without blocking and reports whether it was sent. A full or
+// unread channel means the subscriber is slow; not waiting for it keeps eventLoop
+// (and therefore chainFeed.Send / block import) moving for everyone else.
+func deliver[T any](ch chan<- T, v T) bool {
 	select {
 	case ch <- v:
+		return true
 	default:
+		return false
 	}
+}
+
+// drop uninstalls a subscriber that missed an event and closes its error channel, so
+// the owner of the subscription learns about the gap instead of continuing silently.
+// It must only be called from the event loop.
+func (es *EventSystem) drop(filters filterIndex, f *subscription) {
+	delete(filters[f.typ], f.id)
+	f.dropped = true
+	close(f.err)
 }
 
 // eventLoop (un)installs filters and processes mux events.
@@ -515,6 +554,9 @@ func (es *EventSystem) eventLoop() {
 			close(f.installed)
 
 		case f := <-es.uninstall:
+			if f.dropped {
+				break // already uninstalled and closed by drop
+			}
 			delete(index[f.typ], f.id)
 			close(f.err)
 
