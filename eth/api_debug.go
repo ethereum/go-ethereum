@@ -391,30 +391,44 @@ func (api *DebugAPI) getModifiedAccounts(startHeader, endHeader *types.Header) (
 	if err != nil {
 		return nil, err
 	}
-	oldIt, err := oldTrie.NodeIterator([]byte{})
-	if err != nil {
-		return nil, err
-	}
-	newIt, err := newTrie.NodeIterator([]byte{})
-	if err != nil {
-		return nil, err
-	}
-	diff, _ := trie.NewDifferenceIterator(oldIt, newIt)
-	iter := trie.NewIterator(diff)
-
-	var dirty []common.Address
-	for iter.Next() {
-		key := newTrie.GetKey(iter.Key)
-		if key == nil {
-			return nil, fmt.Errorf("no preimage found for hash %x", iter.Key)
+	var (
+		dirty []common.Address
+		seen  = make(map[common.Hash]struct{})
+	)
+	// Iterate the difference in both directions: accounts present in the new
+	// trie but not the old one (created or modified), and accounts present in
+	// the old trie but not the new one (deleted or modified).
+	for _, pair := range [][2]*trie.StateTrie{{oldTrie, newTrie}, {newTrie, oldTrie}} {
+		aIt, err := pair[0].NodeIterator([]byte{})
+		if err != nil {
+			return nil, err
 		}
-		dirty = append(dirty, common.BytesToAddress(key))
-	}
-	// Iterator.Next returns false on both exhaustion and error, so a failure to
-	// resolve a trie node mid-traversal would otherwise be reported as a complete
-	// set of modified accounts. Surface the error instead of silently truncating.
-	if iter.Err != nil {
-		return nil, iter.Err
+		bIt, err := pair[1].NodeIterator([]byte{})
+		if err != nil {
+			return nil, err
+		}
+		diff, _ := trie.NewDifferenceIterator(aIt, bIt)
+		iter := trie.NewIterator(diff)
+
+		for iter.Next() {
+			hash := common.BytesToHash(iter.Key)
+			if _, ok := seen[hash]; ok {
+				continue
+			}
+			seen[hash] = struct{}{}
+
+			key := pair[1].GetKey(iter.Key)
+			if key == nil {
+				return nil, fmt.Errorf("no preimage found for hash %x", iter.Key)
+			}
+			dirty = append(dirty, common.BytesToAddress(key))
+		}
+		// Iterator.Next returns false on both exhaustion and error, so a failure to
+		// resolve a trie node mid-traversal would otherwise be reported as a complete
+		// set of modified accounts. Surface the error instead of silently truncating.
+		if iter.Err != nil {
+			return nil, iter.Err
+		}
 	}
 	return dirty, nil
 }

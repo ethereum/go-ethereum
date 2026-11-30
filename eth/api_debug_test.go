@@ -341,6 +341,50 @@ func TestGetModifiedAccounts(t *testing.T) {
 	})
 }
 
+// TestGetModifiedAccountsDeleted ensures that accounts which exist in the start
+// state but are deleted by the end state are reported as modified.
+func TestGetModifiedAccountsDeleted(t *testing.T) {
+	t.Parallel()
+
+	accounts := newAccounts(2)
+	// The empty account survives genesis, but is removed by EIP-161 once touched.
+	empty := common.HexToAddress("0xdeadbeef")
+	genesis := &core.Genesis{
+		Config: params.TestChainConfig,
+		Alloc: types.GenesisAlloc{
+			accounts[0].addr: {Balance: big.NewInt(params.Ether)},
+			empty:            {Balance: big.NewInt(0)},
+		},
+	}
+	signer := types.HomesteadSigner{}
+	blockChain := newTestBlockChain(t, 1, genesis, func(_ int, b *core.BlockGen) {
+		b.SetCoinbase(accounts[1].addr)
+		tx, _ := types.SignTx(types.NewTx(&types.LegacyTx{
+			Nonce:    0,
+			To:       &empty,
+			Value:    big.NewInt(0),
+			Gas:      params.TxGas,
+			GasPrice: b.BaseFee(),
+		}), signer, accounts[0].key)
+		b.AddTx(tx)
+	})
+	defer blockChain.Stop()
+
+	// Sanity check that the account was actually deleted.
+	statedb, err := blockChain.State()
+	if err != nil {
+		t.Fatalf("failed to get state: %v", err)
+	}
+	if statedb.Exist(empty) {
+		t.Fatal("empty account was not deleted")
+	}
+	api := NewDebugAPI(&Ethereum{blockchain: blockChain})
+
+	addrs, err := api.GetModifiedAccountsByNumber(1, nil)
+	assert.NoError(t, err)
+	assert.ElementsMatch(t, []common.Address{accounts[0].addr, accounts[1].addr, empty}, addrs)
+}
+
 // TestExecutionWitnessMissingBlock ensures that debug_executionWitness returns
 // an error, rather than panicking, when the requested block does not exist.
 // BlockByNumberOrHash returns a nil block without an error for an unknown hash,
