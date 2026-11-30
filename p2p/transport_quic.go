@@ -104,7 +104,7 @@ func (q *quicTransport) close(err error) {
 
 func (q *quicTransport) doEncHandshake(prv *ecdsa.PrivateKey) (*enode.Node, error) {
 	q.conn.SetDeadline(time.Now().Add(handshakeTimeout))
-	if err := q.conn.Handshake(prv, q.chosenCaps()); err != nil {
+	if err := q.conn.Handshake(q.chosenCaps()); err != nil {
 		return nil, err
 	}
 	return browserNodeFromConn(q.conn)
