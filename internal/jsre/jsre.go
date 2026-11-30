@@ -25,6 +25,7 @@ import (
 	"io"
 	"math/rand"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/dop251/goja"
@@ -133,6 +134,9 @@ func (re *JSRE) runEventLoop() {
 		if 0 >= delay {
 			delay = 1
 		}
+		// The arguments slice aliases the VM stack and must be copied, as it
+		// is only read later when the timer fires.
+		call.Arguments = slices.Clone(call.Arguments)
 		timer := &jsTimer{
 			duration: time.Duration(delay) * time.Millisecond,
 			call:     call,

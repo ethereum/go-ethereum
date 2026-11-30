@@ -157,3 +157,28 @@ func TestTimerArguments(t *testing.T) {
 		t.Error("non-function callback did not throw a TypeError")
 	}
 }
+
+func TestTimerArgumentsCopied(t *testing.T) {
+	t.Parallel()
+
+	// The public setTimeout/setInterval copy their arguments via apply, so call
+	// the native functions directly (and via call) and then overwrite the VM
+	// stack with another call before the timers fire.
+	re := New("", os.Stdout)
+	_, err := re.Run(`
+		var timeout, interval;
+		_setTimeout(function(a, b) { timeout = [a, b] }, 1, "a", "b");
+		var id = _setInterval.call(null, function(a) { interval = [a]; clearInterval(id) }, 1, "c");
+		(function(x, y, z, w) { return [x, y, z, w] })("X", "Y", "Z", "W");
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	re.Stop(true)
+	if got := re.vm.Get("timeout").Export(); !reflect.DeepEqual(got, []interface{}{"a", "b"}) {
+		t.Errorf("wrong timeout arguments: %v", got)
+	}
+	if got := re.vm.Get("interval").Export(); !reflect.DeepEqual(got, []interface{}{"c"}) {
+		t.Errorf("wrong interval arguments: %v", got)
+	}
+}
