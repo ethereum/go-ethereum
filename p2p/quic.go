@@ -25,6 +25,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/dunglas/httpsfv"
 	"github.com/quic-go/quic-go"
@@ -44,6 +46,20 @@ const quicNonceProto = "ENR-key-proof-v1="
 
 // quicNonceLen is the expected length of the id-proof nonce.
 const quicNonceLen = 32
+
+// quicConnectTimeout is the time a client has to send its CONNECT request after
+// the QUIC connection is established.
+const quicConnectTimeout = 2 * time.Second
+
+// quicConnectState tracks the CONNECT request of a single QUIC connection.
+// Only one CONNECT request is allowed per connection.
+type quicConnectState struct {
+	conn    *quic.Conn
+	timer   *time.Timer
+	claimed atomic.Bool
+}
+
+type quicConnectStateKey struct{}
 
 // quicConfig is the QUIC config shared by the listener and dialer.
 // Both are required by WebTransport.
@@ -87,7 +103,12 @@ func newQUICListener(addr string, tlsConf *tls.Config, maxConns int) (*quicListe
 
 	mux := http.NewServeMux()
 	mux.HandleFunc(quicWTPath, l.handleSession)
-	h3 := &http3.Server{TLSConfig: tlsConf, QUICConfig: quicConfig, Handler: mux}
+	h3 := &http3.Server{
+		TLSConfig:   tlsConf,
+		QUICConfig:  quicConfig,
+		Handler:     mux,
+		ConnContext: newQUICConnectState,
+	}
 
 	webtransport.ConfigureHTTP3Server(h3)
 	l.wt = &webtransport.Server{
@@ -121,9 +142,25 @@ func (l *quicListener) acceptLoop() {
 	}
 }
 
+// newQUICConnectState is called when a QUIC connection is established. It closes
+// the connection if no CONNECT request is arrived within quicConnectTimeout.
+func newQUICConnectState(ctx context.Context, c *quic.Conn) context.Context {
+	st := &quicConnectState{conn: c}
+	st.timer = time.AfterFunc(quicConnectTimeout, func() {
+		st.conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeGeneralProtocolError), "CONNECT timeout")
+	})
+	return context.WithValue(ctx, quicConnectStateKey{}, st)
+}
+
 // handleSession upgrades an HTTP/3 request to a WebTransport session and opens
 // the message stream.
 func (l *quicListener) handleSession(w http.ResponseWriter, r *http.Request) {
+	st := r.Context().Value(quicConnectStateKey{}).(*quicConnectState)
+	if !st.claimed.CompareAndSwap(false, true) {
+		st.conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeGeneralProtocolError), "multiple CONNECT request")
+		return
+	}
+	// On failure, the timer closes the connection.
 	nonce, caps, err := readConnect(r)
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -132,6 +169,10 @@ func (l *quicListener) handleSession(w http.ResponseWriter, r *http.Request) {
 	sess, err := l.wt.Upgrade(w, r)
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if !st.timer.Stop() {
+		sess.CloseWithError(0, "")
 		return
 	}
 	ctx, cancel := context.WithTimeout(l.ctx, handshakeTimeout)
