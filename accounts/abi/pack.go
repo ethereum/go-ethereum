@@ -26,6 +26,9 @@ import (
 	"github.com/ethereum/go-ethereum/common/math"
 )
 
+// minInt256 is the minimum value that can be represented by a int256.
+var minInt256 = new(big.Int).Neg(new(big.Int).Lsh(common.Big1, 255))
+
 // packBytesSlice packs the given bytes as [L, V] as the canonical representation
 // bytes slice.
 func packBytesSlice(bytes []byte, l int) []byte {
@@ -51,6 +54,14 @@ func packElement(t Type, reflectValue reflect.Value) ([]byte, error) {
 		}
 		return packNum(reflectValue), nil
 	case IntTy:
+		// make sure to not pack a value outside of the int256 range, as it
+		// would silently wrap around in the two's complement encoding.
+		if reflectValue.Kind() == reflect.Pointer {
+			val := reflectValue.Interface().(*big.Int)
+			if val.Cmp(MaxInt256) > 0 || val.Cmp(minInt256) < 0 {
+				return nil, errIntOutOfRange
+			}
+		}
 		return packNum(reflectValue), nil
 	case StringTy:
 		return packBytesSlice([]byte(reflectValue.String()), reflectValue.Len()), nil

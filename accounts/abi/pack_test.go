@@ -190,6 +190,28 @@ func TestMethodPack(t *testing.T) {
 	}
 }
 
+func TestPackIntRange(t *testing.T) {
+	t.Parallel()
+	int256Ty, _ := NewType("int256", "", nil)
+	args := Arguments{{Type: int256Ty}}
+
+	for _, v := range []*big.Int{MaxInt256, minInt256} {
+		if _, err := args.Pack(v); err != nil {
+			t.Errorf("failed to pack %v into int256: %v", v, err)
+		}
+	}
+	// values outside of the int256 range must not be silently wrapped
+	for _, v := range []*big.Int{
+		new(big.Int).Add(MaxInt256, big.NewInt(1)),
+		new(big.Int).Sub(minInt256, big.NewInt(1)),
+		new(big.Int).Lsh(big.NewInt(1), 256),
+	} {
+		if out, err := args.Pack(v); err == nil {
+			t.Errorf("expected error when packing %v into int256, got %x", v, out)
+		}
+	}
+}
+
 func TestPackNumber(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
