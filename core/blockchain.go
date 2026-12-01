@@ -2909,11 +2909,26 @@ func (bc *BlockChain) StashReconstructableBlock(block *types.Block) (bool, error
 	if parent == nil {
 		return false, nil
 	}
-	// Only stash when the parent state is not live but is recoverable: a live
-	// parent takes the normal insert path, and a non-recoverable parent is out of
-	// the retention window and must be served by sync.
-	if bc.HasState(parent.Root) || !bc.StateRecoverable(parent.Root) {
+	// A live parent takes the normal insert path.
+	if bc.HasState(parent.Root) {
 		return false, nil
+	}
+	// The parent may itself be a stashed side block (a multi-block branch arrives
+	// one newPayload at a time): walk the stored side blocks back to the fork
+	// point, whose state must be live or recoverable. A chain that runs out of
+	// stored blocks before reaching retained state is out of the window and must
+	// be served by sync.
+	for ancestor := parent; !bc.StateRecoverable(ancestor.Root); {
+		if !bc.HasBlock(ancestor.Hash(), ancestor.Number.Uint64()) {
+			return false, nil
+		}
+		ancestor = bc.GetHeader(ancestor.ParentHash, ancestor.Number.Uint64()-1)
+		if ancestor == nil {
+			return false, nil
+		}
+		if bc.HasState(ancestor.Root) {
+			break
+		}
 	}
 	if err := bc.writeBlockWithoutState(block); err != nil {
 		return false, err
