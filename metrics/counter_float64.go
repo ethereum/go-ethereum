@@ -8,6 +8,9 @@ import (
 // GetOrRegisterCounterFloat64 returns an existing *CounterFloat64 or constructs and registers
 // a new CounterFloat64.
 func GetOrRegisterCounterFloat64(name string, r Registry) *CounterFloat64 {
+	if guest {
+		return guestCounterFloat64
+	}
 	if r == nil {
 		r = DefaultRegistry
 	}
@@ -21,6 +24,9 @@ func NewCounterFloat64() *CounterFloat64 {
 
 // NewRegisteredCounterFloat64 constructs and registers a new CounterFloat64.
 func NewRegisteredCounterFloat64(name string, r Registry) *CounterFloat64 {
+	if guest {
+		return guestCounterFloat64
+	}
 	c := NewCounterFloat64()
 	if r == nil {
 		r = DefaultRegistry

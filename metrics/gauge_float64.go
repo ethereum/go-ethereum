@@ -8,6 +8,9 @@ import (
 // GetOrRegisterGaugeFloat64 returns an existing GaugeFloat64 or constructs and registers a
 // new GaugeFloat64.
 func GetOrRegisterGaugeFloat64(name string, r Registry) *GaugeFloat64 {
+	if guest {
+		return guestGaugeFloat64
+	}
 	if r == nil {
 		r = DefaultRegistry
 	}
@@ -27,6 +30,9 @@ func NewGaugeFloat64() *GaugeFloat64 {
 
 // NewRegisteredGaugeFloat64 constructs and registers a new GaugeFloat64.
 func NewRegisteredGaugeFloat64(name string, r Registry) *GaugeFloat64 {
+	if guest {
+		return guestGaugeFloat64
+	}
 	c := NewGaugeFloat64()
 	if nil == r {
 		r = DefaultRegistry

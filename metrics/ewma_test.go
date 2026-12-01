@@ -87,3 +87,15 @@ func elapseMinute(a *EWMA) {
 		a.tick()
 	}
 }
+
+// TestEWMAAlphas checks the alpha constants against the formula.
+func TestEWMAAlphas(t *testing.T) {
+	for _, c := range []struct {
+		have    float64
+		minutes float64
+	}{{ewmaAlpha1, 1}, {ewmaAlpha5, 5}, {ewmaAlpha15, 15}} {
+		if want := 1 - math.Exp(-5.0/60.0/c.minutes); c.have != want {
+			t.Errorf("%v-minute alpha = %v, want %v", c.minutes, c.have, want)
+		}
+	}
+}
