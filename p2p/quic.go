@@ -19,7 +19,6 @@ package p2p
 import (
 	"context"
 	"crypto/tls"
-	"encoding/hex"
 	"errors"
 	"net"
 	"net/http"
@@ -39,13 +38,6 @@ import (
 // quicWTPath is the HTTP path browsers and nodes use to open a WebTransport
 // session to a devp2p node.
 const quicWTPath = "/devp2p"
-
-// quicNonceProto is the WT-Available-Protocols entry the dialer sends to carry
-// its hex-encoded nonce for the id-proof, formatted as "ENR-key-proof-v1=<hex>".
-const quicNonceProto = "ENR-key-proof-v1="
-
-// quicNonceLen is the expected length of the id-proof nonce.
-const quicNonceLen = 32
 
 // quicConnectTimeout is the time a client has to send its CONNECT request after
 // the QUIC connection is established.
@@ -160,8 +152,7 @@ func (l *quicListener) handleSession(w http.ResponseWriter, r *http.Request) {
 		st.conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeGeneralProtocolError), "multiple CONNECT request")
 		return
 	}
-	// On failure, the timer closes the connection.
-	nonce, caps, err := readConnect(r)
+	caps, err := readConnect(r)
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -183,46 +174,35 @@ func (l *quicListener) handleSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	select {
-	case l.conns <- p2pquic.NewConn(sess, str, nonce, caps):
+	case l.conns <- p2pquic.NewConn(sess, str, caps):
 	case <-ctx.Done():
 		sess.CloseWithError(0, "")
 	}
 }
 
 // readConnect parses the WT-Available-Protocols header of the CONNECT request.
-// A browser lists the id-proof nonce ("ENR-key-proof-v1=<hex>") and its advertised
-// capabilities. Requests without a nonce are rejected.
-func readConnect(r *http.Request) (nonce []byte, caps []string, err error) {
+// A browser lists its advertised capabilities.
+func readConnect(r *http.Request) (caps []string, err error) {
 	hdr := r.Header.Values("WT-Available-Protocols")
 	if len(hdr) == 0 {
-		return nil, nil, errors.New("quic: missing WT-Available-Protocols")
+		return nil, errors.New("quic: missing WT-Available-Protocols")
 	}
 	list, err := httpsfv.UnmarshalList(hdr)
 	if err != nil {
-		return nil, nil, errors.New("quic: invalid WT-Available-Protocols")
+		return nil, errors.New("quic: invalid WT-Available-Protocols")
 	}
 	for _, member := range list {
 		item, ok := member.(httpsfv.Item)
 		if !ok {
-			continue
+			return nil, errors.New("quic: invalid WT-Available-Protocols")
 		}
 		s, ok := item.Value.(string)
 		if !ok {
-			continue
-		}
-		if hexNonce, ok := strings.CutPrefix(s, quicNonceProto); ok {
-			nonce, err = hex.DecodeString(hexNonce)
-			if err != nil || len(nonce) != quicNonceLen {
-				return nil, nil, errors.New("quic: invalid nonce")
-			}
-			continue
+			return nil, errors.New("quic: invalid WT-Available-Protocols")
 		}
 		caps = append(caps, s)
 	}
-	if nonce == nil {
-		return nil, nil, errors.New("quic: missing nonce")
-	}
-	return nonce, caps, nil
+	return caps, nil
 }
 
 // parseCap parses a "name/version" capability entry, e.g. "eth/70".
