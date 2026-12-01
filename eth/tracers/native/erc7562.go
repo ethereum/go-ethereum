@@ -253,7 +253,7 @@ func (t *erc7562Tracer) captureEnd(output []byte, err error, reverted bool) {
 
 // OnExit is called when EVM exits a scope, even if the scope didn't
 // execute any code.
-func (t *erc7562Tracer) OnExit(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+func (t *erc7562Tracer) OnExit(depth int, output []byte, gasLeft tracing.Gas, stateGasUsed int64, err error, reverted bool) {
 	if t.interrupt.Load() {
 		return
 	}

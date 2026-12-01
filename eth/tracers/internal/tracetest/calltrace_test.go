@@ -449,3 +449,86 @@ func TestCallTracerGasDimensionsAmsterdam(t *testing.T) {
 		}
 	}
 }
+
+// TestCallTracerNestedStateGasAmsterdam checks the net state gas reported on
+// nested frames: a frame that clears a slot its caller created, a frame that
+// creates a slot, and a frame that creates a slot and reverts.
+func TestCallTracerNestedStateGasAmsterdam(t *testing.T) {
+	var (
+		config  = *params.MergedTestChainConfig
+		key, _  = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		origin  = crypto.PubkeyToAddress(key.PublicKey)
+		to      = common.HexToAddress("0x00000000000000000000000000000000000c0ffe")
+		clear   = common.HexToAddress("0x00000000000000000000000000000000000000dd")
+		create  = common.HexToAddress("0x00000000000000000000000000000000000000bb")
+		revert  = common.HexToAddress("0x00000000000000000000000000000000000000cc")
+		signer  = types.LatestSigner(&config)
+		context = vm.BlockContext{
+			CanTransfer:      core.CanTransfer,
+			Transfer:         core.Transfer,
+			BlockNumber:      big.NewInt(1),
+			Random:           &common.Hash{},
+			GasLimit:         60_000_000,
+			BaseFee:          new(big.Int),
+			BlobBaseFee:      new(big.Int),
+			CostPerStateByte: params.CostPerStateByte,
+		}
+		alloc = types.GenesisAlloc{
+			origin: {Balance: big.NewInt(params.Ether)},
+			// SSTORE(1, 1), DELEGATECALL clear, CALL create, CALL revert
+			to: {Code: common.FromHex("60016001555f5f5f5f60dd5af4505f5f5f5f5f60bb5af1505f5f5f5f5f60cc5af15000")},
+			// SSTORE(1, 0)
+			clear: {Code: common.FromHex("5f60015500")},
+			// SSTORE(1, 1)
+			create: {Code: common.FromHex("600160015500")},
+			// SSTORE(1, 1), REVERT
+			revert: {Code: common.FromHex("60016001555f5ffd")},
+		}
+	)
+	config.AmsterdamTime = new(uint64)
+
+	st := tests.MakePreState(rawdb.NewMemoryDatabase(), alloc, false, rawdb.HashScheme)
+	defer st.Close()
+	tracer, err := tracers.DefaultDirectory.New("callTracer", new(tracers.Context), nil, &config)
+	if err != nil {
+		t.Fatalf("failed to create call tracer: %v", err)
+	}
+	tx := types.MustSignNewTx(key, signer, &types.DynamicFeeTx{ChainID: config.ChainID, To: &to, Gas: 0x100000})
+	msg, err := core.TransactionToMessage(tx, signer, context.BaseFee)
+	if err != nil {
+		t.Fatalf("failed to create message: %v", err)
+	}
+	evm := vm.NewEVM(context, state.NewHookedState(st.StateDB, tracer.Hooks), &config, vm.Config{Tracer: tracer.Hooks})
+	tracer.OnTxStart(evm.GetVMContext(), tx, msg.From)
+	vmRet, err := core.ApplyMessage(evm, msg, core.NewGasPool(context.GasLimit))
+	if err != nil {
+		t.Fatalf("failed to execute transaction: %v", err)
+	}
+	tracer.EmitTxEnd(&types.Receipt{GasUsed: vmRet.UsedGas}, vmRet.GasUsage, nil)
+	res, err := tracer.GetResult()
+	if err != nil {
+		t.Fatalf("failed to retrieve trace result: %v", err)
+	}
+	var frame struct {
+		StateGasUsed string `json:"stateGasUsed"`
+		Calls        []struct {
+			StateGasUsed string `json:"stateGasUsed"`
+		} `json:"calls"`
+	}
+	if err := json.Unmarshal(res, &frame); err != nil {
+		t.Fatalf("failed to decode trace result: %v", err)
+	}
+	slot := hexutil.EncodeUint64(params.StorageCreationSize * params.CostPerStateByte)
+	want := []string{"-" + slot, slot, "0x0"}
+	if len(frame.Calls) != len(want) {
+		t.Fatalf("unexpected number of calls\n have: %s", res)
+	}
+	for i, call := range frame.Calls {
+		if call.StateGasUsed != want[i] {
+			t.Errorf("call %d: stateGasUsed mismatch (have: %s, want: %s)\n trace: %s", i, call.StateGasUsed, want[i], res)
+		}
+	}
+	if frame.StateGasUsed != slot {
+		t.Errorf("root stateGasUsed mismatch (have: %s, want: %s)", frame.StateGasUsed, slot)
+	}
+}

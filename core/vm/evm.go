@@ -759,7 +759,7 @@ func (evm *EVM) captureEnd(depth int, startGas GasBudget, leftOverGas GasBudget,
 	if !evm.chainRules.IsHomestead && errors.Is(err, ErrCodeStoreOutOfGas) {
 		reverted = false
 	}
-	tracer.EmitExit(depth, ret, startGas.AsTracing(), leftOverGas.AsTracing(), VMErrorFromErr(err), reverted)
+	tracer.EmitExit(depth, ret, startGas.AsTracing(), leftOverGas.AsTracing(), leftOverGas.UsedStateGas, VMErrorFromErr(err), reverted)
 }
 
 // GetVMContext provides context about the block being executed as well as state

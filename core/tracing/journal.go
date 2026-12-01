@@ -187,10 +187,10 @@ func (j *journal) OnEnterV2(depth int, typ byte, from common.Address, to common.
 // OnExitV2 is invoked when an EVM call frame ends.
 // If the call has reverted, all state changes made by that frame are undone.
 // If the call did not revert, we forget about changes in that revision.
-func (j *journal) OnExitV2(depth int, output []byte, gasLeft Gas, err error, reverted bool) {
+func (j *journal) OnExitV2(depth int, output []byte, gasLeft Gas, stateGasUsed int64, err error, reverted bool) {
 	j.exit(reverted)
 	if j.hooks.OnExitV2 != nil {
-		j.hooks.OnExitV2(depth, output, gasLeft, err, reverted)
+		j.hooks.OnExitV2(depth, output, gasLeft, stateGasUsed, err, reverted)
 	}
 }
 

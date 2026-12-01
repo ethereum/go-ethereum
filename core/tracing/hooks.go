@@ -179,10 +179,16 @@ type (
 	// ExitHookV2 is the multi-dimensional successor to ExitHook. It reports the
 	// budget the frame leaves behind instead of the gas it used: under EIP-8037 a
 	// frame can be refilled more state-gas than it charged, so its state usage can
-	// be negative and does not fit ExitHook's unsigned difference. Usage is the
-	// difference against the gas reported by the matching EnterHookV2. If both
-	// hooks are set, only V2 is invoked; register at most one.
-	ExitHookV2 = func(depth int, output []byte, gasLeft Gas, err error, reverted bool)
+	// be negative and does not fit ExitHook's unsigned difference.
+	//
+	// stateGasUsed is the net state gas charged by the frame and its descendants:
+	// negative when they refilled more than they charged, and zero when the frame
+	// reverted or halted. It is not the difference of the State field against the
+	// matching EnterHookV2, because a charge that exceeds the reservoir is paid
+	// from execution gas.
+	//
+	// If both hooks are set, only V2 is invoked; register at most one.
+	ExitHookV2 = func(depth int, output []byte, gasLeft Gas, stateGasUsed int64, err error, reverted bool)
 
 	// OpcodeHook is invoked just prior to the execution of an opcode.
 	// If err is non-nil, cost is zero.
@@ -427,12 +433,12 @@ func (h *Hooks) EmitEnter(depth int, typ byte, from common.Address, to common.Ad
 // EmitExit dispatches a frame-exit event. The multi-dimensional hook receives the
 // leftover budget; the single-dimensional one keeps receiving the execution gas
 // the frame consumed, derived from the entry budget.
-func (h *Hooks) EmitExit(depth int, output []byte, gas, gasLeft Gas, err error, reverted bool) {
+func (h *Hooks) EmitExit(depth int, output []byte, gas, gasLeft Gas, stateGasUsed int64, err error, reverted bool) {
 	if h == nil {
 		return
 	}
 	if h.OnExitV2 != nil {
-		h.OnExitV2(depth, output, gasLeft, err, reverted)
+		h.OnExitV2(depth, output, gasLeft, stateGasUsed, err, reverted)
 		return
 	}
 	if h.OnExit != nil {

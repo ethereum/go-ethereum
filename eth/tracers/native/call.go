@@ -67,9 +67,13 @@ type callFrame struct {
 
 	// EIP-8037 settlement of the transaction, set on the top-level frame from
 	// Amsterdam on. Not part of the RLP encoding.
-	RegularGasUsed *uint64 `json:"regularGasUsed,omitempty" rlp:"-"`
-	StateGasUsed   *uint64 `json:"stateGasUsed,omitempty" rlp:"-"`
-	GasRefund      *uint64 `json:"gasRefund,omitempty" rlp:"-"`
+	//
+	// StateGasUsed is also set on nested frames. There it is the net state gas
+	// the frame and its descendants charged: negative when they refilled more
+	// than they charged, and zero when the frame reverted or halted.
+	RegularGasUsed *uint64  `json:"regularGasUsed,omitempty" rlp:"-"`
+	StateGasUsed   *big.Int `json:"stateGasUsed,omitempty" rlp:"-"`
+	GasRefund      *uint64  `json:"gasRefund,omitempty" rlp:"-"`
 
 	// StateGasReservoir is the EIP-8037 state gas reservoir the frame was
 	// entered with, set from Amsterdam on. Not part of the RLP encoding.
@@ -117,7 +121,7 @@ type callFrameMarshaling struct {
 	Gas               hexutil.Uint64
 	GasUsed           hexutil.Uint64
 	RegularGasUsed    *hexutil.Uint64
-	StateGasUsed      *hexutil.Uint64
+	StateGasUsed      *hexutil.Big
 	GasRefund         *hexutil.Uint64
 	Value             *hexutil.Big
 	Input             hexutil.Bytes
@@ -202,7 +206,7 @@ func (t *callTracer) OnEnter(depth int, typ byte, from common.Address, to common
 
 // OnExit is called when EVM exits a scope, even if the scope didn't
 // execute any code.
-func (t *callTracer) OnExit(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+func (t *callTracer) OnExit(depth int, output []byte, gasLeft tracing.Gas, stateGasUsed int64, err error, reverted bool) {
 	if depth == 0 {
 		t.captureEnd(output, err, reverted)
 		return
@@ -223,6 +227,9 @@ func (t *callTracer) OnExit(depth int, output []byte, gasLeft tracing.Gas, err e
 	size -= 1
 
 	call.GasUsed = gasUsed(call.Gas, gasLeft)
+	if t.isAmsterdam {
+		call.StateGasUsed = big.NewInt(stateGasUsed)
+	}
 	call.processOutput(output, err, reverted)
 	// Nest call into parent.
 	t.callstack[size-1].Calls = append(t.callstack[size-1].Calls, call)
@@ -259,7 +266,7 @@ func (t *callTracer) OnTxEnd(receipt *types.Receipt, usage *tracing.TxGasUsage, 
 	}
 	if usage != nil {
 		t.callstack[0].RegularGasUsed = &usage.Block.Execution
-		t.callstack[0].StateGasUsed = &usage.Block.State
+		t.callstack[0].StateGasUsed = new(big.Int).SetUint64(usage.Block.State)
 		t.callstack[0].GasRefund = &usage.Refund
 	}
 	if t.config.WithLog {

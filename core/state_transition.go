@@ -977,7 +977,7 @@ func (st *stateTransition) haltTopFrame(typ vm.OpCode, to common.Address, input 
 	if handover {
 		tracer.EmitGasChange(endGas.AsTracing(), tracing.Gas{}, tracing.GasChangeCallLeftOverReturned)
 	}
-	tracer.EmitExit(0, nil, entryGas.AsTracing(), endGas.AsTracing(), vm.VMErrorFromErr(vm.ErrOutOfGas), true)
+	tracer.EmitExit(0, nil, entryGas.AsTracing(), endGas.AsTracing(), 0, vm.VMErrorFromErr(vm.ErrOutOfGas), true)
 
 	// Handover the remaining gas back to the transaction itself.
 	if handover {
