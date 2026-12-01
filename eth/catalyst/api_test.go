@@ -610,7 +610,7 @@ func TestForkchoiceUpdatedAncestry(t *testing.T) {
 
 		// Finalized is a descendant of the requested head on the canonical chain.
 		{HeadBlockHash: blocks[1].Hash(), FinalizedBlockHash: blocks[2].Hash()},
-	
+
 		// Finalized is on the head's chain. Safe is on the original chain.
 		{HeadBlockHash: side[2].Hash(), SafeBlockHash: initial.SafeBlockHash, FinalizedBlockHash: side[0].Hash()},
 	} {
