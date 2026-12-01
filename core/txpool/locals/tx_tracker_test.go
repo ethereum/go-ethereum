@@ -170,6 +170,46 @@ func TestResubmit(t *testing.T) {
 	}
 }
 
+// Tests that recheck drops senders which no longer have any transaction to
+// track, while retaining senders that still have non-stale transactions.
+func TestRecheckPrunesEmptySender(t *testing.T) {
+	env := newTestEnv(t, 10, 0, "")
+	defer env.close()
+
+	env.tracker.TrackAll(env.makeTxs(2))
+	env.commit()
+
+	// The first transaction is mined and the second one is still pending, so
+	// the sender must remain tracked and the pending transaction resubmitted.
+	resubmit := env.tracker.recheck(false)
+	if len(resubmit) != 1 {
+		t.Fatalf("Unexpected transactions to resubmit, got: %d, want: 1", len(resubmit))
+	}
+	env.tracker.mu.Lock()
+	if have := len(env.tracker.byAddr); have != 1 {
+		t.Errorf("Unexpected number of tracked senders, got: %d, want: 1", have)
+	}
+	if have := len(env.tracker.all); have != 1 {
+		t.Errorf("Unexpected number of tracked transactions, got: %d, want: 1", have)
+	}
+	env.tracker.mu.Unlock()
+
+	// The second transaction is mined as well, after which the sender should
+	// be dropped from the tracker.
+	env.commit()
+	if resubmit := env.tracker.recheck(false); len(resubmit) != 0 {
+		t.Fatalf("Unexpected transactions to resubmit, got: %d, want: 0", len(resubmit))
+	}
+	env.tracker.mu.Lock()
+	defer env.tracker.mu.Unlock()
+	if have := len(env.tracker.byAddr); have != 0 {
+		t.Errorf("Empty senders not pruned, got: %d", have)
+	}
+	if have := len(env.tracker.all); have != 0 {
+		t.Errorf("Stale transactions not dropped, got: %d", have)
+	}
+}
+
 func TestJournal(t *testing.T) {
 	journalPath := filepath.Join(t.TempDir(), fmt.Sprintf("%d", rand.Int63()))
 	env := newTestEnv(t, 10, 0, journalPath)
