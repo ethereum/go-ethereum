@@ -3127,6 +3127,73 @@ func TestSimulateV1TransferLogs(t *testing.T) {
 	})
 }
 
+// TestSimulateV1BlobBaseFee checks that BLOBBASEFEE reads 0 in non-validation
+// mode unless the block overrides it, and the EIP-4844 fee in validation mode.
+func TestSimulateV1BlobBaseFee(t *testing.T) {
+	t.Parallel()
+
+	var (
+		accounts = newAccounts(1)
+		sender   = accounts[0].addr
+		contract = common.HexToAddress("0xc200000000000000000000000000000000000000")
+		// BLOBBASEFEE PUSH0 MSTORE PUSH1 0x20 PUSH0 RETURN
+		code = common.FromHex("0x4a5f5260205ff3")
+	)
+	run := func(t *testing.T, validate bool, blobBaseFee *big.Int) *big.Int {
+		t.Helper()
+		gspec := &core.Genesis{
+			Config: params.MergedTestChainConfig,
+			Alloc: types.GenesisAlloc{
+				sender:   {Balance: big.NewInt(params.Ether)},
+				contract: {Code: code},
+			},
+		}
+		backend := newTestBackend(t, 1, gspec, beacon.New(ethash.NewFaker()), func(i int, b *core.BlockGen) {})
+
+		ctx := context.Background()
+		stateDB, baseHeader, err := backend.StateAndHeaderByNumberOrHash(ctx, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+		if err != nil {
+			t.Fatalf("failed to get state and header: %v", err)
+		}
+		sim := &simulator{
+			b:           backend,
+			state:       stateDB,
+			base:        baseHeader,
+			chainConfig: backend.ChainConfig(),
+			budget:      newGasBudget(0),
+			validate:    validate,
+		}
+		block := simBlock{
+			BlockOverrides: &override.BlockOverrides{BlobBaseFee: (*hexutil.Big)(blobBaseFee)},
+			Calls: []TransactionArgs{{
+				From:         &sender,
+				To:           &contract,
+				MaxFeePerGas: (*hexutil.Big)(big.NewInt(params.GWei)),
+			}},
+		}
+		results, err := sim.execute(ctx, []simBlock{block})
+		if err != nil {
+			t.Fatalf("simulation execution failed: %v", err)
+		}
+		require.Len(t, results, 1)
+		require.Len(t, results[0].Calls, 1)
+		if call := results[0].Calls[0]; call.Error != nil {
+			t.Fatalf("call failed: %v", call.Error.Message)
+		}
+		return new(big.Int).SetBytes(results[0].Calls[0].ReturnValue)
+	}
+
+	if have := run(t, false, nil); have.Sign() != 0 {
+		t.Errorf("non-validation: blob base fee %v, want 0", have)
+	}
+	if have := run(t, false, big.NewInt(2)); have.Cmp(big.NewInt(2)) != 0 {
+		t.Errorf("non-validation with override: blob base fee %v, want 2", have)
+	}
+	if have := run(t, true, nil); have.Cmp(big.NewInt(params.BlobTxMinBlobGasprice)) != 0 {
+		t.Errorf("validation: blob base fee %v, want %d", have, params.BlobTxMinBlobGasprice)
+	}
+}
+
 // TestSimulateV1NonceLimit checks that a call from a sender whose nonce is 2^64-1 fails in
 // both validation modes (EIP-2681), instead of wrapping the nonce when validation is off.
 func TestSimulateV1NonceLimit(t *testing.T) {
