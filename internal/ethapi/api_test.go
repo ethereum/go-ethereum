@@ -45,6 +45,7 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/filtermaps"
+	"github.com/ethereum/go-ethereum/core/logindex/logquery"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -714,6 +715,12 @@ func (b testBackend) CurrentView() *filtermaps.ChainView {
 	panic("implement me")
 }
 func (b testBackend) NewMatcherBackend() filtermaps.MatcherBackend {
+	panic("implement me")
+}
+func (b testBackend) LogQuery() *logquery.Matcher {
+	panic("implement me")
+}
+func (b testBackend) ChainView(hash common.Hash, number uint64) *core.ChainView {
 	panic("implement me")
 }
 
