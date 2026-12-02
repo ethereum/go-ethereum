@@ -316,7 +316,7 @@ func (t *jsTracer) onStart(from common.Address, to common.Address, create bool, 
 		return
 	}
 	t.ctx["to"] = toVal
-	inputVal, err := t.toBuf(t.vm, input)
+	inputVal, err := t.toBuf(t.vm, common.CopyBytes(input))
 	if err != nil {
 		t.err = err
 		return
