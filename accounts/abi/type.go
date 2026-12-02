@@ -19,6 +19,7 @@ package abi
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"reflect"
 	"regexp"
 	"strconv"
@@ -269,8 +270,18 @@ func (t Type) String() (out string) {
 }
 
 func (t Type) pack(v reflect.Value) ([]byte, error) {
-	// dereference pointer first if it's a pointer
-	v = indirect(v)
+	// Dereference the value if it's a pointer. A nil pointer cannot be packed:
+	// reject it instead of dereferencing it, which would panic in reflect.
+	// Pointers to big.Int are kept because packElement handles them specially.
+	for v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return nil, fmt.Errorf("abi: cannot pack nil %v", v.Type())
+		}
+		if v.Type().Elem() == reflect.TypeFor[big.Int]() {
+			break
+		}
+		v = v.Elem()
+	}
 	if err := typeCheck(t, v); err != nil {
 		return nil, err
 	}
