@@ -33,6 +33,7 @@ import (
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/filtermaps"
+	"github.com/ethereum/go-ethereum/core/logindex"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state/pruner"
 	"github.com/ethereum/go-ethereum/core/txpool"
@@ -99,6 +100,7 @@ type Ethereum struct {
 	blobCache      *blobpool.Cache
 	localTxTracker *locals.TxTracker
 	blockchain     *core.BlockChain
+	logIndex       *logindex.Indexer
 
 	handler *handler
 	discmix *enode.FairMix
@@ -295,6 +297,14 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	// Initialize log index.
+	logIndexConfig := logindex.Config{
+		History:  config.LogHistory,
+		Disabled: config.LogNoHistory,
+	}
+	eth.logIndex = logindex.NewIndexer(logindex.DefaultParams, logIndexConfig, stack.ResolvePath("logindex"))
+	eth.blockchain.RegisterIndexer(eth.logIndex, "log index")
 
 	// Initialize filtermaps log index.
 	fmConfig := filtermaps.Config{
