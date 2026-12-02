@@ -795,7 +795,7 @@ func (do *dbObj) GetCode(addrSlice goja.Value) goja.Value {
 	}
 	addr := common.BytesToAddress(a)
 	code := do.db.GetCode(addr)
-	res, err := do.toBuf(do.vm, code)
+	res, err := do.toBuf(do.vm, common.CopyBytes(code))
 	if err != nil {
 		do.vm.Interrupt(err)
 		return nil
