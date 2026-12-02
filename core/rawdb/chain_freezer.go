@@ -380,8 +380,9 @@ func (f *chainFreezer) freezeRange(nfdb *nofreezedb, number, limit uint64) (hash
 // lowest gap within the range [first, last], provided that the gap can be
 // unambiguously bridged. The canonical block right above the gap is used as the
 // anchor and its ancestors are resolved by following the parent hashes, which
-// must link back to the canonical block right below the gap. The number of the
-// restored mappings is returned.
+// must link back to the canonical block right below the gap. Only the mappings
+// within [first, last] are written. The number of the restored mappings is
+// returned.
 func (f *chainFreezer) repairCanonicalHashes(nfdb *nofreezedb, first, last uint64) (int, error) {
 	// Locate the lowest block without canonical mapping
 	start := first
@@ -436,15 +437,20 @@ func (f *chainFreezer) repairCanonicalHashes(nfdb *nofreezedb, first, last uint6
 	if header.ParentHash != parent {
 		return 0, fmt.Errorf("chain segment not linked, number: %d, parent: %x, canonical: %x", start-1, header.ParentHash, parent)
 	}
+	// Only restore the mappings within the requested range. The gap might extend
+	// beyond the freezing threshold, where the mappings are not finalized yet and
+	// can be rewritten by a concurrent reorg.
+	end := min(anchor-1, last)
 	batch := nfdb.NewBatch()
-	for i, hash := range hashes {
-		WriteCanonicalHash(batch, hash, anchor-1-uint64(i))
+	defer batch.Close()
+	for number := start; number <= end; number++ {
+		WriteCanonicalHash(batch, hashes[anchor-1-number], number)
 	}
 	if err := batch.Write(); err != nil {
 		return 0, err
 	}
-	log.Warn("Repaired missing canonical hashes", "from", start, "to", anchor-1, "anchor", anchor)
-	return len(hashes), nil
+	log.Warn("Repaired missing canonical hashes", "from", start, "to", end, "anchor", anchor)
+	return int(end - start + 1), nil
 }
 
 // Ancient retrieves an ancient binary blob from the append-only immutable files.

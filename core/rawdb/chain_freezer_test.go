@@ -133,3 +133,97 @@ func TestChainFreezerRepairCanonicalHashesUnlinked(t *testing.T) {
 		t.Fatal("Expected repair failure without canonical anchor")
 	}
 }
+
+// Tests that the canonical hash mappings are left untouched if the gap can be
+// bridged by a complete header chain which doesn't link to the canonical block
+// right below the gap.
+func TestChainFreezerRepairCanonicalHashesDisconnected(t *testing.T) {
+	f, db, hashes := newTestFreezerChain(t, 10)
+	if _, err := f.freezeRange(db, 0, 2); err != nil {
+		t.Fatalf("Failed to freeze blocks: %v", err)
+	}
+	for number := uint64(4); number <= 6; number++ {
+		DeleteCanonicalHash(db, number)
+	}
+	// Replace the canonical block 7 with one whose ancestors [4, 6] are all
+	// present but descend from a block unrelated to the canonical block 3.
+	parent := common.HexToHash("0xdeadbeef")
+	for number := uint64(4); number <= 7; number++ {
+		block := types.NewBlockWithHeader(&types.Header{
+			Number:     new(big.Int).SetUint64(number),
+			ParentHash: parent,
+			Extra:      []byte("disconnected"),
+		})
+		WriteBlock(db, block)
+		parent = block.Hash()
+	}
+	WriteCanonicalHash(db, parent, 7)
+
+	if _, err := f.repairCanonicalHashes(db, 3, 8); err == nil {
+		t.Fatal("Expected repair failure with disconnected chain segment")
+	}
+	for number := uint64(4); number <= 6; number++ {
+		if hash := ReadCanonicalHash(db, number); hash != (common.Hash{}) {
+			t.Fatalf("Unexpected canonical hash at %d: %x", number, hash)
+		}
+	}
+	if hash := ReadCanonicalHash(db, 3); hash != hashes[3] {
+		t.Fatalf("Canonical hash mismatch at 3, want %x, got %x", hashes[3], hash)
+	}
+}
+
+// Tests that a gap right above the ancient store is linked against the frozen
+// canonical hash, with the frozen mappings already wiped from the key-value store.
+func TestChainFreezerRepairCanonicalHashesAncientParent(t *testing.T) {
+	f, db, hashes := newTestFreezerChain(t, 10)
+	if _, err := f.freezeRange(db, 0, 3); err != nil {
+		t.Fatalf("Failed to freeze blocks: %v", err)
+	}
+	for number := uint64(1); number <= 6; number++ {
+		DeleteCanonicalHash(db, number)
+	}
+	repaired, err := f.repairCanonicalHashes(db, 4, 8)
+	if err != nil {
+		t.Fatalf("Failed to repair canonical hashes: %v", err)
+	}
+	if repaired != 3 {
+		t.Fatalf("Unexpected repaired mappings, want %d, got %d", 3, repaired)
+	}
+	for number := uint64(4); number <= 6; number++ {
+		if hash := ReadCanonicalHash(db, number); hash != hashes[number] {
+			t.Fatalf("Canonical hash mismatch at %d, want %x, got %x", number, hashes[number], hash)
+		}
+	}
+	if _, err := f.freezeRange(db, 4, 8); err != nil {
+		t.Fatalf("Failed to freeze blocks after repair: %v", err)
+	}
+}
+
+// Tests that only the mappings within the requested range are restored if the
+// gap extends beyond it.
+func TestChainFreezerRepairCanonicalHashesRange(t *testing.T) {
+	f, db, hashes := newTestFreezerChain(t, 10)
+	if _, err := f.freezeRange(db, 0, 2); err != nil {
+		t.Fatalf("Failed to freeze blocks: %v", err)
+	}
+	for number := uint64(4); number <= 7; number++ {
+		DeleteCanonicalHash(db, number)
+	}
+	repaired, err := f.repairCanonicalHashes(db, 3, 5)
+	if err != nil {
+		t.Fatalf("Failed to repair canonical hashes: %v", err)
+	}
+	if repaired != 2 {
+		t.Fatalf("Unexpected repaired mappings, want %d, got %d", 2, repaired)
+	}
+	for number := uint64(3); number <= 5; number++ {
+		if hash := ReadCanonicalHash(db, number); hash != hashes[number] {
+			t.Fatalf("Canonical hash mismatch at %d, want %x, got %x", number, hashes[number], hash)
+		}
+	}
+	for number := uint64(6); number <= 7; number++ {
+		if hash := ReadCanonicalHash(db, number); hash != (common.Hash{}) {
+			t.Fatalf("Unexpected canonical hash beyond range at %d: %x", number, hash)
+		}
+	}
+}
