@@ -132,6 +132,14 @@ func (tracker *TxTracker) recheck(journalCheck bool) []*types.Transaction {
 		}
 		numStales += len(stales)
 
+		// Drop the sender once all its transactions are gone. Otherwise the
+		// tracker retains an entry for every address that ever submitted a
+		// transaction, and rechecks become increasingly expensive over time.
+		if txs.Len() == 0 {
+			delete(tracker.byAddr, sender)
+			continue
+		}
+
 		// Check the non-stale
 		for _, tx := range txs.Flatten() {
 			if tracker.pool.Has(tx.Hash()) {
