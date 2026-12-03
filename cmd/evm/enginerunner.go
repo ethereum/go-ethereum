@@ -159,7 +159,7 @@ func attachEngineAPI(chain *core.BlockChain, db ethdb.Database) (*rpc.Client, fu
 	backend := &engineBackend{
 		chain:      chain,
 		db:         db,
-		downloader: downloader.New(db, ethconfig.FullSync, chain, func(string) {}, func() {}, false),
+		downloader: downloader.New(db, ethconfig.FullSync, chain, func(downloader.Peer) {}, func() {}, false),
 	}
 	server := rpc.NewServer()
 	if err := server.RegisterName("engine", catalyst.NewConsensusAPIWithoutHeartbeat(backend)); err != nil {

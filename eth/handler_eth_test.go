@@ -17,6 +17,7 @@
 package eth
 
 import (
+	"bytes"
 	"fmt"
 	"math/big"
 	"testing"
@@ -424,5 +425,52 @@ func testTransactionPropagation(t *testing.T, protocol uint) {
 				timeout = true
 			}
 		}
+	}
+}
+
+// Tests that a drop requested by the downloader against a connection that has
+// since gone away does not disconnect a reconnected peer with the same ID.
+func TestDropSyncPeerIgnoresStaleConnection(t *testing.T) {
+	t.Parallel()
+
+	handler := newTestHandler(ethconfig.FullSync)
+	defer handler.close()
+
+	// Create two connections from the same node: a stale one the downloader
+	// still holds, and a fresh one registered after a reconnect.
+	newConn := func() (*eth.Peer, *p2p.MsgPipeRW) {
+		app, net := p2p.MsgPipe()
+		peer := eth.NewPeer(eth.ETH69, p2p.NewPeerPipe(enode.ID{1}, "", nil, app), app, handler.txpool, handler.txpool, nil)
+
+		// Drain the remote side so writes on an open pipe don't block
+		go func() {
+			for {
+				msg, err := net.ReadMsg()
+				if err != nil {
+					return
+				}
+				msg.Discard()
+			}
+		}()
+		return peer, app
+	}
+	stale, stalePipe := newConn()
+	defer stale.Close()
+	fresh, freshPipe := newConn()
+	defer fresh.Close()
+
+	if err := handler.handler.peers.registerPeer(fresh, nil); err != nil {
+		t.Fatalf("failed to register peer: %v", err)
+	}
+	handler.handler.dropSyncPeer(stale)
+
+	isClosed := func(rw *p2p.MsgPipeRW) bool {
+		return rw.WriteMsg(p2p.Msg{Code: 0, Payload: bytes.NewReader(nil)}) == p2p.ErrPipeClosed
+	}
+	if !isClosed(stalePipe) {
+		t.Error("stale connection was not disconnected")
+	}
+	if isClosed(freshPipe) {
+		t.Error("fresh connection with the same ID was disconnected")
 	}
 }

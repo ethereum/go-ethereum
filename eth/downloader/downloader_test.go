@@ -138,10 +138,15 @@ func (dl *downloadTester) newPeerWithChain(id string, version uint, chain *core.
 }
 
 // dropPeer simulates a hard peer removal from the connection pool.
-func (dl *downloadTester) dropPeer(id string) {
+func (dl *downloadTester) dropPeer(peer Peer) {
+	id := peer.(*downloadTesterPeer).id
+
 	dl.lock.Lock()
 	defer dl.lock.Unlock()
 
+	if dl.peers[id] != peer {
+		return // stale drop, the peer is gone or was replaced
+	}
 	delete(dl.peers, id)
 	dl.downloader.snapSyncer.Unregister(id)
 	dl.downloader.UnregisterPeer(id)

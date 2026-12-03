@@ -858,12 +858,13 @@ func TestSkeletonSyncRetrievals(t *testing.T) {
 		}
 		// Create a peer dropper to track malicious peers
 		dropped := make(map[string]int)
-		drop := func(peer string) {
-			if p := peerset.Peer(peer); p != nil {
-				p.peer.(*skeletonTestPeer).dropped.Add(1)
+		drop := func(peer Peer) {
+			p := peer.(*skeletonTestPeer)
+			if conn := peerset.Peer(p.id); conn != nil && conn.peer == peer {
+				p.dropped.Add(1)
 			}
-			peerset.Unregister(peer)
-			dropped[peer]++
+			peerset.Unregister(p.id)
+			dropped[p.id]++
 		}
 		// Create a backfiller if we need to run more advanced tests
 		filler := newHookedBackfiller()
@@ -990,7 +991,7 @@ func TestSkeletonLinkSkipsNonCanonical(t *testing.T) {
 	// effectively infinite snap head, so the canonical mapping is the only thing
 	// that can prevent the skeleton from linking on a non-canonical block.
 	peerset := newPeerSet()
-	drop := func(peer string) { peerset.Unregister(peer) }
+	drop := func(peer Peer) { peerset.Unregister(peer.(*skeletonTestPeer).id) }
 	peer := newSkeletonTestPeer("peer", chain)
 	if err := peerset.Register(newPeerConnection(peer.id, eth.ETH69, peer, log.New("id", peer.id))); err != nil {
 		t.Fatalf("failed to register peer: %v", err)

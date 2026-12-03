@@ -210,7 +210,7 @@ func newHandler(config *handlerConfig) (*handler, error) {
 	}
 	// Construct the downloader (long sync)
 	snapV2 := resolveSnapV2(config.SnapV2, config.Chain.Config(), config.Database)
-	h.downloader = downloader.New(config.Database, config.Sync, h.chain, h.removePeer, h.enableSyncedFeatures, snapV2)
+	h.downloader = downloader.New(config.Database, config.Sync, h.chain, h.dropSyncPeer, h.enableSyncedFeatures, snapV2)
 	if h.downloader.ConfigSyncMode() == ethconfig.SnapSync {
 		log.Info("Selected snap sync state syncer", "version", h.downloader.SnapSyncVersion())
 	}
@@ -424,7 +424,7 @@ func (h *handler) runEthPeer(peer *eth.Peer, handler eth.Handler) error {
 				res.Done <- nil
 			case <-timeout.C:
 				peer.Log().Warn("Required block challenge timed out, dropping", "addr", peer.RemoteAddr(), "type", peer.Name())
-				h.removePeer(peer.ID())
+				peer.Disconnect(p2p.DiscUselessPeer)
 			case <-dead:
 				// Peer handler terminated, abort all goroutines
 			}
@@ -463,6 +463,16 @@ func (h *handler) removePeer(id string) {
 	peer := h.peers.peer(id)
 	if peer != nil {
 		peer.Peer.Disconnect(p2p.DiscUselessPeer)
+	}
+}
+
+// dropSyncPeer requests disconnection of a peer the downloader found
+// misbehaving. It acts on the connection the downloader was using rather than
+// on the peer ID, so a drop issued after that connection went away does not
+// hit a reconnected peer with the same ID.
+func (h *handler) dropSyncPeer(peer downloader.Peer) {
+	if p, ok := peer.(*eth.Peer); ok {
+		p.Disconnect(p2p.DiscUselessPeer)
 	}
 }
 

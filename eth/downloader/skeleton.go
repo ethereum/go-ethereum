@@ -218,9 +218,9 @@ type skeleton struct {
 	logged   time.Time         // Timestamp when progress was last logged to the user
 	pulled   uint64            // Number of headers downloaded in this run
 
-	scratchSpace  []*types.Header // Scratch space to accumulate headers in (first = recent)
-	scratchOwners []string        // Peer IDs owning chunks of the scratch space (pend or delivered)
-	scratchHead   uint64          // Block number of the first item in the scratch space
+	scratchSpace  []*types.Header   // Scratch space to accumulate headers in (first = recent)
+	scratchOwners []*peerConnection // Peers owning chunks of the scratch space (pend or delivered)
+	scratchHead   uint64            // Block number of the first item in the scratch space
 
 	requests map[uint64]*headerRequest // Header requests currently running
 
@@ -408,7 +408,7 @@ func (s *skeleton) sync(head *types.Header) (*types.Header, error) {
 	s.scratchSpace = make([]*types.Header, scratchHeaders)
 	defer func() { s.scratchSpace = nil }() // don't hold on to references after sync
 
-	s.scratchOwners = make([]string, scratchHeaders/requestHeaders)
+	s.scratchOwners = make([]*peerConnection, scratchHeaders/requestHeaders)
 	defer func() { s.scratchOwners = nil }() // don't hold on to references after sync
 
 	s.scratchHead = s.progress.Subchains[0].Tail - 1 // tail must not be 0!
@@ -762,7 +762,7 @@ func (s *skeleton) assignTasks(success chan *headerResponse, fail chan *headerRe
 			return
 		}
 		// Skip any tasks already filling
-		if owner != "" {
+		if owner != nil {
 			continue
 		}
 		// If we've reached the genesis, stop assigning tasks
@@ -804,7 +804,7 @@ func (s *skeleton) assignTasks(success chan *headerResponse, fail chan *headerRe
 		go s.executeTask(idle, req)
 
 		// Inject the request into the task to block further assignments
-		s.scratchOwners[task] = idle.id
+		s.scratchOwners[task] = idle
 	}
 }
 
@@ -859,7 +859,7 @@ func (s *skeleton) executeTask(peer *peerConnection, req *headerRequest) {
 		// gone stale and monitor them. However, in that case too, we need a way
 		// to protect against malicious peers never responding, so it would need
 		// a second, hard-timeout mechanism.
-		s.drop(peer.id)
+		s.drop(peer.peer)
 
 	case res := <-resCh:
 		// Headers successfully retrieved, update the metrics
@@ -972,7 +972,7 @@ func (s *skeleton) revertRequest(req *headerRequest) {
 
 	// Remove the request from the tracked set and mark the task as not-pending,
 	// ready for rescheduling
-	s.scratchOwners[(s.scratchHead-req.head)/requestHeaders] = ""
+	s.scratchOwners[(s.scratchHead-req.head)/requestHeaders] = nil
 }
 
 // mergeSubchains is invoked once certain beacon headers have been persisted locally
@@ -1052,7 +1052,7 @@ func (s *skeleton) processResponse(res *headerResponse) (linked bool, merged boo
 			want := s.progress.Subchains[0].Next
 			have := s.scratchSpace[0].Hash()
 
-			log.Warn("Invalid skeleton headers", "peer", s.scratchOwners[0], "number", tail-1, "want", want, "have", have)
+			log.Warn("Invalid skeleton headers", "peer", s.scratchOwners[0].id, "number", tail-1, "want", want, "have", have)
 
 			// The peer delivered junk, or at least not the subchain we are
 			// syncing to. Free up the scratch space and assignment, reassign
@@ -1060,8 +1060,8 @@ func (s *skeleton) processResponse(res *headerResponse) (linked bool, merged boo
 			for i := 0; i < requestHeaders; i++ {
 				s.scratchSpace[i] = nil
 			}
-			s.drop(s.scratchOwners[0])
-			s.scratchOwners[0] = ""
+			s.drop(s.scratchOwners[0].peer)
+			s.scratchOwners[0] = nil
 			break
 		}
 		// Scratch delivery matches required subchain, deliver the batch of
@@ -1159,7 +1159,7 @@ func (s *skeleton) processResponse(res *headerResponse) (linked bool, merged boo
 			s.scratchSpace[scratchHeaders-i-1] = nil
 		}
 		copy(s.scratchOwners, s.scratchOwners[1:])
-		s.scratchOwners[scratchHeaders/requestHeaders-1] = ""
+		s.scratchOwners[scratchHeaders/requestHeaders-1] = nil
 
 		s.scratchHead -= uint64(consumed)
 

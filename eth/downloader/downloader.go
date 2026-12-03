@@ -87,7 +87,10 @@ const (
 )
 
 // peerDropFn is a callback type for dropping a peer detected as malicious.
-type peerDropFn func(id string)
+// It receives the peer connection itself rather than its ID, so that a drop
+// issued after the connection went away does not hit a reconnected peer with
+// the same ID.
+type peerDropFn func(peer Peer)
 
 // badBlockFn is a callback for the async beacon sync to notify the caller that
 // the origin header requested to sync to, produced a chain with a bad block.
