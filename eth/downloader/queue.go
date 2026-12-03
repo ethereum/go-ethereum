@@ -31,7 +31,6 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/prque"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/eth/protocols/eth"
 	"github.com/ethereum/go-ethereum/log"
@@ -75,6 +74,10 @@ var (
 
 var (
 	errNoFetchesPending = errors.New("no fetches pending")
+
+	// Empty bodies are shared by all results that skip body retrieval.
+	emptyBodyRLP                = rlp.RawValue{0xc2, 0xc0, 0xc0}
+	emptyBodyWithWithdrawalsRLP = rlp.RawValue{0xc3, 0xc0, 0xc0, 0xc0}
 )
 
 // fetchRequest is a currently running data retrieval operation.
@@ -91,25 +94,26 @@ type fetchRequest struct {
 type fetchResult struct {
 	pending atomic.Int32 // Flag telling what deliveries are outstanding
 
-	Header       *types.Header
-	Uncles       []*types.Header
-	Transactions types.Transactions
-	Receipts     rlp.RawValue
-	Withdrawals  types.Withdrawals
+	Header   *types.Header
+	Body     rlp.RawValue
+	Receipts rlp.RawValue
 
 	// accessList is the optional EIP-7928 block access list, retrieved on a
 	// best effort basis for blocks close to the head of the network chain.
-	accessList atomic.Pointer[bal.BlockAccessList]
+	accessList atomic.Pointer[rlp.RawValue]
 }
 
-// SetBAL attaches a downloaded block access list.
-func (f *fetchResult) SetBAL(list *bal.BlockAccessList) {
-	f.accessList.Store(list)
+// SetBAL attaches the RLP encoding of a downloaded block access list.
+func (f *fetchResult) SetBAL(raw rlp.RawValue) {
+	f.accessList.Store(&raw)
 }
 
-// BAL returns the attached block access list, or nil if none arrived in time.
-func (f *fetchResult) BAL() *bal.BlockAccessList {
-	return f.accessList.Load()
+// BAL returns the read-only RLP encoding, or nil if none arrived in time.
+func (f *fetchResult) BAL() rlp.RawValue {
+	if raw := f.accessList.Load(); raw != nil {
+		return *raw
+	}
+	return nil
 }
 
 func newFetchResult(header *types.Header, snapSync bool, fetchBAL bool) *fetchResult {
@@ -119,7 +123,9 @@ func newFetchResult(header *types.Header, snapSync bool, fetchBAL bool) *fetchRe
 	if !header.EmptyBody() {
 		item.pending.Store(item.pending.Load() | (1 << bodyType))
 	} else if header.WithdrawalsHash != nil {
-		item.Withdrawals = make(types.Withdrawals, 0)
+		item.Body = emptyBodyWithWithdrawalsRLP
+	} else {
+		item.Body = emptyBodyRLP
 	}
 	if snapSync {
 		if header.EmptyReceipts() {
@@ -133,15 +139,6 @@ func newFetchResult(header *types.Header, snapSync bool, fetchBAL bool) *fetchRe
 		item.pending.Store(item.pending.Load() | (1 << balType))
 	}
 	return item
-}
-
-// body returns a representation of the fetch result as a types.Body object.
-func (f *fetchResult) body() types.Body {
-	return types.Body{
-		Transactions: f.Transactions,
-		Uncles:       f.Uncles,
-		Withdrawals:  f.Withdrawals,
-	}
 }
 
 // SetBodyDone flags the body as finished.
@@ -480,15 +477,7 @@ func (q *queue) Results(block bool) []*fetchResult {
 	}
 	for _, result := range results {
 		// Recalculate the result item weights to prevent memory exhaustion
-		size := result.Header.Size()
-		for _, uncle := range result.Uncles {
-			size += uncle.Size()
-		}
-		size += common.StorageSize(len(result.Receipts))
-		for _, tx := range result.Transactions {
-			size += common.StorageSize(tx.Size())
-		}
-		size += common.StorageSize(result.Withdrawals.Size())
+		size := result.Header.Size() + common.StorageSize(len(result.Body)+len(result.Receipts))
 		q.resultSize = common.StorageSize(blockCacheSizeWeight)*size +
 			(1-common.StorageSize(blockCacheSizeWeight))*q.resultSize
 	}
@@ -888,11 +877,9 @@ func (q *queue) DeliverBodies(id string, hashes eth.BlockBodyHashes, bodies []et
 	}
 	bodyFetchMetrics.items.Update(int64(len(bodies)))
 
-	var txLists [][]*types.Transaction
-	var uncleLists [][]*types.Header
-	var withdrawalLists [][]*types.Withdrawal
-
+	var encoded []rlp.RawValue
 	validate := func(index int, header *types.Header) error {
+		body := &bodies[index]
 		if hashes.TransactionRoots[index] != header.TxHash {
 			return errInvalidBody
 		}
@@ -901,45 +888,29 @@ func (q *queue) DeliverBodies(id string, hashes eth.BlockBodyHashes, bodies []et
 		}
 		if header.WithdrawalsHash == nil {
 			// nil hash means that withdrawals should not be present in body
-			if bodies[index].Withdrawals != nil {
+			if body.Withdrawals != nil {
 				return errInvalidBody
 			}
 		} else { // non-nil hash: body must have withdrawals
-			if bodies[index].Withdrawals == nil {
+			if body.Withdrawals == nil {
 				return errInvalidBody
 			}
 			if hashes.WithdrawalRoots[index] != *header.WithdrawalsHash {
 				return errInvalidBody
 			}
 		}
-
-		// decode
-		txs, err := bodies[index].Transactions.Items()
+		// Each component is already RLP-encoded. Assemble a single body for
+		// the result cache and for insertion into the database during sync.
+		raw, err := rlp.EncodeToBytes(body)
 		if err != nil {
-			return fmt.Errorf("%w: bad transactions: %v", errInvalidBody, err)
+			return fmt.Errorf("%w: %v", errInvalidBody, err)
 		}
-		txLists = append(txLists, txs)
-		uncles, err := bodies[index].Uncles.Items()
-		if err != nil {
-			return fmt.Errorf("%w: bad uncles: %v", errInvalidBody, err)
-		}
-		uncleLists = append(uncleLists, uncles)
-		if bodies[index].Withdrawals != nil {
-			withdrawals, err := bodies[index].Withdrawals.Items()
-			if err != nil {
-				return fmt.Errorf("%w: bad withdrawals: %v", errInvalidBody, err)
-			}
-			withdrawalLists = append(withdrawalLists, withdrawals)
-		} else {
-			withdrawalLists = append(withdrawalLists, nil)
-		}
+		encoded = append(encoded, raw)
 		return nil
 	}
 
 	reconstruct := func(index int, result *fetchResult) {
-		result.Transactions = txLists[index]
-		result.Uncles = uncleLists[index]
-		result.Withdrawals = withdrawalLists[index]
+		result.Body = encoded[index]
 		result.SetBodyDone()
 	}
 	nresults := len(hashes.TransactionRoots)
@@ -1045,16 +1016,10 @@ func (q *queue) DeliverBALs(id string, bals []rlp.RawValue, hashes []common.Hash
 			retry(header)
 			continue
 		}
-		// Validate the content against the hash committed in the header and
-		// decode it. Anything invalid is a protocol violation.
+		// The hash commits to the complete RLP encoding. A match confirms the
+		// peer served the committed bytes, which are decoded only when needed.
 		if header.BlockAccessListHash == nil || hashes[i] != *header.BlockAccessListHash {
 			failure = errInvalidBAL
-			retry(header)
-			continue
-		}
-		list := new(bal.BlockAccessList)
-		if err := rlp.DecodeBytes(bals[i], list); err != nil {
-			failure = fmt.Errorf("%w: %v", errInvalidBAL, err)
 			retry(header)
 			continue
 		}
@@ -1064,7 +1029,7 @@ func (q *queue) DeliverBALs(id string, bals []rlp.RawValue, hashes []common.Hash
 		// Attach the access list to the fetch result if the block was not yet
 		// delivered upstream; late arrivals are simply dropped.
 		if res, stale, err := q.resultCache.GetDeliverySlot(header.Number.Uint64()); err == nil && !stale && res != nil {
-			res.SetBAL(list)
+			res.SetBAL(bals[i])
 			res.SetBALDone()
 			accepted++
 		}

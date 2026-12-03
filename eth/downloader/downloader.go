@@ -30,6 +30,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state/snapshot"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/eth/protocols/snap"
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -227,11 +228,9 @@ type BlockChain interface {
 	// InterruptInsert disables or enables chain insertion.
 	InterruptInsert(on bool)
 
-	// InsertReceiptChain inserts a batch of blocks along with their receipts
-	// into the local chain. Blocks older than the specified `ancientLimit`
-	// are stored directly in the ancient store, while newer blocks are stored
-	// in the live key-value store.
-	InsertReceiptChain(types.Blocks, []rlp.RawValue, uint64) (int, error)
+	// InsertReceiptChain inserts blocks with encoded bodies, receipts, and
+	// optional access lists. Blocks older than ancientLimit go to the ancient store.
+	InsertReceiptChain([]types.EncodedBlock, uint64) (int, error)
 
 	// Snapshots returns the blockchain snapshot tree to paused it during sync.
 	Snapshots() *snapshot.Tree
@@ -932,13 +931,21 @@ func (d *Downloader) importBlockResults(results []*fetchResult) error {
 	)
 	blocks := make([]*types.Block, len(results))
 	for i, result := range results {
-		blocks[i] = types.NewBlockWithHeader(result.Header).WithBody(result.body())
+		var body types.Body
+		if err := rlp.DecodeBytes(result.Body, &body); err != nil {
+			return fmt.Errorf("%w: invalid body for block %d (%s): %v", errInvalidChain, result.Header.Number, result.Header.Hash(), err)
+		}
+		blocks[i] = types.NewBlockWithHeader(result.Header).WithBody(body)
 
-		// Attach the access list if it was retrieved from the network. The
-		// content hash was already verified against the header on delivery;
-		// blocks lacking one have theirs computed locally during execution.
-		if list := result.BAL(); list != nil {
-			blocks[i] = blocks[i].WithAccessListUnsafe(list)
+		// Decode the downloaded access list for execution. Blocks lacking one
+		// have theirs computed locally during execution.
+		if raw := result.BAL(); raw != nil {
+			var list bal.BlockAccessList
+			if err := rlp.DecodeBytes(raw, &list); err != nil {
+				log.Debug("Invalid downloaded block access list", "number", result.Header.Number, "hash", result.Header.Hash(), "err", err)
+				continue
+			}
+			blocks[i] = blocks[i].WithAccessListUnsafe(&list)
 		}
 	}
 	// Downloaded blocks are always regarded as trusted after the
@@ -947,8 +954,9 @@ func (d *Downloader) importBlockResults(results []*fetchResult) error {
 	defer importInsertBlocksTimer.UpdateSince(time.Now())
 
 	if index, err := d.blockchain.InsertChain(blocks); err != nil {
-		if index < len(results) {
-			log.Debug("Downloaded item processing failed", "number", results[index].Header.Number, "hash", results[index].Header.Hash(), "err", err)
+		if index < len(blocks) {
+			block := blocks[index]
+			log.Debug("Downloaded item processing failed", "number", block.Number(), "hash", block.Hash(), "err", err)
 
 			// In post-merge, notify the engine API of encountered bad chains
 			if d.badBlock != nil {
@@ -956,7 +964,7 @@ func (d *Downloader) importBlockResults(results []*fetchResult) error {
 				if err != nil {
 					log.Error("Failed to retrieve beacon bounds for bad block reporting", "err", err)
 				} else {
-					d.badBlock(blocks[index].Header(), head)
+					d.badBlock(block.Header(), head)
 				}
 			}
 		} else {
@@ -1173,6 +1181,25 @@ func splitAroundPivot(pivot uint64, results []*fetchResult) (p *fetchResult, bef
 	return p, before, after
 }
 
+func (f *fetchResult) encodedBlock() types.EncodedBlock {
+	accessList := f.BAL()
+	if accessList != nil {
+		// Check that the optional list can be read back before storing its
+		// original encoding. An unusable list is treated as unavailable.
+		var list bal.BlockAccessList
+		if err := rlp.DecodeBytes(accessList, &list); err != nil {
+			log.Debug("Invalid downloaded block access list", "number", f.Header.Number, "hash", f.Header.Hash(), "err", err)
+			accessList = nil
+		}
+	}
+	return types.EncodedBlock{
+		Header:     f.Header,
+		Body:       f.Body,
+		Receipts:   f.Receipts,
+		AccessList: accessList,
+	}
+}
+
 func (d *Downloader) commitSnapSyncData(results []*fetchResult, stateSync *stateSync) error {
 	// Check for any early termination requests
 	if len(results) == 0 {
@@ -1193,21 +1220,13 @@ func (d *Downloader) commitSnapSyncData(results []*fetchResult, stateSync *state
 		"firstnum", first.Number, "firsthash", first.Hash(),
 		"lastnum", last.Number, "lasthash", last.Hash(),
 	)
-	blocks := make([]*types.Block, len(results))
-	receipts := make([]rlp.RawValue, len(results))
+	blocks := make([]types.EncodedBlock, len(results))
 	for i, result := range results {
-		blocks[i] = types.NewBlockWithHeader(result.Header).WithBody(result.body())
-		receipts[i] = result.Receipts
-
-		// Attach the access list if it was retrieved from the network, so it
-		// gets persisted alongside the block data.
-		if list := result.BAL(); list != nil {
-			blocks[i] = blocks[i].WithAccessListUnsafe(list)
-		}
+		blocks[i] = result.encodedBlock()
 	}
 	defer importInsertReceiptsTimer.UpdateSince(time.Now())
 
-	if index, err := d.blockchain.InsertReceiptChain(blocks, receipts, d.ancientLimit); err != nil {
+	if index, err := d.blockchain.InsertReceiptChain(blocks, d.ancientLimit); err != nil {
 		log.Debug("Downloaded item processing failed", "number", results[index].Header.Number, "hash", results[index].Header.Hash(), "err", err)
 		return fmt.Errorf("%w: %v", errInvalidChain, err)
 	}
@@ -1215,17 +1234,14 @@ func (d *Downloader) commitSnapSyncData(results []*fetchResult, stateSync *state
 }
 
 func (d *Downloader) commitPivotBlock(result *fetchResult) error {
-	block := types.NewBlockWithHeader(result.Header).WithBody(result.body())
-	if list := result.BAL(); list != nil {
-		block = block.WithAccessListUnsafe(list)
-	}
-	log.Debug("Committing snap sync pivot as new head", "number", block.Number(), "hash", block.Hash())
+	number, hash := result.Header.Number, result.Header.Hash()
+	log.Debug("Committing snap sync pivot as new head", "number", number, "hash", hash)
 
 	// Commit the pivot block as the new head, will require full sync from here on
-	if _, err := d.blockchain.InsertReceiptChain([]*types.Block{block}, []rlp.RawValue{result.Receipts}, d.ancientLimit); err != nil {
+	if _, err := d.blockchain.InsertReceiptChain([]types.EncodedBlock{result.encodedBlock()}, d.ancientLimit); err != nil {
 		return err
 	}
-	if err := d.blockchain.SnapSyncComplete(block.Hash(), d.snapSyncer.Version() == snap.SNAP2); err != nil {
+	if err := d.blockchain.SnapSyncComplete(hash, d.snapSyncer.Version() == snap.SNAP2); err != nil {
 		return err
 	}
 	d.committed.Store(true)
@@ -1234,7 +1250,7 @@ func (d *Downloader) commitPivotBlock(result *fetchResult) error {
 	// the mission of the snap sync is regarded as accomplished and the mode
 	// is flipped to full-sync.
 	if d.moder.disableSnap() {
-		log.Info("Disabled snap-sync after pivot commitment", "number", block.Number(), "hash", block.Hash())
+		log.Info("Disabled snap-sync after pivot commitment", "number", number, "hash", hash)
 	}
 	return nil
 }

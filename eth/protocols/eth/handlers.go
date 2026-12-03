@@ -18,6 +18,7 @@ package eth
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
 
@@ -359,12 +360,12 @@ func handleBlockHeaders(backend Backend, msg Decoder, peer *Peer) error {
 		return fmt.Errorf("BlockHeaders: %w", err)
 	}
 
-	metadata := func() interface{} {
+	metadata := func() (any, error) {
 		hashes := make([]common.Hash, len(headers))
 		for i, header := range headers {
 			hashes[i] = header.Hash()
 		}
-		return hashes
+		return hashes, nil
 	}
 	return peer.dispatchResponse(&Response{
 		id:   res.RequestId,
@@ -397,7 +398,7 @@ func handleBlockBodies(backend Backend, msg Decoder, peer *Peer) error {
 			return fmt.Errorf("BlockBodies: body %d: %w", i, err)
 		}
 	}
-	metadata := func() any { return hashBodyParts(items) }
+	metadata := func() (any, error) { return hashBodyParts(items) }
 	return peer.dispatchResponse(&Response{
 		id:   res.RequestId,
 		code: BlockBodiesMsg,
@@ -443,7 +444,7 @@ type BlockBodyHashes struct {
 	UncleHashes      []common.Hash
 }
 
-func hashBodyParts(items []BlockBody) BlockBodyHashes {
+func hashBodyParts(items []BlockBody) (BlockBodyHashes, error) {
 	h := BlockBodyHashes{
 		TransactionRoots: make([]common.Hash, len(items)),
 		WithdrawalRoots:  make([]common.Hash, len(items)),
@@ -452,8 +453,16 @@ func hashBodyParts(items []BlockBody) BlockBodyHashes {
 	hasher := trie.NewStackTrie(nil)
 	for i, body := range items {
 		// txs
-		txsList := newDerivableRawList(&body.Transactions, writeTxForHash)
+		var txErr error
+		txsList := newDerivableRawList(&body.Transactions, func(tx []byte, buf *bytes.Buffer) {
+			if txErr == nil {
+				txErr = writeTxForHash(tx, buf)
+			}
+		})
 		h.TransactionRoots[i] = types.DeriveSha(txsList, hasher)
+		if txErr != nil {
+			return BlockBodyHashes{}, fmt.Errorf("BlockBodies: body %d: %w", i, txErr)
+		}
 		// uncles
 		if body.Uncles.Len() == 0 {
 			h.UncleHashes[i] = types.EmptyUncleHash
@@ -466,7 +475,7 @@ func hashBodyParts(items []BlockBody) BlockBodyHashes {
 			h.WithdrawalRoots[i] = types.DeriveSha(wdlist, hasher)
 		}
 	}
-	return h
+	return h, nil
 }
 
 // derivableRawList implements types.DerivableList for a serialized RLP list.
@@ -510,15 +519,33 @@ func (dl *derivableRawList) EncodeIndex(i int, buf *bytes.Buffer) {
 	dl.write(dl.data[start:end], buf)
 }
 
-// writeTxForHash changes a transaction in 'network encoding' into the format used for
-// the transactions MPT.
-func writeTxForHash(tx []byte, buf *bytes.Buffer) {
-	k, content, _, _ := rlp.Split(tx)
-	if k == rlp.List {
-		buf.Write(tx) // legacy tx
-	} else {
-		buf.Write(content) // typed tx
+// writeTxForHash checks a transaction's wire encoding and writes its encoding
+// for the transaction trie.
+func writeTxForHash(tx []byte, buf *bytes.Buffer) error {
+	kind, content, _, err := rlp.Split(tx)
+	if err != nil {
+		return fmt.Errorf("malformed transaction RLP: %w", err)
 	}
+	switch kind {
+	case rlp.List:
+		// Legacy transactions use the complete RLP list in the trie.
+		buf.Write(tx)
+	case rlp.String:
+		// The trie uses the typed transaction's type byte and payload.
+		if len(content) < 2 {
+			return errors.New("typed transaction is missing its type byte or payload")
+		}
+		// Only strip the wrapper if the contents start with an EIP-2718 type
+		// byte. A wrapped legacy list would start with 0xc0 or higher, and
+		// stripping its wrapper would give the same trie value as the valid list.
+		if txType := content[0]; txType > 0x7f {
+			return fmt.Errorf("invalid typed transaction prefix 0x%02x", txType)
+		}
+		buf.Write(content)
+	default:
+		return errors.New("transaction must be an RLP list or string")
+	}
+	return nil
 }
 
 func handleReceipts69(backend Backend, msg Decoder, peer *Peer) error {
@@ -577,13 +604,13 @@ func handleReceipts70(backend Backend, msg Decoder, peer *Peer) error {
 
 // dispatchReceipts submits a receipt response to the dispatcher.
 func dispatchReceipts(requestId uint64, receiptLists []*ReceiptList, peer *Peer) error {
-	metadata := func() interface{} {
+	metadata := func() (any, error) {
 		hasher := trie.NewStackTrie(nil)
 		hashes := make([]common.Hash, len(receiptLists))
 		for i := range receiptLists {
 			hashes[i] = types.DeriveSha(receiptLists[i].Derivable(), hasher)
 		}
-		return hashes
+		return hashes, nil
 	}
 
 	var enc ReceiptsRLPResponse
@@ -854,7 +881,7 @@ func handleBlockAccessLists(backend Backend, msg Decoder, peer *Peer) error {
 		return fmt.Errorf("BlockAccessLists: %w", err)
 	}
 
-	metadata := func() interface{} {
+	metadata := func() (any, error) {
 		hashes := make([]common.Hash, len(bals))
 		for i := range bals {
 			// Unavailable BALs (signaled by the empty string) are marked
@@ -864,7 +891,7 @@ func handleBlockAccessLists(backend Backend, msg Decoder, peer *Peer) error {
 			}
 			hashes[i] = crypto.Keccak256Hash(bals[i])
 		}
-		return hashes
+		return hashes, nil
 	}
 
 	return peer.dispatchResponse(&Response{

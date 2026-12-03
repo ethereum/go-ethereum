@@ -17,6 +17,7 @@
 package downloader
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -286,6 +287,8 @@ func TestBlockAccessLists(t *testing.T) {
 		t.Fatal(err)
 	}
 	balHash := crypto.Keccak256Hash(enc)
+	malformed := rlp.RawValue{0xc1, 0xc0} // The account entry is missing its fields.
+	malformedHash := crypto.Keccak256Hash(malformed)
 
 	// Assemble a chain of empty-body headers committing to the access list
 	var (
@@ -302,6 +305,9 @@ func TestBlockAccessLists(t *testing.T) {
 			UncleHash:           types.EmptyUncleHash,
 			ReceiptHash:         types.EmptyReceiptsHash,
 			BlockAccessListHash: &balHash,
+		}
+		if i == 6 {
+			headers[i].BlockAccessListHash = &malformedHash
 		}
 		hashes[i] = headers[i].Hash()
 		parent = hashes[i]
@@ -362,6 +368,16 @@ func TestBlockAccessLists(t *testing.T) {
 	if got, exp := q.PendingBALs(), 4; got != exp {
 		t.Errorf("wrong pending access list count, got %d, exp %d", got, exp)
 	}
+	// A peer serving the malformed bytes committed by the header fulfilled its
+	// request. Snap sync will omit the unusable access list from storage.
+	peer3 := dummyPeer("peer-3")
+	if req, _, _ = q.ReserveBALs(peer3, 1); req == nil || req.Headers[0] != headers[6] {
+		t.Fatal("expected block 7 access list fetch task")
+	}
+	accepted, err = q.DeliverBALs(peer3.id, []rlp.RawValue{malformed}, []common.Hash{malformedHash})
+	if accepted != 1 || err != nil {
+		t.Fatalf("unexpected delivery result, accepted %d, err %v", accepted, err)
+	}
 	// Retrieve the completed blocks: the delivered access list must be attached
 	// and all remaining tasks pruned as obsolete
 	results := q.Results(false)
@@ -369,9 +385,18 @@ func TestBlockAccessLists(t *testing.T) {
 		t.Fatalf("wrong result count, got %d, exp %d", got, exp)
 	}
 	for i, result := range results {
-		if list := result.BAL(); (list != nil) != (i == 5) {
-			t.Errorf("block %d: unexpected access list attachment: %v", i+1, list)
+		var want rlp.RawValue
+		if i == 5 {
+			want = enc
+		} else if i == 6 {
+			want = malformed
 		}
+		if got := result.BAL(); !bytes.Equal(got, want) {
+			t.Errorf("block %d: got access list %x, want %x", i+1, got, want)
+		}
+	}
+	if got := results[6].encodedBlock().AccessList; got != nil {
+		t.Errorf("encoded block retained malformed access list %x", got)
 	}
 	if got, exp := q.PendingBALs(), 0; got != exp {
 		t.Errorf("wrong pending access list count after delivery, got %d, exp %d", got, exp)
