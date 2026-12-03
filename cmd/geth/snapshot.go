@@ -404,6 +404,22 @@ func benchGenerateTrie(ctx *cli.Context) error {
 	}
 	source = nil
 
+	if scheme == rawdb.PathScheme {
+		// Match the SNAP2 reset so ingest sees the same pending range
+		// tombstones, even when the output has no existing trie nodes.
+		batch := db.NewBatch()
+		defer batch.Close()
+
+		for _, prefix := range [][]byte{rawdb.TrieNodeAccountPrefix, rawdb.TrieNodeStoragePrefix} {
+			if err := batch.DeleteRange(prefix, []byte{prefix[0] + 1}); err != nil {
+				return fmt.Errorf("queue trie node reset for prefix %q: %w", prefix, err)
+			}
+		}
+		if err := batch.Write(); err != nil {
+			return fmt.Errorf("reset benchmark trie nodes: %w", err)
+		}
+	}
+
 	writer := "batch"
 	if !ctx.Bool("ingest") {
 		// Expose only the standard database methods to the generator.
