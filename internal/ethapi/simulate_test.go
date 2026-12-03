@@ -18,6 +18,7 @@ package ethapi
 
 import (
 	"encoding/json"
+	"math"
 	"math/big"
 	"testing"
 
@@ -79,6 +80,18 @@ func TestSimulateSanitizeBlockOrder(t *testing.T) {
 			baseTimestamp: 50,
 			blocks:        []simBlock{{BlockOverrides: &override.BlockOverrides{Number: newInt(11), Time: newUint64(60)}}, {BlockOverrides: &override.BlockOverrides{Number: newInt(13), Time: newUint64(72)}}},
 			err:           "block timestamps must be in order: 72 <= 72",
+		},
+		{
+			baseNumber:    10,
+			baseTimestamp: 50,
+			blocks:        []simBlock{{BlockOverrides: &override.BlockOverrides{Time: newUint64(math.MaxUint64)}}, {}},
+			err:           "block timestamp overflow: 18446744073709551615 + 12",
+		},
+		{
+			baseNumber:    10,
+			baseTimestamp: 50,
+			blocks:        []simBlock{{BlockOverrides: &override.BlockOverrides{Number: newInt(11), Time: newUint64(math.MaxUint64)}}, {BlockOverrides: &override.BlockOverrides{Number: newInt(13)}}},
+			err:           "block timestamp overflow: 18446744073709551615 + 12",
 		},
 	} {
 		sim := &simulator{

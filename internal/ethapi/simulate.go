@@ -606,7 +606,10 @@ func (sim *simulator) sanitizeChain(blocks []simBlock) ([]simBlock, error) {
 			// Assign block number to the empty blocks.
 			for i := uint64(0); i < gap.Uint64(); i++ {
 				n := new(big.Int).Add(prevNumber, big.NewInt(int64(i+1)))
-				t := prevTimestamp + timestampIncrement
+				t, err := nextTimestamp(prevTimestamp)
+				if err != nil {
+					return nil, err
+				}
 				b := simBlock{
 					BlockOverrides: &override.BlockOverrides{
 						Number:      (*hexutil.Big)(n),
@@ -622,7 +625,10 @@ func (sim *simulator) sanitizeChain(blocks []simBlock) ([]simBlock, error) {
 		prevNumber = block.BlockOverrides.Number.ToInt()
 		var t uint64
 		if block.BlockOverrides.Time == nil {
-			t = prevTimestamp + timestampIncrement
+			var err error
+			if t, err = nextTimestamp(prevTimestamp); err != nil {
+				return nil, err
+			}
 			block.BlockOverrides.Time = (*hexutil.Uint64)(&t)
 		} else {
 			t = uint64(*block.BlockOverrides.Time)
@@ -634,6 +640,15 @@ func (sim *simulator) sanitizeChain(blocks []simBlock) ([]simBlock, error) {
 		res = append(res, block)
 	}
 	return res, nil
+}
+
+// nextTimestamp returns the default timestamp of the block following one
+// with the given timestamp, or an error if it does not fit in a uint64.
+func nextTimestamp(prev uint64) (uint64, error) {
+	if prev > math.MaxUint64-timestampIncrement {
+		return 0, &invalidBlockTimestampError{fmt.Sprintf("block timestamp overflow: %d + %d", prev, timestampIncrement)}
+	}
+	return prev + timestampIncrement, nil
 }
 
 // makeHeaders makes header object with preliminary fields based on a simulated block.
