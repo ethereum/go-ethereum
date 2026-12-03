@@ -2133,6 +2133,33 @@ func TestGetBlobsV2And3(t *testing.T) {
 	}
 }
 
+// notSyncedBackend reports the node as still syncing.
+type notSyncedBackend struct{ Backend }
+
+func (notSyncedBackend) Synced() bool { return false }
+
+// TestGetBlobsV2And3Syncing tests that GetBlobsV2 and GetBlobsV3 return null
+// while the node is syncing, even for blobs held in the pool.
+func TestGetBlobsV2And3Syncing(t *testing.T) {
+	n, api := newGetBlobEnv(t, 1, types.CustodyBitmapAll)
+	defer n.Close()
+	api.eth = notSyncedBackend{api.eth}
+
+	var vhashes []common.Hash
+	for _, vhash := range testBlobVHashes[:6] {
+		vhashes = append(vhashes, vhash)
+	}
+	for name, getBlobs := range map[string]getBlobsFn{"GetBlobsV2": api.GetBlobsV2, "GetBlobsV3": api.GetBlobsV3} {
+		result, err := getBlobs(context.Background(), vhashes)
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", name, err)
+		}
+		if result != nil {
+			t.Fatalf("%s: got %d entries while syncing, want null", name, len(result))
+		}
+	}
+}
+
 // Benchmark GetBlobsV2 internals
 // Note that this is not an RPC-level benchmark, so JSON-RPC overhead is not included.
 func BenchmarkGetBlobsV2(b *testing.B) {
