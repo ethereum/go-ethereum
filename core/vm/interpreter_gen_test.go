@@ -500,7 +500,7 @@ func TestGeneratedDispatchKeepsOffStackInternals(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parsing interpreter_gen.go: %v", err)
 	}
-	internals := map[string]bool{"size": true, "bottom": true, "inner": true}
+	internals := map[string]bool{"data": true, "size": true, "bottom": true, "parent": true, "inner": true}
 	ast.Inspect(f, func(n ast.Node) bool {
 		sel, ok := n.(*ast.SelectorExpr)
 		if !ok || !internals[sel.Sel.Name] || !isStackReceiver(sel.X) {
