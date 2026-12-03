@@ -87,7 +87,7 @@ func (t *noop) OnExit(depth int, output []byte, gasUsed uint64, err error, rever
 func (t *noop) OnEnterV2(depth int, typ byte, from common.Address, to common.Address, input []byte, gas tracing.Gas, value *big.Int) {
 }
 
-func (t *noop) OnExitV2(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+func (t *noop) OnExitV2(depth int, output []byte, gasLeft tracing.Gas, stateGasUsed int64, err error, reverted bool) {
 }
 
 func (t *noop) OnTxStart(vm *tracing.VMContext, tx *types.Transaction, from common.Address) {

@@ -130,12 +130,12 @@ func (l *fileWritingTracer) hooks() *tracing.Hooks {
 			l.frames = append(l.frames, gas)
 			l.inner.EmitEnter(depth, typ, from, to, input, gas, value)
 		},
-		OnExitV2: func(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+		OnExitV2: func(depth int, output []byte, gasLeft tracing.Gas, stateGasUsed int64, err error, reverted bool) {
 			var gas tracing.Gas
 			if n := len(l.frames); n > 0 {
 				gas, l.frames = l.frames[n-1], l.frames[:n-1]
 			}
-			l.inner.EmitExit(depth, output, gas, gasLeft, err, reverted)
+			l.inner.EmitExit(depth, output, gas, gasLeft, stateGasUsed, err, reverted)
 		},
 		OnOpcodeV2: func(pc uint64, op byte, gas tracing.Gas, cost tracing.OpCost, scope tracing.OpContext, rData []byte, depth int, err error) {
 			l.inner.EmitOpcode(pc, op, gas, cost, scope, rData, depth, err)

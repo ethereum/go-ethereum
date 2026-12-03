@@ -419,7 +419,7 @@ func (t *jsTracer) OnEnter(depth int, typ byte, from common.Address, to common.A
 
 // OnExit is called when EVM exits a scope, even if the scope didn't
 // execute any code.
-func (t *jsTracer) OnExit(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+func (t *jsTracer) OnExit(depth int, output []byte, gasLeft tracing.Gas, stateGasUsed int64, err error, reverted bool) {
 	var gasUsed uint64
 	if n := len(t.frameGas); n > 0 {
 		if gas := t.frameGas[n-1]; gas > gasLeft.Execution {
