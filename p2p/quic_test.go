@@ -49,7 +49,7 @@ func newTestQUICListener(t *testing.T) *quicListener {
 		t.Fatal(err)
 	}
 	check := func(netip.Addr) error { return nil }
-	ln, err := newQUICListener("127.0.0.1:0", quic.NewTLSConfig(rot), check, 100, 50)
+	ln, err := newQUICListener("127.0.0.1:0", quic.NewTLSConfig(rot), check, 100, 50, 8)
 	if err != nil {
 		t.Fatal(err)
 	}

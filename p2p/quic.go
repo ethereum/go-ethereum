@@ -25,6 +25,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -62,9 +63,12 @@ type quicListener struct {
 	cancel context.CancelFunc
 
 	conns atomic.Int32 // number of connections including in handshake
+
+	ipLock  sync.Mutex
+	ipConns map[netip.Addr]int // number of connections per verified address
 }
 
-func newQUICListener(addr string, tlsConf *tls.Config, check func(netip.Addr) error, maxPeers, maxPending int) (*quicListener, error) {
+func newQUICListener(addr string, tlsConf *tls.Config, check func(netip.Addr) error, maxPeers, maxPending, maxPerIP int) (*quicListener, error) {
 	udpAddr, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return nil, err
@@ -73,7 +77,7 @@ func newQUICListener(addr string, tlsConf *tls.Config, check func(netip.Addr) er
 	if err != nil {
 		return nil, err
 	}
-	l := &quicListener{conn: udp}
+	l := &quicListener{conn: udp, ipConns: make(map[netip.Addr]int)}
 	l.ctx, l.cancel = context.WithCancel(context.Background())
 	l.tr = &quic.Transport{
 		Conn: udp,
@@ -83,7 +87,8 @@ func newQUICListener(addr string, tlsConf *tls.Config, check func(netip.Addr) er
 		},
 		ConnContext: func(ctx context.Context, info *quic.ClientInfo) (context.Context, error) {
 			// address check
-			if err := check(netutil.AddrAddr(info.RemoteAddr)); err != nil {
+			ip := netutil.AddrAddr(info.RemoteAddr)
+			if err := check(ip); err != nil {
 				return nil, err
 			}
 			// maximum connections, including the ones which
@@ -92,7 +97,23 @@ func newQUICListener(addr string, tlsConf *tls.Config, check func(netip.Addr) er
 				l.conns.Add(-1)
 				return nil, errors.New("too many connections")
 			}
-			context.AfterFunc(ctx, func() { l.conns.Add(-1) })
+			// maximum connections per address (only for verified conns)
+			// Without this, a single address can reach the connection
+			// limit by starting handshakes and never finishing them.
+			// With this logic, one address can occupy at most `maxPeers`
+			// unverified plus `maxPerIP` verified connections,
+			// and the rest slots can be used for honest peers.
+			perIP := info.AddrVerified && !netutil.AddrIsLAN(ip)
+			if perIP && !l.addIP(ip, maxPerIP) {
+				l.conns.Add(-1)
+				return nil, errors.New("too many connections from address")
+			}
+			context.AfterFunc(ctx, func() {
+				l.conns.Add(-1)
+				if perIP {
+					l.removeIP(ip)
+				}
+			})
 			return ctx, nil
 		},
 	}
@@ -103,6 +124,27 @@ func newQUICListener(addr string, tlsConf *tls.Config, check func(netip.Addr) er
 		return nil, err
 	}
 	return l, nil
+}
+
+// addIP counts connection from an ip. Returns false if it already has
+// reached the limit.
+func (l *quicListener) addIP(ip netip.Addr, limit int) bool {
+	l.ipLock.Lock()
+	defer l.ipLock.Unlock()
+	if l.ipConns[ip] >= limit {
+		return false
+	}
+	l.ipConns[ip]++
+	return true
+}
+
+func (l *quicListener) removeIP(ip netip.Addr) {
+	l.ipLock.Lock()
+	defer l.ipLock.Unlock()
+	l.ipConns[ip] -= 1
+	if l.ipConns[ip] == 0 {
+		delete(l.ipConns, ip)
+	}
 }
 
 // quicSessionHandler handles a single QUIC connection's CONNECT request.

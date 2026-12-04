@@ -614,7 +614,7 @@ func (srv *Server) setupQUIC() error {
 	//     the handshake.
 	//   - Fake address requests are stopped by requiring address verification
 	//     once all peer slots are in use.
-	listener, err := newQUICListener(srv.ListenQUICAddr, quic.NewTLSConfig(rot), check, srv.MaxBrowserPeers, pending)
+	listener, err := newQUICListener(srv.ListenQUICAddr, quic.NewTLSConfig(rot), check, srv.MaxBrowserPeers, pending, srv.MaxBrowserPeersPerIP)
 	if err != nil {
 		return err
 	}
