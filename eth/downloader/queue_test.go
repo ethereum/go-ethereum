@@ -368,8 +368,8 @@ func TestBlockAccessLists(t *testing.T) {
 	if got, exp := q.PendingBALs(), 4; got != exp {
 		t.Errorf("wrong pending access list count, got %d, exp %d", got, exp)
 	}
-	// A peer serving the malformed bytes committed by the header fulfilled its
-	// request. Snap sync will omit the unusable access list from storage.
+	// The peer fulfills the request by serving the exact bytes committed by
+	// the header. Snap sync passes those bytes through for storage.
 	peer3 := dummyPeer("peer-3")
 	if req, _, _ = q.ReserveBALs(peer3, 1); req == nil || req.Headers[0] != headers[6] {
 		t.Fatal("expected block 7 access list fetch task")
@@ -395,8 +395,8 @@ func TestBlockAccessLists(t *testing.T) {
 			t.Errorf("block %d: got access list %x, want %x", i+1, got, want)
 		}
 	}
-	if got := results[6].encodedBlock().AccessList; got != nil {
-		t.Errorf("encoded block retained malformed access list %x", got)
+	if got := results[6].encodedBlock().AccessList; !bytes.Equal(got, malformed) {
+		t.Errorf("encoded block access list: got %x, want %x", got, malformed)
 	}
 	if got, exp := q.PendingBALs(), 0; got != exp {
 		t.Errorf("wrong pending access list count after delivery, got %d, exp %d", got, exp)

@@ -1182,21 +1182,11 @@ func splitAroundPivot(pivot uint64, results []*fetchResult) (p *fetchResult, bef
 }
 
 func (f *fetchResult) encodedBlock() types.EncodedBlock {
-	accessList := f.BAL()
-	if accessList != nil {
-		// Check that the optional list can be read back before storing its
-		// original encoding. An unusable list is treated as unavailable.
-		var list bal.BlockAccessList
-		if err := rlp.DecodeBytes(accessList, &list); err != nil {
-			log.Debug("Invalid downloaded block access list", "number", f.Header.Number, "hash", f.Header.Hash(), "err", err)
-			accessList = nil
-		}
-	}
 	return types.EncodedBlock{
 		Header:     f.Header,
 		Body:       f.Body,
 		Receipts:   f.Receipts,
-		AccessList: accessList,
+		AccessList: f.BAL(),
 	}
 }
 
