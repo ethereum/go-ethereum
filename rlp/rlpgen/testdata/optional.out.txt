@@ -9,7 +9,7 @@ func (obj *Test) EncodeRLP(_w io.Writer) error {
 	_tmp1 := obj.Uint64 != 0
 	_tmp2 := obj.Pointer != nil
 	_tmp3 := obj.String != ""
-	_tmp4 := len(obj.Slice) > 0
+	_tmp4 := obj.Slice != nil
 	_tmp5 := obj.Array != ([3]byte{})
 	_tmp6 := obj.NamedStruct != (Aux{})
 	_tmp7 := obj.AnonStruct != (struct{ A string }{})
@@ -54,51 +54,51 @@ func (obj *Test) DecodeRLP(dec *rlp.Stream) error {
 	var _tmp0 Test
 	{
 		if _, err := dec.List(); err != nil {
-			return err
+			return rlp.WrapStreamError(err, "test.Test")
 		}
 		// Uint64:
 		if dec.MoreDataInList() {
 			_tmp1, err := dec.Uint64()
 			if err != nil {
-				return err
+				return rlp.WrapFieldError(rlp.WrapStreamError(err, "uint64"), "test.Test", "Uint64")
 			}
 			_tmp0.Uint64 = _tmp1
 			// Pointer:
 			if dec.MoreDataInList() {
 				_tmp2, err := dec.Uint64()
 				if err != nil {
-					return err
+					return rlp.WrapFieldError(rlp.WrapStreamError(err, "uint64"), "test.Test", "Pointer")
 				}
 				_tmp0.Pointer = &_tmp2
 				// String:
 				if dec.MoreDataInList() {
 					_tmp3, err := dec.String()
 					if err != nil {
-						return err
+						return rlp.WrapFieldError(rlp.WrapStreamError(err, "string"), "test.Test", "String")
 					}
 					_tmp0.String = _tmp3
 					// Slice:
 					if dec.MoreDataInList() {
-						var _tmp4 []uint64
+						_tmp4 := make([]uint64, 0)
 						if _, err := dec.List(); err != nil {
-							return err
+							return rlp.WrapFieldError(rlp.WrapStreamError(err, "[]uint64"), "test.Test", "Slice")
 						}
 						for dec.MoreDataInList() {
 							_tmp5, err := dec.Uint64()
 							if err != nil {
-								return err
+								return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapStreamError(err, "uint64"), len(_tmp4)), "test.Test", "Slice")
 							}
 							_tmp4 = append(_tmp4, _tmp5)
 						}
 						if err := dec.ListEnd(); err != nil {
-							return err
+							return rlp.WrapFieldError(err, "test.Test", "Slice")
 						}
 						_tmp0.Slice = _tmp4
 						// Array:
 						if dec.MoreDataInList() {
 							var _tmp6 [3]byte
 							if err := dec.ReadBytes(_tmp6[:]); err != nil {
-								return err
+								return rlp.WrapFieldError(rlp.WrapStreamError(err, "[3]uint8"), "test.Test", "Array")
 							}
 							_tmp0.Array = _tmp6
 							// NamedStruct:
@@ -106,16 +106,16 @@ func (obj *Test) DecodeRLP(dec *rlp.Stream) error {
 								var _tmp7 Aux
 								{
 									if _, err := dec.List(); err != nil {
-										return err
+										return rlp.WrapFieldError(rlp.WrapStreamError(err, "test.Aux"), "test.Test", "NamedStruct")
 									}
 									// A:
 									_tmp8, err := dec.Uint64()
 									if err != nil {
-										return err
+										return rlp.WrapFieldError(rlp.WrapFieldError(rlp.WrapStreamError(err, "uint64"), "test.Aux", "A"), "test.Test", "NamedStruct")
 									}
 									_tmp7.A = _tmp8
 									if err := dec.ListEnd(); err != nil {
-										return err
+										return rlp.WrapFieldError(rlp.WrapStreamError(err, "test.Aux"), "test.Test", "NamedStruct")
 									}
 								}
 								_tmp0.NamedStruct = _tmp7
@@ -124,16 +124,16 @@ func (obj *Test) DecodeRLP(dec *rlp.Stream) error {
 									var _tmp9 struct{ A string }
 									{
 										if _, err := dec.List(); err != nil {
-											return err
+											return rlp.WrapFieldError(rlp.WrapStreamError(err, "struct { A string }"), "test.Test", "AnonStruct")
 										}
 										// A:
 										_tmp10, err := dec.String()
 										if err != nil {
-											return err
+											return rlp.WrapFieldError(rlp.WrapFieldError(rlp.WrapStreamError(err, "string"), "struct { A string }", "A"), "test.Test", "AnonStruct")
 										}
 										_tmp9.A = _tmp10
 										if err := dec.ListEnd(); err != nil {
-											return err
+											return rlp.WrapFieldError(rlp.WrapStreamError(err, "struct { A string }"), "test.Test", "AnonStruct")
 										}
 									}
 									_tmp0.AnonStruct = _tmp9
@@ -145,7 +145,7 @@ func (obj *Test) DecodeRLP(dec *rlp.Stream) error {
 			}
 		}
 		if err := dec.ListEnd(); err != nil {
-			return err
+			return rlp.WrapStreamError(err, "test.Test")
 		}
 	}
 	*obj = _tmp0

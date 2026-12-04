@@ -25,6 +25,7 @@ import (
 )
 
 //go:generate go run github.com/fjl/gencodec -type AccessTuple -out gen_access_tuple.go
+//go:generate go run ../../rlp/rlpgen -type AccessTuple -decoder -out gen_access_tuple_rlp.go
 
 // AccessList is an EIP-2930 access list.
 type AccessList []AccessTuple
@@ -43,6 +44,8 @@ func (al AccessList) StorageKeys() int {
 	}
 	return sum
 }
+
+//go:generate go run ../../rlp/rlpgen -type AccessListTx -decoder -out gen_tx_access_list_rlp.go
 
 // AccessListTx is the data of EIP-2930 access list transactions.
 type AccessListTx struct {
