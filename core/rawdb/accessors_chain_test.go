@@ -434,7 +434,10 @@ func TestAncientStorage(t *testing.T) {
 	}
 
 	// Write and verify the header in the database
-	WriteAncientBlocks(db, []*types.Block{block}, types.EncodeBlockReceiptLists([]types.Receipts{nil}))
+	encoded := encodeTestBlock(t, block, rlp.EmptyList)
+	if _, err := WriteAncientBlocksRLP(db, []types.EncodedBlock{encoded}); err != nil {
+		t.Fatal(err)
+	}
 
 	if blob := ReadHeaderRLP(db, hash, number); len(blob) == 0 {
 		t.Fatalf("no header returned")
@@ -533,8 +536,8 @@ func TestHashesInRange(t *testing.T) {
 	}
 }
 
-// This measures the write speed of the WriteAncientBlocks operation.
-func BenchmarkWriteAncientBlocks(b *testing.B) {
+// This measures the write speed of the WriteAncientBlocksRLP operation.
+func BenchmarkWriteAncientBlocksRLP(b *testing.B) {
 	// Open freezer database.
 	frdir := b.TempDir()
 	db, err := Open(NewMemoryDatabase(), OpenOptions{Ancient: frdir})
@@ -548,8 +551,11 @@ func BenchmarkWriteAncientBlocks(b *testing.B) {
 	// individually for each block, just make one batch here and reuse it for all writes.
 	const batchSize = 128
 	const blockTxs = 20
-	allBlocks := makeTestBlocks(b.N, blockTxs)
-	batchReceipts := makeTestReceipts(batchSize, blockTxs)
+	batchReceipts := types.EncodeBlockReceiptLists(makeTestReceipts(batchSize, blockTxs))
+	allBlocks := make([]types.EncodedBlock, b.N)
+	for i, block := range makeTestBlocks(b.N, blockTxs) {
+		allBlocks[i] = encodeTestBlock(b, block, batchReceipts[i%batchSize])
+	}
 	b.ResetTimer()
 
 	// The benchmark loop writes batches of blocks, but note that the total block count is
@@ -562,9 +568,7 @@ func BenchmarkWriteAncientBlocks(b *testing.B) {
 			length = b.N - i
 		}
 
-		blocks := allBlocks[i : i+length]
-		receipts := batchReceipts[:length]
-		writeSize, err := WriteAncientBlocks(db, blocks, types.EncodeBlockReceiptLists(receipts))
+		writeSize, err := WriteAncientBlocksRLP(db, allBlocks[i:i+length])
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -573,6 +577,15 @@ func BenchmarkWriteAncientBlocks(b *testing.B) {
 
 	// Enable MB/s reporting.
 	b.SetBytes(totalSize / int64(b.N))
+}
+
+func encodeTestBlock(t testing.TB, block *types.Block, receipts rlp.RawValue) types.EncodedBlock {
+	t.Helper()
+	encoded, err := block.EncodeForStorage(receipts)
+	if err != nil {
+		t.Fatalf("failed to encode block %d: %v", block.NumberU64(), err)
+	}
+	return encoded
 }
 
 // makeTestBlocks creates fake blocks for the ancient write benchmark.
@@ -604,7 +617,6 @@ func makeTestBlocks(nblock int, txsPerBlock int) []*types.Block {
 			Extra:  []byte("test block"),
 		}
 		blocks[i] = types.NewBlockWithHeader(header).WithBody(types.Body{Transactions: txs})
-		blocks[i].Hash() // pre-cache the block hash
 	}
 	return blocks
 }
@@ -867,9 +879,14 @@ func TestHeadersRLPStorage(t *testing.T) {
 		chain = append(chain, block)
 		pHash = block.Hash()
 	}
-	receipts := make([]types.Receipts, 100)
 	// Write first half to ancients
-	WriteAncientBlocks(db, chain[:50], types.EncodeBlockReceiptLists(receipts[:50]))
+	encoded := make([]types.EncodedBlock, 50)
+	for i, block := range chain[:50] {
+		encoded[i] = encodeTestBlock(t, block, rlp.EmptyList)
+	}
+	if _, err := WriteAncientBlocksRLP(db, encoded); err != nil {
+		t.Fatal(err)
+	}
 	// Write second half to db
 	for i := 50; i < 100; i++ {
 		WriteCanonicalHash(db, chain[i].Hash(), chain[i].NumberU64())
@@ -948,8 +965,9 @@ func TestWriteAncientBlocksNilBAL(t *testing.T) {
 	if block.AccessList() != nil {
 		t.Fatalf("test precondition: block must have nil access list")
 	}
-	if _, err := WriteAncientBlocks(db, []*types.Block{block}, types.EncodeBlockReceiptLists([]types.Receipts{nil})); err != nil {
-		t.Fatalf("WriteAncientBlocks failed: %v", err)
+	encoded := encodeTestBlock(t, block, rlp.EmptyList)
+	if _, err := WriteAncientBlocksRLP(db, []types.EncodedBlock{encoded}); err != nil {
+		t.Fatalf("WriteAncientBlocksRLP failed: %v", err)
 	}
 	hash, number := block.Hash(), block.NumberU64()
 

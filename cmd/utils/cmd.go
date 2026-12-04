@@ -354,27 +354,25 @@ func ImportHistory(chain *core.BlockChain, dir string, network string, from func
 			}
 
 			var (
-				blocks       = make([]*types.Block, 0, importBatchSize)
-				receiptsList = make([]types.Receipts, 0, importBatchSize)
-				flush        = func() error {
+				blocks = make([]types.EncodedBlock, 0, importBatchSize)
+				flush  = func() error {
 					if len(blocks) == 0 {
 						return nil
 					}
-					enc := types.EncodeBlockReceiptLists(receiptsList)
-					if _, err := chain.InsertReceiptChain(blocks, enc, math.MaxUint64); err != nil {
+					if _, err := chain.InsertReceiptChain(blocks, math.MaxUint64); err != nil {
 						return fmt.Errorf("error inserting blocks %d-%d: %w",
-							blocks[0].NumberU64(), blocks[len(blocks)-1].NumberU64(), err)
+							blocks[0].Header.Number.Uint64(), blocks[len(blocks)-1].Header.Number.Uint64(), err)
 					}
 					imported += len(blocks)
+
 					if time.Since(reported) >= 8*time.Second {
-						head := blocks[len(blocks)-1].NumberU64()
+						head := blocks[len(blocks)-1].Header.Number.Uint64()
 						log.Info("Importing Era files", "head", head, "imported", imported,
 							"elapsed", common.PrettyDuration(time.Since(start)))
 						imported = 0
 						reported = time.Now()
 					}
 					blocks = blocks[:0]
-					receiptsList = receiptsList[:0]
 					return nil
 				}
 			)
@@ -386,12 +384,24 @@ func ImportHistory(chain *core.BlockChain, dir string, network string, from func
 				if block.Number().BitLen() == 0 {
 					continue // skip genesis
 				}
+				for txIndex, tx := range block.Transactions() {
+					if tx.BlobTxSidecar() != nil {
+						return fmt.Errorf("block #%d contains unexpected blob sidecar in tx at index %d", block.NumberU64(), txIndex)
+					}
+				}
 				receipts, err := it.Receipts()
 				if err != nil {
 					return fmt.Errorf("error reading receipts %d: %w", it.Number(), err)
 				}
-				blocks = append(blocks, block)
-				receiptsList = append(receiptsList, receipts)
+				encodedReceipts, err := receipts.EncodeForStorage()
+				if err != nil {
+					return fmt.Errorf("error encoding receipts %d: %w", it.Number(), err)
+				}
+				encoded, err := block.EncodeForStorage(encodedReceipts)
+				if err != nil {
+					return fmt.Errorf("error encoding block %d: %w", it.Number(), err)
+				}
+				blocks = append(blocks, encoded)
 				if len(blocks) == importBatchSize {
 					if err := flush(); err != nil {
 						return err

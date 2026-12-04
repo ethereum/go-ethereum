@@ -741,7 +741,7 @@ func testFastVsFullChains(t *testing.T, scheme string) {
 	fast, _ := NewBlockChain(fastDb, gspec, ethash.NewFaker(), DefaultConfig().WithStateScheme(scheme))
 	defer fast.Stop()
 
-	if n, err := fast.InsertReceiptChain(blocks, types.EncodeBlockReceiptLists(receipts), 0); err != nil {
+	if n, err := fast.InsertReceiptChain(encodeReceiptChain(t, blocks, receipts), 0); err != nil {
 		t.Fatalf("failed to insert receipt %d: %v", n, err)
 	}
 	// Freezer style fast import the chain.
@@ -754,7 +754,7 @@ func testFastVsFullChains(t *testing.T, scheme string) {
 	ancient, _ := NewBlockChain(ancientDb, gspec, ethash.NewFaker(), DefaultConfig().WithStateScheme(scheme))
 	defer ancient.Stop()
 
-	if n, err := ancient.InsertReceiptChain(blocks, types.EncodeBlockReceiptLists(receipts), uint64(len(blocks)/2)); err != nil {
+	if n, err := ancient.InsertReceiptChain(encodeReceiptChain(t, blocks, receipts), uint64(len(blocks)/2)); err != nil {
 		t.Fatalf("failed to insert receipt %d: %v", n, err)
 	}
 
@@ -875,7 +875,7 @@ func testLightVsFastVsFullChainHeads(t *testing.T, scheme string) {
 	fast, _ := NewBlockChain(fastDb, gspec, ethash.NewFaker(), DefaultConfig().WithStateScheme(scheme))
 	defer fast.Stop()
 
-	if n, err := fast.InsertReceiptChain(blocks, types.EncodeBlockReceiptLists(receipts), 0); err != nil {
+	if n, err := fast.InsertReceiptChain(encodeReceiptChain(t, blocks, receipts), 0); err != nil {
 		t.Fatalf("failed to insert receipt %d: %v", n, err)
 	}
 	assert(t, "fast", fast, height, height, 0)
@@ -888,7 +888,7 @@ func testLightVsFastVsFullChainHeads(t *testing.T, scheme string) {
 	ancient, _ := NewBlockChain(ancientDb, gspec, ethash.NewFaker(), DefaultConfig().WithStateScheme(scheme))
 	defer ancient.Stop()
 
-	if n, err := ancient.InsertReceiptChain(blocks, types.EncodeBlockReceiptLists(receipts), uint64(3*len(blocks)/4)); err != nil {
+	if n, err := ancient.InsertReceiptChain(encodeReceiptChain(t, blocks, receipts), uint64(3*len(blocks)/4)); err != nil {
 		t.Fatalf("failed to insert receipt %d: %v", n, err)
 	}
 	assert(t, "ancient", ancient, height, height, 0)
@@ -1718,7 +1718,7 @@ func testBlockchainRecovery(t *testing.T, scheme string) {
 	defer ancientDb.Close()
 	ancient, _ := NewBlockChain(ancientDb, gspec, ethash.NewFaker(), DefaultConfig().WithStateScheme(scheme))
 
-	if n, err := ancient.InsertReceiptChain(blocks, types.EncodeBlockReceiptLists(receipts), uint64(3*len(blocks)/4)); err != nil {
+	if n, err := ancient.InsertReceiptChain(encodeReceiptChain(t, blocks, receipts), uint64(3*len(blocks)/4)); err != nil {
 		t.Fatalf("failed to insert receipt %d: %v", n, err)
 	}
 	rawdb.WriteLastPivotNumber(ancientDb, blocks[len(blocks)-1].NumberU64()) // Force fast sync behavior
@@ -1964,6 +1964,71 @@ func TestInsertKnownBlocks(t *testing.T) {
 	testInsertKnownChainData(t, "blocks", rawdb.PathScheme)
 }
 
+func encodeReceiptChain(t *testing.T, blocks []*types.Block, receipts []types.Receipts) []types.EncodedBlock {
+	t.Helper()
+	encoded := make([]types.EncodedBlock, len(blocks))
+	encodedReceipts := types.EncodeBlockReceiptLists(receipts)
+	for i, block := range blocks {
+		storageBlock, err := block.EncodeForStorage(encodedReceipts[i])
+		if err != nil {
+			t.Fatalf("failed to encode block %d: %v", block.NumberU64(), err)
+		}
+		encoded[i] = storageBlock
+	}
+	return encoded
+}
+
+func TestInsertReceiptChain(t *testing.T) {
+	key, _ := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	address := crypto.PubkeyToAddress(key.PublicKey)
+	genesis := &Genesis{
+		Config:  params.TestChainConfig,
+		Alloc:   types.GenesisAlloc{address: {Balance: big.NewInt(1000000000000000)}},
+		BaseFee: big.NewInt(params.InitialBaseFee),
+	}
+	engine := ethash.NewFaker()
+	signer := types.LatestSigner(genesis.Config)
+	_, blocks, receipts := GenerateChainWithGenesis(genesis, engine, 2, func(i int, gen *BlockGen) {
+		gen.AddTx(types.MustSignNewTx(key, signer, &types.LegacyTx{
+			Nonce:    gen.TxNonce(address),
+			To:       &common.Address{1},
+			Gas:      params.TxGas,
+			GasPrice: gen.BaseFee(),
+		}))
+	})
+	db, err := rawdb.Open(rawdb.NewMemoryDatabase(), rawdb.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	chain, err := NewBlockChain(db, genesis, engine, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chain.Stop()
+
+	encoded := encodeReceiptChain(t, blocks, receipts)
+	const ancientLimit = 2 // Block 1 goes to the freezer, block 2 goes to the live database.
+	if index, err := chain.InsertReceiptChain(encoded, ancientLimit); err != nil {
+		t.Fatalf("failed to insert block at index %d: %v", index, err)
+	}
+	if count, err := db.Ancients(); err != nil || count != ancientLimit {
+		t.Fatalf("ancients after insertion: count %d, error %v", count, err)
+	}
+	for i, block := range blocks {
+		hash, number := block.Hash(), block.NumberU64()
+		if got := rawdb.ReadBodyRLP(db, hash, number); !bytes.Equal(got, encoded[i].Body) {
+			t.Errorf("block %d body: got %x, want %x", number, got, encoded[i].Body)
+		}
+		if got := rawdb.ReadReceiptsRLP(db, hash, number); !bytes.Equal(got, encoded[i].Receipts) {
+			t.Errorf("block %d receipts: got %x, want %x", number, got, encoded[i].Receipts)
+		}
+	}
+	if got, want := chain.CurrentSnapBlock().Hash(), blocks[1].Hash(); got != want {
+		t.Errorf("snap head after insertion: got %v, want %v", got, want)
+	}
+}
+
 func testInsertKnownChainData(t *testing.T, typ string, scheme string) {
 	engine := ethash.NewFaker()
 	genesis := &Genesis{
@@ -2013,7 +2078,7 @@ func testInsertKnownChainData(t *testing.T, typ string, scheme string) {
 		}
 	} else if typ == "receipts" {
 		inserter = func(blocks []*types.Block, receipts []types.Receipts) error {
-			_, err = chain.InsertReceiptChain(blocks, types.EncodeBlockReceiptLists(receipts), 0)
+			_, err = chain.InsertReceiptChain(encodeReceiptChain(t, blocks, receipts), 0)
 			return err
 		}
 		asserter = func(t *testing.T, block *types.Block) {
@@ -2179,7 +2244,7 @@ func testInsertKnownChainDataWithMerging(t *testing.T, typ string, mergeHeight i
 		}
 	} else if typ == "receipts" {
 		inserter = func(blocks []*types.Block, receipts []types.Receipts) error {
-			_, err = chain.InsertReceiptChain(blocks, types.EncodeBlockReceiptLists(receipts), 0)
+			_, err = chain.InsertReceiptChain(encodeReceiptChain(t, blocks, receipts), 0)
 			return err
 		}
 		asserter = func(t *testing.T, block *types.Block) {
@@ -4246,10 +4311,10 @@ func testChainReorgSnapSync(t *testing.T, ancientLimit uint64) {
 	chain, _ := NewBlockChain(db, gspec, beacon.New(ethash.NewFaker()), options)
 	defer chain.Stop()
 
-	if n, err := chain.InsertReceiptChain(blocks, types.EncodeBlockReceiptLists(receipts), ancientLimit); err != nil {
+	if n, err := chain.InsertReceiptChain(encodeReceiptChain(t, blocks, receipts), ancientLimit); err != nil {
 		t.Fatalf("failed to insert receipt %d: %v", n, err)
 	}
-	if n, err := chain.InsertReceiptChain(chainA, types.EncodeBlockReceiptLists(receiptsA), ancientLimit); err != nil {
+	if n, err := chain.InsertReceiptChain(encodeReceiptChain(t, chainA, receiptsA), ancientLimit); err != nil {
 		t.Fatalf("failed to insert receipt %d: %v", n, err)
 	}
 	// If the common ancestor is below the ancient limit, rewind the chain head.
@@ -4259,7 +4324,7 @@ func testChainReorgSnapSync(t *testing.T, ancientLimit uint64) {
 		rawdb.WriteLastPivotNumber(db, ancestor)
 		chain.SetHead(ancestor)
 	}
-	if n, err := chain.InsertReceiptChain(chainB, types.EncodeBlockReceiptLists(receiptsB), ancientLimit); err != nil {
+	if n, err := chain.InsertReceiptChain(encodeReceiptChain(t, chainB, receiptsB), ancientLimit); err != nil {
 		t.Fatalf("failed to insert receipt %d: %v", n, err)
 	}
 	head := chain.CurrentSnapBlock()
@@ -4366,7 +4431,7 @@ func testInsertChainWithCutoff(t *testing.T, cutoff uint64, ancientLimit uint64,
 	if n, err := chain.InsertHeadersBeforeCutoff(headersBefore); err != nil {
 		t.Fatalf("failed to insert headers before cutoff %d: %v", n, err)
 	}
-	if n, err := chain.InsertReceiptChain(blocksAfter, types.EncodeBlockReceiptLists(receiptsAfter), ancientLimit); err != nil {
+	if n, err := chain.InsertReceiptChain(encodeReceiptChain(t, blocksAfter, receiptsAfter), ancientLimit); err != nil {
 		t.Fatalf("failed to insert receipt %d: %v", n, err)
 	}
 	headSnap := chain.CurrentSnapBlock()
@@ -4483,7 +4548,7 @@ func TestGetCanonicalReceipt(t *testing.T) {
 	chain, _ := NewBlockChain(db, gspec, beacon.New(ethash.NewFaker()), options)
 	defer chain.Stop()
 
-	chain.InsertReceiptChain(blocks, types.EncodeBlockReceiptLists(receipts), 0)
+	chain.InsertReceiptChain(encodeReceiptChain(t, blocks, receipts), 0)
 
 	for i := 0; i < chainLength; i++ {
 		block := blocks[i]
@@ -4668,7 +4733,7 @@ func testRestartDuringHeadersBeforeCutoff(t *testing.T, disk bool) {
 	if n, err := chain.InsertHeadersBeforeCutoff(headers[16:]); err != nil {
 		t.Fatalf("failed to insert remaining headers before cutoff %d: %v", n, err)
 	}
-	if n, err := chain.InsertReceiptChain(blocks[31:], types.EncodeBlockReceiptLists(receipts[31:]), 64); err != nil {
+	if n, err := chain.InsertReceiptChain(encodeReceiptChain(t, blocks[31:], receipts[31:]), 64); err != nil {
 		t.Fatalf("failed to insert receipt chain %d: %v", n, err)
 	}
 	tail, err = db.Tail(rawdb.ChainFreezerBlockDataGroup)
@@ -4777,7 +4842,7 @@ func testRestartDuringInterruptedHeadersBeforeCutoff(t *testing.T, disk bool) {
 	if n, err := chain.InsertHeadersBeforeCutoff(headers[24:]); err != nil {
 		t.Fatalf("failed to insert remaining headers before cutoff %d: %v", n, err)
 	}
-	if n, err := chain.InsertReceiptChain(blocks[31:], types.EncodeBlockReceiptLists(receipts[31:]), 64); err != nil {
+	if n, err := chain.InsertReceiptChain(encodeReceiptChain(t, blocks[31:], receipts[31:]), 64); err != nil {
 		t.Fatalf("failed to insert receipt chain %d: %v", n, err)
 	}
 	tail, err = db.Tail(rawdb.ChainFreezerBlockDataGroup)
@@ -4814,7 +4879,7 @@ func TestRestartBelowCutoffWithAncientBlocks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create chain: %v", err)
 	}
-	if n, err := chain.InsertReceiptChain(blocks[:16], types.EncodeBlockReceiptLists(receipts[:16]), 64); err != nil {
+	if n, err := chain.InsertReceiptChain(encodeReceiptChain(t, blocks[:16], receipts[:16]), 64); err != nil {
 		t.Fatalf("failed to insert receipt chain %d: %v", n, err)
 	}
 	chain.Stop()
@@ -4898,7 +4963,7 @@ func TestRestartWithRaisedCutoff(t *testing.T) {
 	if n, err := chain.InsertHeadersBeforeCutoff(headers); err != nil {
 		t.Fatalf("failed to insert headers before cutoff %d: %v", n, err)
 	}
-	if n, err := chain.InsertReceiptChain(blocks[7:15], types.EncodeBlockReceiptLists(receipts[7:15]), 8); err != nil {
+	if n, err := chain.InsertReceiptChain(encodeReceiptChain(t, blocks[7:15], receipts[7:15]), 8); err != nil {
 		t.Fatalf("failed to insert receipt chain %d: %v", n, err)
 	}
 	chain.Stop()

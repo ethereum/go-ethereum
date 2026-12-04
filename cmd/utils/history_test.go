@@ -192,6 +192,12 @@ func TestHistoryImportAndExport(t *testing.T) {
 			if have, want := imported.CurrentHeader(), chain.CurrentHeader(); have.Hash() != want.Hash() {
 				t.Fatalf("imported chain does not match expected, have (%d, %s) want (%d, %s)", have.Number, have.Hash(), want.Number, want.Hash())
 			}
+			for _, block := range blocks {
+				hash, number := block.Hash(), block.NumberU64()
+				if have, want := rawdb.ReadReceiptsRLP(db2, hash, number), rawdb.ReadReceiptsRLP(db, hash, number); !bytes.Equal(have, want) {
+					t.Fatalf("imported receipts for block %d: have %x, want %x", number, have, want)
+				}
+			}
 		})
 	}
 }
