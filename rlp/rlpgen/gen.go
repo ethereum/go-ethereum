@@ -99,6 +99,11 @@ type genContext struct {
 	inPackage   *types.Package
 	imports     map[string]genImportPackage
 	tempCounter int
+
+	// errContext is what the decoder being generated adds to an error on its
+	// way out: an entry for each struct field and slice element that the
+	// code being generated is nested in, the innermost one last.
+	errContext []func(errExpr string) string
 }
 
 type genImportPackage struct {
@@ -122,6 +127,23 @@ func (ctx *genContext) temp() string {
 
 func (ctx *genContext) resetTemp() {
 	ctx.tempCounter = 0
+}
+
+// returnErr generates the statement returning the error of a decoder. errExpr
+// is a Go expression of the error, and the context of the struct fields and
+// slice elements being decoded is added to it, which gives the generated
+// decoder the errors of the reflection-based one.
+func (ctx *genContext) returnErr(errExpr string) string {
+	for i := len(ctx.errContext) - 1; i >= 0; i-- {
+		errExpr = ctx.errContext[i](errExpr)
+	}
+	return "return " + errExpr
+}
+
+// streamErr is the Go expression of the error 'err' returned by a Stream
+// method while decoding a value of type typ.
+func streamErr(typ types.Type) string {
+	return fmt.Sprintf("rlp.WrapStreamError(err, %q)", reflectTypeString(typ))
 }
 
 func (ctx *genContext) addImportPath(path string) {
@@ -211,6 +233,7 @@ type op interface {
 // basicOp handles basic types bool, uint*, string.
 type basicOp struct {
 	typ           types.Type
+	name          types.Type // declared type, named in errors. nil for rlp.RawValue.
 	writeMethod   string     // EncoderBuffer writer method name
 	writeArgType  types.Type // parameter type of writeMethod
 	decMethod     string
@@ -218,8 +241,8 @@ type basicOp struct {
 	decUseBitSize bool       // if true, result bit size is appended to decMethod
 }
 
-func (*buildContext) makeBasicOp(typ *types.Basic) (op, error) {
-	op := basicOp{typ: typ}
+func (*buildContext) makeBasicOp(name *types.Named, typ *types.Basic) (op, error) {
+	op := basicOp{typ: typ, name: declaredType(name, typ)}
 	kind := typ.Kind()
 	switch {
 	case kind == types.Bool:
@@ -244,13 +267,14 @@ func (*buildContext) makeBasicOp(typ *types.Basic) (op, error) {
 	return op, nil
 }
 
-func (*buildContext) makeByteSliceOp(typ *types.Slice) op {
+func (*buildContext) makeByteSliceOp(name *types.Named, typ *types.Slice) op {
 	if !isByte(typ.Elem()) {
 		panic("non-byte slice type in makeByteSliceOp")
 	}
 	bslice := types.NewSlice(types.Typ[types.Uint8])
 	return basicOp{
 		typ:           typ,
+		name:          declaredType(name, typ),
 		writeMethod:   "WriteBytes",
 		writeArgType:  bslice,
 		decMethod:     "Bytes",
@@ -300,7 +324,11 @@ func (op basicOp) genDecode(ctx *genContext) (string, string) {
 	// Call the decoder method.
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "%s, err := dec.%s()\n", resultV, method)
-	fmt.Fprintf(&b, "if err != nil { return err }\n")
+	errExpr := "err" // rlp.RawValue: the error is returned as is
+	if op.name != nil {
+		errExpr = streamErr(op.name)
+	}
+	fmt.Fprintf(&b, "if err != nil { %s }\n", ctx.returnErr(errExpr))
 	if op.decodeNeedsConversion() {
 		conv := ctx.temp()
 		fmt.Fprintf(&b, "%s := %s(%s)\n", conv, types.TypeString(op.typ, ctx.qualify), resultV)
@@ -332,7 +360,7 @@ func (op byteArrayOp) genDecode(ctx *genContext) (string, string) {
 
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "var %s %s\n", resultV, types.TypeString(op.name, ctx.qualify))
-	fmt.Fprintf(&b, "if err := dec.ReadBytes(%s[:]); err != nil { return err }\n", resultV)
+	fmt.Fprintf(&b, "if err := dec.ReadBytes(%s[:]); err != nil { %s }\n", resultV, ctx.returnErr(streamErr(op.name)))
 	return resultV, b.String()
 }
 
@@ -374,7 +402,7 @@ func (op bigIntOp) genDecode(ctx *genContext) (string, string) {
 
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "%s, err := dec.BigInt()\n", resultV)
-	fmt.Fprintf(&b, "if err != nil { return err }\n")
+	fmt.Fprintf(&b, "if err != nil { %s }\n", ctx.returnErr(`rlp.WrapStreamError(err, "*big.Int")`))
 
 	result := resultV
 	if !op.pointer {
@@ -417,7 +445,7 @@ func (op uint256Op) genDecode(ctx *genContext) (string, string) {
 	var b bytes.Buffer
 	resultV := ctx.temp()
 	fmt.Fprintf(&b, "var %s uint256.Int\n", resultV)
-	fmt.Fprintf(&b, "if err := dec.ReadUint256(&%s); err != nil { return err }\n", resultV)
+	fmt.Fprintf(&b, "if err := dec.ReadUint256(&%s); err != nil { %s }\n", resultV, ctx.returnErr(`rlp.WrapStreamError(err, "*uint256.Int")`))
 
 	result := resultV
 	if op.pointer {
@@ -445,7 +473,7 @@ func (op encoderDecoderOp) genDecode(ctx *genContext) (string, string) {
 
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "%s := new(%s)\n", resultV, types.TypeString(etyp, ctx.qualify))
-	fmt.Fprintf(&b, "if err := %s.DecodeRLP(dec); err != nil { return err }\n", resultV)
+	fmt.Fprintf(&b, "if err := %s.DecodeRLP(dec); err != nil { %s }\n", resultV, ctx.returnErr("err"))
 	return resultV, b.String()
 }
 
@@ -509,7 +537,8 @@ func (op ptrOp) genDecode(ctx *genContext) (string, string) {
 
 	// nil is allowed, so check the kind and size first.
 	// If size is zero and kind matches the nilKind of the type,
-	// the value decodes as a nil pointer.
+	// the value decodes as a nil pointer. An empty value of the
+	// other kind is an error.
 	var (
 		resultV  = ctx.temp()
 		kindV    = ctx.temp()
@@ -521,25 +550,30 @@ func (op ptrOp) genDecode(ctx *genContext) (string, string) {
 	} else {
 		wantKind = "rlp.String"
 	}
-	var b bytes.Buffer
-	fmt.Fprintf(&b, "var %s %s\n", resultV, types.TypeString(types.NewPointer(op.elemTyp), ctx.qualify))
+	var (
+		b   bytes.Buffer
+		typ = types.NewPointer(op.elemTyp)
+	)
+	fmt.Fprintf(&b, "var %s %s\n", resultV, types.TypeString(typ, ctx.qualify))
 	fmt.Fprintf(&b, "if %s, %s, err := dec.Kind(); err != nil {\n", kindV, sizeV)
-	fmt.Fprintf(&b, "  return err\n")
-	fmt.Fprintf(&b, "} else if %s != 0 || %s != %s {\n", sizeV, kindV, wantKind)
+	fmt.Fprintf(&b, "  %s\n", ctx.returnErr(streamErr(typ)))
+	fmt.Fprintf(&b, "} else if %s != 0 || %s == rlp.Byte {\n", sizeV, kindV)
 	fmt.Fprint(&b, code)
 	fmt.Fprintf(&b, "  %s = &%s\n", resultV, result)
+	fmt.Fprintf(&b, "} else if %s != %s {\n", kindV, wantKind)
+	fmt.Fprintf(&b, "  %s\n", ctx.returnErr(fmt.Sprintf("rlp.EmptyValueKindError(%s, %s, %q)", kindV, wantKind, reflectTypeString(typ))))
 	fmt.Fprintf(&b, "} else {\n")
 	// The empty value must be consumed, otherwise the next field decodes it again.
 	if op.nilValue == rlpstruct.NilKindList {
 		fmt.Fprintf(&b, "  if _, err := dec.List(); err != nil {\n")
-		fmt.Fprintf(&b, "    return err\n")
+		fmt.Fprintf(&b, "    %s\n", ctx.returnErr("err"))
 		fmt.Fprintf(&b, "  }\n")
 		fmt.Fprintf(&b, "  if err := dec.ListEnd(); err != nil {\n")
-		fmt.Fprintf(&b, "    return err\n")
+		fmt.Fprintf(&b, "    %s\n", ctx.returnErr("err"))
 		fmt.Fprintf(&b, "  }\n")
 	} else {
 		fmt.Fprintf(&b, "  if _, err := dec.Bytes(); err != nil {\n")
-		fmt.Fprintf(&b, "    return err\n")
+		fmt.Fprintf(&b, "    %s\n", ctx.returnErr("err"))
 		fmt.Fprintf(&b, "  }\n")
 	}
 	fmt.Fprintf(&b, "}\n")
@@ -667,16 +701,17 @@ func (op structOp) genDecode(ctx *genContext) (string, string) {
 	fmt.Fprintf(&b, "var %s %s\n", resultV, typeName)
 
 	// Decode fields.
+	listErr := ctx.returnErr(streamErr(op.declaredType()))
 	fmt.Fprintf(&b, "{\n")
-	fmt.Fprintf(&b, "if _, err := dec.List(); err != nil { return err }\n")
+	fmt.Fprintf(&b, "if _, err := dec.List(); err != nil { %s }\n", listErr)
 	for _, field := range op.fields {
-		result, code := field.elem.genDecode(ctx)
+		result, code := op.genDecodeField(ctx, field)
 		fmt.Fprintf(&b, "// %s:\n", field.name)
 		fmt.Fprint(&b, code)
 		fmt.Fprintf(&b, "%s.%s = %s\n", resultV, field.name, result)
 	}
 	op.decodeOptionalFields(&b, ctx, resultV)
-	fmt.Fprintf(&b, "if err := dec.ListEnd(); err != nil { return err }\n")
+	fmt.Fprintf(&b, "if err := dec.ListEnd(); err != nil { %s }\n", listErr)
 	fmt.Fprintf(&b, "}\n")
 	return resultV, b.String()
 }
@@ -684,7 +719,7 @@ func (op structOp) genDecode(ctx *genContext) (string, string) {
 func (op structOp) decodeOptionalFields(b *bytes.Buffer, ctx *genContext, resultV string) {
 	var suffix bytes.Buffer
 	for _, field := range op.optionalFields {
-		result, code := field.elem.genDecode(ctx)
+		result, code := op.genDecodeField(ctx, field)
 		fmt.Fprintf(b, "// %s:\n", field.name)
 		fmt.Fprintf(b, "if dec.MoreDataInList() {\n")
 		fmt.Fprint(b, code)
@@ -694,18 +729,34 @@ func (op structOp) decodeOptionalFields(b *bytes.Buffer, ctx *genContext, result
 	suffix.WriteTo(b)
 }
 
+// genDecodeField generates the decoder of a field. Its errors get the context
+// the reflection-based struct decoder adds to the error of a field.
+func (op structOp) genDecodeField(ctx *genContext, field *structField) (string, string) {
+	typ := reflectTypeString(op.declaredType())
+	ctx.errContext = append(ctx.errContext, func(errExpr string) string {
+		return fmt.Sprintf("rlp.WrapFieldError(%s, %q, %q)", errExpr, typ, field.name)
+	})
+	defer func() { ctx.errContext = ctx.errContext[:len(ctx.errContext)-1] }()
+	return field.elem.genDecode(ctx)
+}
+
+func (op structOp) declaredType() types.Type {
+	return declaredType(op.named, op.typ)
+}
+
 // sliceOp handles slice types.
 type sliceOp struct {
 	typ    *types.Slice
+	name   types.Type // declared type, named in errors
 	elemOp op
 }
 
-func (bctx *buildContext) makeSliceOp(typ *types.Slice) (op, error) {
+func (bctx *buildContext) makeSliceOp(name *types.Named, typ *types.Slice) (op, error) {
 	elemOp, err := bctx.makeOp(nil, typ.Elem(), rlpstruct.Tags{})
 	if err != nil {
 		return nil, err
 	}
-	return sliceOp{typ: typ, elemOp: elemOp}, nil
+	return sliceOp{typ: typ, name: declaredType(name, typ), elemOp: elemOp}, nil
 }
 
 func (op sliceOp) genWrite(ctx *genContext, v string) string {
@@ -726,16 +777,26 @@ func (op sliceOp) genWrite(ctx *genContext, v string) string {
 
 func (op sliceOp) genDecode(ctx *genContext) (string, string) {
 	var sliceV = ctx.temp() // holds the output slice
-	elemResult, elemCode := op.elemOp.genDecode(ctx)
 
+	// The error of an element gets its index, the number of elements decoded
+	// before it, as with the reflection-based decoder.
+	ctx.errContext = append(ctx.errContext, func(errExpr string) string {
+		return fmt.Sprintf("rlp.WrapElemError(%s, len(%s))", errExpr, sliceV)
+	})
+	elemResult, elemCode := op.elemOp.genDecode(ctx)
+	ctx.errContext = ctx.errContext[:len(ctx.errContext)-1]
+
+	// An empty list decodes to an empty, non-nil slice, as it does through
+	// reflection: for an optional field the difference is whether the field
+	// is encoded again.
 	var b bytes.Buffer
-	fmt.Fprintf(&b, "var %s %s\n", sliceV, types.TypeString(op.typ, ctx.qualify))
-	fmt.Fprintf(&b, "if _, err := dec.List(); err != nil { return err }\n")
+	fmt.Fprintf(&b, "%s := make(%s, 0)\n", sliceV, types.TypeString(op.typ, ctx.qualify))
+	fmt.Fprintf(&b, "if _, err := dec.List(); err != nil { %s }\n", ctx.returnErr(streamErr(op.name)))
 	fmt.Fprintf(&b, "for dec.MoreDataInList() {\n")
 	fmt.Fprintf(&b, "  %s", elemCode)
 	fmt.Fprintf(&b, "  %s = append(%s, %s)\n", sliceV, sliceV, elemResult)
 	fmt.Fprintf(&b, "}\n")
-	fmt.Fprintf(&b, "if err := dec.ListEnd(); err != nil { return err }\n")
+	fmt.Fprintf(&b, "if err := dec.ListEnd(); err != nil { %s }\n", ctx.returnErr("err"))
 	return sliceV, b.String()
 }
 
@@ -776,15 +837,15 @@ func (bctx *buildContext) makeOp(name *types.Named, typ types.Type, tags rlpstru
 		// Default pointer handling.
 		return bctx.makePtrOp(typ.Elem(), tags)
 	case *types.Basic:
-		return bctx.makeBasicOp(typ)
+		return bctx.makeBasicOp(name, typ)
 	case *types.Struct:
 		return bctx.makeStructOp(name, typ)
 	case *types.Slice:
 		etyp := typ.Elem()
 		if isByte(etyp) && !bctx.isEncoder(etyp) {
-			return bctx.makeByteSliceOp(typ), nil
+			return bctx.makeByteSliceOp(name, typ), nil
 		}
-		return bctx.makeSliceOp(typ)
+		return bctx.makeSliceOp(name, typ)
 	case *types.Array:
 		etyp := typ.Elem()
 		if isByte(etyp) && !bctx.isEncoder(etyp) {

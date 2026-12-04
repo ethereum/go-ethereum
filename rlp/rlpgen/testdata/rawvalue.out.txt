@@ -25,38 +25,38 @@ func (obj *Test) DecodeRLP(dec *rlp.Stream) error {
 	var _tmp0 Test
 	{
 		if _, err := dec.List(); err != nil {
-			return err
+			return rlp.WrapStreamError(err, "test.Test")
 		}
 		// RawValue:
 		_tmp1, err := dec.Raw()
 		if err != nil {
-			return err
+			return rlp.WrapFieldError(err, "test.Test", "RawValue")
 		}
 		_tmp0.RawValue = _tmp1
 		// PointerToRawValue:
 		_tmp2, err := dec.Raw()
 		if err != nil {
-			return err
+			return rlp.WrapFieldError(err, "test.Test", "PointerToRawValue")
 		}
 		_tmp0.PointerToRawValue = &_tmp2
 		// SliceOfRawValue:
-		var _tmp3 []rlp.RawValue
+		_tmp3 := make([]rlp.RawValue, 0)
 		if _, err := dec.List(); err != nil {
-			return err
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "[]rlp.RawValue"), "test.Test", "SliceOfRawValue")
 		}
 		for dec.MoreDataInList() {
 			_tmp4, err := dec.Raw()
 			if err != nil {
-				return err
+				return rlp.WrapFieldError(rlp.WrapElemError(err, len(_tmp3)), "test.Test", "SliceOfRawValue")
 			}
 			_tmp3 = append(_tmp3, _tmp4)
 		}
 		if err := dec.ListEnd(); err != nil {
-			return err
+			return rlp.WrapFieldError(err, "test.Test", "SliceOfRawValue")
 		}
 		_tmp0.SliceOfRawValue = _tmp3
 		if err := dec.ListEnd(); err != nil {
-			return err
+			return rlp.WrapStreamError(err, "test.Test")
 		}
 	}
 	*obj = _tmp0

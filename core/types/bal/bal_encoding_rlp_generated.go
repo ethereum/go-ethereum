@@ -79,191 +79,191 @@ func (obj *AccountAccess) DecodeRLP(dec *rlp.Stream) error {
 	var _tmp0 AccountAccess
 	{
 		if _, err := dec.List(); err != nil {
-			return err
+			return rlp.WrapStreamError(err, "bal.AccountAccess")
 		}
 		// Address:
 		var _tmp1 common.Address
 		if err := dec.ReadBytes(_tmp1[:]); err != nil {
-			return err
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "common.Address"), "bal.AccountAccess", "Address")
 		}
 		_tmp0.Address = _tmp1
 		// StorageChanges:
-		var _tmp2 []encodingSlotChanges
+		_tmp2 := make([]encodingSlotChanges, 0)
 		if _, err := dec.List(); err != nil {
-			return err
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "[]bal.encodingSlotChanges"), "bal.AccountAccess", "StorageChanges")
 		}
 		for dec.MoreDataInList() {
 			var _tmp3 encodingSlotChanges
 			{
 				if _, err := dec.List(); err != nil {
-					return err
+					return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapStreamError(err, "bal.encodingSlotChanges"), len(_tmp2)), "bal.AccountAccess", "StorageChanges")
 				}
 				// Slot:
 				var _tmp4 uint256.Int
 				if err := dec.ReadUint256(&_tmp4); err != nil {
-					return err
+					return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapFieldError(rlp.WrapStreamError(err, "*uint256.Int"), "bal.encodingSlotChanges", "Slot"), len(_tmp2)), "bal.AccountAccess", "StorageChanges")
 				}
 				_tmp3.Slot = &_tmp4
 				// SlotChanges:
-				var _tmp5 []encodingStorageWrite
+				_tmp5 := make([]encodingStorageWrite, 0)
 				if _, err := dec.List(); err != nil {
-					return err
+					return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapFieldError(rlp.WrapStreamError(err, "[]bal.encodingStorageWrite"), "bal.encodingSlotChanges", "SlotChanges"), len(_tmp2)), "bal.AccountAccess", "StorageChanges")
 				}
 				for dec.MoreDataInList() {
 					var _tmp6 encodingStorageWrite
 					{
 						if _, err := dec.List(); err != nil {
-							return err
+							return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapStreamError(err, "bal.encodingStorageWrite"), len(_tmp5)), "bal.encodingSlotChanges", "SlotChanges"), len(_tmp2)), "bal.AccountAccess", "StorageChanges")
 						}
 						// BlockAccessIndex:
 						_tmp7, err := dec.Uint32()
 						if err != nil {
-							return err
+							return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapFieldError(rlp.WrapStreamError(err, "uint32"), "bal.encodingStorageWrite", "BlockAccessIndex"), len(_tmp5)), "bal.encodingSlotChanges", "SlotChanges"), len(_tmp2)), "bal.AccountAccess", "StorageChanges")
 						}
 						_tmp6.BlockAccessIndex = _tmp7
 						// PostValue:
 						var _tmp8 uint256.Int
 						if err := dec.ReadUint256(&_tmp8); err != nil {
-							return err
+							return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapFieldError(rlp.WrapStreamError(err, "*uint256.Int"), "bal.encodingStorageWrite", "PostValue"), len(_tmp5)), "bal.encodingSlotChanges", "SlotChanges"), len(_tmp2)), "bal.AccountAccess", "StorageChanges")
 						}
 						_tmp6.PostValue = &_tmp8
 						if err := dec.ListEnd(); err != nil {
-							return err
+							return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapStreamError(err, "bal.encodingStorageWrite"), len(_tmp5)), "bal.encodingSlotChanges", "SlotChanges"), len(_tmp2)), "bal.AccountAccess", "StorageChanges")
 						}
 					}
 					_tmp5 = append(_tmp5, _tmp6)
 				}
 				if err := dec.ListEnd(); err != nil {
-					return err
+					return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapFieldError(err, "bal.encodingSlotChanges", "SlotChanges"), len(_tmp2)), "bal.AccountAccess", "StorageChanges")
 				}
 				_tmp3.SlotChanges = _tmp5
 				if err := dec.ListEnd(); err != nil {
-					return err
+					return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapStreamError(err, "bal.encodingSlotChanges"), len(_tmp2)), "bal.AccountAccess", "StorageChanges")
 				}
 			}
 			_tmp2 = append(_tmp2, _tmp3)
 		}
 		if err := dec.ListEnd(); err != nil {
-			return err
+			return rlp.WrapFieldError(err, "bal.AccountAccess", "StorageChanges")
 		}
 		_tmp0.StorageChanges = _tmp2
 		// StorageReads:
-		var _tmp9 []*uint256.Int
+		_tmp9 := make([]*uint256.Int, 0)
 		if _, err := dec.List(); err != nil {
-			return err
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "[]*uint256.Int"), "bal.AccountAccess", "StorageReads")
 		}
 		for dec.MoreDataInList() {
 			var _tmp10 uint256.Int
 			if err := dec.ReadUint256(&_tmp10); err != nil {
-				return err
+				return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapStreamError(err, "*uint256.Int"), len(_tmp9)), "bal.AccountAccess", "StorageReads")
 			}
 			_tmp9 = append(_tmp9, &_tmp10)
 		}
 		if err := dec.ListEnd(); err != nil {
-			return err
+			return rlp.WrapFieldError(err, "bal.AccountAccess", "StorageReads")
 		}
 		_tmp0.StorageReads = _tmp9
 		// BalanceChanges:
-		var _tmp11 []encodingBalanceChange
+		_tmp11 := make([]encodingBalanceChange, 0)
 		if _, err := dec.List(); err != nil {
-			return err
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "[]bal.encodingBalanceChange"), "bal.AccountAccess", "BalanceChanges")
 		}
 		for dec.MoreDataInList() {
 			var _tmp12 encodingBalanceChange
 			{
 				if _, err := dec.List(); err != nil {
-					return err
+					return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapStreamError(err, "bal.encodingBalanceChange"), len(_tmp11)), "bal.AccountAccess", "BalanceChanges")
 				}
 				// BlockAccessIndex:
 				_tmp13, err := dec.Uint32()
 				if err != nil {
-					return err
+					return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapFieldError(rlp.WrapStreamError(err, "uint32"), "bal.encodingBalanceChange", "BlockAccessIndex"), len(_tmp11)), "bal.AccountAccess", "BalanceChanges")
 				}
 				_tmp12.BlockAccessIndex = _tmp13
 				// PostBalance:
 				var _tmp14 uint256.Int
 				if err := dec.ReadUint256(&_tmp14); err != nil {
-					return err
+					return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapFieldError(rlp.WrapStreamError(err, "*uint256.Int"), "bal.encodingBalanceChange", "PostBalance"), len(_tmp11)), "bal.AccountAccess", "BalanceChanges")
 				}
 				_tmp12.PostBalance = &_tmp14
 				if err := dec.ListEnd(); err != nil {
-					return err
+					return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapStreamError(err, "bal.encodingBalanceChange"), len(_tmp11)), "bal.AccountAccess", "BalanceChanges")
 				}
 			}
 			_tmp11 = append(_tmp11, _tmp12)
 		}
 		if err := dec.ListEnd(); err != nil {
-			return err
+			return rlp.WrapFieldError(err, "bal.AccountAccess", "BalanceChanges")
 		}
 		_tmp0.BalanceChanges = _tmp11
 		// NonceChanges:
-		var _tmp15 []encodingAccountNonce
+		_tmp15 := make([]encodingAccountNonce, 0)
 		if _, err := dec.List(); err != nil {
-			return err
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "[]bal.encodingAccountNonce"), "bal.AccountAccess", "NonceChanges")
 		}
 		for dec.MoreDataInList() {
 			var _tmp16 encodingAccountNonce
 			{
 				if _, err := dec.List(); err != nil {
-					return err
+					return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapStreamError(err, "bal.encodingAccountNonce"), len(_tmp15)), "bal.AccountAccess", "NonceChanges")
 				}
 				// BlockAccessIndex:
 				_tmp17, err := dec.Uint32()
 				if err != nil {
-					return err
+					return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapFieldError(rlp.WrapStreamError(err, "uint32"), "bal.encodingAccountNonce", "BlockAccessIndex"), len(_tmp15)), "bal.AccountAccess", "NonceChanges")
 				}
 				_tmp16.BlockAccessIndex = _tmp17
 				// PostNonce:
 				_tmp18, err := dec.Uint64()
 				if err != nil {
-					return err
+					return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapFieldError(rlp.WrapStreamError(err, "uint64"), "bal.encodingAccountNonce", "PostNonce"), len(_tmp15)), "bal.AccountAccess", "NonceChanges")
 				}
 				_tmp16.PostNonce = _tmp18
 				if err := dec.ListEnd(); err != nil {
-					return err
+					return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapStreamError(err, "bal.encodingAccountNonce"), len(_tmp15)), "bal.AccountAccess", "NonceChanges")
 				}
 			}
 			_tmp15 = append(_tmp15, _tmp16)
 		}
 		if err := dec.ListEnd(); err != nil {
-			return err
+			return rlp.WrapFieldError(err, "bal.AccountAccess", "NonceChanges")
 		}
 		_tmp0.NonceChanges = _tmp15
 		// CodeChanges:
-		var _tmp19 []encodingCodeChange
+		_tmp19 := make([]encodingCodeChange, 0)
 		if _, err := dec.List(); err != nil {
-			return err
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "[]bal.encodingCodeChange"), "bal.AccountAccess", "CodeChanges")
 		}
 		for dec.MoreDataInList() {
 			var _tmp20 encodingCodeChange
 			{
 				if _, err := dec.List(); err != nil {
-					return err
+					return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapStreamError(err, "bal.encodingCodeChange"), len(_tmp19)), "bal.AccountAccess", "CodeChanges")
 				}
 				// BlockAccessIndex:
 				_tmp21, err := dec.Uint32()
 				if err != nil {
-					return err
+					return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapFieldError(rlp.WrapStreamError(err, "uint32"), "bal.encodingCodeChange", "BlockAccessIndex"), len(_tmp19)), "bal.AccountAccess", "CodeChanges")
 				}
 				_tmp20.BlockAccessIndex = _tmp21
 				// NewCode:
 				_tmp22, err := dec.Bytes()
 				if err != nil {
-					return err
+					return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapFieldError(rlp.WrapStreamError(err, "[]uint8"), "bal.encodingCodeChange", "NewCode"), len(_tmp19)), "bal.AccountAccess", "CodeChanges")
 				}
 				_tmp20.NewCode = _tmp22
 				if err := dec.ListEnd(); err != nil {
-					return err
+					return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapStreamError(err, "bal.encodingCodeChange"), len(_tmp19)), "bal.AccountAccess", "CodeChanges")
 				}
 			}
 			_tmp19 = append(_tmp19, _tmp20)
 		}
 		if err := dec.ListEnd(); err != nil {
-			return err
+			return rlp.WrapFieldError(err, "bal.AccountAccess", "CodeChanges")
 		}
 		_tmp0.CodeChanges = _tmp19
 		if err := dec.ListEnd(); err != nil {
-			return err
+			return rlp.WrapStreamError(err, "bal.AccountAccess")
 		}
 	}
 	*obj = _tmp0

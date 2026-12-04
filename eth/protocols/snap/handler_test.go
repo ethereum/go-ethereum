@@ -19,7 +19,6 @@ package snap
 import (
 	"bytes"
 	"encoding/binary"
-	"reflect"
 	"testing"
 	"time"
 
@@ -307,10 +306,12 @@ func TestGetAccessListResponseDecoding(t *testing.T) {
 					if err := rlp.DecodeBytes(got, obj); err != nil {
 						t.Fatalf("decode failed: %v", err)
 					}
-					if bytes.Equal(got, bytes1) && !reflect.DeepEqual(obj, bal1) {
+					// Decoding yields empty slices where the original has nil
+					// ones, so the lists are compared by hash.
+					if bytes.Equal(got, bytes1) && obj.Hash() != bal1.Hash() {
 						t.Fatalf("decode failed: got %x, want %x", obj, bal1)
 					}
-					if bytes.Equal(got, bytes2) && !reflect.DeepEqual(obj, bal2) {
+					if bytes.Equal(got, bytes2) && obj.Hash() != bal2.Hash() {
 						t.Fatalf("decode failed: got %x, want %x", obj, bal2)
 					}
 				}

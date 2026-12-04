@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"go/types"
 	"reflect"
+	"strconv"
+	"strings"
 )
 
 // typeReflectKind gives the reflect.Kind that represents typ.
@@ -59,6 +61,55 @@ func typeReflectKind(typ types.Type) reflect.Kind {
 	}
 }
 
+// reflectTypeString returns the name package reflect prints for typ. The
+// reflection-based decoder names types this way in its errors.
+func reflectTypeString(typ types.Type) string {
+	switch typ := types.Unalias(typ).(type) {
+	case *types.Basic:
+		// byte and rune are uint8 and int32.
+		return types.Typ[typ.Kind()].Name()
+	case *types.Pointer:
+		return "*" + reflectTypeString(typ.Elem())
+	case *types.Slice:
+		return "[]" + reflectTypeString(typ.Elem())
+	case *types.Array:
+		return fmt.Sprintf("[%d]%s", typ.Len(), reflectTypeString(typ.Elem()))
+	case *types.Struct:
+		if typ.NumFields() == 0 {
+			return "struct {}"
+		}
+		var b strings.Builder
+		b.WriteString("struct {")
+		for i := range typ.NumFields() {
+			if i > 0 {
+				b.WriteString(";")
+			}
+			f := typ.Field(i)
+			b.WriteString(" ")
+			if !f.Embedded() {
+				b.WriteString(f.Name() + " ")
+			}
+			b.WriteString(reflectTypeString(f.Type()))
+			if tag := typ.Tag(i); tag != "" {
+				b.WriteString(" " + strconv.Quote(tag))
+			}
+		}
+		b.WriteString(" }")
+		return b.String()
+	default:
+		return types.TypeString(typ, func(pkg *types.Package) string { return pkg.Name() })
+	}
+}
+
+// declaredType returns the type a value is declared with, which is name for a
+// value of a named type.
+func declaredType(name *types.Named, typ types.Type) types.Type {
+	if name != nil {
+		return name
+	}
+	return typ
+}
+
 // nonZeroCheck returns the expression that checks whether 'v' is a non-zero value of type 'vtyp'.
 func nonZeroCheck(v string, vtyp types.Type, qualify types.Qualifier) string {
 	// Resolve type name.
@@ -80,7 +131,11 @@ func nonZeroCheck(v string, vtyp types.Type, qualify types.Qualifier) string {
 		return fmt.Sprintf("%s != (%s{})", v, types.TypeString(vtyp, qualify))
 	case *types.Interface, *types.Pointer, *types.Signature:
 		return fmt.Sprintf("%s != nil", v)
-	case *types.Slice, *types.Map:
+	case *types.Slice:
+		// As reflect.Value.IsZero, which the reflection-based encoder uses: an
+		// empty but non-nil slice is present, and encodes as an empty list.
+		return fmt.Sprintf("%s != nil", v)
+	case *types.Map:
 		return fmt.Sprintf("len(%s) > 0", v)
 	default:
 		panic(fmt.Errorf("unhandled type %T", typ))
