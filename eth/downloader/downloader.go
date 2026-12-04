@@ -929,11 +929,17 @@ func (d *Downloader) importBlockResults(results []*fetchResult) error {
 		"firstnum", first.Number, "firsthash", first.Hash(),
 		"lastnum", last.Number, "lasthash", last.Hash(),
 	)
-	blocks := make([]*types.Block, len(results))
+	var (
+		blocks    = make(types.Blocks, len(results))
+		badHeader *types.Header
+		decodeErr error
+	)
 	for i, result := range results {
 		var body types.Body
 		if err := rlp.DecodeBytes(result.Body, &body); err != nil {
-			return fmt.Errorf("%w: invalid body for block %d (%s): %v", errInvalidChain, result.Header.Number, result.Header.Hash(), err)
+			blocks = blocks[:i]
+			badHeader, decodeErr = result.Header, err
+			break
 		}
 		blocks[i] = types.NewBlockWithHeader(result.Header).WithBody(body)
 
@@ -948,35 +954,46 @@ func (d *Downloader) importBlockResults(results []*fetchResult) error {
 			blocks[i] = blocks[i].WithAccessListUnsafe(&list)
 		}
 	}
-	// Downloaded blocks are always regarded as trusted after the
-	// transition. Because the downloaded chain is guided by the
-	// consensus-layer.
-	defer importInsertBlocksTimer.UpdateSince(time.Now())
+	// Validate the decoded prefix first. The Engine API uses the reported
+	// bad block's parent as the latest valid hash.
+	if len(blocks) > 0 {
+		start := time.Now()
+		index, err := d.blockchain.InsertChain(blocks)
+		importInsertBlocksTimer.UpdateSince(start)
 
-	if index, err := d.blockchain.InsertChain(blocks); err != nil {
-		if index < len(blocks) {
-			block := blocks[index]
-			log.Debug("Downloaded item processing failed", "number", block.Number(), "hash", block.Hash(), "err", err)
-
-			// In post-merge, notify the engine API of encountered bad chains
-			if d.badBlock != nil {
-				head, _, _, err := d.skeleton.Bounds()
-				if err != nil {
-					log.Error("Failed to retrieve beacon bounds for bad block reporting", "err", err)
-				} else {
-					d.badBlock(block.Header(), head)
-				}
+		if err != nil {
+			if index >= 0 && index < len(blocks) {
+				d.reportBadBlock(blocks[index].Header(), err)
 			}
-		} else {
-			// The InsertChain method in blockchain.go will sometimes return an out-of-bounds index,
-			// when it needs to preprocess blocks to import a sidechain.
-			// The importer will put together a new list of blocks to import, which is a superset
-			// of the blocks delivered from the downloader, and the indexing will be off.
-			log.Debug("Downloaded item processing failed on sidechain import", "index", index, "err", err)
+			return fmt.Errorf("%w: %v", errInvalidChain, err)
 		}
-		return fmt.Errorf("%w: %v", errInvalidChain, err)
+		// If the insertion was canceled before finishing the entire
+		// block batch, don't report the bad block with decodeErr
+		// directly, which will implicitly assumes the last block in
+		// the batch (not yet imported) is latestValidHash in engine API.
+		if decodeErr != nil && index < len(blocks) {
+			return errCancelContentProcessing
+		}
+	}
+	if decodeErr != nil {
+		d.reportBadBlock(badHeader, decodeErr)
+		return fmt.Errorf("%w: invalid body for block %d (%s): %v", errInvalidChain, badHeader.Number, badHeader.Hash(), decodeErr)
 	}
 	return nil
+}
+
+// reportBadBlock notifies the Engine API that the sync target has an invalid ancestor.
+func (d *Downloader) reportBadBlock(header *types.Header, cause error) {
+	log.Debug("Downloaded item processing failed", "number", header.Number, "hash", header.Hash(), "err", cause)
+	if d.badBlock == nil {
+		return
+	}
+	head, _, _, err := d.skeleton.Bounds()
+	if err != nil {
+		log.Error("Failed to retrieve beacon bounds for bad block reporting", "err", err)
+		return
+	}
+	d.badBlock(header, head)
 }
 
 // processSnapSyncContent takes fetch results from the queue and writes them to the
