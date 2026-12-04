@@ -214,7 +214,7 @@ func (d *Downloader) concurrentFetch(queue typedQueue) error {
 						// permitted it, consider the peer malicious attempting to
 						// stall the sync.
 						peer.log.Warn("Peer stalling, dropping", "waited", common.PrettyDuration(waited))
-						d.dropPeer(peer.id)
+						d.dropPeer(peer.peer)
 					}
 				}
 			}
@@ -261,7 +261,7 @@ func (d *Downloader) concurrentFetch(queue typedQueue) error {
 					// a send that fails for any other reason than the connection
 					// going away is not worth keeping the peer around for.
 					queue.requeue(peer.id)
-					d.dropPeer(peer.id)
+					d.dropPeer(peer.peer)
 					continue
 				}
 				pending[peer.id] = req
