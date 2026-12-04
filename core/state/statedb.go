@@ -195,7 +195,7 @@ func NewWithReader(root common.Hash, db Database, reader Reader) (*StateDB, erro
 		logs:                 make(map[common.Hash][]*types.Log),
 		preimages:            make(map[common.Hash][]byte),
 		journal:              newJournal(),
-		accessList:           newAccessList(),
+		accessList:           newAccessList(0),
 		transientStorage:     newTransientStorage(),
 	}
 	return sdb, nil
@@ -1515,7 +1515,9 @@ func (s *StateDB) CommitWithUpdate(rules params.Rules, block uint64) (common.Has
 func (s *StateDB) Prepare(rules params.Rules, sender, coinbase common.Address, dst *common.Address, precompiles []common.Address, list types.AccessList) {
 	if rules.IsEIP2929 {
 		// Clear out any leftover from previous executions
-		al := newAccessList()
+		// Sized for the addresses added below: the precompiles alone grow an
+		// empty map several times over.
+		al := newAccessList(3 + len(precompiles) + len(list))
 		s.accessList = al
 
 		al.AddAddress(sender)

@@ -1122,7 +1122,7 @@ func TestStateDBAccessList(t *testing.T) {
 
 	db := NewDatabaseForTesting()
 	state, _ := New(types.EmptyRootHash, db)
-	state.accessList = newAccessList()
+	state.accessList = newAccessList(0)
 
 	verifyAddrs := func(astrings ...string) {
 		t.Helper()
