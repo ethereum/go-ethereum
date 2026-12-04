@@ -170,7 +170,21 @@ func flushAlloc(ga *types.GenesisAlloc, triedb *triedb.Database, tracer *tracing
 	if triedb.IsPBT() {
 		emptyRoot = types.EmptyBinaryHash
 	}
-	statedb, err := state.New(emptyRoot, state.NewDatabase(triedb, nil))
+	root, err := commitGenesisAlloc(ga, emptyRoot, state.NewDatabase(triedb, nil), tracer)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	// Commit newly generated states into disk if it's not empty.
+	if root != emptyRoot {
+		if err := triedb.Commit(root, true); err != nil {
+			return common.Hash{}, err
+		}
+	}
+	return root, nil
+}
+
+func commitGenesisAlloc(ga *types.GenesisAlloc, emptyRoot common.Hash, db state.Database, tracer *tracing.Hooks) (common.Hash, error) {
+	statedb, err := state.New(emptyRoot, db)
 	if err != nil {
 		return common.Hash{}, err
 	}
@@ -187,9 +201,8 @@ func flushAlloc(ga *types.GenesisAlloc, triedb *triedb.Database, tracer *tracing
 		}
 	}
 
-	var root common.Hash
 	if tracer != nil && tracer.OnStateUpdate != nil {
-		r, update, err := statedb.CommitWithUpdate(params.Rules{}, 0)
+		root, update, err := statedb.CommitWithUpdate(params.Rules{}, 0)
 		if err != nil {
 			return common.Hash{}, err
 		}
@@ -198,21 +211,9 @@ func flushAlloc(ga *types.GenesisAlloc, triedb *triedb.Database, tracer *tracing
 			return common.Hash{}, err
 		}
 		tracer.OnStateUpdate(trUpdate)
-		root = r
-	} else {
-		root, err = statedb.Commit(params.Rules{}, 0)
-		if err != nil {
-			return common.Hash{}, err
-		}
+		return root, nil
 	}
-
-	// Commit newly generated states into disk if it's not empty.
-	if root != emptyRoot {
-		if err := triedb.Commit(root, true); err != nil {
-			return common.Hash{}, err
-		}
-	}
-	return root, nil
+	return statedb.Commit(params.Rules{}, 0)
 }
 
 func getGenesisState(db ethdb.Database, blockhash common.Hash) (alloc types.GenesisAlloc, err error) {
@@ -559,6 +560,12 @@ func (g *Genesis) toBlockWithRoot(root common.Hash) *types.Block {
 // Commit writes the block and state of a genesis specification to the database.
 // The block is committed as the canonical head block.
 func (g *Genesis) Commit(db ethdb.Database, triedb *triedb.Database, tracer *tracing.Hooks) (*types.Block, error) {
+	return g.commit(db, func() (common.Hash, error) {
+		return flushAlloc(&g.Alloc, triedb, tracer)
+	})
+}
+
+func (g *Genesis) commit(db ethdb.Database, commitAlloc func() (common.Hash, error)) (*types.Block, error) {
 	if g.Number != 0 {
 		return nil, errors.New("can't commit genesis block with number > 0")
 	}
@@ -573,7 +580,7 @@ func (g *Genesis) Commit(db ethdb.Database, triedb *triedb.Database, tracer *tra
 		return nil, errors.New("can't start clique chain without signers")
 	}
 	// flush the data to disk and compute the state root
-	root, err := flushAlloc(&g.Alloc, triedb, tracer)
+	root, err := commitAlloc()
 	if err != nil {
 		return nil, err
 	}

@@ -26,7 +26,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/trie"
-	"github.com/ethereum/go-ethereum/triedb"
+	"github.com/ethereum/go-ethereum/trie/pbt"
 	"github.com/ethereum/go-ethereum/triedb/database"
 )
 
@@ -150,8 +150,8 @@ func (r *flatReader) Storage(addr common.Address, key common.Hash) (common.Hash,
 //
 // mptTrieReader is safe for concurrent read.
 type mptTrieReader struct {
-	root common.Hash      // State root which uniquely represents a state
-	db   *triedb.Database // Database for loading trie
+	root common.Hash           // State root which uniquely represents a state
+	db   database.NodeDatabase // Database for loading trie
 
 	mainTrie Trie                           // Main trie, resolved in constructor, not thread-safe
 	subRoots map[common.Address]common.Hash // Set of storage roots, cached when the account is resolved
@@ -159,9 +159,9 @@ type mptTrieReader struct {
 	lock     sync.Mutex                     // Lock for protecting concurrent read
 }
 
-// newMPTTrieReader constructs a Merkle-Patricia-tree reader of the specific state.
-// An error will be returned if the associated trie specified by root is not existent.
-func newMPTTrieReader(root common.Hash, db *triedb.Database) (*mptTrieReader, error) {
+// NewMPTTrieReader creates a Merkle Patricia trie reader for the given state root.
+// It returns an error if the account trie is unavailable.
+func NewMPTTrieReader(root common.Hash, db database.NodeDatabase) (StateReader, error) {
 	tr, err := trie.NewStateTrie(trie.StateTrieID(root), db)
 	if err != nil {
 		return nil, err
@@ -243,10 +243,18 @@ func (r *mptTrieReader) Storage(addr common.Address, key common.Hash) (common.Ha
 //
 // pbtTrieReader is safe for concurrent read.
 type pbtTrieReader struct {
-	root common.Hash      // State root which uniquely represents a state
-	db   *triedb.Database // Database for loading trie
-	tr   Trie             // Referenced partitioned binary tree
-	lock sync.Mutex       // Lock for protecting concurrent read
+	tr   *pbt.PartitionedTrie
+	lock sync.Mutex // Lock for protecting concurrent read
+}
+
+// NewPBTTrieReader creates a partitioned binary trie reader for the given state root.
+// It returns an error if the state trie is unavailable.
+func NewPBTTrieReader(root common.Hash, db database.NodeDatabase) (StateReader, error) {
+	tr, err := pbt.New(root, db)
+	if err != nil {
+		return nil, err
+	}
+	return &pbtTrieReader{tr: tr}, nil
 }
 
 // Account implements StateReader, retrieving the account specified by the address.
