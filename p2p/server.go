@@ -602,15 +602,7 @@ func (srv *Server) setupQUIC() error {
 		return err
 	}
 
-	// Bound concurrently served connections to the peers we could accept plus
-	// pending handshake headroom, so a flood cannot exhaust resources before the
-	// peer checks run.
-	pending := srv.MaxPendingPeers
-	if pending <= 0 {
-		pending = defaultMaxPendingPeers
-	}
-	maxConns := srv.MaxBrowserPeers + srv.MaxInboundConns() + pending
-	listener, err := newQUICListener(srv.ListenQUICAddr, quic.NewTLSConfig(rot), maxConns)
+	listener, err := newQUICListener(srv.ListenQUICAddr, quic.NewTLSConfig(rot))
 	if err != nil {
 		return err
 	}
@@ -923,6 +915,9 @@ func (srv *Server) listenLoop(protocol string, ln net.Listener) {
 		remoteIP := netutil.AddrAddr(fd.RemoteAddr())
 		if err := srv.checkInboundConn(remoteIP); err != nil {
 			srv.log.Debug("Rejected inbound connection", "addr", fd.RemoteAddr(), "err", err)
+			// For browser connection, it has no session attached at this
+			// point, so Close does not wait for the peer and close the
+			// connection immediately.
 			fd.Close()
 			slots <- struct{}{}
 			continue
