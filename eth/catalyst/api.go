@@ -731,6 +731,10 @@ func (api *ConsensusAPI) getBlobs(ctx context.Context, hashes []common.Hash, v2 
 	if len(hashes) > 128 {
 		return nil, engine.TooLargeRequest.With(fmt.Errorf("requested blob count too large: %v", len(hashes)))
 	}
+	// The blob pool cannot be served while the node is syncing.
+	if !api.eth.Synced() {
+		return nil, nil
+	}
 	available := 0
 	for _, ok := range api.eth.BlobCache().HasBlobs(ctx, hashes) {
 		if ok {
@@ -796,6 +800,10 @@ func (api *ConsensusAPI) GetBlobsV4(hashes []common.Hash, indicesBitarray types.
 	}
 	if len(hashes) > 128 {
 		return nil, engine.TooLargeRequest.With(fmt.Errorf("requested blob count too large: %v", len(hashes)))
+	}
+	// The blob pool cannot be served while the node is syncing.
+	if !api.eth.Synced() {
+		return nil, nil
 	}
 	cells, proofs, err := api.eth.BlobCache().GetCells(hashes, indicesBitarray)
 	if err != nil {
