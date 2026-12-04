@@ -22,8 +22,10 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/dunglas/httpsfv"
@@ -31,6 +33,7 @@ import (
 	"github.com/quic-go/quic-go/http3"
 	"github.com/quic-go/webtransport-go"
 
+	"github.com/ethereum/go-ethereum/p2p/netutil"
 	p2pquic "github.com/ethereum/go-ethereum/p2p/quic"
 )
 
@@ -57,9 +60,11 @@ type quicListener struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
+
+	conns atomic.Int32 // number of connections including in handshake
 }
 
-func newQUICListener(addr string, tlsConf *tls.Config) (*quicListener, error) {
+func newQUICListener(addr string, tlsConf *tls.Config, check func(netip.Addr) error, maxPeers, maxPending int) (*quicListener, error) {
 	udpAddr, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return nil, err
@@ -68,15 +73,35 @@ func newQUICListener(addr string, tlsConf *tls.Config) (*quicListener, error) {
 	if err != nil {
 		return nil, err
 	}
-	tr := &quic.Transport{Conn: udp}
-	ln, err := tr.Listen(tlsConf, quicConfig)
+	l := &quicListener{conn: udp}
+	l.ctx, l.cancel = context.WithCancel(context.Background())
+	l.tr = &quic.Transport{
+		Conn: udp,
+		// Source addresses are verified when all peer slots are in use.
+		VerifySourceAddress: func(net.Addr) bool {
+			return int(l.conns.Load()) >= maxPeers
+		},
+		ConnContext: func(ctx context.Context, info *quic.ClientInfo) (context.Context, error) {
+			// address check
+			if err := check(netutil.AddrAddr(info.RemoteAddr)); err != nil {
+				return nil, err
+			}
+			// maximum connections, including the ones which
+			// are in handshake step
+			if int(l.conns.Add(1)) > maxPeers+maxPending {
+				l.conns.Add(-1)
+				return nil, errors.New("too many connections")
+			}
+			context.AfterFunc(ctx, func() { l.conns.Add(-1) })
+			return ctx, nil
+		},
+	}
+	l.ln, err = l.tr.Listen(tlsConf, quicConfig)
 	if err != nil {
-		tr.Close()
+		l.tr.Close()
 		udp.Close()
 		return nil, err
 	}
-	l := &quicListener{conn: udp, tr: tr, ln: ln}
-	l.ctx, l.cancel = context.WithCancel(context.Background())
 	return l, nil
 }
 

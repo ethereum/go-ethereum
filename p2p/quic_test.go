@@ -25,6 +25,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"testing"
@@ -47,7 +48,8 @@ func newTestQUICListener(t *testing.T) *quicListener {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln, err := newQUICListener("127.0.0.1:0", quic.NewTLSConfig(rot))
+	check := func(netip.Addr) error { return nil }
+	ln, err := newQUICListener("127.0.0.1:0", quic.NewTLSConfig(rot), check, 100, 50)
 	if err != nil {
 		t.Fatal(err)
 	}
