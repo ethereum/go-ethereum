@@ -63,12 +63,12 @@ func TestHashes2X(t *testing.T) {
 }
 
 func TestMarshal(t *testing.T) {
-	input := make([]byte, 255)
+	input := make([]byte, 256)
 	for i := range input {
 		input[i] = byte(i)
 	}
 	for _, size := range []int{Size, Size256, Size384, 12, 25, 63} {
-		for i := 0; i < 256; i++ {
+		for i := 0; i <= 256; i++ {
 			h, err := New(size, nil)
 			if err != nil {
 				t.Fatalf("size=%d, len(input)=%d: error from New(%v, nil): %v", size, i, size, err)
@@ -106,6 +106,124 @@ func TestMarshal(t *testing.T) {
 			if !bytes.Equal(sum, sum3) {
 				t.Fatalf("size=%d, len(input)=%d: sum = %v, want %v", size, i, sum, sum3)
 			}
+		}
+	}
+}
+
+func TestUnmarshalInvalidState(t *testing.T) {
+	h, err := New512(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Write([]byte("abc"))
+	validState, err := h.(encoding.BinaryMarshaler).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unmarshaling into a keyed MAC must fail and preserve MAC state.
+	mac, err := New512([]byte("secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	macRef, _ := New512([]byte("secret"))
+	if err := mac.(encoding.BinaryUnmarshaler).UnmarshalBinary(validState); err == nil {
+		t.Fatal("expected error when unmarshaling into keyed MAC")
+	}
+	mac.Write([]byte("msg"))
+	macRef.Write([]byte("msg"))
+	if !bytes.Equal(mac.Sum(nil), macRef.Sum(nil)) {
+		t.Fatal("failed UnmarshalBinary mutated keyed MAC state")
+	}
+
+	// Invalid identifier and size.
+	badMagic := bytes.Clone(validState)
+	badMagic[0] = 'x'
+	for _, bad := range [][]byte{badMagic, validState[:len(validState)-1], append(bytes.Clone(validState), 0)} {
+		target, _ := New512(nil)
+		if err := target.(encoding.BinaryUnmarshaler).UnmarshalBinary(bad); err == nil {
+			t.Fatalf("expected error for malformed state of len %d", len(bad))
+		}
+	}
+
+	// Invalid digest size (0, 65, 255) and offset (129, 255) must be rejected
+	// without mutating existing state.
+	sizeIdx := len(magic) + 8*8 + 2*8
+	offsetIdx := len(validState) - 1
+	for _, tc := range []struct {
+		name string
+		idx  int
+		val  byte
+	}{
+		{"size=0", sizeIdx, 0},
+		{"size=65", sizeIdx, 65},
+		{"size=255", sizeIdx, 255},
+		{"offset=129", offsetIdx, 129},
+		{"offset=255", offsetIdx, 255},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			corrupt := bytes.Clone(validState)
+			corrupt[tc.idx] = tc.val
+
+			target, _ := New256(nil)
+			target.Write([]byte("keep-me"))
+			want := target.Sum(nil)
+
+			if err := target.(encoding.BinaryUnmarshaler).UnmarshalBinary(corrupt); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+			if got := target.Sum(nil); !bytes.Equal(got, want) {
+				t.Fatalf("failed UnmarshalBinary mutated state: got %x, want %x", got, want)
+			}
+		})
+	}
+}
+
+func TestMarshalClearsStaleBuffer(t *testing.T) {
+	// Reset must clear buffered input so MarshalBinary cannot leak prior data.
+	fresh, _ := New512(nil)
+	freshState, err := fresh.(encoding.BinaryMarshaler).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h, _ := New512(nil)
+	h.Write(bytes.Repeat([]byte{0xaa}, 100))
+	h.Reset()
+	resetState, err := h.(encoding.BinaryMarshaler).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(resetState, freshState) {
+		t.Fatalf("MarshalBinary after Reset differs from fresh state:\n  got:  %x\n  want: %x", resetState, freshState)
+	}
+
+	// Different Write chunking must yield identical MarshalBinary output with
+	// zeroed unused buffer bytes.
+	payload := append(bytes.Repeat([]byte{0xbb}, BlockSize), []byte("tail")...)
+	single, _ := New512(nil)
+	single.Write(payload)
+	singleState, err := single.(encoding.BinaryMarshaler).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	chunked, _ := New512(nil)
+	chunked.Write(payload[:100])
+	chunked.Write(payload[100:])
+	chunkedState, err := chunked.(encoding.BinaryMarshaler).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(chunkedState, singleState) {
+		t.Fatalf("chunked MarshalBinary differs from single-write state:\n  got:  %x\n  want: %x", chunkedState, singleState)
+	}
+
+	bufStart := len(magic) + 8*8 + 2*8 + 1
+	unused := chunkedState[bufStart+4 : len(chunkedState)-1]
+	for i, b := range unused {
+		if b != 0 {
+			t.Fatalf("non-zero stale byte at unused buffer offset %d: 0x%02x", i, b)
 		}
 	}
 }

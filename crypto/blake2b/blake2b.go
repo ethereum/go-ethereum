@@ -200,12 +200,16 @@ func (d *digest) MarshalBinary() ([]byte, error) {
 	b = appendUint64(b, d.c[1])
 	// Maximum value for size is 64
 	b = append(b, byte(d.size))
-	b = append(b, d.block[:]...)
+	b = append(b, d.block[:d.offset]...)
+	b = b[:len(b)+BlockSize-d.offset]
 	b = append(b, byte(d.offset))
 	return b, nil
 }
 
 func (d *digest) UnmarshalBinary(b []byte) error {
+	if d.keyLen != 0 {
+		return errors.New("crypto/blake2b: cannot unmarshal MACs")
+	}
 	if len(b) < len(magic) || string(b[:len(magic)]) != magic {
 		return errors.New("crypto/blake2b: invalid hash state identifier")
 	}
@@ -213,16 +217,24 @@ func (d *digest) UnmarshalBinary(b []byte) error {
 		return errors.New("crypto/blake2b: invalid hash state size")
 	}
 	b = b[len(magic):]
+	size := int(b[8*8+2*8])
+	if size < 1 || size > Size {
+		return errors.New("crypto/blake2b: invalid hash size")
+	}
+	offset := int(b[len(b)-1])
+	if offset > BlockSize {
+		return errors.New("crypto/blake2b: invalid hash state offset")
+	}
 	for i := 0; i < 8; i++ {
 		b, d.h[i] = consumeUint64(b)
 	}
 	b, d.c[0] = consumeUint64(b)
 	b, d.c[1] = consumeUint64(b)
-	d.size = int(b[0])
+	d.size = size
 	b = b[1:]
-	copy(d.block[:], b[:BlockSize])
-	b = b[BlockSize:]
-	d.offset = int(b[0])
+	clear(d.block[:])
+	copy(d.block[:], b[:offset])
+	d.offset = offset
 	return nil
 }
 
@@ -237,6 +249,8 @@ func (d *digest) Reset() {
 	if d.keyLen > 0 {
 		d.block = d.key
 		d.offset = BlockSize
+	} else {
+		clear(d.block[:])
 	}
 }
 
@@ -251,6 +265,7 @@ func (d *digest) Write(p []byte) (n int, err error) {
 		}
 		copy(d.block[d.offset:], p[:remaining])
 		hashBlocks(&d.h, &d.c, 0, d.block[:])
+		clear(d.block[:])
 		d.offset = 0
 		p = p[remaining:]
 	}
