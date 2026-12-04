@@ -531,16 +531,22 @@ func writeTxForHash(tx []byte, buf *bytes.Buffer) error {
 		// Legacy transactions use the complete RLP list in the trie.
 		buf.Write(tx)
 	case rlp.String:
-		// The trie uses the typed transaction's type byte and payload.
 		if len(content) < 2 {
 			return errors.New("typed transaction is missing its type byte or payload")
 		}
-		// Only strip the wrapper if the contents start with an EIP-2718 type
-		// byte. A wrapped legacy list would start with 0xc0 or higher, and
-		// stripping its wrapper would give the same trie value as the valid list.
+		// Only strip the wrapper if the contents start with an EIP-2718 type byte.
+		//
+		// The trie value for a legacy transaction is its complete RLP list.
+		// If a peer wraps that list in an RLP string, stripping the string
+		// recovers the same list bytes, so the transaction root still matches.
+		// The string's contents start with an RLP list prefix (0xc0-0xff),
+		// which is outside the EIP-2718 type byte range (0x00-0x7f).
 		if txType := content[0]; txType > 0x7f {
 			return fmt.Errorf("invalid typed transaction prefix 0x%02x", txType)
 		}
+		// Keep the type byte and full payload in the trie value. Any blob
+		// sidecar bytes change the computed root, so the downloader rejects
+		// a body carrying a sidecar when checking it against a valid header.
 		buf.Write(content)
 	default:
 		return errors.New("transaction must be an RLP list or string")

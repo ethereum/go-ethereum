@@ -1537,6 +1537,9 @@ func (bc *BlockChain) writeAncientGenesis() (int64, error) {
 // Snap sync assumes the chain selected by the consensus layer is valid for
 // execution. The downloader checks the data against the header commitments
 // before calling this method, so the encoded bodies are written as-is.
+//
+// Any blob sidecar in a downloaded body changes its computed transaction root,
+// causing the downloader to reject the body against a valid header.
 func (bc *BlockChain) InsertReceiptChain(blockChain []types.EncodedBlock, ancientLimit uint64) (int, error) {
 	if len(blockChain) == 0 {
 		return 0, nil
