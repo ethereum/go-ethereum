@@ -5238,6 +5238,67 @@ func (b headerErrorBackend) HeaderByNumber(ctx context.Context, number rpc.Block
 	return b.testBackend.HeaderByNumber(ctx, number)
 }
 
+// blockErrorBackend fails block lookups of the safe and finalized tags.
+type blockErrorBackend struct {
+	*testBackend
+	err error
+}
+
+func (b blockErrorBackend) BlockByNumber(ctx context.Context, number rpc.BlockNumber) (*types.Block, error) {
+	if number == rpc.SafeBlockNumber || number == rpc.FinalizedBlockNumber {
+		return nil, b.err
+	}
+	return b.testBackend.BlockByNumber(ctx, number)
+}
+
+func (b blockErrorBackend) BlockByNumberOrHash(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (*types.Block, error) {
+	if number, ok := blockNrOrHash.Number(); ok {
+		return b.BlockByNumber(ctx, number)
+	}
+	return b.testBackend.BlockByNumberOrHash(ctx, blockNrOrHash)
+}
+
+// The block getters answer a safe or finalized tag that cannot be resolved to a
+// block as an unknown block, with null, while any other backend failure is
+// still reported.
+func TestGetBlockByNumberUnresolvedTag(t *testing.T) {
+	t.Parallel()
+
+	backend := newTestBackend(t, 0, &core.Genesis{Config: params.MergedTestChainConfig, Difficulty: common.Big0}, beacon.New(ethash.NewFaker()), nil)
+	failure := errors.New("database failure")
+	for number, notFound := range map[rpc.BlockNumber]error{
+		rpc.SafeBlockNumber:      ErrSafeBlockNotFound,
+		rpc.FinalizedBlockNumber: ErrFinalizedBlockNotFound,
+	} {
+		for _, tc := range []struct {
+			err    error
+			isNull bool
+		}{{notFound, true}, {failure, false}} {
+			var (
+				b      = blockErrorBackend{backend, tc.err}
+				chain  = NewBlockChainAPI(b)
+				txs    = NewTransactionAPI(b, nil)
+				ctx    = context.Background()
+				errs   = make(map[string]error)
+				values = make(map[string]any)
+			)
+			values["getBlockByNumber"], errs["getBlockByNumber"] = chain.GetBlockByNumber(ctx, number, false)
+			values["getBlockReceipts"], errs["getBlockReceipts"] = chain.GetBlockReceipts(ctx, rpc.BlockNumberOrHashWithNumber(number))
+			values["getBlockTransactionCountByNumber"], errs["getBlockTransactionCountByNumber"] = txs.GetBlockTransactionCountByNumber(ctx, number)
+			values["getTransactionByBlockNumberAndIndex"], errs["getTransactionByBlockNumberAndIndex"] = txs.GetTransactionByBlockNumberAndIndex(ctx, number, 0)
+			for method, err := range errs {
+				if tc.isNull {
+					if err != nil || !reflect.ValueOf(values[method]).IsNil() {
+						t.Errorf("%s(%v) not found: have %v %v, want null", method, number, values[method], err)
+					}
+				} else if !errors.Is(err, tc.err) {
+					t.Errorf("%s(%v) failure: have %v, want %v", method, number, err, tc.err)
+				}
+			}
+		}
+	}
+}
+
 // A safe or finalized tag that cannot be resolved to a block yet is null, while
 // any other backend failure is still reported.
 func TestGetHeaderByNumberUnresolvedTag(t *testing.T) {
