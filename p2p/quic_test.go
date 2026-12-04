@@ -20,10 +20,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"testing"
@@ -35,6 +37,7 @@ import (
 	"github.com/ethereum/go-ethereum/p2p/enr"
 	"github.com/ethereum/go-ethereum/p2p/quic"
 	"github.com/ethereum/go-ethereum/rlp"
+	quicgo "github.com/quic-go/quic-go"
 	"github.com/quic-go/webtransport-go"
 )
 
@@ -45,7 +48,8 @@ func newTestQUICListener(t *testing.T) *quicListener {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln, err := newQUICListener("127.0.0.1:0", quic.NewTLSConfig(rot), 64)
+	check := func(netip.Addr) error { return nil }
+	ln, err := newQUICListener("127.0.0.1:0", quic.NewTLSConfig(rot), check, 100, 50, 8)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,9 +63,15 @@ func dialQUICBrowser(ctx context.Context, ln *quicListener, caps ...string) (*qu
 	if err != nil {
 		return nil, err
 	}
+	var qc *quicgo.Conn
 	wd := &webtransport.Dialer{
 		TLSClientConfig: quic.NewTLSConfig(rot),
 		QUICConfig:      quicConfig,
+		DialAddr: func(ctx context.Context, addr string, tlsConf *tls.Config, conf *quicgo.Config) (*quicgo.Conn, error) {
+			var err error
+			qc, err = quicgo.DialAddrEarly(ctx, addr, tlsConf, conf)
+			return qc, err
+		},
 	}
 	var protos []string
 	for _, c := range caps {
@@ -78,7 +88,9 @@ func dialQUICBrowser(ctx context.Context, ln *quicListener, caps ...string) (*qu
 		sess.CloseWithError(0, "")
 		return nil, err
 	}
-	return quic.NewConn(sess, str, nil), nil
+	conn := quic.NewConn(qc)
+	conn.SetSession(sess, str, nil)
+	return conn, conn.WaitSession()
 }
 
 func TestQUICListenerAccept(t *testing.T) {
@@ -115,6 +127,9 @@ func TestQUICListenerAccept(t *testing.T) {
 
 	if _, ok := conn.RemoteAddr().(*net.UDPAddr); !ok {
 		t.Fatalf("remote addr is %T, want *net.UDPAddr", conn.RemoteAddr())
+	}
+	if err := conn.(*quic.Conn).WaitSession(); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := conn.Write([]byte("hello")); err != nil {
 		t.Fatal(err)

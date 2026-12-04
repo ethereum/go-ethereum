@@ -602,15 +602,19 @@ func (srv *Server) setupQUIC() error {
 		return err
 	}
 
-	// Bound concurrently served connections to the peers we could accept plus
-	// pending handshake headroom, so a flood cannot exhaust resources before the
-	// peer checks run.
-	pending := srv.MaxPendingPeers
-	if pending <= 0 {
-		pending = defaultMaxPendingPeers
+	pending := defaultMaxPendingPeers
+	if srv.MaxPendingPeers > 0 {
+		pending = srv.MaxPendingPeers
 	}
-	maxConns := srv.MaxBrowserPeers + srv.MaxInboundConns() + pending
-	listener, err := newQUICListener(srv.ListenQUICAddr, quic.NewTLSConfig(rot), maxConns)
+	check := func(ip netip.Addr) error { return srv.checkInboundConn(ip, false) }
+
+	// The remote address is not verified before the TLS handshake.
+	//   - check does not record the result, so fake address cannot be used
+	//     to block its owner. If it was not fake, it is recorded after
+	//     the handshake.
+	//   - Fake address requests are stopped by requiring address verification
+	//     once all peer slots are in use.
+	listener, err := newQUICListener(srv.ListenQUICAddr, quic.NewTLSConfig(rot), check, srv.MaxBrowserPeers, pending, srv.MaxBrowserPeersPerIP)
 	if err != nil {
 		return err
 	}
@@ -921,8 +925,11 @@ func (srv *Server) listenLoop(protocol string, ln net.Listener) {
 		}
 
 		remoteIP := netutil.AddrAddr(fd.RemoteAddr())
-		if err := srv.checkInboundConn(remoteIP); err != nil {
+		if err := srv.checkInboundConn(remoteIP, true); err != nil {
 			srv.log.Debug("Rejected inbound connection", "addr", fd.RemoteAddr(), "err", err)
+			// For browser connection, it has no session attached at this
+			// point, so Close does not wait for the peer and close the
+			// connection immediately.
 			fd.Close()
 			slots <- struct{}{}
 			continue
@@ -942,7 +949,9 @@ func (srv *Server) listenLoop(protocol string, ln net.Listener) {
 	}
 }
 
-func (srv *Server) checkInboundConn(remoteIP netip.Addr) error {
+// checkInboundConn checks whether an inbound connection from remoteIP is
+// allowed. The attempt is added to the inbound history if record is set.
+func (srv *Server) checkInboundConn(remoteIP netip.Addr, record bool) error {
 	if !remoteIP.IsValid() {
 		// This case happens for internal test connections without remote address.
 		return nil
@@ -959,7 +968,9 @@ func (srv *Server) checkInboundConn(remoteIP netip.Addr) error {
 	if !netutil.AddrIsLAN(remoteIP) && srv.inboundHistory.contains(remoteIP.String()) {
 		return errors.New("too many attempts")
 	}
-	srv.inboundHistory.add(remoteIP.String(), now.Add(inboundThrottleTime))
+	if record {
+		srv.inboundHistory.add(remoteIP.String(), now.Add(inboundThrottleTime))
+	}
 	return nil
 }
 
