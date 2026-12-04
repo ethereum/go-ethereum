@@ -1283,6 +1283,36 @@ func (s *StateDB) GetTrie() Trie {
 	return s.trie
 }
 
+// StorageTrie returns an isolated in-memory storage trie for the given account
+// reflecting persisted storage at the base state overlaid with any pending and
+// dirty mutations accumulated in this StateDB. It returns (nil, nil) if the
+// account does not exist, or has empty base storage and no in-memory storage
+// mutations.
+//
+// The returned trie does not mutate the StateDB or underlying database.
+func (s *StateDB) StorageTrie(addr common.Address) (Trie, error) {
+	if s.dbErr != nil {
+		return nil, s.dbErr
+	}
+	if s.db.Type().Is(TypePBT) {
+		return nil, errors.New("storage trie iteration is not supported for binary trie")
+	}
+	if obj := s.stateObjects[addr]; obj != nil {
+		return obj.storageTrie()
+	}
+	if _, destructed := s.stateObjectsDestruct[addr]; destructed {
+		return nil, nil
+	}
+	acct, err := s.reader.Account(addr)
+	if err != nil {
+		return nil, err
+	}
+	if acct == nil || acct.Root == types.EmptyRootHash || acct.Root == (common.Hash{}) {
+		return nil, nil
+	}
+	return s.db.OpenStorageTrie(s.originalRoot, addr, acct.Root, nil)
+}
+
 // commit gathers the state mutations accumulated along with the associated
 // trie changes, resetting all internal flags with the new state as the base.
 func (s *StateDB) commit(rules params.Rules, blockNumber uint64) (*StateUpdate, error) {
