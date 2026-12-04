@@ -363,6 +363,10 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 	blockContext := core.NewEVMBlockContext(header, sim.newSimulatedChainContext(ctx, headers), nil)
 	if block.BlockOverrides.BlobBaseFee != nil {
 		blockContext.BlobBaseFee = block.BlockOverrides.BlobBaseFee.ToInt()
+	} else if !sim.validate && blockContext.BlobBaseFee != nil {
+		// In non-validation mode the blob base fee is set to 0 if it is not
+		// overridden, as the base fee is.
+		blockContext.BlobBaseFee = new(big.Int)
 	}
 	precompiles := sim.activePrecompiles(header)
 
