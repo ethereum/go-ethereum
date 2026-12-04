@@ -226,7 +226,7 @@ func (l *jsonLogger) OnEnter(depth int, typ byte, from common.Address, to common
 	l.encoder.Encode(frame)
 }
 
-func (l *jsonLogger) OnExit(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+func (l *jsonLogger) OnExit(depth int, output []byte, gasLeft tracing.Gas, _ tracing.FrameGasUsage, err error, reverted bool) {
 	l.flush()
 
 	var gasUsed uint64

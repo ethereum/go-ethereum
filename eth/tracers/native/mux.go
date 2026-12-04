@@ -126,13 +126,13 @@ func (t *muxTracer) OnEnterV2(depth int, typ byte, from common.Address, to commo
 	}
 }
 
-func (t *muxTracer) OnExitV2(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+func (t *muxTracer) OnExitV2(depth int, output []byte, gasLeft tracing.Gas, usage tracing.FrameGasUsage, err error, reverted bool) {
 	var entry tracing.Gas
 	if n := len(t.entryGas); n > 0 {
 		entry, t.entryGas = t.entryGas[n-1], t.entryGas[:n-1]
 	}
 	for _, t := range t.tracers {
-		t.EmitExit(depth, output, entry, gasLeft, err, reverted)
+		t.EmitExit(depth, output, entry, gasLeft, usage, err, reverted)
 	}
 }
 

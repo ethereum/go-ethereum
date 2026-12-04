@@ -322,7 +322,7 @@ func (t *Tracer) enter(depth int, typ byte, from, to common.Address, input []byt
 	t.scopes = append(t.scopes, &frameScope{frame: frame, target: to, hidden: hidden, gas: gas.Execution})
 }
 
-func (t *Tracer) exit(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+func (t *Tracer) exit(depth int, output []byte, gasLeft tracing.Gas, usage tracing.FrameGasUsage, err error, reverted bool) {
 	if t.halted() || len(t.scopes) == 0 {
 		return
 	}
@@ -345,11 +345,14 @@ func (t *Tracer) exit(depth int, output []byte, gasLeft tracing.Gas, err error, 
 		return
 	}
 	frame := scope.frame
-	var gasUsed uint64
-	var stateGasUsed string
+
+	var (
+		gasUsed      uint64
+		stateGasUsed string
+	)
 	if t.amsterdam {
-		gasUsed = gasLeft.UsedExecution
-		stateGasUsed = hexutil.EncodeBig(big.NewInt(gasLeft.UsedState))
+		gasUsed = usage.Execution
+		stateGasUsed = hexutil.EncodeBig(big.NewInt(usage.State))
 	} else if scope.gas > gasLeft.Execution {
 		gasUsed = scope.gas - gasLeft.Execution
 	}
