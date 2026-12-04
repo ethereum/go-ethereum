@@ -5040,9 +5040,9 @@ func TestGetStorageValues(t *testing.T) {
 	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 
 	// Happy path: multiple addresses, multiple slots.
-	result, err := api.GetStorageValues(context.Background(), map[common.Address][]common.Hash{
-		addr1: {slot0, slot1},
-		addr2: {slot2},
+	result, err := api.GetStorageValues(context.Background(), map[common.Address][]string{
+		addr1: {slot0.Hex(), slot1.Hex()},
+		addr2: {slot2.Hex()},
 	}, &latest)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -5061,8 +5061,8 @@ func TestGetStorageValues(t *testing.T) {
 	}
 
 	// Missing slot returns zero.
-	result, err = api.GetStorageValues(context.Background(), map[common.Address][]common.Hash{
-		addr1: {common.HexToHash("0xff")},
+	result, err = api.GetStorageValues(context.Background(), map[common.Address][]string{
+		addr1: {common.HexToHash("0xff").Hex()},
 	}, &latest)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -5072,21 +5072,74 @@ func TestGetStorageValues(t *testing.T) {
 	}
 
 	// Empty request returns error.
-	_, err = api.GetStorageValues(context.Background(), map[common.Address][]common.Hash{}, &latest)
+	_, err = api.GetStorageValues(context.Background(), map[common.Address][]string{}, &latest)
 	if err == nil {
 		t.Fatal("expected error for empty request")
 	}
 
 	// Exceeding slot limit returns error.
-	tooMany := make([]common.Hash, maxGetStorageSlots+1)
+	tooMany := make([]string, maxGetStorageSlots+1)
 	for i := range tooMany {
-		tooMany[i] = common.BigToHash(big.NewInt(int64(i)))
+		tooMany[i] = common.BigToHash(big.NewInt(int64(i))).Hex()
 	}
-	_, err = api.GetStorageValues(context.Background(), map[common.Address][]common.Hash{
+	_, err = api.GetStorageValues(context.Background(), map[common.Address][]string{
 		addr1: tooMany,
 	}, &latest)
 	if err == nil {
 		t.Fatal("expected error for exceeding slot limit")
+	}
+}
+
+// TestGetStorageValuesKeys checks that eth_getStorageValues reads storage keys
+// as eth_getStorageAt does: up to 32 bytes, with fewer digits for a smaller key.
+func TestGetStorageValuesKeys(t *testing.T) {
+	t.Parallel()
+	var (
+		addr    = common.HexToAddress("0x1111")
+		val0    = common.BigToHash(big.NewInt(42))
+		val1    = common.BigToHash(big.NewInt(100))
+		genesis = &core.Genesis{
+			Config: params.MergedTestChainConfig,
+			Alloc: types.GenesisAlloc{
+				addr: {
+					Balance: big.NewInt(params.Ether),
+					Storage: map[common.Hash]common.Hash{
+						{}:                              val0,
+						common.BigToHash(big.NewInt(1)): val1,
+					},
+				},
+			},
+		}
+	)
+	backend := newTestBackend(t, 1, genesis, beacon.New(ethash.NewFaker()), func(i int, b *core.BlockGen) {
+		b.SetPoS()
+	})
+	srv := rpc.NewServer()
+	if err := srv.RegisterName("eth", NewBlockChainAPI(backend)); err != nil {
+		t.Fatal(err)
+	}
+	client := rpc.DialInProc(srv)
+	defer client.Close()
+
+	// Keys shorter than 32 bytes are read as numbers.
+	var result map[common.Address][]hexutil.Bytes
+	keys := map[common.Address][]string{addr: {"0x", "0x0", "0x1", "0x01", common.BigToHash(big.NewInt(1)).Hex()}}
+	if err := client.Call(&result, "eth_getStorageValues", keys, "latest"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for i, want := range []common.Hash{val0, val0, val1, val1, val1} {
+		if got := common.BytesToHash(result[addr][i]); got != want {
+			t.Errorf("key %q: want %x, got %x", keys[addr][i], want, got)
+		}
+	}
+
+	// Keys that are not hex or have more than 32 bytes are invalid params.
+	for _, key := range []string{"0xzz", "0x" + strings.Repeat("0", 65)} {
+		err := client.Call(&result, "eth_getStorageValues", map[common.Address][]string{addr: {key}}, "latest")
+		var rpcErr rpc.Error
+		if !errors.As(err, &rpcErr) || rpcErr.ErrorCode() != ErrCodeInvalidParams {
+			t.Errorf("key %q: want invalid params error, got %v", key, err)
+		}
 	}
 }
 
