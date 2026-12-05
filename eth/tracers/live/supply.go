@@ -82,6 +82,7 @@ type supplyTxCallstack struct {
 
 type supplyTracer struct {
 	delta       supplyInfo
+	baseFee     *big.Int            // base fee of the current block, nil before London
 	txCallstack []supplyTxCallstack // Callstack for current transaction
 	logger      *lumberjack.Logger
 	chainConfig *params.ChainConfig
@@ -119,6 +120,7 @@ func newSupplyTracer(cfg json.RawMessage) (*tracing.Hooks, error) {
 		OnBlockEnd:       t.onBlockEnd,
 		OnGenesisBlock:   t.onGenesisBlock,
 		OnTxStart:        t.onTxStart,
+		OnTxEnd:          t.onTxEnd,
 		OnBalanceChange:  t.onBalanceChange,
 		OnEnterV2:        t.onEnter,
 		OnExitV2:         t.onExit,
@@ -160,11 +162,10 @@ func (s *supplyTracer) onBlockStart(ev tracing.BlockEvent) {
 	s.delta.Hash = ev.Block.Hash()
 	s.delta.ParentHash = ev.Block.ParentHash()
 
-	// Calculate Burn for this block
-	if ev.Block.BaseFee() != nil {
-		burn := new(big.Int).Mul(new(big.Int).SetUint64(ev.Block.GasUsed()), ev.Block.BaseFee())
-		s.delta.Burn.EIP1559 = burn
-	}
+	// The EIP-1559 burn is added up per transaction from the receipts in
+	// onTxEnd: from Amsterdam on, the header's gasUsed is not the gas the
+	// transactions paid for (EIP-7778, EIP-8037).
+	s.baseFee = ev.Block.BaseFee()
 	// Blob burnt gas
 	if blobGas := ev.Block.BlobGasUsed(); blobGas != nil && *blobGas > 0 && ev.Block.ExcessBlobGas() != nil {
 		var (
@@ -214,6 +215,14 @@ func (s *supplyTracer) onBalanceChange(a common.Address, prevBalance, newBalance
 
 func (s *supplyTracer) onTxStart(vm *tracing.VMContext, tx *types.Transaction, from common.Address) {
 	s.txCallstack = make([]supplyTxCallstack, 0, 1)
+}
+
+func (s *supplyTracer) onTxEnd(receipt *types.Receipt, err error) {
+	if receipt == nil || s.baseFee == nil {
+		return
+	}
+	burn := new(big.Int).Mul(new(big.Int).SetUint64(receipt.GasUsed), s.baseFee)
+	s.delta.Burn.EIP1559.Add(s.delta.Burn.EIP1559, burn)
 }
 
 // internalTxsHandler handles internal transactions burned amount
