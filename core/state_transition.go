@@ -642,8 +642,12 @@ func (st *stateTransition) preCheck(rules params.Rules) error {
 	// Only check transactions that are not fake
 	msg := st.msg
 	if !msg.SkipNonceChecks && msg.Frames != nil && !types.HasLegacyNonceKeys(msg.FrameNonceKeys) {
-		// EIP-8250: every selected key must hold the transaction's sequence,
-		// or be unused for the single-use sequence MAX_NONCE_SEQ.
+		// EIP-8250 keyed nonces live in the storage of the nonce manager.
+		// A chain whose manager lacks its canonical code cannot hold them, so the transaction is invalid.
+		if !bytes.Equal(st.state.GetCode(params.NonceManagerAddress), params.NonceManagerCode) {
+			return fmt.Errorf("%w: address %v", ErrNonceManagerMissing, params.NonceManagerAddress)
+		}
+		// Every selected key must hold the sequence, or be unused for the single-use sequence.
 		for i := range msg.FrameNonceKeys {
 			slot := types.FrameTxNonceSlot(msg.From, &msg.FrameNonceKeys[i])
 			current := st.state.GetState(params.NonceManagerAddress, slot)
