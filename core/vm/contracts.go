@@ -169,6 +169,17 @@ var PrecompiledContractsOsaka = PrecompiledContracts{
 	common.BytesToAddress([]byte{0x1, 0x00}): &p256Verify{},
 }
 
+// PrecompiledContractsEIP8355 contains the experimental ML-DSA verification
+// precompiles in addition to the Osaka set. Amsterdam and Bogota currently reuse
+// the Osaka set, so enabling this extension preserves their precompiles too.
+var PrecompiledContractsEIP8355 = func() PrecompiledContracts {
+	precompiles := maps.Clone(PrecompiledContractsOsaka)
+	precompiles[common.BytesToAddress([]byte{0x12})] = &mldsaVerify{parameterSet: 44}
+	precompiles[common.BytesToAddress([]byte{0x13})] = &mldsaVerify{parameterSet: 65}
+	precompiles[common.BytesToAddress([]byte{0x14})] = &mldsaVerify{parameterSet: 87}
+	return precompiles
+}()
+
 // PrecompiledContractsP256Verify contains the precompiled Ethereum
 // contract specified in EIP-7212. This is exported for testing purposes.
 var PrecompiledContractsP256Verify = PrecompiledContracts{
@@ -176,6 +187,7 @@ var PrecompiledContractsP256Verify = PrecompiledContracts{
 }
 
 var (
+	PrecompiledAddressesEIP8355   []common.Address
 	PrecompiledAddressesOsaka     []common.Address
 	PrecompiledAddressesPrague    []common.Address
 	PrecompiledAddressesCancun    []common.Address
@@ -207,6 +219,9 @@ func init() {
 	for k := range PrecompiledContractsOsaka {
 		PrecompiledAddressesOsaka = append(PrecompiledAddressesOsaka, k)
 	}
+	for k := range PrecompiledContractsEIP8355 {
+		PrecompiledAddressesEIP8355 = append(PrecompiledAddressesEIP8355, k)
+	}
 }
 
 // activePrecompiledContracts returns a pointer to the precompile set variable
@@ -214,6 +229,8 @@ func init() {
 // precompile result cache, forks reusing a set share its cache entries.
 func activePrecompiledContracts(rules params.Rules) *PrecompiledContracts {
 	switch {
+	case rules.IsEIP8355:
+		return &PrecompiledContractsEIP8355
 	case rules.IsBogota:
 		return &PrecompiledContractsOsaka
 	case rules.IsOsaka:
@@ -241,6 +258,8 @@ func ActivePrecompiledContracts(rules params.Rules) PrecompiledContracts {
 // ActivePrecompiles returns the precompile addresses enabled with the current configuration.
 func ActivePrecompiles(rules params.Rules) []common.Address {
 	switch {
+	case rules.IsEIP8355:
+		return PrecompiledAddressesEIP8355
 	case rules.IsBogota:
 		return PrecompiledAddressesOsaka
 	case rules.IsOsaka:

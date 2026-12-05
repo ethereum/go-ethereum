@@ -17,6 +17,7 @@
 package params
 
 import (
+	"encoding/json"
 	"math"
 	"math/big"
 	"reflect"
@@ -157,6 +158,112 @@ func TestConfigRules(t *testing.T) {
 	if r := c.Rules(big.NewInt(0), true, stamp); !r.IsShanghai {
 		t.Errorf("expected %v to be shanghai", stamp)
 	}
+}
+
+func TestEIP8355Rules(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		time      uint64
+		merge     bool
+		configure func(*ChainConfig)
+		want      bool
+	}{
+		{name: "before", time: 199, merge: true},
+		{name: "at activation", time: 200, merge: true, want: true},
+		{name: "after", time: 201, merge: true, want: true},
+		{name: "not merged", time: 200},
+		{name: "unset", time: 200, merge: true, configure: func(c *ChainConfig) { c.EIP8355Time = nil }},
+		{name: "without Osaka", time: 200, merge: true, configure: func(c *ChainConfig) { c.OsakaTime = nil }},
+		{name: "before Osaka", time: 200, merge: true, configure: func(c *ChainConfig) { c.OsakaTime = newUint64(300) }},
+		{name: "without London", time: 200, merge: true, configure: func(c *ChainConfig) { c.LondonBlock = nil }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			config := ChainConfig{LondonBlock: new(big.Int), OsakaTime: newUint64(100), EIP8355Time: newUint64(200)}
+			if test.configure != nil {
+				test.configure(&config)
+			}
+			require.Equal(t, test.want, config.Rules(big.NewInt(0), test.merge, test.time).IsEIP8355)
+		})
+	}
+}
+
+func TestEIP8355Compatible(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		stored, new *uint64
+		head        uint64
+		conflict    bool
+	}{
+		{name: "unset", head: 300},
+		{name: "unchanged", stored: newUint64(200), new: newUint64(200), head: 300},
+		{name: "reschedule future", stored: newUint64(200), new: newUint64(300), head: 199},
+		{name: "reschedule active", stored: newUint64(200), new: newUint64(300), head: 200, conflict: true},
+		{name: "disable active", stored: newUint64(200), head: 300, conflict: true},
+		{name: "enable in past", new: newUint64(200), head: 300, conflict: true},
+		{name: "schedule future", new: newUint64(300), head: 200},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			stored, next := ChainConfig{EIP8355Time: test.stored}, ChainConfig{EIP8355Time: test.new}
+			err := stored.CheckCompatible(&next, 0, test.head)
+			if !test.conflict {
+				require.Nil(t, err)
+				return
+			}
+			require.NotNil(t, err)
+			require.Equal(t, "EIP-8355 fork timestamp", err.What)
+			require.Equal(t, uint64(199), err.RewindToTime)
+		})
+	}
+}
+
+func TestEIP8355ForkOrder(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		osaka, time *uint64
+		wantErr     bool
+	}{
+		{name: "disabled", osaka: newUint64(100)},
+		{name: "missing Osaka", time: newUint64(200), wantErr: true},
+		{name: "before Osaka", osaka: newUint64(100), time: newUint64(99), wantErr: true},
+		{name: "with Osaka", osaka: newUint64(100), time: newUint64(100)},
+		{name: "after Osaka", osaka: newUint64(100), time: newUint64(200)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			config := *MergedTestChainConfig
+			config.OsakaTime, config.EIP8355Time = test.osaka, test.time
+			if test.wantErr {
+				require.Error(t, config.CheckConfigForkOrder())
+			} else {
+				require.NoError(t, config.CheckConfigForkOrder())
+			}
+		})
+	}
+}
+
+func TestEIP8355Config(t *testing.T) {
+	for name, config := range map[string]*ChainConfig{
+		"mainnet":  MainnetChainConfig,
+		"sepolia":  SepoliaChainConfig,
+		"hoodi":    HoodiChainConfig,
+		"bloatnet": BloatnetChainConfig,
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Nil(t, config.EIP8355Time)
+			require.False(t, config.Rules(big.NewInt(math.MaxInt64), true, math.MaxUint64).IsEIP8355)
+		})
+	}
+	config := ChainConfig{LondonBlock: new(big.Int), OsakaTime: newUint64(100), EIP8355Time: newUint64(200)}
+	encoded, err := json.Marshal(&config)
+	require.NoError(t, err)
+	var restored ChainConfig
+	require.NoError(t, json.Unmarshal(encoded, &restored))
+	require.Equal(t, config.EIP8355Time, restored.EIP8355Time)
+	require.True(t, restored.Rules(big.NewInt(0), true, 200).IsEIP8355)
+
+	// The experimental extension does not change Engine API's named-fork selection.
+	without := config
+	without.EIP8355Time = nil
+	require.Equal(t, without.LatestFork(200), config.LatestFork(200))
 }
 
 func TestTimestampCompatError(t *testing.T) {

@@ -192,6 +192,11 @@ const (
 
 	P256VerifyGas uint64 = 6900 // secp256r1 elliptic curve signature verifier gas price
 
+	MLDSA44VerifyGas   uint64 = 6500  // EIP-8355 ML-DSA-44 signature verification base gas.
+	MLDSA65VerifyGas   uint64 = 9000  // EIP-8355 ML-DSA-65 signature verification base gas.
+	MLDSA87VerifyGas   uint64 = 13500 // EIP-8355 ML-DSA-87 signature verification base gas.
+	MLDSAVerifyWordGas uint64 = 6     // EIP-8355 message hashing gas per 32-byte word.
+
 	// The Refund Quotient is the cap on how much of the used gas can be refunded. Before EIP-3529,
 	// up to half the consumed gas could be refunded. Redefined as 1/5th in EIP-3529
 	RefundQuotient        uint64 = 2

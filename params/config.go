@@ -338,6 +338,10 @@ type ChainConfig struct {
 	AmsterdamTime *uint64 `json:"amsterdamTime,omitempty"` // Amsterdam switch time (nil = no fork, 0 = already on amsterdam)
 	BogotaTime    *uint64 `json:"bogotaTime,omitempty"`    // Bogota switch time (nil = no fork, 0 = already on bogota)
 
+	// EIP8355Time enables the experimental ML-DSA precompile fork after Osaka.
+	// No activation is assigned to mainnet or the public test networks.
+	EIP8355Time *uint64 `json:"eip8355Time,omitempty"`
+
 	PBTTime *uint64 `json:"binaryTrieTime,omitempty"` // EIP-8297 partitioned binary tree switch time (nil = no fork, 0 = already on the tree)
 
 	// TerminalTotalDifficulty is the amount of total difficulty reached by
@@ -471,6 +475,9 @@ func (c *ChainConfig) String() string {
 	if c.BogotaTime != nil {
 		result += fmt.Sprintf(", BogotaTime: %v", *c.BogotaTime)
 	}
+	if c.EIP8355Time != nil {
+		result += fmt.Sprintf(", EIP8355Time: %v", *c.EIP8355Time)
+	}
 	if c.PBTTime != nil {
 		result += fmt.Sprintf(", PBTTime: %v", *c.PBTTime)
 	}
@@ -568,6 +575,9 @@ func (c *ChainConfig) Description() string {
 	}
 	if c.BogotaTime != nil {
 		banner += fmt.Sprintf(" - Bogota:                      @%-10v\n", *c.BogotaTime)
+	}
+	if c.EIP8355Time != nil {
+		banner += fmt.Sprintf(" - EIP-8355 (experimental):      @%-10v\n", *c.EIP8355Time)
 	}
 	if c.PBTTime != nil {
 		banner += fmt.Sprintf(" - PBT:                         @%-10v\n", *c.PBTTime)
@@ -771,6 +781,12 @@ func (c *ChainConfig) IsBogota(num *big.Int, time uint64) bool {
 	return c.IsLondon(num) && isTimestampForked(c.BogotaTime, time)
 }
 
+// IsEIP8355 reports whether the experimental ML-DSA precompile fork is active.
+// The extension uses the Osaka precompile set as its baseline.
+func (c *ChainConfig) IsEIP8355(num *big.Int, time uint64) bool {
+	return c.IsOsaka(num, time) && isTimestampForked(c.EIP8355Time, time)
+}
+
 // IsPBT returns whether time is either equal to the EIP-8297 partitioned binary
 // tree fork time or greater.
 func (c *ChainConfig) IsPBT(num *big.Int, time uint64) bool {
@@ -873,6 +889,17 @@ func (c *ChainConfig) CheckConfigForkOrder() error {
 		// If it was optional and not set, then ignore it
 		if !cur.optional || (cur.block != nil || cur.timestamp != nil) {
 			lastFork = cur
+		}
+	}
+	// EIP-8355 is an opt-in extension, not an assignment to an official network
+	// fork. It can be tested independently of Amsterdam and Bogota, but must not
+	// activate before the Osaka precompile set on which it builds.
+	if c.EIP8355Time != nil {
+		if c.OsakaTime == nil {
+			return errors.New("unsupported fork ordering: eip8355Time requires osakaTime")
+		}
+		if *c.EIP8355Time < *c.OsakaTime {
+			return fmt.Errorf("unsupported fork ordering: osakaTime enabled at timestamp %v, but eip8355Time enabled at timestamp %v", *c.OsakaTime, *c.EIP8355Time)
 		}
 	}
 	if c.EIP170Block != nil && c.EIP170Time != nil {
@@ -1024,6 +1051,9 @@ func (c *ChainConfig) checkCompatible(newcfg *ChainConfig, headNumber *big.Int, 
 	}
 	if isForkTimestampIncompatible(c.BogotaTime, newcfg.BogotaTime, headTimestamp) {
 		return newTimestampCompatError("Bogota fork timestamp", c.BogotaTime, newcfg.BogotaTime)
+	}
+	if isForkTimestampIncompatible(c.EIP8355Time, newcfg.EIP8355Time, headTimestamp) {
+		return newTimestampCompatError("EIP-8355 fork timestamp", c.EIP8355Time, newcfg.EIP8355Time)
 	}
 	return nil
 }
@@ -1297,6 +1327,7 @@ type Rules struct {
 	IsBerlin, IsLondon                                      bool
 	IsMerge, IsShanghai, IsCancun, IsPrague, IsOsaka        bool
 	IsAmsterdam, IsBogota                                   bool
+	IsEIP8355                                               bool
 }
 
 // Rules ensures c's ChainID is not nil.
@@ -1323,5 +1354,6 @@ func (c *ChainConfig) Rules(num *big.Int, isMerge bool, timestamp uint64) Rules 
 		IsOsaka:          isMerge && c.IsOsaka(num, timestamp),
 		IsAmsterdam:      isMerge && c.IsAmsterdam(num, timestamp),
 		IsBogota:         isMerge && c.IsBogota(num, timestamp),
+		IsEIP8355:        isMerge && c.IsEIP8355(num, timestamp),
 	}
 }
