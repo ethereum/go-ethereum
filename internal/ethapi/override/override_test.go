@@ -19,6 +19,7 @@ package override
 import (
 	"errors"
 	"maps"
+	"math/big"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -27,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/ethereum/go-ethereum/triedb"
 )
@@ -135,7 +137,7 @@ func TestBlockOverridesUnsupported(t *testing.T) {
 		{"withdrawals", BlockOverrides{Withdrawals: &types.Withdrawals{{Index: 1, Amount: 1}}}},
 		{"empty withdrawals", BlockOverrides{Withdrawals: &types.Withdrawals{}}},
 	} {
-		err := tt.overrides.Apply(&vm.BlockContext{})
+		err := tt.overrides.Apply(&vm.BlockContext{}, nil, nil)
 		var rpcErr rpc.Error
 		if !errors.As(err, &rpcErr) {
 			t.Errorf("%s: want rpc error, have %v", tt.name, err)
@@ -144,6 +146,102 @@ func TestBlockOverridesUnsupported(t *testing.T) {
 		if code := rpcErr.ErrorCode(); code != -32602 {
 			t.Errorf("%s: want error code -32602, have %d", tt.name, code)
 		}
+	}
+}
+
+func TestBlockOverridesBlobBaseFee(t *testing.T) {
+	var (
+		cancun, prague = uint64(1000), uint64(2000)
+		config         = *params.AllDevChainProtocolChanges
+		excess         = uint64(0x2000000)
+	)
+	config.CancunTime, config.PragueTime = &cancun, &prague
+	config.OsakaTime, config.BogotaTime = nil, nil
+
+	timeOverride := func(time uint64) *hexutil.Uint64 {
+		t := hexutil.Uint64(time)
+		return &t
+	}
+	feeOverride := func(fee int64) *hexutil.Big {
+		return (*hexutil.Big)(big.NewInt(fee))
+	}
+	tests := []struct {
+		name      string
+		header    *types.Header
+		baseFee   *big.Int
+		baseTime  uint64
+		overrides BlockOverrides
+
+		want *big.Int
+	}{
+		{
+			name:     "no time override",
+			header:   &types.Header{Number: big.NewInt(1), Time: 1500, ExcessBlobGas: &excess},
+			baseTime: 1500,
+			baseFee:  big.NewInt(23174),
+			want:     big.NewInt(23174),
+		},
+		{
+			name:      "same fork",
+			header:    &types.Header{Number: big.NewInt(1), Time: 1500, ExcessBlobGas: &excess},
+			baseTime:  1500,
+			baseFee:   big.NewInt(23174),
+			overrides: BlockOverrides{Time: timeOverride(1500)},
+			want:      big.NewInt(23174),
+		},
+		{
+			name:      "later fork",
+			header:    &types.Header{Number: big.NewInt(1), Time: 1500, ExcessBlobGas: &excess},
+			baseTime:  1500,
+			baseFee:   big.NewInt(23174),
+			overrides: BlockOverrides{Time: timeOverride(2500)},
+			want:      big.NewInt(812),
+		},
+		{
+			name:      "before cancun",
+			header:    &types.Header{Number: big.NewInt(1), Time: 1500, ExcessBlobGas: &excess},
+			baseTime:  1500,
+			baseFee:   big.NewInt(23174),
+			overrides: BlockOverrides{Time: timeOverride(500)},
+			want:      nil,
+		},
+		{
+			name:      "cancun from pre-cancun header",
+			header:    &types.Header{Number: big.NewInt(1), Time: 0},
+			baseTime:  0,
+			baseFee:   nil,
+			overrides: BlockOverrides{Time: timeOverride(1500)},
+			want:      big.NewInt(1),
+		},
+		{
+			name:      "explicit fee override wins",
+			header:    &types.Header{Number: big.NewInt(1), Time: 1500, ExcessBlobGas: &excess},
+			baseTime:  1500,
+			baseFee:   big.NewInt(23174),
+			overrides: BlockOverrides{Time: timeOverride(2500), BlobBaseFee: feeOverride(42)},
+			want:      big.NewInt(42),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := vm.BlockContext{
+				BlockNumber: big.NewInt(1),
+				Time:        tt.baseTime,
+				BlobBaseFee: tt.baseFee,
+			}
+			if err := tt.overrides.Apply(&ctx, tt.header, &config); err != nil {
+				t.Fatalf("Apply: %v", err)
+			}
+			if tt.want == nil {
+				if ctx.BlobBaseFee != nil {
+					t.Fatalf("blob base fee: have %v, want nil", ctx.BlobBaseFee)
+				}
+				return
+			}
+			if ctx.BlobBaseFee == nil || ctx.BlobBaseFee.Cmp(tt.want) != 0 {
+				t.Fatalf("blob base fee: have %v, want %v", ctx.BlobBaseFee, tt.want)
+			}
+		})
 	}
 }
 

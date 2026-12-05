@@ -757,7 +757,7 @@ func (context *ChainContext) GetHeaderByHash(hash common.Hash) *types.Header {
 func doCall(ctx context.Context, b Backend, args TransactionArgs, state *state.StateDB, header *types.Header, overrides *override.StateOverride, blockOverrides *override.BlockOverrides, timeout time.Duration, globalGasCap uint64) (*core.ExecutionResult, error) {
 	blockCtx := core.NewEVMBlockContext(header, NewChainContext(ctx, b), nil)
 	if blockOverrides != nil {
-		if err := blockOverrides.Apply(&blockCtx); err != nil {
+		if err := blockOverrides.Apply(&blockCtx, header, b.ChainConfig()); err != nil {
 			return nil, err
 		}
 		// Override the header so callers that compute gas price from 1559 fee
@@ -931,10 +931,23 @@ func DoEstimateGas(ctx context.Context, b Backend, args TransactionArgs, blockNr
 	}
 	blockCtx := core.NewEVMBlockContext(header, NewChainContext(ctx, b), nil)
 	if blockOverrides != nil {
-		if err := blockOverrides.Apply(&blockCtx); err != nil {
+		if err := blockOverrides.Apply(&blockCtx, header, b.ChainConfig()); err != nil {
 			return 0, err
 		}
 		header = blockOverrides.MakeHeader(header)
+		// The estimator rebuilds the block context from this header. Keep its
+		// blob fields consistent with the overridden timestamp: before Cancun
+		// a header has no excess blob gas, and after Cancun a missing value
+		// means the minimum blob base fee.
+		if blockOverrides.Time != nil {
+			if b.ChainConfig().IsCancun(header.Number, header.Time) {
+				if header.ExcessBlobGas == nil {
+					header.ExcessBlobGas = new(uint64)
+				}
+			} else {
+				header.ExcessBlobGas = nil
+			}
+		}
 	}
 	rules := b.ChainConfig().Rules(blockCtx.BlockNumber, blockCtx.Random != nil, blockCtx.Time)
 	precompiles := vm.ActivePrecompiledContracts(rules)
