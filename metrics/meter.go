@@ -12,6 +12,9 @@ import (
 // Be sure to unregister the meter from the registry once it is of no use to
 // allow for garbage collection.
 func GetOrRegisterMeter(name string, r Registry) *Meter {
+	if guest {
+		return guestMeter
+	}
 	if r == nil {
 		r = DefaultRegistry
 	}

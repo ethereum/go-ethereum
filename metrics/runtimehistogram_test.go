@@ -1,3 +1,5 @@
+//go:build !zkvm
+
 package metrics
 
 import (
