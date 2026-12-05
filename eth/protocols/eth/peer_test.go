@@ -110,6 +110,35 @@ func TestBufferReceiptsNoProgress(t *testing.T) {
 	}
 }
 
+// TestBufferReceiptsEmptyContinuation checks that an empty answer to a
+// continuation request keeps the complete receipt lists delivered before it
+// and drops only the incomplete last list.
+func TestBufferReceiptsEmptyContinuation(t *testing.T) {
+	p := &Peer{receiptBuffer: make(map[uint64]*receiptRequest)}
+	p.receiptBuffer[1] = &receiptRequest{
+		request:    []common.Hash{{0x01}, {0x02}},
+		gasUsed:    []uint64{1_000_000, 1_000_000},
+		numbers:    []uint64{1, 2},
+		timestamps: []uint64{0, 0},
+	}
+	complete := NewReceiptList([]*types.Receipt{{Status: 1, CumulativeGasUsed: 21000}})
+	partial := NewReceiptList([]*types.Receipt{{Status: 1, CumulativeGasUsed: 21000}})
+	if err := p.bufferReceipts(1, []*ReceiptList{complete, partial}, true); err != nil {
+		t.Fatalf("unexpected error for incomplete response: %v", err)
+	}
+	// The continuation request is answered with no receipts.
+	if err := p.bufferReceipts(1, nil, false); err != nil {
+		t.Fatalf("unexpected error for empty continuation response: %v", err)
+	}
+	lists := p.flushReceipts(1)
+	if len(lists) != 1 {
+		t.Fatalf("delivered %d receipt lists, want 1", len(lists))
+	}
+	if lists[0] != complete {
+		t.Fatal("delivered list is not the complete list of the first block")
+	}
+}
+
 func TestValidateBlockReceiptsTransactionCount(t *testing.T) {
 	pragueTime, amsterdamTime := uint64(200), uint64(300)
 	config := &params.ChainConfig{
