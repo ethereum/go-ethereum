@@ -2892,6 +2892,95 @@ func (bc *BlockChain) InsertBlockWithoutSetHead(ctx context.Context, block *type
 	return
 }
 
+// InsertSideChainWithoutSetHead executes a chain of side blocks and persists
+// them along with their states, without touching the canonical chain. Unlike
+// InsertBlockWithoutSetHead it also accepts a chain whose parent state is not
+// live anymore, as long as that state can be rebuilt from the state histories
+// (the EIP-8252 reorg retention window).
+//
+// Rebuilding the parent state rewinds the state database and thereby drops the
+// state of the current head. It is thus only done after all the blocks passed
+// the checks that don't need any state. If a block turns out to be invalid
+// afterwards, the state of the current head is restored by re-executing the
+// canonical blocks above the fork point.
+//
+// The index of the failed block is returned along with the error, or -1 if the
+// failure can't be attributed to a block, e.g. if the parent state is neither
+// live nor recoverable.
+func (bc *BlockChain) InsertSideChainWithoutSetHead(ctx context.Context, chain types.Blocks) (int, error) {
+	if !bc.chainmu.TryLock() {
+		return -1, errChainStopped
+	}
+	defer bc.chainmu.Unlock()
+
+	parent := bc.GetHeader(chain[0].ParentHash(), chain[0].NumberU64()-1)
+	if parent == nil {
+		return -1, consensus.ErrUnknownAncestor
+	}
+	var recovered bool
+	if !bc.HasState(parent.Root) {
+		// The parent is a locally executed block, so its state root can be
+		// trusted. The roots claimed by the side blocks can not, they are
+		// only ever compared against the result of executing the blocks.
+		if !bc.StateRecoverable(parent.Root) {
+			return -1, consensus.ErrPrunedAncestor
+		}
+		if index, err := bc.verifySideChain(chain); err != nil {
+			return index, err
+		}
+		if err := bc.triedb.Recover(parent.Root); err != nil {
+			return -1, err
+		}
+		recovered = true
+	}
+	index, err := bc.insertSideBlocks(ctx, chain)
+	if err != nil && recovered {
+		head := bc.CurrentBlock()
+		if _, err := bc.recoverAncestors(ctx, bc.GetBlock(head.Hash(), head.Number.Uint64()), false); err != nil {
+			log.Error("Failed to restore head state", "number", head.Number, "hash", head.Hash(), "err", err)
+		}
+	}
+	return index, err
+}
+
+// insertSideBlocks executes the given blocks one after the other on top of
+// their live parent state, without touching the canonical chain.
+func (bc *BlockChain) insertSideBlocks(ctx context.Context, chain types.Blocks) (int, error) {
+	for i, block := range chain {
+		if _, _, err := bc.insertChain(ctx, types.Blocks{block}, false, false); err != nil {
+			return i, err
+		}
+		// The insertion is silently aborted if the chain is terminating
+		if !bc.HasBlock(block.Hash(), block.NumberU64()) {
+			return -1, errInsertionInterrupted
+		}
+	}
+	return 0, nil
+}
+
+// verifySideChain runs the header and body checks on a chain of side blocks
+// whose parent state is missing. It returns the index of the first block that
+// failed them.
+func (bc *BlockChain) verifySideChain(chain types.Blocks) (int, error) {
+	headers := make([]*types.Header, len(chain))
+	for i, block := range chain {
+		headers[i] = block.Header()
+	}
+	abort, results := bc.engine.VerifyHeaders(bc, headers)
+	defer close(abort)
+
+	it := newInsertIterator(chain, results, bc.validator)
+	for i := range chain {
+		// The body validator can't find the parent state of any of the blocks,
+		// which is reported once everything else has been checked.
+		_, err := it.next()
+		if err != nil && !errors.Is(err, consensus.ErrPrunedAncestor) && !errors.Is(err, consensus.ErrUnknownAncestor) && !errors.Is(err, ErrKnownBlock) {
+			return i, err
+		}
+	}
+	return 0, nil
+}
+
 // SetCanonical rewinds the chain to set the new head block as the specified
 // block. It's possible that the state of the new head is missing, and it will
 // be recovered in this function as well.

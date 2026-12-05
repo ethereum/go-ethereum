@@ -112,8 +112,9 @@ type ConsensusAPI struct {
 	// (0 = no limit). Configured via ethconfig.Config.EngineMaxReorgDepth.
 	maxReorgDepth uint64
 
-	remoteBlocks *headerQueue  // Cache of remote payloads received
-	localBlocks  *payloadQueue // Cache of local payloads generated
+	remoteBlocks  *headerQueue  // Cache of remote payloads received
+	localBlocks   *payloadQueue // Cache of local payloads generated
+	stashedBlocks *blockStash   // Cache of remote side blocks awaiting their fork point state
 
 	// The forkchoice update and new payload method require us to return the
 	// latest valid hash in an invalid chain. To support that return, we need
@@ -178,6 +179,7 @@ func newConsensusAPIWithoutHeartbeat(eth Backend) *ConsensusAPI {
 		maxReorgDepth:     eth.EngineMaxReorgDepth(),
 		remoteBlocks:      newHeaderQueue(),
 		localBlocks:       newPayloadQueue(),
+		stashedBlocks:     newBlockStash(),
 		invalidBlocksHits: make(map[common.Hash]int),
 		invalidTipsets:    make(map[common.Hash]*types.Header),
 	}
@@ -301,6 +303,15 @@ func (api *ConsensusAPI) forkchoiceUpdated(ctx context.Context, update engine.Fo
 		if res := api.checkInvalidAncestor(update.HeadBlockHash, update.HeadBlockHash); res != nil {
 			return engine.ForkChoiceResponse{PayloadStatus: *res, PayloadID: nil}, nil
 		}
+		// The head might sit on a side branch that newPayload could not execute
+		// as the state of its fork point is not live anymore. Rebuild that state
+		// and import the branch locally instead of syncing it from the network.
+		if res := api.importStashed(ctx, update.HeadBlockHash); res != nil {
+			return engine.ForkChoiceResponse{PayloadStatus: *res, PayloadID: nil}, nil
+		}
+		block = api.eth.BlockChain().GetBlockByHash(update.HeadBlockHash)
+	}
+	if block == nil {
 		header := api.remoteBlocks.get(update.HeadBlockHash)
 		if header == nil {
 			// The head hash is unknown locally, try to resolve it from the `eth` network
@@ -1065,6 +1076,14 @@ func (api *ConsensusAPI) newPayload(ctx context.Context, params engine.Executabl
 	// update after legit payload executions.
 	parent := api.eth.BlockChain().GetBlock(block.ParentHash(), block.NumberU64()-1)
 	if parent == nil {
+		// The parent might be a side block held back for a later forkchoice
+		// update (see below), in which case its descendants are kept with it.
+		if stashed := api.stashedBlocks.get(block.ParentHash()); stashed != nil && stashed.NumberU64()+1 == block.NumberU64() {
+			api.stashedBlocks.put(block)
+			api.remoteBlocks.put(block.Hash(), block.Header())
+			log.Debug("Stashed side block for local import", "number", block.NumberU64(), "hash", block.Hash())
+			return engine.PayloadStatusV1{Status: engine.ACCEPTED}, nil
+		}
 		return api.delayPayloadImport(block), nil
 	}
 	if block.Time() <= parent.Time() {
@@ -1083,8 +1102,19 @@ func (api *ConsensusAPI) newPayload(ctx context.Context, params engine.Executabl
 		}
 	}
 	if !api.eth.BlockChain().HasBlockAndState(block.ParentHash(), block.NumberU64()-1) {
+		// The parent state is not live. If it can be rebuilt from the state
+		// histories (the EIP-8252 reorg retention window), hold the block back
+		// in memory, so that a later forkchoiceUpdated can import its branch
+		// locally instead of syncing it from the network. The block is neither
+		// executed nor written to the database here: rebuilding the parent
+		// state would drop the state of the current head.
 		api.remoteBlocks.put(block.Hash(), block.Header())
-		log.Warn("State not available, ignoring new payload")
+		if api.eth.BlockChain().StateRecoverable(parent.Root()) {
+			api.stashedBlocks.put(block)
+			log.Info("Stashed side block for local import", "number", block.NumberU64(), "hash", block.Hash())
+		} else {
+			log.Warn("State not available, ignoring new payload")
+		}
 		return engine.PayloadStatusV1{Status: engine.ACCEPTED}, nil
 	}
 	log.Trace("Inserting block without sethead", "hash", block.Hash(), "number", block.Number())
@@ -1141,6 +1171,53 @@ func (api *ConsensusAPI) newPayload(ctx context.Context, params engine.Executabl
 		*ow, _ = rlp.EncodeToBytes(proofs)
 	}
 	return engine.PayloadStatusV1{Status: engine.VALID, Witness: ow, LatestValidHash: &hash}, nil
+}
+
+// importStashed imports the side branch leading up to the given head, if
+// newPayload held it back because the state of its fork point was not live.
+// It returns the payload status to report if the branch turns out to be
+// invalid, and nil otherwise. In the latter case the head is available in the
+// chain afterwards, unless there was nothing to import or the import could not
+// be done locally.
+func (api *ConsensusAPI) importStashed(ctx context.Context, head common.Hash) *engine.PayloadStatusV1 {
+	// Gather the held back blocks down to the one extending the local chain
+	var (
+		chain    types.Blocks
+		complete bool
+	)
+	for block := api.stashedBlocks.get(head); block != nil && !complete; block = api.stashedBlocks.get(block.ParentHash()) {
+		chain = append(chain, block)
+		complete = api.eth.BlockChain().HasBlock(block.ParentHash(), block.NumberU64()-1)
+	}
+	if !complete {
+		return nil
+	}
+	slices.Reverse(chain)
+
+	log.Info("Importing stashed side branch", "blocks", len(chain), "first", chain[0].NumberU64(), "head", head)
+	index, err := api.eth.BlockChain().InsertSideChainWithoutSetHead(ctx, chain)
+	if err == nil {
+		api.stashedBlocks.remove(chain)
+		return nil
+	}
+	if index < 0 {
+		// The branch could not be imported, but none of its blocks is to blame
+		log.Warn("Failed to import stashed side branch", "head", head, "err", err)
+		return nil
+	}
+	api.stashedBlocks.remove(chain)
+
+	bad := chain[index]
+	log.Warn("Stashed side branch is invalid", "number", bad.NumberU64(), "hash", bad.Hash(), "head", head, "err", err)
+
+	api.invalidLock.Lock()
+	api.invalidBlocksHits[bad.Hash()] = 1
+	api.invalidTipsets[bad.Hash()] = bad.Header()
+	api.invalidTipsets[head] = bad.Header()
+	api.invalidLock.Unlock()
+
+	res := api.invalid(err, api.eth.BlockChain().GetHeader(bad.ParentHash(), bad.NumberU64()-1))
+	return &res
 }
 
 // delayPayloadImport stashes the given block away for import at a later time,
