@@ -1141,7 +1141,8 @@ func (st *stateTransition) chargeCallRecipientEIP2780(value *uint256.Int) bool {
 			return false
 		}
 	}
-	if target, delegated := types.ParseDelegation(st.state.GetCode(to)); delegated {
+	// A delegation at a protocol verifier's address is not followed (EIP-8141).
+	if target, delegated := types.ParseDelegation(st.state.GetCode(to)); delegated && !st.evm.IsProtocolVerifier(to) {
 		// Pay the delegation-target access before the target is warmed and
 		// its code resolved (loaded).
 		cost := vm.GasCosts{ExecutionGas: params.ColdAccountAccessAmsterdam}

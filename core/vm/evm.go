@@ -42,6 +42,9 @@ type (
 )
 
 func (evm *EVM) precompile(addr common.Address) (PrecompiledContract, bool) {
+	if evm.IsProtocolVerifier(addr) {
+		return claimOnly{}, true
+	}
 	p, ok := evm.precompiles[addr]
 	return p, ok
 }
@@ -747,6 +750,11 @@ func (evm *EVM) resolveCode(addr common.Address) []byte {
 		return code
 	}
 	if target, ok := types.ParseDelegation(code); ok {
+		// A delegation to a protocol verifier resolves to empty code, as one
+		// to a precompile does (EIP-8141).
+		if evm.IsProtocolVerifier(target) {
+			return nil
+		}
 		// Note we only follow one level of delegation.
 		return evm.StateDB.GetCode(target)
 	}
@@ -761,6 +769,9 @@ func (evm *EVM) resolveCodeHash(addr common.Address) common.Hash {
 	if evm.chainRules.IsPrague {
 		code := evm.StateDB.GetCode(addr)
 		if target, ok := types.ParseDelegation(code); ok {
+			if evm.IsProtocolVerifier(target) {
+				return types.EmptyCodeHash
+			}
 			// Note we only follow one level of delegation.
 			return evm.StateDB.GetCodeHash(target)
 		}
