@@ -31,6 +31,7 @@ import (
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/filtermaps"
+	"github.com/ethereum/go-ethereum/core/logindex/logquery"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
@@ -572,3 +573,7 @@ func (b *backendMock) NewMatcherBackend() filtermaps.MatcherBackend { return nil
 
 func (b *backendMock) HistoryPruningCutoff() uint64       { return 0 }
 func (b *backendMock) HistoryRetention() HistoryRetention { return HistoryRetention{} }
+func (b *backendMock) LogQuery() *logquery.Matcher        { panic("implement me") }
+func (b *backendMock) ChainView(hash common.Hash, number uint64) *core.ChainView {
+	panic("implement me")
+}

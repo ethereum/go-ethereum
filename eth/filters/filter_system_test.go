@@ -29,6 +29,7 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/filtermaps"
+	"github.com/ethereum/go-ethereum/core/logindex/logquery"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -167,6 +168,14 @@ func (b *testBackend) CurrentView() *filtermaps.ChainView {
 
 func (b *testBackend) NewMatcherBackend() filtermaps.MatcherBackend {
 	return b.fm.NewMatcherBackend()
+}
+
+func (b *testBackend) LogQuery() *logquery.Matcher {
+	panic("implement me")
+}
+
+func (b *testBackend) ChainView(hash common.Hash, number uint64) *core.ChainView {
+	panic("implement me")
 }
 
 func (b *testBackend) startFilterMaps(history uint64, disabled bool, params filtermaps.Params) {

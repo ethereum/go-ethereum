@@ -18,6 +18,7 @@ package common
 
 import (
 	"iter"
+	"sort"
 )
 
 // Range represents a range of integers.
@@ -27,7 +28,11 @@ type Range[T uint32 | uint64] struct {
 
 // NewRange creates a new range based of first element and number of elements.
 func NewRange[T uint32 | uint64](first, count T) Range[T] {
-	return Range[T]{first, first + count}
+	afterLast := first + count
+	if afterLast < first {
+		panic("range overflow")
+	}
+	return Range[T]{first, afterLast}
 }
 
 // First returns the first element of the range.
@@ -97,6 +102,12 @@ func (r Range[T]) Intersection(q Range[T]) Range[T] {
 
 // Union returns the union of two ranges. Panics for gapped ranges.
 func (r Range[T]) Union(q Range[T]) Range[T] {
+	if r.IsEmpty() {
+		return q
+	}
+	if q.IsEmpty() {
+		return r
+	}
 	if max(r.first, q.first) > min(r.afterLast, q.afterLast) {
 		panic("cannot create union; gap between ranges")
 	}
@@ -112,4 +123,190 @@ func (r Range[T]) Iter() iter.Seq[T] {
 			}
 		}
 	}
+}
+
+func (r Range[T]) IterReverse() iter.Seq[T] {
+	return func(yield func(T) bool) {
+		for i := r.afterLast; i > r.first; i-- {
+			if !yield(i - 1) {
+				break
+			}
+		}
+	}
+}
+
+type RangeSet[T uint32 | uint64] []Range[T]
+
+func (a RangeSet[T]) Includes(v T) bool {
+	for _, r := range a {
+		if r.Includes(v) {
+			return true
+		}
+	}
+	return false
+}
+
+type rangeBoundary[T uint32 | uint64] struct {
+	v T
+	d int
+}
+
+type rangeBoundaries[T uint32 | uint64] []rangeBoundary[T]
+
+func (rb *rangeBoundaries[T]) add(r Range[T], d int) {
+	*rb = append((*rb), rangeBoundary[T]{v: r.First(), d: d}, rangeBoundary[T]{v: r.AfterLast(), d: -d})
+}
+
+func (rb rangeBoundaries[T]) makeSet(threshold int) RangeSet[T] {
+	res := make(RangeSet[T], 0, len(rb)/2)
+	sort.Slice(rb, func(i, j int) bool {
+		return rb[i].v < rb[j].v
+	})
+	var (
+		sum     int
+		lastCmp bool
+		start   T
+	)
+	for i, r := range rb {
+		sum += r.d
+		cmp := sum >= threshold
+		if cmp != lastCmp && (i == len(rb)-1 || rb[i+1].v != r.v) {
+			if cmp {
+				start = r.v
+			} else {
+				res = append(res, NewRange[T](start, r.v-start))
+			}
+			lastCmp = cmp
+		}
+	}
+	return res
+}
+
+func (a RangeSet[T]) Intersection(b RangeSet[T]) RangeSet[T] {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	rb := make(rangeBoundaries[T], 0, (len(a)+len(b))*2)
+	for _, r := range a {
+		rb.add(r, 1)
+	}
+	for _, r := range b {
+		rb.add(r, 1)
+	}
+	return rb.makeSet(2)
+}
+
+func (a RangeSet[T]) Difference(b RangeSet[T]) RangeSet[T] {
+	if len(a) == 0 {
+		return nil
+	}
+	if len(b) == 0 {
+		return a
+	}
+	rb := make(rangeBoundaries[T], 0, (len(a)+len(b))*2)
+	for _, r := range a {
+		rb.add(r, 1)
+	}
+	for _, r := range b {
+		rb.add(r, -1)
+	}
+	return rb.makeSet(1)
+}
+
+func (a RangeSet[T]) Union(b RangeSet[T]) RangeSet[T] {
+	if len(a) == 0 {
+		return b
+	}
+	if len(b) == 0 {
+		return a
+	}
+	rb := make(rangeBoundaries[T], 0, (len(a)+len(b))*2)
+	for _, r := range a {
+		rb.add(r, 1)
+	}
+	for _, r := range b {
+		rb.add(r, 1)
+	}
+	return rb.makeSet(1)
+}
+
+// iter iterates all integers in the range set.
+func (r RangeSet[T]) Iter() iter.Seq[T] {
+	return func(yield func(T) bool) {
+		for _, rr := range r {
+			for i := range rr.Iter() {
+				if !yield(i) {
+					break
+				}
+			}
+		}
+	}
+}
+
+func (r RangeSet[T]) IterReverse() iter.Seq[T] {
+	return func(yield func(T) bool) {
+		for i := len(r) - 1; i >= 0; i-- {
+			rr := r[i]
+			for i := range rr.IterReverse() {
+				if !yield(i) {
+					break
+				}
+			}
+		}
+	}
+}
+
+func (a RangeSet[T]) Count() T {
+	var count T
+	for _, r := range a {
+		count += r.Count()
+	}
+	return count
+}
+
+func (a RangeSet[T]) SingleRange() Range[T] {
+	if len(a) > 1 {
+		panic("singleRange called for non-continuous RangeSet")
+	}
+	if len(a) == 1 {
+		return a[0]
+	}
+	return NewRange[T](0, 0)
+}
+
+func SingleRangeSet[T uint32 | uint64](r Range[T]) RangeSet[T] {
+	if r.IsEmpty() {
+		return nil
+	}
+	return RangeSet[T]{r}
+}
+
+func (a RangeSet[T]) Equal(b RangeSet[T]) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i, r := range a {
+		if b[i] != r {
+			return false
+		}
+	}
+	return true
+}
+
+func (a RangeSet[T]) IsEmpty() bool {
+	return len(a) == 0
+}
+
+func (a RangeSet[T]) Last() T {
+	if len(a) == 0 {
+		panic("last item of empty range set is not allowed")
+	}
+	return a[len(a)-1].Last()
+}
+
+func (a RangeSet[T]) LastSection() Range[T] {
+	if len(a) == 0 {
+		return Range[T]{}
+	}
+	return a[len(a)-1]
 }
