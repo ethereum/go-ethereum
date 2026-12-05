@@ -110,9 +110,9 @@ func CreateBloom(receipt *Receipt) Bloom {
 		buf [6]byte
 	)
 	for _, log := range receipt.Logs {
-		bin.AddWithBuffer(log.Address.Bytes(), &buf)
-		for _, b := range log.Topics {
-			bin.AddWithBuffer(b[:], &buf)
+		bin.AddWithBuffer(log.Address[:], &buf)
+		for k := range log.Topics {
+			bin.AddWithBuffer(log.Topics[k][:], &buf)
 		}
 	}
 	return bin
@@ -130,13 +130,6 @@ func MergeBloom(receipts Receipts) Bloom {
 		}
 	}
 	return bin
-}
-
-// Bloom9 returns the bloom filter for the given data
-func Bloom9(data []byte) []byte {
-	var b Bloom
-	b.SetBytes(data)
-	return b.Bytes()
 }
 
 // bloomValues returns the bytes (index-value pairs) to set for the given data

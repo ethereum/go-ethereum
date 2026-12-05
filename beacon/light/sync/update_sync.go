@@ -62,7 +62,6 @@ const (
 	ssNeedParent             // cp header slot %32 != 0, need parent to check epoch boundary
 	ssParentRequested        // cp parent header requested
 	ssPrintStatus            // has all necessary info, print log message if init still not successful
-	ssDone                   // log message printed, no more action required
 )
 
 type serverState struct {
@@ -99,7 +98,10 @@ func (s *CheckpointInit) Process(requester request.Requester, events []request.E
 			case ssDefault:
 				if resp != nil {
 					if checkpoint := resp.(*types.BootstrapData); checkpoint.Header.Hash() == common.Hash(req.(ReqCheckpointData)) {
-						s.chain.CheckpointInit(*checkpoint)
+						err := s.chain.CheckpointInit(*checkpoint)
+						if err != nil {
+							return
+						}
 						s.initialized = true
 						return
 					}
@@ -180,7 +182,8 @@ func (s *CheckpointInit) Process(requester request.Requester, events []request.E
 		default:
 			log.Error("blsync: checkpoint not available, but reported as finalized; specified checkpoint hash might be too old", "server", server.Name())
 		}
-		s.serverState[server] = serverState{state: ssDone}
+		s.serverState[server] = serverState{state: ssDefault}
+		requester.Fail(server, "checkpoint init failed")
 	}
 }
 
@@ -333,7 +336,7 @@ func (s *ForwardUpdateSync) Process(requester request.Requester, events []reques
 	for s.processQueue != nil {
 		u := s.processQueue[0]
 		if !s.processResponse(requester, u) {
-			break
+			break // wait for the periods before it
 		}
 		s.unlockRange(u.sid, u.request)
 		s.processQueue = s.processQueue[1:]
@@ -376,23 +379,24 @@ func (s *ForwardUpdateSync) Process(requester request.Requester, events []reques
 }
 
 // processResponse adds the fetched updates and committees to the committee chain.
-// Returns true in case of full or partial success.
-func (s *ForwardUpdateSync) processResponse(requester request.Requester, u updateResponse) (success bool) {
+// Returns false if the response can't be processed yet because of a gap before its
+// first period; otherwise the response is done with (fully, partly or not at all
+// added: the periods not added are requested again).
+func (s *ForwardUpdateSync) processResponse(requester request.Requester, u updateResponse) (done bool) {
 	for i, update := range u.response.Updates {
 		if err := s.chain.InsertUpdate(update, u.response.Committees[i]); err != nil {
 			if err == light.ErrInvalidPeriod {
 				// there is a gap in the update periods; stop processing without
 				// failing and try again next time
-				return
+				return i > 0
 			}
 			if err == light.ErrInvalidUpdate || err == light.ErrWrongCommitteeRoot || err == light.ErrCannotReorg {
 				requester.Fail(u.sid.Server, "invalid update received")
 			} else {
 				log.Error("Unexpected InsertUpdate error", "error", err)
 			}
-			return
+			return true
 		}
-		success = true
 	}
-	return
+	return true
 }

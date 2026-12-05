@@ -37,6 +37,9 @@ type Batch interface {
 
 	// Replay replays the batch contents.
 	Replay(w KeyValueWriter) error
+
+	// Close closes the batch and releases all associated resources.
+	Close()
 }
 
 // Batcher wraps the NewBatch method of a backing data store.
@@ -47,6 +50,17 @@ type Batcher interface {
 
 	// NewBatchWithSize creates a write-only database batch with pre-allocated buffer.
 	NewBatchWithSize(size int) Batch
+}
+
+// Ingester supports bulk writes through file ingestion.
+type Ingester interface {
+	// NewIngestBatch creates a write-only batch with pre-allocated buffer, whose
+	// accumulated data is committed by being ingested into the host database as
+	// a whole, bypassing the write-ahead log. Callers that depend on the
+	// durability of earlier ordinary writes must call SyncKeyValue first.
+	//
+	// It is intended for bulk writes. Range deletion is not supported.
+	NewIngestBatch(size int) Batch
 }
 
 // HookedBatch wraps an arbitrary batch where each operation may be hooked into

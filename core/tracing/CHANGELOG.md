@@ -4,6 +4,11 @@ All notable changes to the tracing interface will be documented in this file.
 
 ## [Unreleased]
 
+### Behavior changes
+
+- `OnOpcode` and `OnOpcodeV2` now report zero cost when `err` is non-nil. `OnFault` and `OnFaultV2` always report zero cost. This replaces the computed or partial costs previously reported for error events. Zero means the cost is omitted, not that the failed opcode consumes no gas. A pre-execution opcode event may already have reported the computed cost before the fault event.
+- Explicit `REVERT` emits the computed cost through the opcode hook and reports `ErrExecutionReverted`, return data and `reverted == true` through the exit hook. It no longer emits a fault event. Preparation failures such as memory expansion running out of gas still report an opcode error with zero cost.
+
 ### Deprecated methods
 
 - `OnCodeChange(addr common.Address, prevCodeHash common.Hash, prevCode []byte, codeHash common.Hash, code []byte)`: This hook is deprecated in favor of `OnCodeChangeV2` which includes a reason parameter ([#32525](https://github.com/ethereum/go-ethereum/pull/32525)).
@@ -12,9 +17,29 @@ All notable changes to the tracing interface will be documented in this file.
 
 - `OnCodeChangeV2(addr common.Address, prevCodeHash common.Hash, prevCode []byte, codeHash common.Hash, code []byte, reason CodeChangeReason)`: This hook is called when a code change occurs. It is a successor to `OnCodeChange` with an additional reason parameter ([#32525](https://github.com/ethereum/go-ethereum/pull/32525)).
 
+EIP-8037 splits gas into an execution and a state dimension, so every hook that carried a `uint64` amount has a `V2` successor carrying the `Gas` vector instead. The V1 hooks are **not** deprecated: they keep reporting the execution dimension and fire unchanged across the fork, which is all a tracer that does not care about state gas needs. Registering both variants of a pair is a mistake — only V2 is invoked.
+
+- `OnGasChangeV2(old, new Gas, reason GasChangeReason)`: successor to `OnGasChange`. The dimension that did not change is passed through unchanged, so consumers always see the complete vector.
+- `OnEnterV2(depth int, typ byte, from common.Address, to common.Address, input []byte, gas Gas, value *big.Int)`: successor to `OnEnter`, reporting the frame's complete entry budget.
+- `OnExitV2(depth int, output []byte, gasLeft Gas, err error, reverted bool)`: successor to `OnExit`. It reports the budget the frame leaves behind. EVM frame exits also provide `gasLeft.UsedExecution` and the signed `gasLeft.UsedState` from the frame's accounting. State charges can spill into the execution budget, so subtracting each entry and exit balance does not give its usage.
+- `OnOpcodeV2(pc uint64, op byte, gas Gas, cost OpCost, scope OpContext, rData []byte, depth int, err error)` and `OnFaultV2(pc uint64, op byte, gas Gas, cost OpCost, scope OpContext, depth int, err error)`: successors to `OnOpcode` and `OnFault`. `cost.State` is signed: it is the net state gas the opcode charges before any frame it creates is entered, negative when the opcode refills state gas. Note that `gas.Execution - cost.Execution` is not the balance after the opcode when a state charge exceeds the reservoir and spills into the execution dimension; the sum of both dimensions is conserved instead.
+- `OnTxEndV2(receipt *types.Receipt, usage *TxGasUsage, err error)`: successor to `OnTxEnd`, additionally reporting the transaction's EIP-8037 settlement: its contribution to the block's execution- and state-gas counters and its refund. `usage` is nil before Amsterdam, when the transaction failed validation, and when a message was executed without being settled as a transaction (e.g. `core/vm/runtime`).
+
 ### New types
 
 - `CodeChangeReason` is a new type used to provide a reason for code changes. It includes various reasons such as contract creation, genesis initialization, EIP-7702 authorization, self-destruct, and revert operations ([#32525](https://github.com/ethereum/go-ethereum/pull/32525)).
+- `Gas` is the two-dimensional gas vector introduced by EIP-8037, pairing ordinary execution gas with the state-access dimension. The `State` field is always zero before the fork.
+- `OpCost` is the two-dimensional cost of an opcode reported by `OnOpcodeV2` and `OnFaultV2`: execution gas, and the signed net state gas the opcode charges or refills.
+- `GasChangeHookV2`, `EnterHookV2`, `ExitHookV2`, `OpcodeHookV2`, `FaultHookV2` and `TxEndHookV2` are the hook signatures of the methods above.
+- `TxGasUsage` is the EIP-8037 settlement of a transaction reported by `OnTxEndV2`.
+
+### Modified types
+
+- `VMContext` gains the `Rules` field, the chain rules in effect for the execution, so tracers can tell whether the gas they are handed has a state dimension (EIP-8037) without a chain config of their own.
+- `Hooks` gains the `OnGasChangeV2`, `OnEnterV2`, `OnExitV2`, `OnOpcodeV2`, `OnFaultV2` and `OnTxEndV2` fields. Within each pair the V2 hook takes precedence; the V1 hook is invoked only when no V2 hook is registered.
+- `GasChangeReason` has a new value `GasChangeStateGasRepaid`, reported after `GasChangeCallLeftOverRefunded` when the merge of a child moves state-gas from the reservoir back to `gas_left`, repaying execution gas the frame had lent to a state charge the child refilled (EIP-8037). Previously that movement was folded into the leftover-refunded event, which then rose by more than the child had actually returned.
+- `GasChangeReason` has a new value `GasChangeTxGasForwarded`, reported when the transaction hands its whole budget to the top-level frame. The receiving side was already reported as `GasChangeCallInitialBalance`, but the giving side was not, leaving a hole in the event stream at the transaction level.
+- `GasChangeReason` has a new value `GasChangeRefundRevertedState`, reported when a reverting frame is refilled the state-gas its rolled back state creations had paid for (EIP-8037). Previously a revert emitted no gas change at all, so the refill was invisible to tracers.
 
 ## [v1.15.4](https://github.com/ethereum/go-ethereum/releases/tag/v1.15.4)
 

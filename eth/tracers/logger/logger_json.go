@@ -37,6 +37,8 @@ type callFrameMarshaling struct {
 	Gas   math.HexOrDecimal64
 	Value *hexutil.Big
 	Type  string `json:"type"` // adds call to Type() in MarshalJSON
+
+	StateGasReservoir math.HexOrDecimal64
 }
 
 // callFrame is emitted every call frame entered.
@@ -47,6 +49,9 @@ type callFrame struct {
 	Input []byte         `json:"input,omitempty"`
 	Gas   uint64         `json:"gas"`
 	Value *big.Int       `json:"value"`
+
+	// EIP-8037 state gas reservoir at frame entry, omitted when zero.
+	StateGasReservoir uint64 `json:"stateGasReservoir,omitempty"`
 }
 
 // Type formats the call type in a human-readable format.
@@ -59,61 +64,103 @@ type jsonLogger struct {
 	cfg     *Config
 	env     *tracing.VMContext
 	hooks   *tracing.Hooks
+	written *countingWriter
+	pending pendingJSONLog
+
+	callFrames bool          // whether entered frames are written out
+	frames     []tracing.Gas // entry budgets of the open frames
+}
+
+// pendingJSONLog owns an encoded pre-execution snapshot until it can be written
+// with the opcode's final outcome.
+type pendingJSONLog struct {
+	data  json.RawMessage
+	pc    uint64
+	op    byte
+	depth int
 }
 
 // NewJSONLogger creates a new EVM tracer that prints execution steps as JSON objects
 // into the provided stream.
 func NewJSONLogger(cfg *Config, writer io.Writer) *tracing.Hooks {
-	l := &jsonLogger{encoder: json.NewEncoder(writer), cfg: cfg}
+	cw := &countingWriter{w: writer}
+	l := &jsonLogger{encoder: json.NewEncoder(cw), cfg: cfg, written: cw}
 	if l.cfg == nil {
 		l.cfg = &Config{}
 	}
 	l.hooks = &tracing.Hooks{
-		OnTxStart:         l.OnTxStart,
-		OnSystemCallStart: l.onSystemCallStart,
-		OnExit:            l.OnExit,
-		OnOpcode:          l.OnOpcode,
-		OnFault:           l.OnFault,
+		OnTxStart:           l.OnTxStart,
+		OnTxEnd:             l.OnTxEnd,
+		OnSystemCallStartV2: l.onSystemCallStart,
+		OnEnterV2:           l.OnEnter,
+		OnExitV2:            l.OnExit,
+		OnOpcodeV2:          l.OnOpcode,
+		OnFaultV2:           l.OnFault,
 	}
 	return l.hooks
 }
 
-// NewJSONLoggerWithCallFrames creates a new EVM tracer that prints execution steps as JSON objects
-// into the provided stream. It also includes call frames in the output.
+// NewJSONLoggerWithCallFrames creates a new EVM tracer that prints execution
+// steps as JSON objects into the provided stream. It also includes call frames
+// in the output.
 func NewJSONLoggerWithCallFrames(cfg *Config, writer io.Writer) *tracing.Hooks {
-	l := &jsonLogger{encoder: json.NewEncoder(writer), cfg: cfg}
+	cw := &countingWriter{w: writer}
+	l := &jsonLogger{
+		encoder:    json.NewEncoder(cw),
+		cfg:        cfg,
+		written:    cw,
+		callFrames: true,
+	}
 	if l.cfg == nil {
 		l.cfg = &Config{}
 	}
 	l.hooks = &tracing.Hooks{
-		OnTxStart:         l.OnTxStart,
-		OnSystemCallStart: l.onSystemCallStart,
-		OnEnter:           l.OnEnter,
-		OnExit:            l.OnExit,
-		OnOpcode:          l.OnOpcode,
-		OnFault:           l.OnFault,
+		OnTxStart:           l.OnTxStart,
+		OnTxEnd:             l.OnTxEnd,
+		OnSystemCallStartV2: l.onSystemCallStart,
+		OnEnterV2:           l.OnEnter,
+		OnExitV2:            l.OnExit,
+		OnOpcodeV2:          l.OnOpcode,
+		OnFaultV2:           l.OnFault,
 	}
 	return l.hooks
 }
 
-func (l *jsonLogger) OnFault(pc uint64, op byte, gas uint64, cost uint64, scope tracing.OpContext, depth int, err error) {
-	// TODO: Add rData to this interface as well
-	l.OnOpcode(pc, op, gas, cost, scope, nil, depth, err)
+func (l *jsonLogger) OnFault(pc uint64, op byte, _ tracing.Gas, _ tracing.OpCost, _ tracing.OpContext, depth int, err error) {
+	if err == nil || l.pending.data == nil || l.pending.pc != pc || l.pending.op != op || l.pending.depth != depth {
+		return
+	}
+	var log StructLog
+	if json.Unmarshal(l.pending.data, &log) != nil {
+		return
+	}
+	log.Err = err
+	log.GasCost = 0
+	log.StateGasCost = 0
+	l.pending.data, _ = log.MarshalJSON()
+	l.flush()
 }
 
-func (l *jsonLogger) OnOpcode(pc uint64, op byte, gas, cost uint64, scope tracing.OpContext, rData []byte, depth int, err error) {
+func (l *jsonLogger) OnOpcode(pc uint64, op byte, gas tracing.Gas, cost tracing.OpCost, scope tracing.OpContext, rData []byte, depth int, err error) {
+	l.flush()
+
+	if l.cfg.Limit != 0 && l.written.n > l.cfg.Limit {
+		return
+	}
 	memory := scope.MemoryData()
 	stack := scope.StackData()
 
 	log := StructLog{
-		Pc:            pc,
-		Op:            vm.OpCode(op),
-		Gas:           gas,
-		GasCost:       cost,
-		MemorySize:    len(memory),
-		Depth:         depth,
-		RefundCounter: l.env.StateDB.GetRefund(),
-		Err:           err,
+		Pc:                pc,
+		Op:                vm.OpCode(op),
+		Gas:               gas.Execution,
+		GasCost:           cost.Execution,
+		MemorySize:        len(memory),
+		Depth:             depth,
+		RefundCounter:     l.env.StateDB.GetRefund(),
+		Err:               err,
+		StateGasCost:      cost.State,
+		StateGasReservoir: gas.State,
 	}
 	if l.cfg.EnableMemory {
 		log.Memory = memory
@@ -124,10 +171,30 @@ func (l *jsonLogger) OnOpcode(pc uint64, op byte, gas, cost uint64, scope tracin
 	if l.cfg.EnableReturnData {
 		log.ReturnData = rData
 	}
-	l.encoder.Encode(log)
+	entry, _ := log.MarshalJSON()
+	l.pending = pendingJSONLog{
+		data:  entry,
+		pc:    pc,
+		op:    op,
+		depth: depth,
+	}
+	if err != nil {
+		l.flush()
+	}
 }
 
-func (l *jsonLogger) onSystemCallStart() {
+func (l *jsonLogger) flush() {
+	if l.pending.data == nil {
+		return
+	}
+	entry := l.pending.data
+	l.pending.data = nil
+	l.encoder.Encode(entry)
+}
+
+func (l *jsonLogger) onSystemCallStart(*tracing.VMContext) {
+	l.flush()
+
 	// Process no events while in system call.
 	hooks := *l.hooks
 	*l.hooks = tracing.Hooks{
@@ -137,14 +204,21 @@ func (l *jsonLogger) onSystemCallStart() {
 	}
 }
 
-// OnEnter is not enabled by default.
-func (l *jsonLogger) OnEnter(depth int, typ byte, from common.Address, to common.Address, input []byte, gas uint64, value *big.Int) {
+// OnEnter flushes the parent opcode before any child-frame output.
+func (l *jsonLogger) OnEnter(depth int, typ byte, from common.Address, to common.Address, input []byte, gas tracing.Gas, value *big.Int) {
+	l.flush()
+	l.frames = append(l.frames, gas)
+
+	if !l.callFrames || l.cfg.Limit != 0 && l.written.n > l.cfg.Limit {
+		return
+	}
 	frame := callFrame{
-		op:    vm.OpCode(typ),
-		From:  from,
-		To:    to,
-		Gas:   gas,
-		Value: value,
+		op:                vm.OpCode(typ),
+		From:              from,
+		To:                to,
+		Gas:               gas.Execution,
+		Value:             value,
+		StateGasReservoir: gas.State,
 	}
 	if l.cfg.EnableMemory {
 		frame.Input = input
@@ -152,7 +226,19 @@ func (l *jsonLogger) OnEnter(depth int, typ byte, from common.Address, to common
 	l.encoder.Encode(frame)
 }
 
-func (l *jsonLogger) OnExit(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
+func (l *jsonLogger) OnExit(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+	l.flush()
+
+	var gasUsed uint64
+	if n := len(l.frames); n > 0 {
+		if entry := l.frames[n-1]; entry.Execution > gasLeft.Execution {
+			gasUsed = entry.Execution - gasLeft.Execution
+		}
+		l.frames = l.frames[:n-1]
+	}
+	if l.cfg.Limit != 0 && l.written.n > l.cfg.Limit {
+		return
+	}
 	type endLog struct {
 		Output  string              `json:"output"`
 		GasUsed math.HexOrDecimal64 `json:"gasUsed"`
@@ -166,5 +252,10 @@ func (l *jsonLogger) OnExit(depth int, output []byte, gasUsed uint64, err error,
 }
 
 func (l *jsonLogger) OnTxStart(env *tracing.VMContext, tx *types.Transaction, from common.Address) {
+	l.flush()
 	l.env = env
+}
+
+func (l *jsonLogger) OnTxEnd(_ *types.Receipt, _ error) {
+	l.flush()
 }

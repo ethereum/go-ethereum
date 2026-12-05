@@ -102,7 +102,7 @@ func (env *testEnv) setGasTip(gasTip uint64) {
 func (env *testEnv) makeTx(nonce uint64, gasPrice *big.Int) *types.Transaction {
 	if nonce == 0 {
 		head := env.chain.CurrentHeader()
-		state, _ := env.chain.StateAt(head.Root)
+		state, _ := env.chain.StateAt(head.Root, head.Number, head.Time)
 		nonce = state.GetNonce(address)
 	}
 	if gasPrice == nil {
@@ -114,7 +114,7 @@ func (env *testEnv) makeTx(nonce uint64, gasPrice *big.Int) *types.Transaction {
 
 func (env *testEnv) makeTxs(n int) []*types.Transaction {
 	head := env.chain.CurrentHeader()
-	state, _ := env.chain.StateAt(head.Root)
+	state, _ := env.chain.StateAt(head.Root, head.Number, head.Time)
 	nonce := state.GetNonce(address)
 
 	var txs []*types.Transaction
@@ -167,6 +167,46 @@ func TestResubmit(t *testing.T) {
 
 	if len(allCopy) != len(txs) {
 		t.Fatalf("Unexpected transactions being tracked, got: %d, want: %d", len(allCopy), len(txs))
+	}
+}
+
+// Tests that recheck drops senders which no longer have any transaction to
+// track, while retaining senders that still have non-stale transactions.
+func TestRecheckPrunesEmptySender(t *testing.T) {
+	env := newTestEnv(t, 10, 0, "")
+	defer env.close()
+
+	env.tracker.TrackAll(env.makeTxs(2))
+	env.commit()
+
+	// The first transaction is mined and the second one is still pending, so
+	// the sender must remain tracked and the pending transaction resubmitted.
+	resubmit := env.tracker.recheck(false)
+	if len(resubmit) != 1 {
+		t.Fatalf("Unexpected transactions to resubmit, got: %d, want: 1", len(resubmit))
+	}
+	env.tracker.mu.Lock()
+	if have := len(env.tracker.byAddr); have != 1 {
+		t.Errorf("Unexpected number of tracked senders, got: %d, want: 1", have)
+	}
+	if have := len(env.tracker.all); have != 1 {
+		t.Errorf("Unexpected number of tracked transactions, got: %d, want: 1", have)
+	}
+	env.tracker.mu.Unlock()
+
+	// The second transaction is mined as well, after which the sender should
+	// be dropped from the tracker.
+	env.commit()
+	if resubmit := env.tracker.recheck(false); len(resubmit) != 0 {
+		t.Fatalf("Unexpected transactions to resubmit, got: %d, want: 0", len(resubmit))
+	}
+	env.tracker.mu.Lock()
+	defer env.tracker.mu.Unlock()
+	if have := len(env.tracker.byAddr); have != 0 {
+		t.Errorf("Empty senders not pruned, got: %d", have)
+	}
+	if have := len(env.tracker.all); have != 0 {
+		t.Errorf("Stale transactions not dropped, got: %d", have)
 	}
 }
 

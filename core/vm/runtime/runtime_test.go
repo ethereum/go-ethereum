@@ -65,6 +65,21 @@ func TestDefaults(t *testing.T) {
 	if cfg.BlockNumber == nil {
 		t.Error("expected block number to be non nil")
 	}
+	if cfg.Random == nil {
+		t.Error("expected Random to be non nil")
+	}
+}
+
+func TestDefaultsPreserveRandom(t *testing.T) {
+	h := common.HexToHash("0x01")
+	cfg := &Config{Random: &h}
+	setDefaults(cfg)
+	if cfg.Random == nil {
+		t.Fatal("expected Random to remain non-nil")
+	}
+	if *cfg.Random != h {
+		t.Fatalf("expected Random to be preserved, got %x, want %x", *cfg.Random, h)
+	}
 }
 
 func TestEVM(t *testing.T) {
@@ -460,7 +475,7 @@ func BenchmarkSimpleLoop(b *testing.B) {
 		Op(vm.POP).Jump(lbl).Bytes() // pop return value and jump to label
 
 	p, lbl = program.New().Jumpdest()
-	callInexistant := p.
+	callInexistent := p.
 		Call(nil, 0xff, 0, 0, 0, 0, 0).
 		Op(vm.POP).Jump(lbl).Bytes() // pop return value and jump to label
 
@@ -500,7 +515,7 @@ func BenchmarkSimpleLoop(b *testing.B) {
 	benchmarkNonModifyingCode(100000000, callIdentity, "call-identity-100M", "", b)
 	benchmarkNonModifyingCode(100000000, loopingCode, "loop-100M", "", b)
 	benchmarkNonModifyingCode(100000000, loopingCode2, "loop2-100M", "", b)
-	benchmarkNonModifyingCode(100000000, callInexistant, "call-nonexist-100M", "", b)
+	benchmarkNonModifyingCode(100000000, callInexistent, "call-nonexist-100M", "", b)
 	benchmarkNonModifyingCode(100000000, callEOA, "call-EOA-100M", "", b)
 	benchmarkNonModifyingCode(100000000, callRevertingContractWithInput, "call-reverting-100M", "", b)
 
@@ -941,6 +956,124 @@ func TestDelegatedAccountAccessCost(t *testing.T) {
 		})
 		if want := tc.want; have != want {
 			t.Fatalf("testcase %d, gas report wrong, step %d, have %d want %d", i, tc.step, have, want)
+		}
+	}
+}
+
+func TestManyLargeStacks(t *testing.T) {
+	// This piece of code will push 512 items to the stack, and then call itself
+	// recursively.
+	code := make([]byte, 10)
+	for i := range code {
+		code[i] = byte(vm.PUSH0)
+	}
+	code = append(code, []byte{
+		byte(vm.ADDRESS), // address to call
+		byte(vm.GAS),
+		byte(vm.CALL),
+	}...)
+
+	main := common.HexToAddress("0xbb")
+	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	statedb.SetCode(main, code, tracing.CodeChangeUnspecified)
+
+	//tracer := logger.NewJSONLogger(nil, os.Stdout)
+	var tracer *tracing.Hooks
+	_, _, err := Call(main, nil, &Config{
+		GasLimit: 10_000_000,
+		State:    statedb,
+		EVMConfig: vm.Config{
+			Tracer: tracer,
+		}})
+	if err != nil {
+		t.Fatal("didn't expect error", err)
+	}
+}
+
+func BenchmarkLargeDeepStacks(b *testing.B) {
+	// This piece of code will push 512 items to the stack, and then call itself
+	// recursively.
+	code := make([]byte, 512)
+	for i := range code {
+		code[i] = byte(vm.PUSH0)
+	}
+	code = append(code, []byte{
+		byte(vm.ADDRESS), // address to call
+		byte(vm.GAS),
+		byte(vm.CALL),
+	}...)
+	benchmarkNonModifyingCode(10_000_000, code, "deep-large-stacks-10M", "", b)
+}
+
+func BenchmarkShortDeepStacks(b *testing.B) {
+	// This piece of code will push a few items to the stack, and then call itself
+	// recursively.
+	code := make([]byte, 8)
+	for i := range code {
+		code[i] = byte(vm.PUSH0)
+	}
+	code = append(code, []byte{
+		byte(vm.ADDRESS), // address to call
+		byte(vm.GAS),
+		byte(vm.CALL),
+	}...)
+	benchmarkNonModifyingCode(10_000_000, code, "deep-short-stacks-10M", "", b)
+}
+
+// TestTracedCreateAccessList checks that tracing a CREATE or CREATE2, which
+// looks the destination up for the opcode hook before the opcode runs, leaves
+// the block access list exactly as an untraced run does.
+func TestTracedCreateAccessList(t *testing.T) {
+	config := *params.MergedTestChainConfig
+	config.AmsterdamTime = new(uint64)
+
+	var (
+		addr  = common.HexToAddress("0xc0de")
+		rules = config.Rules(big.NewInt(1), true, 0)
+	)
+	for _, tc := range []struct {
+		name string
+		code []byte
+		gas  uint64
+	}{
+		{
+			// A fresh destination is read and charged.
+			name: "create",
+			code: []byte{byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.CREATE), byte(vm.STOP)},
+			gas:  1_000_000,
+		},
+		{
+			// The initcode extends past the memory the hook sees.
+			name: "create2 past memory",
+			code: []byte{byte(vm.PUSH1), 1, byte(vm.PUSH1), 0x40, byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0, byte(vm.CREATE2), byte(vm.STOP)},
+			gas:  1_000_000,
+		},
+		{
+			// The balance precheck fails, so the destination must not be read.
+			name: "precheck failure",
+			code: []byte{byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 1, byte(vm.CREATE), byte(vm.STOP)},
+			gas:  1_000_000,
+		},
+		{
+			// The dynamic gas is unaffordable, so the destination must not be read.
+			name: "oog before destination access",
+			code: []byte{byte(vm.PUSH2), 0x80, 0x00, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.CREATE), byte(vm.STOP)},
+			gas:  params.CreateAccessAmsterdam + 100,
+		},
+	} {
+		var hashes [2]common.Hash
+		for i, traced := range []bool{false, true} {
+			st, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+			st.SetCode(addr, tc.code, tracing.CodeChangeUnspecified)
+			cfg := &Config{ChainConfig: &config, State: st, GasLimit: tc.gas}
+			if traced {
+				cfg.EVMConfig.Tracer = logger.NewStructLogger(nil).Hooks()
+			}
+			Call(addr, nil, cfg)
+			hashes[i] = st.Finalise(rules).ToEncodingObj().Hash()
+		}
+		if hashes[0] != hashes[1] {
+			t.Errorf("%s: block access list differs when traced: untraced %x, traced %x", tc.name, hashes[0], hashes[1])
 		}
 	}
 }

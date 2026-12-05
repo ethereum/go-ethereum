@@ -21,6 +21,27 @@ func TestF(t *testing.T) {
 	}
 }
 
+func TestFGenericMatchesF(t *testing.T) {
+	v := testVectorsF[0]
+	for _, rounds := range []uint32{0, 1, 9, 10, 11, 12, 64} {
+		for _, final := range []bool{false, true} {
+			var flag uint64
+			if final {
+				flag = 0xFFFFFFFFFFFFFFFF
+			}
+			gotF := v.hIn
+			F(&gotF, v.m, v.c, final, rounds)
+
+			gotGen := v.hIn
+			fGeneric(&gotGen, &v.m, v.c[0], v.c[1], flag, uint64(rounds))
+
+			if gotGen != gotF {
+				t.Fatalf("rounds=%d final=%v: fGeneric %#x != F %#x", rounds, final, gotGen, gotF)
+			}
+		}
+	}
+}
+
 type testVector struct {
 	hIn    [8]uint64
 	m      [16]uint64

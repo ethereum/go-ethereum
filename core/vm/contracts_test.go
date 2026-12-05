@@ -24,7 +24,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/params"
 )
@@ -70,7 +69,10 @@ var allPrecompiles = map[common.Address]PrecompiledContract{
 	common.BytesToAddress([]byte{0x0f, 0x10}): &bls12381MapG2{},
 
 	common.BytesToAddress([]byte{0x0b}): &p256Verify{},
-	mldsa65VerifyAddr:                   &mldsa65VerifyPrecompile{},
+
+	common.BytesToAddress([]byte{0x12}): &mldsaVerify{parameterSet: 44},
+	common.BytesToAddress([]byte{0x13}): &mldsaVerify{parameterSet: 65},
+	common.BytesToAddress([]byte{0x14}): &mldsaVerify{parameterSet: 87},
 }
 
 // EIP-152 test vectors
@@ -102,7 +104,7 @@ func testPrecompiled(addr string, test precompiledTest, t *testing.T) {
 	in := common.Hex2Bytes(test.Input)
 	gas := p.RequiredGas(in)
 	t.Run(fmt.Sprintf("%s-Gas=%d", test.Name, gas), func(t *testing.T) {
-		if res, _, err := RunPrecompiledContract(p, in, gas, nil); err != nil {
+		if res, _, err := RunPrecompiledContract(nil, p, common.HexToAddress(addr), in, NewGasBudget(gas, 0), nil, params.Rules{}, nil); err != nil {
 			t.Error(err)
 		} else if common.Bytes2Hex(res) != test.Expected {
 			t.Errorf("Expected %v, got %v", test.Expected, common.Bytes2Hex(res))
@@ -124,7 +126,7 @@ func testPrecompiledOOG(addr string, test precompiledTest, t *testing.T) {
 	gas := test.Gas - 1
 
 	t.Run(fmt.Sprintf("%s-Gas=%d", test.Name, gas), func(t *testing.T) {
-		_, _, err := RunPrecompiledContract(p, in, gas, nil)
+		_, _, err := RunPrecompiledContract(nil, p, common.HexToAddress(addr), in, NewGasBudget(gas, 0), nil, params.Rules{}, nil)
 		if err.Error() != "out of gas" {
 			t.Errorf("Expected error [out of gas], got [%v]", err)
 		}
@@ -141,7 +143,7 @@ func testPrecompiledFailure(addr string, test precompiledFailureTest, t *testing
 	in := common.Hex2Bytes(test.Input)
 	gas := p.RequiredGas(in)
 	t.Run(test.Name, func(t *testing.T) {
-		_, _, err := RunPrecompiledContract(p, in, gas, nil)
+		_, _, err := RunPrecompiledContract(nil, p, common.HexToAddress(addr), in, NewGasBudget(gas, 0), nil, params.Rules{}, nil)
 		if err.Error() != test.ExpectedError {
 			t.Errorf("Expected error [%v], got [%v]", test.ExpectedError, err)
 		}
@@ -172,7 +174,7 @@ func benchmarkPrecompiled(addr string, test precompiledTest, bench *testing.B) {
 		start := time.Now()
 		for bench.Loop() {
 			copy(data, in)
-			res, _, err = RunPrecompiledContract(p, data, reqGas, nil)
+			res, _, err = RunPrecompiledContract(nil, p, common.HexToAddress(addr), data, NewGasBudget(reqGas, 0), nil, params.Rules{}, nil)
 		}
 		elapsed := uint64(time.Since(start))
 		if elapsed < 1 {
@@ -302,150 +304,6 @@ func TestPrecompileBlake2FMalformedInput(t *testing.T) {
 }
 
 func TestPrecompiledEcrecover(t *testing.T) { testJson("ecRecover", "01", t) }
-
-func TestActivePrecompiledContractsMLDSA65(t *testing.T) {
-	rules := params.Rules{IsCancun: true}
-	if _, ok := ActivePrecompiledContracts(rules)[mldsa65VerifyAddr]; ok {
-		t.Fatal("unexpected ML-DSA precompile before activation")
-	}
-	for _, addr := range ActivePrecompiles(rules) {
-		if addr == mldsa65VerifyAddr {
-			t.Fatal("unexpected ML-DSA precompile address before activation")
-		}
-	}
-
-	rules.IsMLDSAPrecompile = true
-	if _, ok := ActivePrecompiledContracts(rules)[mldsa65VerifyAddr]; !ok {
-		t.Fatal("missing ML-DSA precompile after activation")
-	}
-	found := false
-	for _, addr := range ActivePrecompiles(rules) {
-		if addr == mldsa65VerifyAddr {
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Fatal("missing ML-DSA precompile address after activation")
-	}
-}
-
-func TestPrecompiledMLDSA65Verify(t *testing.T) {
-	pk, sk, err := mldsa65.GenerateKey(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	msg := []byte("hello geth pq")
-
-	sig := make([]byte, mldsa65.SignatureSize)
-	if err := mldsa65.SignTo(sk, msg, nil, true, sig); err != nil {
-		t.Fatal(err)
-	}
-	pkBytes, err := pk.MarshalBinary()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	in := append(append(pkBytes, sig...), msg...)
-	out, _, err := RunPrecompiledContract(&mldsa65VerifyPrecompile{}, in, 10_000_000, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := common.LeftPadBytes([]byte{1}, 32); !bytes.Equal(out, want) {
-		t.Fatalf("expected 1, got %x", out)
-	}
-}
-
-func TestPrecompiledMLDSA65VerifyInvalidInputs(t *testing.T) {
-	zero := make([]byte, 32)
-
-	t.Run("too short", func(t *testing.T) {
-		in := make([]byte, mldsa65.PublicKeySize+mldsa65.SignatureSize-1)
-		out, _, err := RunPrecompiledContract(&mldsa65VerifyPrecompile{}, in, 10_000_000, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !bytes.Equal(out, zero) {
-			t.Fatalf("expected 0, got %x", out)
-		}
-	})
-
-	t.Run("tampered msg", func(t *testing.T) {
-		pk, sk, err := mldsa65.GenerateKey(nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		msg := []byte("hello geth pq")
-		sig := make([]byte, mldsa65.SignatureSize)
-		if err := mldsa65.SignTo(sk, msg, nil, true, sig); err != nil {
-			t.Fatal(err)
-		}
-		pkBytes, err := pk.MarshalBinary()
-		if err != nil {
-			t.Fatal(err)
-		}
-		badMsg := []byte("hello geth PQ")
-		in := append(append(pkBytes, sig...), badMsg...)
-		out, _, err := RunPrecompiledContract(&mldsa65VerifyPrecompile{}, in, 10_000_000, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !bytes.Equal(out, zero) {
-			t.Fatalf("expected 0, got %x", out)
-		}
-	})
-
-	t.Run("tampered sig", func(t *testing.T) {
-		pk, sk, err := mldsa65.GenerateKey(nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		msg := []byte("hello geth pq")
-		sig := make([]byte, mldsa65.SignatureSize)
-		if err := mldsa65.SignTo(sk, msg, nil, true, sig); err != nil {
-			t.Fatal(err)
-		}
-		sig[0] ^= 0xff
-		pkBytes, err := pk.MarshalBinary()
-		if err != nil {
-			t.Fatal(err)
-		}
-		in := append(append(pkBytes, sig...), msg...)
-		out, _, err := RunPrecompiledContract(&mldsa65VerifyPrecompile{}, in, 10_000_000, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !bytes.Equal(out, zero) {
-			t.Fatalf("expected 0, got %x", out)
-		}
-	})
-}
-
-func BenchmarkPrecompiledMLDSA65Verify(b *testing.B) {
-	pk, sk, err := mldsa65.GenerateKey(nil)
-	if err != nil {
-		b.Fatal(err)
-	}
-	msg := make([]byte, 1024)
-	sig := make([]byte, mldsa65.SignatureSize)
-	if err := mldsa65.SignTo(sk, msg, nil, true, sig); err != nil {
-		b.Fatal(err)
-	}
-	pkBytes, err := pk.MarshalBinary()
-	if err != nil {
-		b.Fatal(err)
-	}
-	in := append(append(pkBytes, sig...), msg...)
-	p := &mldsa65VerifyPrecompile{}
-	gas := p.RequiredGas(in)
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if _, _, err := RunPrecompiledContract(p, in, gas, nil); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
 
 func testJson(name, addr string, t *testing.T) {
 	tests, err := loadJson(name)

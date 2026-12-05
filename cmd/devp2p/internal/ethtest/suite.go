@@ -21,7 +21,9 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
+	"slices"
 	"sync"
 	"time"
 
@@ -35,6 +37,7 @@ import (
 	"github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/p2p/enode"
 	"github.com/ethereum/go-ethereum/rlp"
+	"github.com/ethereum/go-ethereum/trie"
 	"github.com/holiman/uint256"
 )
 
@@ -44,6 +47,10 @@ type Suite struct {
 	Dest   *enode.Node
 	chain  *Chain
 	engine *EngineClient
+
+	// requireAvailableBALs is enabled only by the in-process geth tests.
+	// External conformance runs must continue accepting unavailable BALs.
+	requireAvailableBALs bool
 }
 
 // NewSuite creates and returns a new eth-test suite that can
@@ -54,10 +61,7 @@ func NewSuite(dest *enode.Node, chainDir, engineURL, jwt string) (*Suite, error)
 	if err != nil {
 		return nil, err
 	}
-	engine, err := NewEngineClient(chainDir, engineURL, jwt)
-	if err != nil {
-		return nil, err
-	}
+	engine := NewEngineClient(engineURL, jwt, chain)
 
 	return &Suite{
 		Dest:   dest,
@@ -76,13 +80,18 @@ func (s *Suite) EthTests() []utesting.Test {
 		{Name: "BlockRangeUpdateInvalid", Fn: s.TestBlockRangeUpdateInvalid},
 		// get block headers
 		{Name: "GetBlockHeaders", Fn: s.TestGetBlockHeaders},
+		{Name: "GetBlockHeadersQueries", Fn: s.TestGetBlockHeadersQueries},
+		{Name: "GetBlockHeadersBounds", Fn: s.TestGetBlockHeadersBounds},
 		{Name: "GetNonexistentBlockHeaders", Fn: s.TestGetNonexistentBlockHeaders},
 		{Name: "SimultaneousRequests", Fn: s.TestSimultaneousRequests},
 		{Name: "SameRequestID", Fn: s.TestSameRequestID},
 		{Name: "ZeroRequestID", Fn: s.TestZeroRequestID},
+		// get block access lists (eth/71)
+		{Name: "GetBlockAccessLists", Fn: s.TestEth71GetBlockAccessLists},
 		// get history
 		{Name: "GetBlockBodies", Fn: s.TestGetBlockBodies},
 		{Name: "GetReceipts", Fn: s.TestGetReceipts},
+		{Name: "GetLargeReceipts", Fn: s.TestGetLargeReceipts},
 		// test transactions
 		{Name: "LargeTxRequest", Fn: s.TestLargeTxRequest, Slow: true},
 		{Name: "Transaction", Fn: s.TestTransaction},
@@ -91,6 +100,10 @@ func (s *Suite) EthTests() []utesting.Test {
 		{Name: "BlobViolations", Fn: s.TestBlobViolations},
 		{Name: "TestBlobTxWithoutSidecar", Fn: s.TestBlobTxWithoutSidecar},
 		{Name: "TestBlobTxWithMismatchedSidecar", Fn: s.TestBlobTxWithMismatchedSidecar},
+		// test eth/72 blob txs
+		{Name: "BlobTxAvailabilityFailure", Fn: s.TestBlobTxAvailabilityFailure},
+		{Name: "GetCells", Fn: s.TestGetCells},
+		{Name: "BlobTxWithInvalidCells", Fn: s.TestBlobTxWithInvalidCells},
 	}
 }
 
@@ -101,6 +114,16 @@ func (s *Suite) SnapTests() []utesting.Test {
 		{Name: "GetByteCodes", Fn: s.TestSnapGetByteCodes},
 		{Name: "GetTrieNodes", Fn: s.TestSnapTrieNodes},
 		{Name: "GetStorageRanges", Fn: s.TestSnapGetStorageRanges},
+	}
+}
+
+// Snap2Tests returns the list of tests for the snap/2 protocol (EIP-8189).
+// These tests require the peer to advertise and negotiate snap/2.
+func (s *Suite) Snap2Tests() []utesting.Test {
+	return []utesting.Test{
+		{Name: "Status", Fn: s.TestSnap2Status},
+		{Name: "GetBlockAccessLists", Fn: s.TestSnap2GetBlockAccessLists},
+		{Name: "TrieNodesRemoved", Fn: s.TestSnap2TrieNodesRemoved},
 	}
 }
 
@@ -159,6 +182,113 @@ func (s *Suite) TestGetBlockHeaders(t *utesting.T) {
 	if !headersMatch(expected, received) {
 		t.Fatalf("header mismatch: \nexpected %v \ngot %v", expected, headers)
 	}
+}
+
+// headerQuery is a GetBlockHeaders request together with the numbers of the
+// blocks whose headers the node is expected to return, in order.
+type headerQuery struct {
+	name    string
+	origin  eth.HashOrNumber
+	amount  uint64
+	skip    uint64
+	reverse bool
+	want    []uint64
+}
+
+// runHeaderQueries sends the queries one after the other on a single connection
+// and checks each response against the chain.
+func (s *Suite) runHeaderQueries(t *utesting.T, queries []headerQuery) {
+	conn, err := s.dialAndPeer(nil)
+	if err != nil {
+		t.Fatalf("peering failed: %v", err)
+	}
+	defer conn.Close()
+
+	for i, q := range queries {
+		req := &eth.GetBlockHeadersPacket{
+			RequestId: uint64(i + 1),
+			GetBlockHeadersRequest: &eth.GetBlockHeadersRequest{
+				Origin:  q.origin,
+				Amount:  q.amount,
+				Skip:    q.skip,
+				Reverse: q.reverse,
+			},
+		}
+		if err := conn.Write(ethProto, eth.GetBlockHeadersMsg, req); err != nil {
+			t.Fatalf("%s: could not write to connection: %v", q.name, err)
+		}
+		resp := new(eth.BlockHeadersPacket)
+		if err := conn.ReadMsg(ethProto, eth.BlockHeadersMsg, &resp); err != nil {
+			t.Fatalf("%s: error reading msg: %v", q.name, err)
+		}
+		if got, want := resp.RequestId, req.RequestId; got != want {
+			t.Fatalf("%s: unexpected request id: got %d, want %d", q.name, got, want)
+		}
+		headers, err := resp.List.Items()
+		if err != nil {
+			t.Fatalf("%s: invalid headers received: %v", q.name, err)
+		}
+		got := make([]uint64, len(headers))
+		for i, h := range headers {
+			got[i] = h.Number.Uint64()
+		}
+		if !slices.Equal(got, q.want) {
+			t.Fatalf("%s: wrong headers: got blocks %v, want %v", q.name, got, q.want)
+		}
+		for i, h := range headers {
+			if h.Hash() != s.chain.blocks[q.want[i]].Hash() {
+				t.Fatalf("%s: header %d is not the one of the chain", q.name, q.want[i])
+			}
+		}
+	}
+}
+
+func (s *Suite) TestGetBlockHeadersQueries(t *utesting.T) {
+	t.Log(`This test requests block headers by number and by hash, in both directions,
+with and without skip, and across both ends of the chain.`)
+
+	var (
+		head   = uint64(s.chain.Len() - 1)
+		number = func(n uint64) eth.HashOrNumber { return eth.HashOrNumber{Number: n} }
+		hash   = func(n uint64) eth.HashOrNumber { return eth.HashOrNumber{Hash: s.chain.blocks[n].Hash()} }
+	)
+	s.runHeaderQueries(t, []headerQuery{
+		{name: "by number", origin: number(10), amount: 5, want: []uint64{10, 11, 12, 13, 14}},
+		{name: "by hash", origin: hash(10), amount: 5, want: []uint64{10, 11, 12, 13, 14}},
+		{name: "reverse by number", origin: number(10), amount: 5, reverse: true, want: []uint64{10, 9, 8, 7, 6}},
+		{name: "reverse by hash", origin: hash(10), amount: 5, reverse: true, want: []uint64{10, 9, 8, 7, 6}},
+		{name: "skip by number", origin: number(1), amount: 4, skip: 9, want: []uint64{1, 11, 21, 31}},
+		{name: "skip by hash", origin: hash(1), amount: 4, skip: 9, want: []uint64{1, 11, 21, 31}},
+		{name: "reverse skip by number", origin: number(40), amount: 4, skip: 9, reverse: true, want: []uint64{40, 30, 20, 10}},
+		{name: "reverse skip by hash", origin: hash(40), amount: 4, skip: 9, reverse: true, want: []uint64{40, 30, 20, 10}},
+		// Requests reaching past either end of the chain return what exists.
+		{name: "past head", origin: number(head - 2), amount: 10, want: []uint64{head - 2, head - 1, head}},
+		{name: "skip past head", origin: number(head - 1), amount: 3, skip: 5, want: []uint64{head - 1}},
+		{name: "reverse to genesis", origin: number(2), amount: 10, reverse: true, want: []uint64{2, 1, 0}},
+		{name: "reverse skip past genesis", origin: number(3), amount: 3, skip: 5, reverse: true, want: []uint64{3}},
+		// An unknown start block yields an empty response.
+		{name: "number above head", origin: number(head + 1), amount: 3, want: []uint64{}},
+		{name: "unknown hash", origin: eth.HashOrNumber{Hash: common.HexToHash("0xdeadbeef")}, amount: 3, want: []uint64{}},
+	})
+}
+
+func (s *Suite) TestGetBlockHeadersBounds(t *utesting.T) {
+	t.Log(`This test requests block headers with a limit of zero, and with skip values in
+the upper half of the 32-bit range. The response must have at most 'limit' headers, and
+must not repeat a header or run against the requested direction.`)
+
+	origin := eth.HashOrNumber{Number: 10}
+	s.runHeaderQueries(t, []headerQuery{
+		{name: "zero limit", origin: origin, amount: 0, want: []uint64{}},
+		{name: "zero limit reverse", origin: origin, amount: 0, reverse: true, want: []uint64{}},
+		// No block lies this far away from the origin, so only the origin can be returned.
+		{name: "skip 2^31", origin: origin, amount: 5, skip: 1 << 31, want: []uint64{10}},
+		{name: "skip 2^32-2", origin: origin, amount: 5, skip: 1<<32 - 2, want: []uint64{10}},
+		{name: "skip 2^32-1", origin: origin, amount: 5, skip: 1<<32 - 1, want: []uint64{10}},
+		{name: "reverse skip 2^31", origin: origin, amount: 5, skip: 1 << 31, reverse: true, want: []uint64{10}},
+		{name: "reverse skip 2^32-2", origin: origin, amount: 5, skip: 1<<32 - 2, reverse: true, want: []uint64{10}},
+		{name: "reverse skip 2^32-1", origin: origin, amount: 5, skip: 1<<32 - 1, reverse: true, want: []uint64{10}},
+	})
 }
 
 func (s *Suite) TestGetNonexistentBlockHeaders(t *utesting.T) {
@@ -336,7 +466,7 @@ func (s *Suite) checkHeadersAgainstChain(req *eth.GetBlockHeadersPacket, resp *e
 }
 
 // collectResponses waits for n messages of type T on the given connection.
-// The messsages are collected according to the 'identity' function.
+// The messages are collected according to the 'identity' function.
 //
 // This function is written in a generic way to handle
 func collectHeaderResponses(conn *Conn, n int, identity func(*eth.BlockHeadersPacket) uint64) (map[uint64]*eth.BlockHeadersPacket, error) {
@@ -411,7 +541,7 @@ func (s *Suite) TestGetBlockBodies(t *utesting.T) {
 		t.Fatalf("error reading block bodies msg: %v", err)
 	}
 	if got, want := resp.RequestId, req.RequestId; got != want {
-		t.Fatalf("unexpected request id in respond", got, want)
+		t.Fatalf("unexpected request id in response: got %d, want %d", got, want)
 	}
 	if resp.List.Len() != len(req.GetBlockBodiesRequest) {
 		t.Fatalf("wrong bodies in response: expected %d bodies, got %d", len(req.GetBlockBodiesRequest), resp.List.Len())
@@ -429,6 +559,9 @@ func (s *Suite) TestGetReceipts(t *utesting.T) {
 	// Find some blocks containing receipts.
 	var hashes = make([]common.Hash, 0, 3)
 	for i := range s.chain.Len() {
+		if s.chain.txInfo.LargeReceiptBlock != nil && uint64(i) == *s.chain.txInfo.LargeReceiptBlock {
+			continue
+		}
 		block := s.chain.GetBlock(i)
 		if len(block.Transactions()) > 0 {
 			hashes = append(hashes, block.Hash())
@@ -437,25 +570,121 @@ func (s *Suite) TestGetReceipts(t *utesting.T) {
 			break
 		}
 	}
+	if conn.negotiatedProtoVersion < eth.ETH70 {
+		// Create block bodies request.
+		req := &eth.GetReceiptsPacket69{
+			RequestId:          66,
+			GetReceiptsRequest: (eth.GetReceiptsRequest)(hashes),
+		}
+		if err := conn.Write(ethProto, eth.GetReceiptsMsg, req); err != nil {
+			t.Fatalf("could not write to connection: %v", err)
+		}
+		// Wait for response.
+		resp := new(eth.ReceiptsPacket69)
+		if err := conn.ReadMsg(ethProto, eth.ReceiptsMsg, &resp); err != nil {
+			t.Fatalf("error reading block receipts msg: %v", err)
+		}
+		if got, want := resp.RequestId, req.RequestId; got != want {
+			t.Fatalf("unexpected request id in response: got %d, want %d", got, want)
+		}
+		if resp.List.Len() != len(req.GetReceiptsRequest) {
+			t.Fatalf("wrong receipts in response: expected %d receipts, got %d", len(req.GetReceiptsRequest), resp.List.Len())
+		}
+	} else {
+		// Create block bodies request.
+		req := &eth.GetReceiptsPacket70{
+			RequestId:              66,
+			FirstBlockReceiptIndex: 0,
+			GetReceiptsRequest:     (eth.GetReceiptsRequest)(hashes),
+		}
+		if err := conn.Write(ethProto, eth.GetReceiptsMsg, req); err != nil {
+			t.Fatalf("could not write to connection: %v", err)
+		}
+		// Wait for response.
+		resp := new(eth.ReceiptsPacket70)
+		if err := conn.ReadMsg(ethProto, eth.ReceiptsMsg, &resp); err != nil {
+			t.Fatalf("error reading block receipts msg: %v", err)
+		}
+		if got, want := resp.RequestId, req.RequestId; got != want {
+			t.Fatalf("unexpected request id in response: got %d, want %d", got, want)
+		}
+		if resp.List.Len() != len(req.GetReceiptsRequest) {
+			t.Fatalf("wrong receipts in response: expected %d receipts, got %d", len(req.GetReceiptsRequest), resp.List.Len())
+		}
+	}
+}
 
-	// Create receipts request.
-	req := &eth.GetReceiptsPacket{
-		RequestId:          66,
-		GetReceiptsRequest: (eth.GetReceiptsRequest)(hashes),
+func (s *Suite) TestGetLargeReceipts(t *utesting.T) {
+	t.Log(`This test sends GetReceipts requests to the node for large receipt (>10MiB) in the test chain.
+	This test is meaningful only if the client supports protocol version ETH70 or higher 
+	and LargeReceiptBlock is configured in txInfo.json.`)
+	conn, err := s.dialAndPeer(nil)
+	if err != nil {
+		t.Fatalf("peering failed: %v", err)
 	}
-	if err := conn.Write(ethProto, eth.GetReceiptsMsg, req); err != nil {
-		t.Fatalf("could not write to connection: %v", err)
+	defer conn.Close()
+
+	if conn.negotiatedProtoVersion < eth.ETH70 || s.chain.txInfo.LargeReceiptBlock == nil {
+		return
 	}
-	// Wait for response.
-	resp := new(eth.ReceiptsPacket[*eth.ReceiptList69])
-	if err := conn.ReadMsg(ethProto, eth.ReceiptsMsg, &resp); err != nil {
-		t.Fatalf("error reading block bodies msg: %v", err)
+
+	// Find block with large receipt.
+	// Place the large receipt block hash in the middle of the query
+	start := max(int(*s.chain.txInfo.LargeReceiptBlock)-2, 0)
+	end := min(*s.chain.txInfo.LargeReceiptBlock+2, uint64(len(s.chain.blocks)))
+
+	var blocks []common.Hash
+	var receiptHashes []common.Hash
+	var receipts []*eth.ReceiptList
+
+	for i := uint64(start); i < end; i++ {
+		block := s.chain.GetBlock(int(i))
+		blocks = append(blocks, block.Hash())
+		receiptHashes = append(receiptHashes, block.Header().ReceiptHash)
+		receipts = append(receipts, &eth.ReceiptList{})
 	}
-	if got, want := resp.RequestId, req.RequestId; got != want {
-		t.Fatalf("unexpected request id in respond", got, want)
+
+	incomplete := false
+	lastBlock := 0
+
+	for incomplete || lastBlock != len(blocks)-1 {
+		// Create get receipt request.
+		req := &eth.GetReceiptsPacket70{
+			RequestId:              66,
+			FirstBlockReceiptIndex: uint64(receipts[lastBlock].Derivable().Len()),
+			GetReceiptsRequest:     blocks[lastBlock:],
+		}
+		if err := conn.Write(ethProto, eth.GetReceiptsMsg, req); err != nil {
+			t.Fatalf("could not write to connection: %v", err)
+		}
+		// Wait for response.
+		resp := new(eth.ReceiptsPacket70)
+		if err := conn.ReadMsg(ethProto, eth.ReceiptsMsg, &resp); err != nil {
+			t.Fatalf("error reading block receipts msg: %v", err)
+		}
+		if got, want := resp.RequestId, req.RequestId; got != want {
+			t.Fatalf("unexpected request id in respond, want: %d, got: %d", want, got)
+		}
+
+		receiptLists, _ := resp.List.Items()
+		for i, rc := range receiptLists {
+			receipts[lastBlock+i].Append(rc)
+		}
+		lastBlock += len(receiptLists) - 1
+
+		incomplete = resp.LastBlockIncomplete
 	}
-	if resp.List.Len() != len(req.GetReceiptsRequest) {
-		t.Fatalf("wrong receipts in response: expected %d receipts, got %d", len(req.GetReceiptsRequest), resp.List.Len())
+
+	hasher := trie.NewStackTrie(nil)
+	hashes := make([]common.Hash, len(receipts))
+	for i := range receipts {
+		hashes[i] = types.DeriveSha(receipts[i].Derivable(), hasher)
+	}
+
+	for i, hash := range hashes {
+		if receiptHashes[i] != hash {
+			t.Fatalf("wrong receipt root: want %x, got %x", receiptHashes[i], hash)
+		}
 	}
 }
 
@@ -564,7 +793,7 @@ func (s *Suite) TestBlockRangeUpdateInvalid(t *utesting.T) {
 
 func (s *Suite) TestBlockRangeUpdateFuture(t *utesting.T) {
 	t.Log(`This test sends a BlockRangeUpdate that is beyond the chain head.
-The node should accept the update and should not disonnect.`)
+The node should accept the update and should not disconnect.`)
 	conn, err := s.dialAndPeer(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -600,7 +829,7 @@ The node should accept the update and should not disonnect.`)
 
 func (s *Suite) TestBlockRangeUpdateHistoryExp(t *utesting.T) {
 	t.Log(`This test sends a BlockRangeUpdate announcing incomplete (expired) history.
-The node should accept the update and should not disonnect.`)
+The node should accept the update and should not disconnect.`)
 	conn, err := s.dialAndPeer(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -637,7 +866,7 @@ func (s *Suite) TestTransaction(t *utesting.T) {
 transaction gets propagated.`)
 
 	// Nudge client out of syncing mode to accept pending txs.
-	if err := s.engine.sendForkchoiceUpdated(); err != nil {
+	if err := s.engine.sendForkchoiceUpdated(nil); err != nil {
 		t.Fatalf("failed to send next block: %v", err)
 	}
 	from, nonce := s.chain.GetSender(0)
@@ -665,7 +894,7 @@ func (s *Suite) TestInvalidTxs(t *utesting.T) {
 does not propagate them.`)
 
 	// Nudge client out of syncing mode to accept pending txs.
-	if err := s.engine.sendForkchoiceUpdated(); err != nil {
+	if err := s.engine.sendForkchoiceUpdated(nil); err != nil {
 		t.Fatalf("failed to send next block: %v", err)
 	}
 
@@ -748,7 +977,7 @@ func (s *Suite) TestLargeTxRequest(t *utesting.T) {
 on another peer connection using GetPooledTransactions.`)
 
 	// Nudge client out of syncing mode to accept pending txs.
-	if err := s.engine.sendForkchoiceUpdated(); err != nil {
+	if err := s.engine.sendForkchoiceUpdated(nil); err != nil {
 		t.Fatalf("failed to send next block: %v", err)
 	}
 
@@ -825,7 +1054,7 @@ func (s *Suite) TestNewPooledTxs(t *utesting.T) {
 the transactions using a GetPooledTransactions request.`)
 
 	// Nudge client out of syncing mode to accept pending txs.
-	if err := s.engine.sendForkchoiceUpdated(); err != nil {
+	if err := s.engine.sendForkchoiceUpdated(nil); err != nil {
 		t.Fatalf("failed to send next block: %v", err)
 	}
 
@@ -865,8 +1094,8 @@ the transactions using a GetPooledTransactions request.`)
 	}
 
 	// Send announcement.
-	ann := eth.NewPooledTransactionHashesPacket{Types: txTypes, Sizes: sizes, Hashes: hashes}
-	err = conn.Write(ethProto, eth.NewPooledTransactionHashesMsg, ann)
+	ann := eth.NewPooledTransactionHashesPacket72{Types: txTypes, Sizes: sizes, Hashes: hashes}
+	err = conn.WriteAnnounce(ann)
 	if err != nil {
 		t.Fatalf("failed to write to connection: %v", err)
 	}
@@ -883,7 +1112,7 @@ the transactions using a GetPooledTransactions request.`)
 				t.Fatalf("unexpected number of txs requested: wanted %d, got %d", len(hashes), len(msg.GetPooledTransactionsRequest))
 			}
 			return
-		case *eth.NewPooledTransactionHashesPacket:
+		case *eth.NewPooledTransactionHashesPacket72:
 			continue
 		case *eth.TransactionsPacket:
 			continue
@@ -902,22 +1131,21 @@ func makeSidecar(data ...byte) *types.BlobTxSidecar {
 	for i := range blobs {
 		blobs[i][0] = data[i]
 		c, _ := kzg4844.BlobToCommitment(&blobs[i])
-		p, _ := kzg4844.ComputeBlobProof(&blobs[i], c)
+		cellProofs, _ := kzg4844.ComputeCellProofs(&blobs[i])
 		commitments = append(commitments, c)
-		proofs = append(proofs, p)
+		proofs = append(proofs, cellProofs...)
 	}
-	return types.NewBlobTxSidecar(types.BlobSidecarVersion0, blobs, commitments, proofs)
+	return types.NewBlobTxSidecar(types.BlobSidecarVersion1, blobs, commitments, proofs)
 }
 
-func (s *Suite) makeBlobTxs(count, blobs int, discriminator byte) (txs types.Transactions) {
+func (s *Suite) makeBlobTxs(txCount, blobCount int, discriminator byte) (txs types.Transactions, blobs [][]kzg4844.Blob) {
 	from, nonce := s.chain.GetSender(5)
-	for i := 0; i < count; i++ {
-		// Make blob data, max of 2 blobs per tx.
-		blobdata := make([]byte, min(blobs, 2))
+	for i := 0; i < txCount; i++ {
+		blobdata := make([]byte, blobCount)
 		for i := range blobdata {
 			blobdata[i] = discriminator
-			blobs -= 1
 		}
+		sidecar := makeSidecar(blobdata...)
 		inner := &types.BlobTx{
 			ChainID:    uint256.MustFromBig(s.chain.config.ChainID),
 			Nonce:      nonce + uint64(i),
@@ -925,64 +1153,87 @@ func (s *Suite) makeBlobTxs(count, blobs int, discriminator byte) (txs types.Tra
 			GasFeeCap:  uint256.MustFromBig(s.chain.Head().BaseFee()),
 			Gas:        100000,
 			BlobFeeCap: uint256.MustFromBig(eip4844.CalcBlobFee(s.chain.config, s.chain.Head().Header())),
-			BlobHashes: makeSidecar(blobdata...).BlobHashes(),
-			Sidecar:    makeSidecar(blobdata...),
+			BlobHashes: sidecar.BlobHashes(),
+			Sidecar:    sidecar,
 		}
 		tx, err := s.chain.SignTx(from, types.NewTx(inner))
 		if err != nil {
 			panic("blob tx signing failed")
 		}
+		blobs = append(blobs, sidecar.Blobs)
 		txs = append(txs, tx)
 	}
-	return txs
+	return txs, blobs
+}
+
+// blobAvailabilityPeers is the number of peers that announce full availability
+// of a blob transaction on the eth72 partial fetch
+const blobAvailabilityPeers = 2
+
+func blobTxForProtocol(tx *types.Transaction, version uint) *types.Transaction {
+	sidecar := tx.BlobTxSidecar()
+	if version < eth.ETH72 || sidecar == nil {
+		return tx
+	}
+	sidecar = sidecar.Copy()
+	sidecar.Blobs = nil
+	return tx.WithBlobTxSidecar(sidecar)
 }
 
 func (s *Suite) TestBlobViolations(t *utesting.T) {
 	t.Log(`This test sends some invalid blob tx announcements and expects the node to disconnect.`)
 
-	if err := s.engine.sendForkchoiceUpdated(); err != nil {
+	if err := s.engine.sendForkchoiceUpdated(nil); err != nil {
 		t.Fatalf("send fcu failed: %v", err)
 	}
 	// Create blob txs for each tests with unique tx hashes.
 	var (
-		t1 = s.makeBlobTxs(2, 3, 0x1)
-		t2 = s.makeBlobTxs(2, 3, 0x2)
+		t1, _ = s.makeBlobTxs(2, 3, 0x1)
+		t2, _ = s.makeBlobTxs(2, 3, 0x2)
 	)
 	for _, test := range []struct {
-		ann  eth.NewPooledTransactionHashesPacket
+		ann  eth.NewPooledTransactionHashesPacket72
 		resp eth.PooledTransactionsResponse
 	}{
 		// Invalid tx size.
 		{
-			ann: eth.NewPooledTransactionHashesPacket{
+			ann: eth.NewPooledTransactionHashesPacket72{
 				Types:  []byte{types.BlobTxType, types.BlobTxType},
 				Sizes:  []uint32{uint32(t1[0].Size()), uint32(t1[1].Size() + 10)},
 				Hashes: []common.Hash{t1[0].Hash(), t1[1].Hash()},
+				Mask:   types.CustodyBitmapAll,
 			},
 			resp: eth.PooledTransactionsResponse(t1),
 		},
 		// Wrong tx type.
 		{
-			ann: eth.NewPooledTransactionHashesPacket{
+			ann: eth.NewPooledTransactionHashesPacket72{
 				Types:  []byte{types.DynamicFeeTxType, types.BlobTxType},
 				Sizes:  []uint32{uint32(t2[0].Size()), uint32(t2[1].Size())},
 				Hashes: []common.Hash{t2[0].Hash(), t2[1].Hash()},
+				Mask:   types.CustodyBitmapAll,
 			},
 			resp: eth.PooledTransactionsResponse(t2),
 		},
 	} {
-		conn, err := s.dial()
+		conns, err := s.dialPeers(blobAvailabilityPeers)
 		if err != nil {
-			t.Fatalf("dial fail: %v", err)
+			t.Fatalf("%v", err)
 		}
-		if err := conn.peer(s.chain, nil); err != nil {
-			t.Fatalf("peering failed: %v", err)
+		for i, tx := range test.resp {
+			wireTx := blobTxForProtocol(tx, conns[0].negotiatedProtoVersion)
+			test.ann.Sizes[i] -= uint32(tx.Size() - wireTx.Size())
+			test.resp[i] = wireTx
 		}
-		if err := conn.Write(ethProto, eth.NewPooledTransactionHashesMsg, test.ann); err != nil {
-			t.Fatalf("sending announcement failed: %v", err)
+		for _, conn := range conns {
+			if err := conn.WriteAnnounce(test.ann); err != nil {
+				t.Fatalf("sending announcement failed: %v", err)
+			}
 		}
-		req := new(eth.GetPooledTransactionsPacket)
-		if err := conn.ReadMsg(ethProto, eth.GetPooledTransactionsMsg, req); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		req, conn, err := readAnyFrom[eth.GetPooledTransactionsPacket](ctx, conns...)
+		cancel()
+		if err != nil {
 			t.Fatalf("reading pooled tx request failed: %v", err)
 		}
 
@@ -994,18 +1245,24 @@ func (s *Suite) TestBlobViolations(t *utesting.T) {
 		if code, _, err := conn.Read(); err != nil {
 			t.Fatalf("expected disconnect on blob violation, got err: %v", err)
 		} else if code != discMsg {
-			if code == protoOffset(ethProto)+eth.NewPooledTransactionHashesMsg {
-				// sometimes we'll get a blob transaction hashes announcement before the disconnect
-				// because blob transactions are scheduled to be fetched right away.
-				if code, _, err = conn.Read(); err != nil {
-					t.Fatalf("expected disconnect on blob violation, got err on second read: %v", err)
+			for {
+				code, _, err := conn.Read()
+				if err != nil {
+					t.Fatalf("expected disconnect on blob violation, got err: %v", err)
+				}
+				if code == discMsg {
+					break
+				}
+				switch code {
+				case protoOffset(ethProto) + eth.NewPooledTransactionHashesMsg,
+					protoOffset(ethProto) + eth.GetCellsMsg:
+					continue
+				default:
+					t.Fatalf("expected disconnect on blob violation, got msg code: %d", code)
 				}
 			}
-			if code != discMsg {
-				t.Fatalf("expected disconnect on blob violation, got msg code: %d", code)
-			}
 		}
-		conn.Close()
+		closeConns(conns)
 	}
 }
 
@@ -1021,22 +1278,29 @@ func mangleSidecar(tx *types.Transaction) *types.Transaction {
 
 func (s *Suite) TestBlobTxWithoutSidecar(t *utesting.T) {
 	t.Log(`This test checks that a blob transaction first advertised/transmitted without blobs will result in the sending peer being disconnected, and the full transaction should be successfully retrieved from another peer.`)
-	tx := s.makeBlobTxs(1, 2, 42)[0]
-	badTx := tx.WithoutBlobTxSidecar()
-	s.testBadBlobTx(t, tx, badTx)
+	tx, _ := s.makeBlobTxs(1, 2, 42)
+	badTx := tx[0].WithoutBlobTxSidecar()
+	s.testBadBlobTx(t, tx[0], badTx)
 }
 
 func (s *Suite) TestBlobTxWithMismatchedSidecar(t *utesting.T) {
 	t.Log(`This test checks that a blob transaction first advertised/transmitted without blobs, whose commitment don't correspond to the blob_versioned_hashes in the transaction, will result in the sending peer being disconnected, and the full transaction should be successfully retrieved from another peer.`)
-	tx := s.makeBlobTxs(1, 2, 43)[0]
-	badTx := mangleSidecar(tx)
-	s.testBadBlobTx(t, tx, badTx)
+	tx, _ := s.makeBlobTxs(1, 2, 43)
+	badTx := mangleSidecar(tx[0])
+	s.testBadBlobTx(t, tx[0], badTx)
 }
 
 // readUntil reads eth protocol messages until a message of the target type is
 // received.  It returns an error if there is a disconnect, or if the context
 // is cancelled before a message of the desired type can be read.
 func readUntil[T any](ctx context.Context, conn *Conn) (*T, error) {
+	// First check the buffer for a previously-stashed match.
+	for i, msg := range conn.pending {
+		if t, ok := msg.(*T); ok {
+			conn.pending = append(conn.pending[:i], conn.pending[i+1:]...)
+			return t, nil
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -1050,11 +1314,10 @@ func readUntil[T any](ctx context.Context, conn *Conn) (*T, error) {
 			}
 			continue
 		}
-
-		switch res := received.(type) {
-		case *T:
-			return res, nil
+		if t, ok := received.(*T); ok {
+			return t, nil
 		}
+		conn.pending = append(conn.pending, received)
 	}
 }
 
@@ -1068,135 +1331,423 @@ func readUntilDisconnect(conn *Conn) (disconnected bool) {
 }
 
 func (s *Suite) testBadBlobTx(t *utesting.T, tx *types.Transaction, badTx *types.Transaction) {
-	stage1, stage2, stage3 := new(sync.WaitGroup), new(sync.WaitGroup), new(sync.WaitGroup)
-	stage1.Add(1)
-	stage2.Add(1)
-	stage3.Add(1)
+	if err := s.engine.sendForkchoiceUpdated(nil); err != nil {
+		t.Fatalf("send fcu failed: %v", err)
+	}
+	// One extra peer keeps enough announcers alive after the bad one is dropped.
+	conns, err := s.dialPeers(blobAvailabilityPeers + 1)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	defer closeConns(conns)
 
-	errc := make(chan error)
-
-	badPeer := func() {
-		// announce the correct hash from the bad peer.
-		// when the transaction is first requested before transmitting it from the bad peer,
-		// trigger step 2: connection and announcement by good peers
-
-		conn, err := s.dial()
-		if err != nil {
-			errc <- fmt.Errorf("dial fail: %v", err)
-			return
+	version := conns[0].negotiatedProtoVersion
+	wireTx := blobTxForProtocol(tx, version)
+	wireBadTx := blobTxForProtocol(badTx, version)
+	ann := eth.NewPooledTransactionHashesPacket72{
+		Types:  []byte{types.BlobTxType},
+		Sizes:  []uint32{uint32(wireTx.Size())},
+		Hashes: []common.Hash{wireTx.Hash()},
+		Mask:   types.CustodyBitmapAll,
+	}
+	for _, conn := range conns {
+		if err := conn.WriteAnnounce(ann); err != nil {
+			t.Fatalf("sending announcement failed: %v", err)
 		}
-		defer conn.Close()
-
-		if err := conn.peer(s.chain, nil); err != nil {
-			errc <- fmt.Errorf("bad peer: peering failed: %v", err)
-			return
-		}
-
-		ann := eth.NewPooledTransactionHashesPacket{
-			Types:  []byte{types.BlobTxType},
-			Sizes:  []uint32{uint32(badTx.Size())},
-			Hashes: []common.Hash{badTx.Hash()},
-		}
-
-		if err := conn.Write(ethProto, eth.NewPooledTransactionHashesMsg, ann); err != nil {
-			errc <- fmt.Errorf("sending announcement failed: %v", err)
-			return
-		}
-
-		req, err := readUntil[eth.GetPooledTransactionsPacket](context.Background(), conn)
-		if err != nil {
-			errc <- fmt.Errorf("failed to read GetPooledTransactions message: %v", err)
-			return
-		}
-
-		stage1.Done()
-		stage2.Wait()
-
-		// the good peer is connected, and has announced the tx.
-		// proceed to send the incorrect one from the bad peer.
-
-		encTxs, _ := rlp.EncodeToRawList([]*types.Transaction{badTx})
-		resp := eth.PooledTransactionsPacket{RequestId: req.RequestId, List: encTxs}
-		if err := conn.Write(ethProto, eth.PooledTransactionsMsg, resp); err != nil {
-			errc <- fmt.Errorf("writing pooled tx response failed: %v", err)
-			return
-		}
-		if !readUntilDisconnect(conn) {
-			errc <- errors.New("expected bad peer to be disconnected")
-			return
-		}
-		stage3.Done()
 	}
 
-	goodPeer := func() {
-		stage1.Wait()
+	// The first requested peer serves the bad transaction and must be dropped.
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	req, badPeer, err := readAnyFrom[eth.GetPooledTransactionsPacket](ctx, conns...)
+	if err != nil {
+		t.Fatalf("reading pooled tx request failed: %v", err)
+	}
+	encTxs, _ := rlp.EncodeToRawList([]*types.Transaction{wireBadTx})
+	resp := eth.PooledTransactionsPacket{RequestId: req.RequestId, List: encTxs}
+	if err := badPeer.Write(ethProto, eth.PooledTransactionsMsg, resp); err != nil {
+		t.Fatalf("writing pooled tx response failed: %v", err)
+	}
+	if !readUntilDisconnect(badPeer) {
+		t.Fatalf("expected bad peer to be disconnected")
+	}
+	conns = slices.DeleteFunc(slices.Clone(conns), func(c *Conn) bool { return c == badPeer })
 
-		conn, err := s.dial()
-		if err != nil {
-			errc <- fmt.Errorf("dial fail: %v", err)
-			return
-		}
-		defer conn.Close()
+	// The transaction must then be requested from one of the remaining peers,
+	// which serves the correct one and must stay connected.
+	req, goodPeer, err := readAnyFrom[eth.GetPooledTransactionsPacket](ctx, conns...)
+	if err != nil {
+		t.Fatalf("reading pooled tx request failed: %v", err)
+	}
+	if req.GetPooledTransactionsRequest[0] != wireTx.Hash() {
+		t.Fatalf("requested unknown tx hash")
+	}
+	encTxs, _ = rlp.EncodeToRawList([]*types.Transaction{wireTx})
+	resp = eth.PooledTransactionsPacket{RequestId: req.RequestId, List: encTxs}
+	if err := goodPeer.Write(ethProto, eth.PooledTransactionsMsg, resp); err != nil {
+		t.Fatalf("writing pooled tx response failed: %v", err)
+	}
+	if readUntilDisconnect(goodPeer) {
+		t.Fatalf("unexpected disconnect")
+	}
+}
 
-		if err := conn.peer(s.chain, nil); err != nil {
-			errc <- fmt.Errorf("peering failed: %v", err)
-			return
-		}
+func (s *Suite) eth72Supported(t *utesting.T) bool {
+	conn, err := s.dialAndPeer(nil)
+	if err != nil {
+		t.Fatalf("peering failed: %v", err)
+	}
+	defer conn.Close()
+	if conn.negotiatedProtoVersion < eth.ETH72 {
+		t.Logf("skipping: node negotiated eth/%d, eth/72 required", conn.negotiatedProtoVersion)
+		return false
+	}
+	return true
+}
 
-		ann := eth.NewPooledTransactionHashesPacket{
-			Types:  []byte{types.BlobTxType},
-			Sizes:  []uint32{uint32(tx.Size())},
-			Hashes: []common.Hash{tx.Hash()},
-		}
+func (s *Suite) TestBlobTxAvailabilityFailure(t *utesting.T) {
+	t.Log(`This test announces 10 blob txs from a single peer. With fetchProbability 0.15, 
+there will be at least one partial fetch (1-0.15^10). When only 1 peer announced availability, 
+partial fetch GetCells should never arrive. Any GetCells that does arrive must be a full fetch.`)
 
-		if err := conn.Write(ethProto, eth.NewPooledTransactionHashesMsg, ann); err != nil {
-			errc <- fmt.Errorf("sending announcement failed: %v", err)
-			return
-		}
-
-		// wait until the bad peer has transmitted the incorrect transaction
-		stage2.Done()
-		stage3.Wait()
-
-		// the bad peer has transmitted the bad tx, and been disconnected.
-		// transmit the same tx but with correct sidecar from the good peer.
-
-		var req *eth.GetPooledTransactionsPacket
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-		defer cancel()
-
-		req, err = readUntil[eth.GetPooledTransactionsPacket](ctx, conn)
-		if err != nil {
-			errc <- fmt.Errorf("reading pooled tx request failed: %v", err)
-			return
-		}
-
-		if req.GetPooledTransactionsRequest[0] != tx.Hash() {
-			errc <- errors.New("requested unknown tx hash")
-			return
-		}
-
-		encTxs, _ := rlp.EncodeToRawList([]*types.Transaction{tx})
-		resp := eth.PooledTransactionsPacket{RequestId: req.RequestId, List: encTxs}
-		if err := conn.Write(ethProto, eth.PooledTransactionsMsg, resp); err != nil {
-			errc <- fmt.Errorf("writing pooled tx response failed: %v", err)
-			return
-		}
-		if readUntilDisconnect(conn) {
-			errc <- errors.New("unexpected disconnect")
-			return
-		}
-		close(errc)
+	if !s.eth72Supported(t) {
+		return
 	}
 
-	if err := s.engine.sendForkchoiceUpdated(); err != nil {
+	custody := types.NewCustodyBitmap([]uint64{7, 19, 33, 52, 68, 90, 111, 126})
+	if err := s.engine.sendForkchoiceUpdated(&custody); err != nil {
 		t.Fatalf("send fcu failed: %v", err)
 	}
 
-	go goodPeer()
-	go badPeer()
-	err := <-errc
+	txs, _ := s.makeBlobTxs(10, 2, 0x30)
+	txsByHash := make(map[common.Hash]*types.Transaction, len(txs))
+	for i, tx := range txs {
+		tx = blobTxForProtocol(tx, eth.ETH72)
+		txs[i] = tx
+		txsByHash[tx.Hash()] = tx
+	}
+
+	conn, err := s.dial()
 	if err != nil {
-		t.Fatalf("%v", err)
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer conn.Close()
+	if err := conn.peer(s.chain, nil); err != nil {
+		t.Fatalf("peering failed: %v", err)
+	}
+
+	// Announce all 10 txs from a single peer.
+	hashes := make([]common.Hash, len(txs))
+	txTypes := make([]byte, len(txs))
+	sizes := make([]uint32, len(txs))
+	for i, tx := range txs {
+		hashes[i] = tx.Hash()
+		txTypes[i] = types.BlobTxType
+		sizes[i] = uint32(tx.Size())
+	}
+	ann := eth.NewPooledTransactionHashesPacket72{
+		Types:  txTypes,
+		Sizes:  sizes,
+		Hashes: hashes,
+		Mask:   types.CustodyBitmapAll,
+	}
+	if err := conn.WriteAnnounce(ann); err != nil {
+		t.Fatalf("announce failed: %v", err)
+	}
+
+	// Read messages for a short period. Any GetCells that arrives must be
+	// a full fetch request (mask >= DataPerBlob), not a partial fetch.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		msg, err := conn.ReadEth()
+		if err != nil {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				return // timeout, test passed
+			}
+			t.Fatalf("unexpected error: %v", err)
+		}
+		switch req := msg.(type) {
+		case *eth.GetCellsRequestPacket:
+			if req.Mask.OneCount() < kzg4844.DataPerBlob {
+				t.Fatalf("received partial GetCells request with only %d cells from single peer announcement", req.Mask.OneCount())
+			}
+		case *eth.GetPooledTransactionsPacket:
+			requestedTxs := make(types.Transactions, 0, len(req.GetPooledTransactionsRequest))
+			for _, hash := range req.GetPooledTransactionsRequest {
+				if tx := txsByHash[hash]; tx != nil {
+					requestedTxs = append(requestedTxs, tx)
+				}
+			}
+			encTxs, err := rlp.EncodeToRawList(requestedTxs)
+			if err != nil {
+				t.Fatalf("failed to encode requested transactions: %v", err)
+			}
+			if err := conn.Write(ethProto, eth.PooledTransactionsMsg, eth.PooledTransactionsPacket{
+				RequestId: req.RequestId,
+				List:      encTxs,
+			}); err != nil {
+				t.Fatalf("failed to send requested transactions: %v", err)
+			}
+		}
+	}
+}
+
+// buildCells extracts cells at mask indices from the original tx's blobs
+func buildCells(blobs []kzg4844.Blob, mask types.CustodyBitmap) []kzg4844.Cell {
+	allCells, _ := kzg4844.ComputeCells(blobs)
+	indices := mask.Indices()
+	result := make([]kzg4844.Cell, 0, len(blobs)*len(indices))
+	for b := 0; b < len(blobs); b++ {
+		for _, idx := range indices {
+			result = append(result, allCells[b*kzg4844.CellsPerBlob+int(idx)])
+		}
+	}
+	return result
+}
+
+func encodeCells(cells [][]kzg4844.Cell) rlp.RawList[rlp.RawList[kzg4844.Cell]] {
+	inner := make([]rlp.RawList[kzg4844.Cell], len(cells))
+	for i, c := range cells {
+		inner[i], _ = rlp.EncodeToRawList(c)
+	}
+	out, _ := rlp.EncodeToRawList(inner)
+	return out
+}
+
+// readAnyFrom waits for a message of type T on any of the given conns
+// and returns the packet and the conn it came from.
+func readAnyFrom[T any](ctx context.Context, conns ...*Conn) (*T, *Conn, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type result struct {
+		pkt *T
+		c   *Conn
+	}
+	ch := make(chan result, len(conns))
+	errCh := make(chan error, len(conns))
+
+	var wg sync.WaitGroup
+	for _, c := range conns {
+		wg.Add(1)
+		go func(c *Conn) {
+			defer wg.Done()
+			pkt, err := readUntil[T](ctx, c)
+			if err != nil {
+				if !errors.Is(err, context.Canceled) {
+					errCh <- err
+				}
+				return
+			}
+			ch <- result{pkt, c}
+		}(c)
+	}
+	var (
+		r   result
+		err error
+	)
+	select {
+	case r = <-ch:
+	case err = <-errCh:
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	cancel()
+	wg.Wait()
+	close(ch)
+
+	// Stash the packets read from the other conns so that later reads can
+	// still consume them.
+	for other := range ch {
+		other.c.pending = append(other.c.pending, other.pkt)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return r.pkt, r.c, nil
+}
+
+func (s *Suite) TestGetCells(t *utesting.T) {
+	t.Log(`This test checks that blob tx announcements trigger GetCells requests,
+and that providing valid cells causes the tx to enter the pool.`)
+
+	if !s.eth72Supported(t) {
+		return
+	}
+
+	custody := types.NewCustodyBitmap([]uint64{5, 21, 40, 58})
+	if err := s.engine.sendForkchoiceUpdated(&custody); err != nil {
+		t.Fatalf("send fcu failed: %v", err)
+	}
+
+	txs, blobs := s.makeBlobTxs(1, 1, 0x31)
+	tx := blobTxForProtocol(txs[0], eth.ETH72)
+	blob := blobs[0]
+
+	// Two peers ensure GetCells arrives regardless of full/partial fetch path.
+	conn1, err := s.dial()
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer conn1.Close()
+	if err := conn1.peer(s.chain, nil); err != nil {
+		t.Fatalf("peering failed: %v", err)
+	}
+
+	conn2, err := s.dial()
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer conn2.Close()
+	if err := conn2.peer(s.chain, nil); err != nil {
+		t.Fatalf("peering failed: %v", err)
+	}
+
+	ann := eth.NewPooledTransactionHashesPacket72{
+		Types:  []byte{types.BlobTxType},
+		Sizes:  []uint32{uint32(tx.Size())},
+		Hashes: []common.Hash{tx.Hash()},
+		Mask:   types.CustodyBitmapAll,
+	}
+	if err := conn1.WriteAnnounce(ann); err != nil {
+		t.Fatalf("conn1 announce failed: %v", err)
+	}
+	if err := conn2.WriteAnnounce(ann); err != nil {
+		t.Fatalf("conn2 announce failed: %v", err)
+	}
+
+	// Wait for GetPooledTransactions on either conn, respond with tx (without blobs).
+	pooledReq, pc, err := readAnyFrom[eth.GetPooledTransactionsPacket](context.Background(), conn1, conn2)
+	if err != nil {
+		t.Fatalf("failed to read GetPooledTransactions: %v", err)
+	}
+	encTxs, _ := rlp.EncodeToRawList([]*types.Transaction{tx})
+	resp := eth.PooledTransactionsPacket{RequestId: pooledReq.RequestId, List: encTxs}
+	if err := pc.Write(ethProto, eth.PooledTransactionsMsg, resp); err != nil {
+		t.Fatalf("writing pooled tx response failed: %v", err)
+	}
+
+	// Wait for GetCells request on either conn.
+	cellsReq, cc, err := readAnyFrom[eth.GetCellsRequestPacket](context.Background(), conn1, conn2)
+	if err != nil {
+		t.Fatalf("failed to read GetCells: %v", err)
+	}
+	if len(cellsReq.Hashes) == 0 || cellsReq.Hashes[0] != tx.Hash() {
+		t.Fatalf("GetCells for wrong hash: %v", cellsReq.Hashes)
+	}
+
+	// Respond with valid cells matching the requested mask.
+	cells := buildCells(blob, cellsReq.Mask)
+	cellsResp := eth.CellsPacket{
+		RequestId: cellsReq.RequestId,
+		Hashes:    []common.Hash{tx.Hash()},
+		Cells:     encodeCells([][]kzg4844.Cell{cells}),
+		Mask:      cellsReq.Mask,
+	}
+	if err := cc.Write(ethProto, eth.CellsMsg, cellsResp); err != nil {
+		t.Fatalf("writing cells response failed: %v", err)
+	}
+
+	// Either peer should not be disconnected after providing valid data.
+	if readUntilDisconnect(cc) {
+		t.Fatalf("unexpected disconnect on cells-providing peer")
+	}
+}
+
+func (s *Suite) TestBlobTxWithInvalidCells(t *utesting.T) {
+	t.Log(`This test checks that a peer responding to GetCells with invalid cells is disconnected, 
+while the other peer is not.`)
+
+	if !s.eth72Supported(t) {
+		return
+	}
+
+	custody := types.NewCustodyBitmap([]uint64{5, 21, 40, 58})
+	if err := s.engine.sendForkchoiceUpdated(&custody); err != nil {
+		t.Fatalf("send fcu failed: %v", err)
+	}
+
+	txs, blobs := s.makeBlobTxs(1, 1, 0x32)
+	tx := blobTxForProtocol(txs[0], eth.ETH72)
+	blob := blobs[0]
+
+	conn1, err := s.dial()
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer conn1.Close()
+	if err := conn1.peer(s.chain, nil); err != nil {
+		t.Fatalf("peering failed: %v", err)
+	}
+
+	conn2, err := s.dial()
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer conn2.Close()
+	if err := conn2.peer(s.chain, nil); err != nil {
+		t.Fatalf("peering failed: %v", err)
+	}
+
+	ann := eth.NewPooledTransactionHashesPacket72{
+		Types:  []byte{types.BlobTxType},
+		Sizes:  []uint32{uint32(tx.Size())},
+		Hashes: []common.Hash{tx.Hash()},
+		Mask:   types.CustodyBitmapAll,
+	}
+	if err := conn1.WriteAnnounce(ann); err != nil {
+		t.Fatalf("conn1 announce failed: %v", err)
+	}
+	if err := conn2.WriteAnnounce(ann); err != nil {
+		t.Fatalf("conn2 announce failed: %v", err)
+	}
+
+	pooledReq, pc, err := readAnyFrom[eth.GetPooledTransactionsPacket](context.Background(), conn1, conn2)
+	if err != nil {
+		t.Fatalf("failed to read GetPooledTransactions: %v", err)
+	}
+	encTxs, _ := rlp.EncodeToRawList([]*types.Transaction{tx})
+	if err := pc.Write(ethProto, eth.PooledTransactionsMsg,
+		eth.PooledTransactionsPacket{RequestId: pooledReq.RequestId, List: encTxs}); err != nil {
+		t.Fatalf("writing pooled tx response failed: %v", err)
+	}
+
+	cellsReq, cc, err := readAnyFrom[eth.GetCellsRequestPacket](context.Background(), conn1, conn2)
+	if err != nil {
+		t.Fatalf("failed to read GetCells: %v", err)
+	}
+
+	corrupted := buildCells(blob, cellsReq.Mask)
+	for i := range corrupted {
+		corrupted[i][31] ^= 0x01
+	}
+	badResp := eth.CellsPacket{
+		RequestId: cellsReq.RequestId,
+		Hashes:    []common.Hash{tx.Hash()},
+		Cells:     encodeCells([][]kzg4844.Cell{corrupted}),
+		Mask:      cellsReq.Mask,
+	}
+	if err := cc.Write(ethProto, eth.CellsMsg, badResp); err != nil {
+		t.Fatalf("writing bad cells response failed: %v", err)
+	}
+
+	// The peer that sent corrupted cells must be disconnected.
+	if !readUntilDisconnect(cc) {
+		t.Fatalf("expected peer to be disconnected after invalid cells")
+	}
+
+	// The innocent peer must stay connected.
+	otherConn := conn1
+	if cc == conn1 {
+		otherConn = conn2
+	}
+	if readUntilDisconnect(otherConn) {
+		t.Fatalf("innocent peer should not be disconnected")
 	}
 }

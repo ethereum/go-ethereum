@@ -56,11 +56,37 @@ func WrapWithJournal(hooks *Hooks) (*Hooks, error) {
 	wrapped := *hooks
 
 	// Create journal
-	j := &journal{hooks: hooks}
+	j := &journal{
+		hooks: hooks,
+	}
 	// Scope hooks need to be re-implemented.
-	wrapped.OnTxEnd = j.OnTxEnd
-	wrapped.OnEnter = j.OnEnter
-	wrapped.OnExit = j.OnExit
+	noTxEndHook := hooks.OnTxEnd == nil && hooks.OnTxEndV2 == nil
+	wrapped.OnTxEnd, wrapped.OnTxEndV2 = nil, nil
+	if hooks.OnTxEnd != nil || noTxEndHook {
+		wrapped.OnTxEnd = j.OnTxEnd
+	}
+	if hooks.OnTxEndV2 != nil {
+		wrapped.OnTxEndV2 = j.OnTxEndV2
+	}
+
+	noEnterHook := hooks.OnEnter == nil && hooks.OnEnterV2 == nil
+	wrapped.OnEnter, wrapped.OnEnterV2 = nil, nil
+	if hooks.OnEnter != nil || noEnterHook {
+		wrapped.OnEnter = j.OnEnter
+	}
+	if hooks.OnEnterV2 != nil || noEnterHook {
+		wrapped.OnEnterV2 = j.OnEnterV2
+	}
+
+	noExitHook := hooks.OnExit == nil && hooks.OnExitV2 == nil
+	wrapped.OnExit, wrapped.OnExitV2 = nil, nil
+	if hooks.OnExit != nil || noExitHook {
+		wrapped.OnExit = j.OnExit
+	}
+	if hooks.OnExitV2 != nil || noExitHook {
+		wrapped.OnExitV2 = j.OnExitV2
+	}
+
 	// Wrap state change hooks.
 	if hooks.OnBalanceChange != nil {
 		wrapped.OnBalanceChange = j.OnBalanceChange
@@ -69,6 +95,7 @@ func WrapWithJournal(hooks *Hooks) (*Hooks, error) {
 		// Regardless of which hook version is used in the tracer,
 		// the journal will want to capture the nonce change reason.
 		wrapped.OnNonceChangeV2 = j.OnNonceChangeV2
+
 		// A precaution to ensure EVM doesn't call both hooks.
 		wrapped.OnNonceChange = nil
 	}
@@ -125,7 +152,15 @@ func (j *journal) OnTxEnd(receipt *types.Receipt, err error) {
 	}
 }
 
-// OnEnter is invoked for each EVM call frame and records a journal revision.
+// OnTxEndV2 resets the journal and forwards a transaction end reported through
+// the multi-dimensional hook.
+func (j *journal) OnTxEndV2(receipt *types.Receipt, usage *TxGasUsage, err error) {
+	j.reset()
+	j.hooks.OnTxEndV2(receipt, usage, err)
+}
+
+// OnEnter records a journal revision for a frame reported through the
+// single-dimensional hook.
 func (j *journal) OnEnter(depth int, typ byte, from common.Address, to common.Address, input []byte, gas uint64, value *big.Int) {
 	j.snapshot()
 	if j.hooks.OnEnter != nil {
@@ -133,17 +168,38 @@ func (j *journal) OnEnter(depth int, typ byte, from common.Address, to common.Ad
 	}
 }
 
-// OnExit is invoked when an EVM call frame ends.
+// OnExit forwards a frame exit reported through the single-dimensional hook.
+func (j *journal) OnExit(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
+	j.exit(reverted)
+	if j.hooks.OnExit != nil {
+		j.hooks.OnExit(depth, output, gasUsed, err, reverted)
+	}
+}
+
+// OnEnterV2 is invoked for each EVM call frame and records a journal revision.
+func (j *journal) OnEnterV2(depth int, typ byte, from common.Address, to common.Address, input []byte, gas Gas, value *big.Int) {
+	j.snapshot()
+	if j.hooks.OnEnterV2 != nil {
+		j.hooks.OnEnterV2(depth, typ, from, to, input, gas, value)
+	}
+}
+
+// OnExitV2 is invoked when an EVM call frame ends.
 // If the call has reverted, all state changes made by that frame are undone.
 // If the call did not revert, we forget about changes in that revision.
-func (j *journal) OnExit(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
+func (j *journal) OnExitV2(depth int, output []byte, gasLeft Gas, err error, reverted bool) {
+	j.exit(reverted)
+	if j.hooks.OnExitV2 != nil {
+		j.hooks.OnExitV2(depth, output, gasLeft, err, reverted)
+	}
+}
+
+// exit unwinds the revision recorded by the matching enter.
+func (j *journal) exit(reverted bool) {
 	if reverted {
 		j.revert(j.hooks)
 	} else {
 		j.popRevision()
-	}
-	if j.hooks.OnExit != nil {
-		j.hooks.OnExit(depth, output, gasUsed, err, reverted)
 	}
 }
 
@@ -155,10 +211,24 @@ func (j *journal) OnBalanceChange(addr common.Address, prev, new *big.Int, reaso
 }
 
 func (j *journal) OnNonceChangeV2(addr common.Address, prev, new uint64, reason NonceChangeReason) {
-	// When a contract is created, the nonce of the creator is incremented.
-	// This change is not reverted when the creation fails.
-	if reason != NonceChangeContractCreator {
-		j.entries = append(j.entries, nonceChange{addr: addr, prev: prev, new: new})
+	j.entries = append(j.entries, nonceChange{addr: addr, prev: prev, new: new})
+	if reason == NonceChangeContractCreator {
+		// When a contract is created via CREATE/CREATE2, the creator's nonce is
+		// incremented. The EVM does not revert this when the CREATE frame itself
+		// fails (the nonce change happens before the EVM snapshot). However, if
+		// a parent frame reverts, the nonce must be reverted along with everything
+		// else.
+		//
+		// To achieve this, advance the current frame's revision point past this
+		// entry. The CREATE frame's revert won't touch it (it's below the revision),
+		// but a parent frame's revert will (it's above the parent's revision).
+		//
+		// A contract creation transaction that cannot pay the account creation
+		// state gas (EIP-8037) increments the nonce before any frame is entered;
+		// there is no revision to advance and nothing above it can revert.
+		if len(j.revisions) > 0 {
+			j.revisions[len(j.revisions)-1] = len(j.entries)
+		}
 	}
 	if j.hooks.OnNonceChangeV2 != nil {
 		j.hooks.OnNonceChangeV2(addr, prev, new, reason)

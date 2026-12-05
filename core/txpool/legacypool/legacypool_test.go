@@ -91,8 +91,12 @@ func (bc *testBlockChain) GetBlock(hash common.Hash, number uint64) *types.Block
 	return types.NewBlock(bc.CurrentBlock(), nil, nil, trie.NewStackTrie(nil))
 }
 
-func (bc *testBlockChain) StateAt(common.Hash) (*state.StateDB, error) {
+func (bc *testBlockChain) StateAt(root common.Hash, number *big.Int, time uint64) (*state.StateDB, error) {
 	return bc.statedb, nil
+}
+
+func (bc *testBlockChain) Genesis() *types.Block {
+	return types.NewBlock(bc.CurrentBlock(), nil, nil, trie.NewStackTrie(nil))
 }
 
 func (bc *testBlockChain) SubscribeChainHeadEvent(ch chan<- core.ChainHeadEvent) event.Subscription {
@@ -258,6 +262,23 @@ func validatePoolInternals(pool *LegacyPool) error {
 	if priced != remote {
 		return fmt.Errorf("total priced transaction count %d != %d", priced, remote)
 	}
+	// Ensure the pending count kept by the lists is right
+	if pool.size.total != pending {
+		return fmt.Errorf("pending transaction count %d != %d", pool.size.total, pending)
+	}
+	heavy := 0
+	for addr, list := range pool.pending {
+		_, counted := pool.size.heavy[addr]
+		if counted != (uint64(list.Len()) > pool.config.AccountSlots) {
+			return fmt.Errorf("account %x with %d pending transactions counted as heavy: %v", addr, list.Len(), counted)
+		}
+		if counted {
+			heavy++
+		}
+	}
+	if heavy != len(pool.size.heavy) {
+		return fmt.Errorf("%d heavy accounts counted, %d pending", len(pool.size.heavy), heavy)
+	}
 	// Ensure the next nonce to assign is the correct one
 	for addr, txs := range pool.pending {
 		// Find the last transaction
@@ -390,6 +411,49 @@ func TestStateChangeDuringReset(t *testing.T) {
 	nonce = pool.Nonce(address)
 	if nonce != 2 {
 		t.Fatalf("Invalid nonce, want 2, got %d", nonce)
+	}
+}
+
+func TestReorgResetWithDirtyAccount(t *testing.T) {
+	t.Parallel()
+
+	pool, key := setupPool()
+	defer pool.Close()
+
+	addr := crypto.PubkeyToAddress(key.PublicKey)
+	testAddBalance(pool, addr, big.NewInt(1000000000000000))
+	testSetNonce(pool, addr, 1)
+	<-pool.requestReset(nil, nil)
+
+	// Add two executable transactions to establish a pending nonce ahead of state.
+	for _, tx := range []*types.Transaction{transaction(1, 100000, key), transaction(2, 100000, key)} {
+		if err := pool.addRemoteSync(tx); err != nil {
+			t.Fatalf("failed to add transaction %d: %v", tx.Nonce(), err)
+		}
+	}
+	// Admit the next transaction without scheduling its promotion, reproducing the
+	// state passed to runReorg when a reset and dirty-account request are coalesced.
+	tx := transaction(3, 100000, key)
+	pool.mu.Lock()
+	errs := make([]error, 1)
+	dirty := pool.addTxsLocked([]*types.Transaction{tx}, errs)
+	pool.mu.Unlock()
+	if errs[0] != nil {
+		t.Fatalf("failed to add transaction %d: %v", tx.Nonce(), errs[0])
+	}
+
+	// The new chain head includes transaction 1. Transaction 2 remains pending,
+	// so transaction 3 must be promoted by the combined reorg run.
+	testSetNonce(pool, addr, 2)
+	done := make(chan struct{})
+	pool.runReorg(done, &txpoolResetRequest{}, dirty, make(map[common.Address]*SortedMap))
+	<-done
+
+	if pending, queued := pool.Stats(); pending != 2 || queued != 0 {
+		t.Fatalf("transaction stranded after reorg: pending %d, queued %d", pending, queued)
+	}
+	if err := validatePoolInternals(pool); err != nil {
+		t.Fatalf("pool internals mismatch: %v", err)
 	}
 }
 
@@ -774,6 +838,9 @@ func TestDropping(t *testing.T) {
 	if pool.all.Count() != 2 {
 		t.Errorf("total transaction mismatch: have %d, want %d", pool.all.Count(), 2)
 	}
+	if err := validatePoolInternals(pool); err != nil {
+		t.Fatalf("pool internal state corrupted: %v", err)
+	}
 }
 
 // Tests that if a transaction is dropped from the current pending pool (e.g. out
@@ -889,6 +956,9 @@ func TestPostponing(t *testing.T) {
 	}
 	if pool.all.Count() != len(txs)/2 {
 		t.Errorf("total transaction mismatch: have %d, want %d", pool.all.Count(), len(txs)/2)
+	}
+	if err := validatePoolInternals(pool); err != nil {
+		t.Fatalf("pool internal state corrupted: %v", err)
 	}
 }
 
@@ -1196,6 +1266,46 @@ func TestPendingLimiting(t *testing.T) {
 	}
 	if err := validatePoolInternals(pool); err != nil {
 		t.Fatalf("pool internal state corrupted: %v", err)
+	}
+}
+
+// Tests that the minimum tip filter of Pending cuts an account's transactions
+// at the first one whose fee cap is below the base fee: its effective tip is
+// negative, whatever its tip cap.
+func TestPendingMinTipBelowBaseFee(t *testing.T) {
+	t.Parallel()
+
+	pool, key := setupPoolWithConfig(eip1559Config)
+	defer pool.Close()
+
+	account := crypto.PubkeyToAddress(key.PublicKey)
+	testAddBalance(pool, account, big.NewInt(1000000000000))
+
+	// fee caps 100, 100, 50: the third is below a base fee of 60
+	txs := []*types.Transaction{
+		dynamicFeeTx(0, 100000, big.NewInt(100), big.NewInt(10), key),
+		dynamicFeeTx(1, 100000, big.NewInt(100), big.NewInt(10), key),
+		dynamicFeeTx(2, 100000, big.NewInt(50), big.NewInt(10), key),
+		dynamicFeeTx(3, 100000, big.NewInt(100), big.NewInt(10), key),
+	}
+	for i, err := range pool.addRemotesSync(txs) {
+		if err != nil {
+			t.Fatalf("tx %d: failed to add transaction: %v", i, err)
+		}
+	}
+	for _, tt := range []struct {
+		baseFee uint64
+		want    int
+	}{
+		{baseFee: 40, want: 4},
+		{baseFee: 60, want: 2},
+		{baseFee: 95, want: 2}, // effective tip 5 of the first two
+		{baseFee: 101, want: 0},
+	} {
+		pending, _ := pool.Pending(txpool.PendingFilter{MinTip: uint256.NewInt(1), BaseFee: uint256.NewInt(tt.baseFee)})
+		if have := len(pending[account]); have != tt.want {
+			t.Errorf("base fee %d: have %d pending, want %d", tt.baseFee, have, tt.want)
+		}
 	}
 }
 
@@ -2424,7 +2534,7 @@ func TestSetCodeTransactions(t *testing.T) {
 				if err := pool.addRemoteSync(pricedSetCodeTx(0, 250000, uint256.NewInt(3000), uint256.NewInt(300), keyA, []unsignedAuth{{0, keyC}})); err != nil {
 					t.Fatalf("%s: failed to add with remote setcode transaction: %v", name, err)
 				}
-				// B should not be considred as having an in-flight delegation, so
+				// B should not be considered as having an in-flight delegation, so
 				// should allow more than one pooled transaction.
 				if err := pool.addRemoteSync(pricedTransaction(0, 100000, big.NewInt(10), keyB)); err != nil {
 					t.Fatalf("%s: failed to replace with remote transaction: %v", name, err)
@@ -2615,6 +2725,9 @@ func TestSetCodeTransactionsReorg(t *testing.T) {
 	if err := pool.addRemoteSync(pricedTransaction(3, 100000, big.NewInt(1000), keyA)); err != nil {
 		t.Fatalf("failed to added single transaction: %v", err)
 	}
+	if err := validatePoolInternals(pool); err != nil {
+		t.Fatalf("pool internal state corrupted: %v", err)
+	}
 }
 
 // Benchmarks the speed of validating the contents of the pending queue of the
@@ -2712,5 +2825,43 @@ func BenchmarkMultiAccountBatchInsert(b *testing.B) {
 	b.ResetTimer()
 	for _, tx := range batches {
 		pool.addRemotesSync([]*types.Transaction{tx})
+	}
+}
+
+// BenchmarkTruncatePending measures the truncation a pool runs after every
+// reorg, just over its limit with no account over its allowance, so nothing is
+// dropped. The senders follow a 20,000-slot pool's distribution: 20,531
+// transactions from 12,550 senders, shape[n] of them holding n+1 each.
+func BenchmarkTruncatePending(b *testing.B) {
+	pool, _ := setupPool()
+	defer pool.Close()
+
+	// Fill the lists and truncate under the pool's lock, as a reorg does: the
+	// pool's own loop reads the lists.
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+
+	shape := []int{10736, 1113, 63, 34, 21, 26, 25, 32, 51, 50, 52, 58, 50, 56, 37, 146}
+	var total uint64
+	for n, senders := range shape {
+		for s := 0; s < senders; s++ {
+			key, _ := crypto.GenerateKey()
+			account := crypto.PubkeyToAddress(key.PublicKey)
+			pool.currentState.AddBalance(account, uint256.NewInt(1e18), tracing.BalanceChangeUnspecified)
+			for nonce := uint64(0); nonce <= uint64(n); nonce++ {
+				tx := dynamicFeeTx(nonce, 100000, big.NewInt(2e9), big.NewInt(1e9), key)
+				pool.promoteTx(account, tx.Hash(), tx)
+				total++
+			}
+		}
+	}
+	pool.config.GlobalSlots = total - 1
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		pool.truncatePending()
+	}
+	b.StopTimer()
+	if pending, _ := pool.stats(); uint64(pending) != total {
+		b.Fatalf("pending %d, want %d", pending, total)
 	}
 }

@@ -18,16 +18,20 @@
 package pebble
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/bloom"
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/cockroachdb/pebble/v2/bloom"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/log"
@@ -52,7 +56,7 @@ const (
 	degradationWarnInterval = time.Minute
 )
 
-// Database is a persistent key-value store based on the pebble storage engine.
+// Database is a persistent key-value store based on the pebble v2 storage engine.
 // Apart from basic data storage functionality it also supports batch writes and
 // iterating over the keyspace in binary-alphabetical order.
 type Database struct {
@@ -77,8 +81,8 @@ type Database struct {
 	zombieMemTablesGauge   *metrics.Gauge   // Gauge for tracking the number of zombie memory tables
 	blockCacheHitGauge     *metrics.Gauge   // Gauge for tracking the number of total hit in the block cache
 	blockCacheMissGauge    *metrics.Gauge   // Gauge for tracking the number of total miss in the block cache
-	tableCacheHitGauge     *metrics.Gauge   // Gauge for tracking the number of total hit in the table cache
-	tableCacheMissGauge    *metrics.Gauge   // Gauge for tracking the number of total miss in the table cache
+	tableCacheHitGauge     *metrics.Gauge   // Gauge for tracking the number of total hit in the file cache
+	tableCacheMissGauge    *metrics.Gauge   // Gauge for tracking the number of total miss in the file cache
 	filterHitGauge         *metrics.Gauge   // Gauge for tracking the number of total hit in bloom filter
 	filterMissGauge        *metrics.Gauge   // Gauge for tracking the number of total miss in bloom filter
 	estimatedCompDebtGauge *metrics.Gauge   // Gauge for tracking the number of bytes that need to be compacted
@@ -90,6 +94,10 @@ type Database struct {
 	quitLock sync.RWMutex    // Mutex protecting the quit channel and the closed flag
 	quitChan chan chan error // Quit channel to stop the metrics collection before closing the database
 	closed   bool            // keep track of whether we're Closed
+
+	ingestDir  string          // Directory holding the sstables to be ingested
+	ingestOpts *pebble.Options // Options for writing the sstables to be ingested
+	ingestSeq  atomic.Uint64   // Sequence number for naming the sstables to be ingested
 
 	log log.Logger // Contextual logger tracking the database path
 
@@ -186,7 +194,7 @@ func New(file string, cache int, handles int, namespace string, readonly bool) (
 		handles = minHandles
 	}
 	logger := log.New("database", file)
-	logger.Info("Allocated cache and file handles", "cache", common.StorageSize(cache*1024*1024), "handles", handles)
+	logger.Info("Allocated cache and file handles", "cache", common.StorageSize(cache*1024*1024), "handles", handles, "version", "v2")
 
 	// The max memtable size is limited by the uint32 offsets stored in
 	// internal/arenaskl.node, DeferredBatchOp, and flushableBatchEntry.
@@ -232,6 +240,7 @@ func New(file string, cache int, handles int, namespace string, readonly bool) (
 		// of course). Geth is expected to handle recovery from an unclean shutdown.
 		writeOptions: pebble.NoSync,
 	}
+	numCPU := runtime.NumCPU()
 	opt := &pebble.Options{
 		// Pebble has a single combined cache area and the write
 		// buffers are taken from this too. Assign all available
@@ -256,20 +265,44 @@ func New(file string, cache int, handles int, namespace string, readonly bool) (
 
 		// The default compaction concurrency(1 thread),
 		// Here use all available CPUs for faster compaction.
-		MaxConcurrentCompactions: runtime.NumCPU,
+		CompactionConcurrencyRange: func() (int, int) { return 1, numCPU },
 
 		// Per-level options. Options for at least one level must be specified. The
 		// options for the last level are used for all subsequent levels.
-		Levels: []pebble.LevelOptions{
-			{TargetFileSize: 2 * 1024 * 1024, FilterPolicy: bloom.FilterPolicy(10)},
-			{TargetFileSize: 4 * 1024 * 1024, FilterPolicy: bloom.FilterPolicy(10)},
-			{TargetFileSize: 8 * 1024 * 1024, FilterPolicy: bloom.FilterPolicy(10)},
-			{TargetFileSize: 16 * 1024 * 1024, FilterPolicy: bloom.FilterPolicy(10)},
-			{TargetFileSize: 32 * 1024 * 1024, FilterPolicy: bloom.FilterPolicy(10)},
-			{TargetFileSize: 64 * 1024 * 1024, FilterPolicy: bloom.FilterPolicy(10)},
+		Levels: [7]pebble.LevelOptions{
+			{FilterPolicy: bloom.FilterPolicy(10)},
+			{FilterPolicy: bloom.FilterPolicy(10)},
+			{FilterPolicy: bloom.FilterPolicy(10)},
+			{FilterPolicy: bloom.FilterPolicy(10)},
+			{FilterPolicy: bloom.FilterPolicy(10)},
+			{FilterPolicy: bloom.FilterPolicy(10)},
 
 			// Pebble doesn't use the Bloom filter at level6 for read efficiency.
-			{TargetFileSize: 128 * 1024 * 1024},
+			{},
+		},
+		// Per-level target file sizes, indexed relative to the base level:
+		// [0] is L0, [1] the base level, [2] the level below it, and so on.
+		//
+		// The L0 target is larger than the ladder below it on purpose. A flush
+		// is cut into files of this size, and every file costs an fsync of
+		// 20-30ms on NVMe regardless of its size, so a memtable flush of a few
+		// hundred MB into 2MB files was hundreds of fsyncs and took ~10s. A
+		// flush cannot run faster than file size / fsync latency, about 80MB/s
+		// at 2MB, and once a sustained write burst exceeds that the queue of
+		// memtables awaiting flush fills and pebble stops writes at the
+		// memtable limit while the disk sits half idle. At 16MB the same flush
+		// is a few dozen files and ~2.5s, and the stall moves to the L0 limit,
+		// which is the disk's compaction bandwidth itself.
+		//
+		// FlushSplitBytes is left at pebble's default of twice this value.
+		TargetFileSizes: [7]int64{
+			16 * 1024 * 1024, // L0
+			4 * 1024 * 1024,  // base level
+			8 * 1024 * 1024,
+			16 * 1024 * 1024,
+			32 * 1024 * 1024,
+			64 * 1024 * 1024,
+			128 * 1024 * 1024,
 		},
 		ReadOnly: readonly,
 		EventListener: &pebble.EventListener{
@@ -299,6 +332,14 @@ func New(file string, cache int, handles int, namespace string, readonly bool) (
 		// the compaction debt as around 10GB. By reducing it to 2, the compaction
 		// debt will be less than 1GB, but with more frequent compactions scheduled.
 		L0CompactionThreshold: 2,
+
+		// FormatFlushableIngest is the minimum FormatMajorVersion supported by
+		// pebble v2. The more advanced version can be enabled later.
+		//
+		// This version is supported by both v1 and v2. It serves as the natural
+		// bridge point: a v1 database can be ratcheted up to FormatFlushableIngest
+		// using pebble v1, and then pebble v2 can open it since that's its minimum.
+		FormatMajorVersion: formatMinV2,
 	}
 	// Disable seek compaction explicitly. Check https://github.com/ethereum/go-ethereum/pull/20130
 	// for more details.
@@ -309,7 +350,7 @@ func New(file string, cache int, handles int, namespace string, readonly bool) (
 	// - there is one more overlapping sub-level0;
 	// - there is an additional 256 MB of compaction debt;
 	//
-	// The maximum concurrency is still capped by MaxConcurrentCompactions, but with
+	// The maximum concurrency is still capped by CompactionConcurrencyRange, but with
 	// these settings compactions can scale up more readily.
 	opt.Experimental.L0CompactionConcurrency = 1
 	opt.Experimental.CompactionDebtConcurrency = 1 << 28 // 256MB
@@ -320,6 +361,20 @@ func New(file string, cache int, handles int, namespace string, readonly bool) (
 		return nil, err
 	}
 	db.db = innerDB
+
+	// Build external sstables with the same options as Pebble's own tables.
+	db.ingestDir = filepath.Join(file, ingestDirName)
+	db.ingestOpts = opt.Clone()
+	db.ingestOpts.EnsureDefaults()
+
+	// Staged files left by an interrupted ingestion are no longer needed once
+	// Pebble has recovered its manifest and acquired the database lock.
+	if !readonly {
+		if err := os.RemoveAll(db.ingestDir); err != nil {
+			innerDB.Close()
+			return nil, err
+		}
+	}
 
 	db.compTimeMeter = metrics.GetOrRegisterMeter(namespace+"compact/time", nil)
 	db.compReadMeter = metrics.GetOrRegisterMeter(namespace+"compact/input", nil)
@@ -481,10 +536,30 @@ func upperBound(prefix []byte) (limit []byte) {
 	return limit
 }
 
+// reverseUpperBound includes the exact start key but excludes its extensions.
+// A nil start includes the entire prefix.
+func reverseUpperBound(prefix, start []byte) []byte {
+	if start == nil {
+		return upperBound(prefix)
+	}
+	return slices.Concat(prefix, start, []byte{0})
+}
+
 // Stat returns the internal metrics of Pebble in a text format. It's a developer
 // method to read everything there is to read, independent of Pebble version.
 func (d *Database) Stat() (string, error) {
-	return d.db.Metrics().String(), nil
+	return d.Metrics().String(), nil
+}
+
+// Metrics returns a snapshot of the underlying Pebble v2 metrics.
+func (d *Database) Metrics() *pebble.Metrics {
+	return d.db.Metrics()
+}
+
+// WriteStallStats returns the number of write stalls started since opening the
+// database and the cumulative duration of completed stalls.
+func (d *Database) WriteStallStats() (count int64, duration time.Duration) {
+	return d.writeDelayCount.Load(), time.Duration(d.writeDelayTime.Load())
 }
 
 // Compact flattens the underlying data store for the given key range. In essence,
@@ -506,7 +581,7 @@ func (d *Database) Compact(start []byte, limit []byte) error {
 	if limit == nil {
 		limit = ethdb.MaximumKey
 	}
-	return d.db.Compact(start, limit, true) // Parallelization is preferred
+	return d.db.Compact(context.Background(), start, limit, true) // Parallelization is preferred
 }
 
 // Path returns the path to the database directory.
@@ -565,10 +640,11 @@ func (d *Database) meter(refresh time.Duration, namespace string) {
 		compTimes[i%2] = compTime
 
 		for _, levelMetrics := range stats.Levels {
-			nWrite += int64(levelMetrics.BytesCompacted)
-			nWrite += int64(levelMetrics.BytesFlushed)
-			compWrite += int64(levelMetrics.BytesCompacted)
-			compRead += int64(levelMetrics.BytesRead)
+			nWrite += int64(levelMetrics.TableBytesCompacted)
+			nWrite += int64(levelMetrics.TableBytesFlushed)
+			nWrite += int64(levelMetrics.TableBytesIngested)
+			compWrite += int64(levelMetrics.TableBytesCompacted)
+			compRead += int64(levelMetrics.TableBytesRead)
 		}
 
 		nWrite += int64(stats.WAL.BytesWritten)
@@ -607,8 +683,8 @@ func (d *Database) meter(refresh time.Duration, namespace string) {
 		d.liveMemTablesGauge.Update(stats.MemTable.Count)
 		d.zombieMemTablesGauge.Update(stats.MemTable.ZombieCount)
 		d.estimatedCompDebtGauge.Update(int64(stats.Compact.EstimatedDebt))
-		d.tableCacheHitGauge.Update(stats.TableCache.Hits)
-		d.tableCacheMissGauge.Update(stats.TableCache.Misses)
+		d.tableCacheHitGauge.Update(stats.FileCache.Hits)
+		d.tableCacheMissGauge.Update(stats.FileCache.Misses)
 		d.blockCacheHitGauge.Update(stats.BlockCache.Hits)
 		d.blockCacheMissGauge.Update(stats.BlockCache.Misses)
 		d.filterHitGauge.Update(stats.Filter.Hits)
@@ -619,7 +695,7 @@ func (d *Database) meter(refresh time.Duration, namespace string) {
 			if i >= len(d.levelsGauge) {
 				d.levelsGauge = append(d.levelsGauge, metrics.GetOrRegisterGauge(namespace+fmt.Sprintf("tables/level%v", i), nil))
 			}
-			d.levelsGauge[i].Update(level.NumFiles)
+			d.levelsGauge[i].Update(level.TablesCount)
 		}
 
 		// Sleep a bit, then repeat the stats collection
@@ -731,6 +807,12 @@ func (b *batch) Replay(w ethdb.KeyValueWriter) error {
 	}
 }
 
+// Close closes the batch and releases all associated resources. After it is
+// closed, any subsequent operations on this batch are undefined.
+func (b *batch) Close() {
+	b.b.Close()
+}
+
 // pebbleIterator is a wrapper of underlying iterator in storage engine.
 // The purpose of this structure is to implement the missing APIs.
 //
@@ -738,6 +820,7 @@ func (b *batch) Replay(w ethdb.KeyValueWriter) error {
 type pebbleIterator struct {
 	iter     *pebble.Iterator
 	moved    bool
+	reverse  bool
 	released bool
 }
 
@@ -753,12 +836,30 @@ func (d *Database) NewIterator(prefix []byte, start []byte) ethdb.Iterator {
 	return &pebbleIterator{iter: iter, moved: true, released: false}
 }
 
+// NewReverseIterator implements ethdb.ReverseIteratee.
+func (d *Database) NewReverseIterator(prefix, start []byte) ethdb.Iterator {
+	iter, _ := d.db.NewIter(&pebble.IterOptions{
+		LowerBound: prefix,
+		UpperBound: reverseUpperBound(prefix, start),
+	})
+	iter.Last()
+
+	return &pebbleIterator{
+		iter:    iter,
+		moved:   true,
+		reverse: true,
+	}
+}
+
 // Next moves the iterator to the next key/value pair. It returns whether the
 // iterator is exhausted.
 func (iter *pebbleIterator) Next() bool {
 	if iter.moved {
 		iter.moved = false
 		return iter.iter.Valid()
+	}
+	if iter.reverse {
+		return iter.iter.Prev()
 	}
 	return iter.iter.Next()
 }

@@ -18,10 +18,13 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 
 	"github.com/ethereum/go-ethereum/cmd/evm/internal/t8ntool"
 	"github.com/ethereum/go-ethereum/core/state"
@@ -29,11 +32,15 @@ import (
 	"github.com/ethereum/go-ethereum/eth/tracers/logger"
 	"github.com/ethereum/go-ethereum/internal/debug"
 	"github.com/ethereum/go-ethereum/internal/flags"
+	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/tests"
 	"github.com/urfave/cli/v2"
+	"golang.org/x/sync/errgroup"
 
 	// Force-load the tracer engines to trigger registration
 	_ "github.com/ethereum/go-ethereum/eth/tracers/js"
 	_ "github.com/ethereum/go-ethereum/eth/tracers/native"
+	_ "github.com/ethereum/go-ethereum/eth/tracers/parity"
 )
 
 // Some other nice-to-haves:
@@ -64,6 +71,27 @@ var (
 		Name:    "cross-check",
 		Aliases: []string{"xc"},
 		Usage:   "Cross-check stateful execution against stateless, verifying the witness generation.",
+	}
+	WorkersFlag = &cli.IntFlag{
+		Name:  "workers",
+		Usage: "Number of test files to run in parallel (0 = one per CPU)",
+		Value: 1,
+	}
+	BALSequentialFlag = &cli.BoolFlag{
+		Name:  "bal-sequential",
+		Usage: "Execute every block sequentially, even one the EIP-7928 parallel processor could run. The delivered block access list is still validated.",
+	}
+	BALWithholdFlag = &cli.BoolFlag{
+		Name:  "bal-withhold",
+		Usage: "Never deliver the fixture's block access list, so every block executes without one, as a block received without its list does.",
+	}
+	CacheNoPrecompileFlag = &cli.BoolFlag{
+		Name:  "cache.noprecompile",
+		Usage: "Disable precompile result caching",
+	}
+	BALReportFlag = &cli.BoolFlag{
+		Name:  "bal-report",
+		Usage: "Print one JSON line per executed block on stderr, naming the processor that ran it (EIP-7928 parallel or sequential) and why parallel was ruled out.",
 	}
 
 	// Debugging flags.
@@ -115,7 +143,7 @@ var (
 		Name:     "trace.noreturndata",
 		Aliases:  []string{"noreturndata"},
 		Value:    true,
-		Usage:    "enable return data output",
+		Usage:    "disable return data output",
 		Category: traceCategory,
 	}
 
@@ -151,61 +179,15 @@ var (
 			t8ntool.TraceEnableCallFramesFlag,
 			t8ntool.OutputBasedir,
 			t8ntool.OutputAllocFlag,
-			t8ntool.OutputBTFlag,
 			t8ntool.OutputResultFlag,
 			t8ntool.OutputBodyFlag,
 			t8ntool.InputAllocFlag,
 			t8ntool.InputEnvFlag,
-			t8ntool.InputBTFlag,
 			t8ntool.InputTxsFlag,
 			t8ntool.ForknameFlag,
 			t8ntool.ChainIDFlag,
 			t8ntool.RewardFlag,
 			t8ntool.OpcodeCountFlag,
-		},
-	}
-
-	verkleCommand = &cli.Command{
-		Name:    "verkle",
-		Aliases: []string{"vkt"},
-		Usage:   "Binary Trie helpers",
-		Subcommands: []*cli.Command{
-			{
-				Name:    "tree-keys",
-				Aliases: []string{"v"},
-				Usage:   "compute a set of binary trie keys, given their source addresses and optional slot numbers",
-				Action:  t8ntool.BinKeys,
-				Flags: []cli.Flag{
-					t8ntool.InputAllocFlag,
-				},
-			},
-			{
-				Name:    "single-key",
-				Aliases: []string{"vk"},
-				Usage:   "compute the binary trie key given an address and optional slot number",
-				Action:  t8ntool.BinKey,
-			},
-			{
-				Name:    "code-chunk-key",
-				Aliases: []string{"vck"},
-				Usage:   "compute the binary trie key given an address and chunk number",
-				Action:  t8ntool.BinaryCodeChunkKey,
-			},
-			{
-				Name:    "chunkify-code",
-				Aliases: []string{"vcc"},
-				Usage:   "chunkify a given bytecode for a binary trie",
-				Action:  t8ntool.BinaryCodeChunkCode,
-			},
-			{
-				Name:    "state-root",
-				Aliases: []string{"vsr"},
-				Usage:   "compute the state-root of a binary trie for the given alloc",
-				Action:  t8ntool.BinTrieRoot,
-				Flags: []cli.Flag{
-					t8ntool.InputAllocFlag,
-				},
-			},
 		},
 	}
 
@@ -259,11 +241,11 @@ func init() {
 	app.Commands = []*cli.Command{
 		runCommand,
 		blockTestCommand,
+		engineTestCommand,
 		stateTestCommand,
 		stateTransitionCommand,
 		transactionCommand,
 		blockBuilderCommand,
-		verkleCommand,
 	}
 	app.Before = func(ctx *cli.Context) error {
 		flags.MigrateGlobalFlags(ctx)
@@ -314,6 +296,15 @@ func tracerFromFlags(ctx *cli.Context) *tracing.Hooks {
 	}
 }
 
+// runConfig returns the block and engine test execution settings set by flags.
+func runConfig(ctx *cli.Context) tests.RunConfig {
+	return tests.RunConfig{
+		Sequential:         ctx.Bool(BALSequentialFlag.Name),
+		WithholdAccessList: ctx.Bool(BALWithholdFlag.Name),
+		NoPrecompileCache:  ctx.Bool(CacheNoPrecompileFlag.Name),
+	}
+}
+
 // collectFiles walks the given path. If the path is a directory, it will
 // return a list of all accumulates all files with json extension.
 // Otherwise (if path points to a file), it will return the path.
@@ -338,9 +329,73 @@ func collectFiles(path string) []string {
 	return out
 }
 
+// collectFixtures walks the given paths for blocktest and enginetest. A
+// directory contributes all files with json extension below it, except in a
+// .meta directory, where EEST keeps files that are not fixtures; a path that
+// points to a file is used as is. A path that does not exist or cannot be read
+// is an error, returned before any test runs.
+func collectFixtures(paths ...string) ([]string, error) {
+	var out []string
+	for _, path := range paths {
+		if info, err := os.Stat(path); err == nil && !info.IsDir() {
+			// User explicitly pointed out a file, ignore extension.
+			out = append(out, path)
+			continue
+		}
+		err := filepath.Walk(path, func(path string, info fs.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			if info.IsDir() && info.Name() == ".meta" {
+				return filepath.SkipDir
+			}
+			if !info.IsDir() && filepath.Ext(info.Name()) == ".json" {
+				out = append(out, path)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, path := range out {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		f.Close()
+	}
+	return out, nil
+}
+
+// runFiles runs the test files with run, on as many files at once as the workers
+// flag allows, and returns their results in file order. A file that cannot be
+// run does not stop the others; the errors of all such files are returned.
+func runFiles(ctx *cli.Context, files []string, run func(*cli.Context, string) ([]testResult, error)) ([]testResult, error) {
+	workers := ctx.Int(WorkersFlag.Name)
+	if workers <= 0 {
+		workers = runtime.NumCPU()
+	}
+	var (
+		results = make([][]testResult, len(files))
+		errs    = make([]error, len(files))
+		group   errgroup.Group
+	)
+	group.SetLimit(workers)
+	for i, fname := range files {
+		group.Go(func() error {
+			results[i], errs[i] = run(ctx, fname)
+			return nil
+		})
+	}
+	group.Wait()
+	return slices.Concat(results...), errors.Join(errs...)
+}
+
 // dump returns a state dump for the most current trie.
 func dump(s *state.StateDB) *state.Dump {
-	root := s.IntermediateRoot(false)
+	// A dump is not a state transition: report accounts exactly as they are.
+	root := s.IntermediateRoot(params.Rules{})
 	cpy, _ := state.New(root, s.Database())
 	dump := cpy.RawDump(nil)
 	return &dump
