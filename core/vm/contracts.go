@@ -25,6 +25,8 @@ import (
 	"math"
 	"math/big"
 	"math/bits"
+	"slices"
+	"sync"
 
 	"github.com/consensys/gnark-crypto/ecc"
 	bls12381 "github.com/consensys/gnark-crypto/ecc/bls12-381"
@@ -58,155 +60,169 @@ type PrecompiledContracts map[common.Address]PrecompiledContract
 
 // PrecompiledContractsHomestead contains the default set of pre-compiled Ethereum
 // contracts used in the Frontier and Homestead releases.
-var PrecompiledContractsHomestead = PrecompiledContracts{
-	common.BytesToAddress([]byte{0x1}): &ecrecover{},
-	common.BytesToAddress([]byte{0x2}): &sha256hash{},
-	common.BytesToAddress([]byte{0x3}): &ripemd160hash{},
-	common.BytesToAddress([]byte{0x4}): &dataCopy{},
-}
+var PrecompiledContractsHomestead = lazyPrecompiles(func() PrecompiledContracts {
+	return PrecompiledContracts{
+		common.BytesToAddress([]byte{0x1}): &ecrecover{},
+		common.BytesToAddress([]byte{0x2}): &sha256hash{},
+		common.BytesToAddress([]byte{0x3}): &ripemd160hash{},
+		common.BytesToAddress([]byte{0x4}): &dataCopy{},
+	}
+})
 
 // PrecompiledContractsByzantium contains the default set of pre-compiled Ethereum
 // contracts used in the Byzantium release.
-var PrecompiledContractsByzantium = PrecompiledContracts{
-	common.BytesToAddress([]byte{0x1}): &ecrecover{},
-	common.BytesToAddress([]byte{0x2}): &sha256hash{},
-	common.BytesToAddress([]byte{0x3}): &ripemd160hash{},
-	common.BytesToAddress([]byte{0x4}): &dataCopy{},
-	common.BytesToAddress([]byte{0x5}): &bigModExp{eip2565: false, eip7823: false, eip7883: false},
-	common.BytesToAddress([]byte{0x6}): &bn256AddByzantium{},
-	common.BytesToAddress([]byte{0x7}): &bn256ScalarMulByzantium{},
-	common.BytesToAddress([]byte{0x8}): &bn256PairingByzantium{},
-}
+var PrecompiledContractsByzantium = lazyPrecompiles(func() PrecompiledContracts {
+	return PrecompiledContracts{
+		common.BytesToAddress([]byte{0x1}): &ecrecover{},
+		common.BytesToAddress([]byte{0x2}): &sha256hash{},
+		common.BytesToAddress([]byte{0x3}): &ripemd160hash{},
+		common.BytesToAddress([]byte{0x4}): &dataCopy{},
+		common.BytesToAddress([]byte{0x5}): &bigModExp{eip2565: false, eip7823: false, eip7883: false},
+		common.BytesToAddress([]byte{0x6}): &bn256AddByzantium{},
+		common.BytesToAddress([]byte{0x7}): &bn256ScalarMulByzantium{},
+		common.BytesToAddress([]byte{0x8}): &bn256PairingByzantium{},
+	}
+})
 
 // PrecompiledContractsIstanbul contains the default set of pre-compiled Ethereum
 // contracts used in the Istanbul release.
-var PrecompiledContractsIstanbul = PrecompiledContracts{
-	common.BytesToAddress([]byte{0x1}): &ecrecover{},
-	common.BytesToAddress([]byte{0x2}): &sha256hash{},
-	common.BytesToAddress([]byte{0x3}): &ripemd160hash{},
-	common.BytesToAddress([]byte{0x4}): &dataCopy{},
-	common.BytesToAddress([]byte{0x5}): &bigModExp{eip2565: false, eip7823: false, eip7883: false},
-	common.BytesToAddress([]byte{0x6}): &bn256AddIstanbul{},
-	common.BytesToAddress([]byte{0x7}): &bn256ScalarMulIstanbul{},
-	common.BytesToAddress([]byte{0x8}): &bn256PairingIstanbul{},
-	common.BytesToAddress([]byte{0x9}): &blake2F{},
-}
+var PrecompiledContractsIstanbul = lazyPrecompiles(func() PrecompiledContracts {
+	return PrecompiledContracts{
+		common.BytesToAddress([]byte{0x1}): &ecrecover{},
+		common.BytesToAddress([]byte{0x2}): &sha256hash{},
+		common.BytesToAddress([]byte{0x3}): &ripemd160hash{},
+		common.BytesToAddress([]byte{0x4}): &dataCopy{},
+		common.BytesToAddress([]byte{0x5}): &bigModExp{eip2565: false, eip7823: false, eip7883: false},
+		common.BytesToAddress([]byte{0x6}): &bn256AddIstanbul{},
+		common.BytesToAddress([]byte{0x7}): &bn256ScalarMulIstanbul{},
+		common.BytesToAddress([]byte{0x8}): &bn256PairingIstanbul{},
+		common.BytesToAddress([]byte{0x9}): &blake2F{},
+	}
+})
 
 // PrecompiledContractsBerlin contains the default set of pre-compiled Ethereum
 // contracts used in the Berlin release.
-var PrecompiledContractsBerlin = PrecompiledContracts{
-	common.BytesToAddress([]byte{0x1}): &ecrecover{},
-	common.BytesToAddress([]byte{0x2}): &sha256hash{},
-	common.BytesToAddress([]byte{0x3}): &ripemd160hash{},
-	common.BytesToAddress([]byte{0x4}): &dataCopy{},
-	common.BytesToAddress([]byte{0x5}): &bigModExp{eip2565: true, eip7823: false, eip7883: false},
-	common.BytesToAddress([]byte{0x6}): &bn256AddIstanbul{},
-	common.BytesToAddress([]byte{0x7}): &bn256ScalarMulIstanbul{},
-	common.BytesToAddress([]byte{0x8}): &bn256PairingIstanbul{},
-	common.BytesToAddress([]byte{0x9}): &blake2F{},
-}
+var PrecompiledContractsBerlin = lazyPrecompiles(func() PrecompiledContracts {
+	return PrecompiledContracts{
+		common.BytesToAddress([]byte{0x1}): &ecrecover{},
+		common.BytesToAddress([]byte{0x2}): &sha256hash{},
+		common.BytesToAddress([]byte{0x3}): &ripemd160hash{},
+		common.BytesToAddress([]byte{0x4}): &dataCopy{},
+		common.BytesToAddress([]byte{0x5}): &bigModExp{eip2565: true, eip7823: false, eip7883: false},
+		common.BytesToAddress([]byte{0x6}): &bn256AddIstanbul{},
+		common.BytesToAddress([]byte{0x7}): &bn256ScalarMulIstanbul{},
+		common.BytesToAddress([]byte{0x8}): &bn256PairingIstanbul{},
+		common.BytesToAddress([]byte{0x9}): &blake2F{},
+	}
+})
 
 // PrecompiledContractsCancun contains the default set of pre-compiled Ethereum
 // contracts used in the Cancun release.
-var PrecompiledContractsCancun = PrecompiledContracts{
-	common.BytesToAddress([]byte{0x1}): &ecrecover{},
-	common.BytesToAddress([]byte{0x2}): &sha256hash{},
-	common.BytesToAddress([]byte{0x3}): &ripemd160hash{},
-	common.BytesToAddress([]byte{0x4}): &dataCopy{},
-	common.BytesToAddress([]byte{0x5}): &bigModExp{eip2565: true, eip7823: false, eip7883: false},
-	common.BytesToAddress([]byte{0x6}): &bn256AddIstanbul{},
-	common.BytesToAddress([]byte{0x7}): &bn256ScalarMulIstanbul{},
-	common.BytesToAddress([]byte{0x8}): &bn256PairingIstanbul{},
-	common.BytesToAddress([]byte{0x9}): &blake2F{},
-	common.BytesToAddress([]byte{0xa}): &kzgPointEvaluation{},
-}
+var PrecompiledContractsCancun = lazyPrecompiles(func() PrecompiledContracts {
+	return PrecompiledContracts{
+		common.BytesToAddress([]byte{0x1}): &ecrecover{},
+		common.BytesToAddress([]byte{0x2}): &sha256hash{},
+		common.BytesToAddress([]byte{0x3}): &ripemd160hash{},
+		common.BytesToAddress([]byte{0x4}): &dataCopy{},
+		common.BytesToAddress([]byte{0x5}): &bigModExp{eip2565: true, eip7823: false, eip7883: false},
+		common.BytesToAddress([]byte{0x6}): &bn256AddIstanbul{},
+		common.BytesToAddress([]byte{0x7}): &bn256ScalarMulIstanbul{},
+		common.BytesToAddress([]byte{0x8}): &bn256PairingIstanbul{},
+		common.BytesToAddress([]byte{0x9}): &blake2F{},
+		common.BytesToAddress([]byte{0xa}): &kzgPointEvaluation{},
+	}
+})
 
 // PrecompiledContractsPrague contains the set of pre-compiled Ethereum
 // contracts used in the Prague release.
-var PrecompiledContractsPrague = PrecompiledContracts{
-	common.BytesToAddress([]byte{0x01}): &ecrecover{},
-	common.BytesToAddress([]byte{0x02}): &sha256hash{},
-	common.BytesToAddress([]byte{0x03}): &ripemd160hash{},
-	common.BytesToAddress([]byte{0x04}): &dataCopy{},
-	common.BytesToAddress([]byte{0x05}): &bigModExp{eip2565: true, eip7823: false, eip7883: false},
-	common.BytesToAddress([]byte{0x06}): &bn256AddIstanbul{},
-	common.BytesToAddress([]byte{0x07}): &bn256ScalarMulIstanbul{},
-	common.BytesToAddress([]byte{0x08}): &bn256PairingIstanbul{},
-	common.BytesToAddress([]byte{0x09}): &blake2F{},
-	common.BytesToAddress([]byte{0x0a}): &kzgPointEvaluation{},
-	common.BytesToAddress([]byte{0x0b}): &bls12381G1Add{},
-	common.BytesToAddress([]byte{0x0c}): &bls12381G1MultiExp{},
-	common.BytesToAddress([]byte{0x0d}): &bls12381G2Add{},
-	common.BytesToAddress([]byte{0x0e}): &bls12381G2MultiExp{},
-	common.BytesToAddress([]byte{0x0f}): &bls12381Pairing{},
-	common.BytesToAddress([]byte{0x10}): &bls12381MapG1{},
-	common.BytesToAddress([]byte{0x11}): &bls12381MapG2{},
-}
+var PrecompiledContractsPrague = lazyPrecompiles(func() PrecompiledContracts {
+	return PrecompiledContracts{
+		common.BytesToAddress([]byte{0x01}): &ecrecover{},
+		common.BytesToAddress([]byte{0x02}): &sha256hash{},
+		common.BytesToAddress([]byte{0x03}): &ripemd160hash{},
+		common.BytesToAddress([]byte{0x04}): &dataCopy{},
+		common.BytesToAddress([]byte{0x05}): &bigModExp{eip2565: true, eip7823: false, eip7883: false},
+		common.BytesToAddress([]byte{0x06}): &bn256AddIstanbul{},
+		common.BytesToAddress([]byte{0x07}): &bn256ScalarMulIstanbul{},
+		common.BytesToAddress([]byte{0x08}): &bn256PairingIstanbul{},
+		common.BytesToAddress([]byte{0x09}): &blake2F{},
+		common.BytesToAddress([]byte{0x0a}): &kzgPointEvaluation{},
+		common.BytesToAddress([]byte{0x0b}): &bls12381G1Add{},
+		common.BytesToAddress([]byte{0x0c}): &bls12381G1MultiExp{},
+		common.BytesToAddress([]byte{0x0d}): &bls12381G2Add{},
+		common.BytesToAddress([]byte{0x0e}): &bls12381G2MultiExp{},
+		common.BytesToAddress([]byte{0x0f}): &bls12381Pairing{},
+		common.BytesToAddress([]byte{0x10}): &bls12381MapG1{},
+		common.BytesToAddress([]byte{0x11}): &bls12381MapG2{},
+	}
+})
 
 var PrecompiledContractsBLS = PrecompiledContractsPrague
 
 // PrecompiledContractsOsaka contains the set of pre-compiled Ethereum
 // contracts used in the Osaka release.
-var PrecompiledContractsOsaka = PrecompiledContracts{
-	common.BytesToAddress([]byte{0x01}): &ecrecover{},
-	common.BytesToAddress([]byte{0x02}): &sha256hash{},
-	common.BytesToAddress([]byte{0x03}): &ripemd160hash{},
-	common.BytesToAddress([]byte{0x04}): &dataCopy{},
-	common.BytesToAddress([]byte{0x05}): &bigModExp{eip2565: true, eip7823: true, eip7883: true},
-	common.BytesToAddress([]byte{0x06}): &bn256AddIstanbul{},
-	common.BytesToAddress([]byte{0x07}): &bn256ScalarMulIstanbul{},
-	common.BytesToAddress([]byte{0x08}): &bn256PairingIstanbul{},
-	common.BytesToAddress([]byte{0x09}): &blake2F{},
-	common.BytesToAddress([]byte{0x0a}): &kzgPointEvaluation{},
-	common.BytesToAddress([]byte{0x0b}): &bls12381G1Add{},
-	common.BytesToAddress([]byte{0x0c}): &bls12381G1MultiExp{},
-	common.BytesToAddress([]byte{0x0d}): &bls12381G2Add{},
-	common.BytesToAddress([]byte{0x0e}): &bls12381G2MultiExp{},
-	common.BytesToAddress([]byte{0x0f}): &bls12381Pairing{},
-	common.BytesToAddress([]byte{0x10}): &bls12381MapG1{},
-	common.BytesToAddress([]byte{0x11}): &bls12381MapG2{},
+var PrecompiledContractsOsaka = lazyPrecompiles(func() PrecompiledContracts {
+	return PrecompiledContracts{
+		common.BytesToAddress([]byte{0x01}): &ecrecover{},
+		common.BytesToAddress([]byte{0x02}): &sha256hash{},
+		common.BytesToAddress([]byte{0x03}): &ripemd160hash{},
+		common.BytesToAddress([]byte{0x04}): &dataCopy{},
+		common.BytesToAddress([]byte{0x05}): &bigModExp{eip2565: true, eip7823: true, eip7883: true},
+		common.BytesToAddress([]byte{0x06}): &bn256AddIstanbul{},
+		common.BytesToAddress([]byte{0x07}): &bn256ScalarMulIstanbul{},
+		common.BytesToAddress([]byte{0x08}): &bn256PairingIstanbul{},
+		common.BytesToAddress([]byte{0x09}): &blake2F{},
+		common.BytesToAddress([]byte{0x0a}): &kzgPointEvaluation{},
+		common.BytesToAddress([]byte{0x0b}): &bls12381G1Add{},
+		common.BytesToAddress([]byte{0x0c}): &bls12381G1MultiExp{},
+		common.BytesToAddress([]byte{0x0d}): &bls12381G2Add{},
+		common.BytesToAddress([]byte{0x0e}): &bls12381G2MultiExp{},
+		common.BytesToAddress([]byte{0x0f}): &bls12381Pairing{},
+		common.BytesToAddress([]byte{0x10}): &bls12381MapG1{},
+		common.BytesToAddress([]byte{0x11}): &bls12381MapG2{},
 
-	common.BytesToAddress([]byte{0x1, 0x00}): &p256Verify{},
-}
+		common.BytesToAddress([]byte{0x1, 0x00}): &p256Verify{},
+	}
+})
 
 // PrecompiledContractsP256Verify contains the precompiled Ethereum
 // contract specified in EIP-7212. This is exported for testing purposes.
-var PrecompiledContractsP256Verify = PrecompiledContracts{
-	common.BytesToAddress([]byte{0x1, 0x00}): &p256Verify{},
+var PrecompiledContractsP256Verify = lazyPrecompiles(func() PrecompiledContracts {
+	return PrecompiledContracts{
+		common.BytesToAddress([]byte{0x1, 0x00}): &p256Verify{},
+	}
+})
+
+// lazyPrecompiles returns a function that hands out the set build makes, built
+// once on first use: the map literal of every fork's set at package init is
+// work a process that runs under one fork never uses. The sets are exported
+// as these functions, so PrecompiledContractsOsaka() is the Osaka set.
+func lazyPrecompiles(build func() PrecompiledContracts) func() *PrecompiledContracts {
+	return sync.OnceValue(func() *PrecompiledContracts {
+		set := build()
+		return &set
+	})
 }
 
+// The precompile addresses of each fork, in no particular order, computed
+// from the contract sets the first time they are needed: iterating every set
+// at package init is work a process that runs under one fork never uses.
 var (
-	PrecompiledAddressesOsaka     []common.Address
-	PrecompiledAddressesPrague    []common.Address
-	PrecompiledAddressesCancun    []common.Address
-	PrecompiledAddressesBerlin    []common.Address
-	PrecompiledAddressesIstanbul  []common.Address
-	PrecompiledAddressesByzantium []common.Address
-	PrecompiledAddressesHomestead []common.Address
+	precompiledAddressesOsaka     = precompiledAddresses(PrecompiledContractsOsaka)
+	precompiledAddressesPrague    = precompiledAddresses(PrecompiledContractsPrague)
+	precompiledAddressesCancun    = precompiledAddresses(PrecompiledContractsCancun)
+	precompiledAddressesBerlin    = precompiledAddresses(PrecompiledContractsBerlin)
+	precompiledAddressesIstanbul  = precompiledAddresses(PrecompiledContractsIstanbul)
+	precompiledAddressesByzantium = precompiledAddresses(PrecompiledContractsByzantium)
+	precompiledAddressesHomestead = precompiledAddresses(PrecompiledContractsHomestead)
 )
 
-func init() {
-	for k := range PrecompiledContractsHomestead {
-		PrecompiledAddressesHomestead = append(PrecompiledAddressesHomestead, k)
-	}
-	for k := range PrecompiledContractsByzantium {
-		PrecompiledAddressesByzantium = append(PrecompiledAddressesByzantium, k)
-	}
-	for k := range PrecompiledContractsIstanbul {
-		PrecompiledAddressesIstanbul = append(PrecompiledAddressesIstanbul, k)
-	}
-	for k := range PrecompiledContractsBerlin {
-		PrecompiledAddressesBerlin = append(PrecompiledAddressesBerlin, k)
-	}
-	for k := range PrecompiledContractsCancun {
-		PrecompiledAddressesCancun = append(PrecompiledAddressesCancun, k)
-	}
-	for k := range PrecompiledContractsPrague {
-		PrecompiledAddressesPrague = append(PrecompiledAddressesPrague, k)
-	}
-	for k := range PrecompiledContractsOsaka {
-		PrecompiledAddressesOsaka = append(PrecompiledAddressesOsaka, k)
-	}
+// precompiledAddresses returns a function that lists the addresses of set,
+// computing them once.
+func precompiledAddresses(set func() *PrecompiledContracts) func() []common.Address {
+	return sync.OnceValue(func() []common.Address {
+		return slices.Collect(maps.Keys(*set()))
+	})
 }
 
 // activePrecompiledContracts returns a pointer to the precompile set variable
@@ -215,21 +231,21 @@ func init() {
 func activePrecompiledContracts(rules params.Rules) *PrecompiledContracts {
 	switch {
 	case rules.IsBogota:
-		return &PrecompiledContractsOsaka
+		return PrecompiledContractsOsaka()
 	case rules.IsOsaka:
-		return &PrecompiledContractsOsaka
+		return PrecompiledContractsOsaka()
 	case rules.IsPrague:
-		return &PrecompiledContractsPrague
+		return PrecompiledContractsPrague()
 	case rules.IsCancun:
-		return &PrecompiledContractsCancun
+		return PrecompiledContractsCancun()
 	case rules.IsBerlin:
-		return &PrecompiledContractsBerlin
+		return PrecompiledContractsBerlin()
 	case rules.IsIstanbul:
-		return &PrecompiledContractsIstanbul
+		return PrecompiledContractsIstanbul()
 	case rules.IsByzantium:
-		return &PrecompiledContractsByzantium
+		return PrecompiledContractsByzantium()
 	default:
-		return &PrecompiledContractsHomestead
+		return PrecompiledContractsHomestead()
 	}
 }
 
@@ -238,25 +254,26 @@ func ActivePrecompiledContracts(rules params.Rules) PrecompiledContracts {
 	return maps.Clone(*activePrecompiledContracts(rules))
 }
 
-// ActivePrecompiles returns the precompile addresses enabled with the current configuration.
+// ActivePrecompiles returns the precompile addresses enabled with the current
+// configuration. The slice is shared: callers must not modify it.
 func ActivePrecompiles(rules params.Rules) []common.Address {
 	switch {
 	case rules.IsBogota:
-		return PrecompiledAddressesOsaka
+		return precompiledAddressesOsaka()
 	case rules.IsOsaka:
-		return PrecompiledAddressesOsaka
+		return precompiledAddressesOsaka()
 	case rules.IsPrague:
-		return PrecompiledAddressesPrague
+		return precompiledAddressesPrague()
 	case rules.IsCancun:
-		return PrecompiledAddressesCancun
+		return precompiledAddressesCancun()
 	case rules.IsBerlin:
-		return PrecompiledAddressesBerlin
+		return precompiledAddressesBerlin()
 	case rules.IsIstanbul:
-		return PrecompiledAddressesIstanbul
+		return precompiledAddressesIstanbul()
 	case rules.IsByzantium:
-		return PrecompiledAddressesByzantium
+		return precompiledAddressesByzantium()
 	default:
-		return PrecompiledAddressesHomestead
+		return precompiledAddressesHomestead()
 	}
 }
 

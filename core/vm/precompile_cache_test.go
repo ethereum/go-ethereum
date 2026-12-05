@@ -274,7 +274,7 @@ func TestPrecompileCacheHit(t *testing.T) {
 	var (
 		cache = NewPrecompileCache()
 		addr  = common.BytesToAddress([]byte{8})
-		p     = PrecompiledContractsOsaka[addr]
+		p     = (*PrecompiledContractsOsaka())[addr]
 		rules = params.Rules{IsBerlin: true, IsIstanbul: true, IsByzantium: true}
 		input = make([]byte, 192)
 	)
