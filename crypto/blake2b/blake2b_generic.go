@@ -51,7 +51,7 @@ func fGeneric(h *[8]uint64, m *[16]uint64, c0, c1 uint64, flag uint64, rounds ui
 	v13 ^= c1
 	v14 ^= flag
 
-	for i := 0; i < int(rounds); i++ {
+	for i := uint64(0); i < rounds; i++ {
 		s := &(precomputed[i%10])
 
 		v0 += m[s[0]]

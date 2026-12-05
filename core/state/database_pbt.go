@@ -47,11 +47,11 @@ func (db *PBTDatabase) StateReader(stateRoot common.Hash) (StateReader, error) {
 	if reader, err := db.triedb.StateReader(stateRoot); err == nil {
 		readers = append(readers, newFlatReader(reader))
 	}
-	tr, err := pbt.New(stateRoot, db.triedb)
+	tr, err := NewPBTTrieReader(stateRoot, db.triedb)
 	if err != nil {
 		return nil, err
 	}
-	readers = append(readers, &pbtTrieReader{root: stateRoot, db: db.triedb, tr: tr})
+	readers = append(readers, tr)
 	return newMultiStateReader(readers...)
 }
 

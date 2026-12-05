@@ -509,7 +509,10 @@ func (s *CommitteeChain) verifySignedHeader(head types.SignedHeader) (bool, time
 	if committee == nil {
 		return false, age, nil
 	}
-	if signingRoot, err := s.config.Forks.SigningRoot(head.Header.Epoch(), head.Header.Hash()); err == nil {
+	// The committee signs at the slot before the signature slot, so the domain is
+	// that of the fork at that slot, which can be later than the fork of the header.
+	signingEpoch := (max(head.SignatureSlot, 1) - 1) / params.EpochLength
+	if signingRoot, err := s.config.Forks.SigningRoot(signingEpoch, head.Header.Hash()); err == nil {
 		return s.sigVerifier.verifySignature(committee, signingRoot, &head.Signature), age, nil
 	}
 	return false, age, nil

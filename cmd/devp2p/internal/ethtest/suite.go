@@ -80,6 +80,8 @@ func (s *Suite) EthTests() []utesting.Test {
 		{Name: "BlockRangeUpdateInvalid", Fn: s.TestBlockRangeUpdateInvalid},
 		// get block headers
 		{Name: "GetBlockHeaders", Fn: s.TestGetBlockHeaders},
+		{Name: "GetBlockHeadersQueries", Fn: s.TestGetBlockHeadersQueries},
+		{Name: "GetBlockHeadersBounds", Fn: s.TestGetBlockHeadersBounds},
 		{Name: "GetNonexistentBlockHeaders", Fn: s.TestGetNonexistentBlockHeaders},
 		{Name: "SimultaneousRequests", Fn: s.TestSimultaneousRequests},
 		{Name: "SameRequestID", Fn: s.TestSameRequestID},
@@ -180,6 +182,113 @@ func (s *Suite) TestGetBlockHeaders(t *utesting.T) {
 	if !headersMatch(expected, received) {
 		t.Fatalf("header mismatch: \nexpected %v \ngot %v", expected, headers)
 	}
+}
+
+// headerQuery is a GetBlockHeaders request together with the numbers of the
+// blocks whose headers the node is expected to return, in order.
+type headerQuery struct {
+	name    string
+	origin  eth.HashOrNumber
+	amount  uint64
+	skip    uint64
+	reverse bool
+	want    []uint64
+}
+
+// runHeaderQueries sends the queries one after the other on a single connection
+// and checks each response against the chain.
+func (s *Suite) runHeaderQueries(t *utesting.T, queries []headerQuery) {
+	conn, err := s.dialAndPeer(nil)
+	if err != nil {
+		t.Fatalf("peering failed: %v", err)
+	}
+	defer conn.Close()
+
+	for i, q := range queries {
+		req := &eth.GetBlockHeadersPacket{
+			RequestId: uint64(i + 1),
+			GetBlockHeadersRequest: &eth.GetBlockHeadersRequest{
+				Origin:  q.origin,
+				Amount:  q.amount,
+				Skip:    q.skip,
+				Reverse: q.reverse,
+			},
+		}
+		if err := conn.Write(ethProto, eth.GetBlockHeadersMsg, req); err != nil {
+			t.Fatalf("%s: could not write to connection: %v", q.name, err)
+		}
+		resp := new(eth.BlockHeadersPacket)
+		if err := conn.ReadMsg(ethProto, eth.BlockHeadersMsg, &resp); err != nil {
+			t.Fatalf("%s: error reading msg: %v", q.name, err)
+		}
+		if got, want := resp.RequestId, req.RequestId; got != want {
+			t.Fatalf("%s: unexpected request id: got %d, want %d", q.name, got, want)
+		}
+		headers, err := resp.List.Items()
+		if err != nil {
+			t.Fatalf("%s: invalid headers received: %v", q.name, err)
+		}
+		got := make([]uint64, len(headers))
+		for i, h := range headers {
+			got[i] = h.Number.Uint64()
+		}
+		if !slices.Equal(got, q.want) {
+			t.Fatalf("%s: wrong headers: got blocks %v, want %v", q.name, got, q.want)
+		}
+		for i, h := range headers {
+			if h.Hash() != s.chain.blocks[q.want[i]].Hash() {
+				t.Fatalf("%s: header %d is not the one of the chain", q.name, q.want[i])
+			}
+		}
+	}
+}
+
+func (s *Suite) TestGetBlockHeadersQueries(t *utesting.T) {
+	t.Log(`This test requests block headers by number and by hash, in both directions,
+with and without skip, and across both ends of the chain.`)
+
+	var (
+		head   = uint64(s.chain.Len() - 1)
+		number = func(n uint64) eth.HashOrNumber { return eth.HashOrNumber{Number: n} }
+		hash   = func(n uint64) eth.HashOrNumber { return eth.HashOrNumber{Hash: s.chain.blocks[n].Hash()} }
+	)
+	s.runHeaderQueries(t, []headerQuery{
+		{name: "by number", origin: number(10), amount: 5, want: []uint64{10, 11, 12, 13, 14}},
+		{name: "by hash", origin: hash(10), amount: 5, want: []uint64{10, 11, 12, 13, 14}},
+		{name: "reverse by number", origin: number(10), amount: 5, reverse: true, want: []uint64{10, 9, 8, 7, 6}},
+		{name: "reverse by hash", origin: hash(10), amount: 5, reverse: true, want: []uint64{10, 9, 8, 7, 6}},
+		{name: "skip by number", origin: number(1), amount: 4, skip: 9, want: []uint64{1, 11, 21, 31}},
+		{name: "skip by hash", origin: hash(1), amount: 4, skip: 9, want: []uint64{1, 11, 21, 31}},
+		{name: "reverse skip by number", origin: number(40), amount: 4, skip: 9, reverse: true, want: []uint64{40, 30, 20, 10}},
+		{name: "reverse skip by hash", origin: hash(40), amount: 4, skip: 9, reverse: true, want: []uint64{40, 30, 20, 10}},
+		// Requests reaching past either end of the chain return what exists.
+		{name: "past head", origin: number(head - 2), amount: 10, want: []uint64{head - 2, head - 1, head}},
+		{name: "skip past head", origin: number(head - 1), amount: 3, skip: 5, want: []uint64{head - 1}},
+		{name: "reverse to genesis", origin: number(2), amount: 10, reverse: true, want: []uint64{2, 1, 0}},
+		{name: "reverse skip past genesis", origin: number(3), amount: 3, skip: 5, reverse: true, want: []uint64{3}},
+		// An unknown start block yields an empty response.
+		{name: "number above head", origin: number(head + 1), amount: 3, want: []uint64{}},
+		{name: "unknown hash", origin: eth.HashOrNumber{Hash: common.HexToHash("0xdeadbeef")}, amount: 3, want: []uint64{}},
+	})
+}
+
+func (s *Suite) TestGetBlockHeadersBounds(t *utesting.T) {
+	t.Log(`This test requests block headers with a limit of zero, and with skip values in
+the upper half of the 32-bit range. The response must have at most 'limit' headers, and
+must not repeat a header or run against the requested direction.`)
+
+	origin := eth.HashOrNumber{Number: 10}
+	s.runHeaderQueries(t, []headerQuery{
+		{name: "zero limit", origin: origin, amount: 0, want: []uint64{}},
+		{name: "zero limit reverse", origin: origin, amount: 0, reverse: true, want: []uint64{}},
+		// No block lies this far away from the origin, so only the origin can be returned.
+		{name: "skip 2^31", origin: origin, amount: 5, skip: 1 << 31, want: []uint64{10}},
+		{name: "skip 2^32-2", origin: origin, amount: 5, skip: 1<<32 - 2, want: []uint64{10}},
+		{name: "skip 2^32-1", origin: origin, amount: 5, skip: 1<<32 - 1, want: []uint64{10}},
+		{name: "reverse skip 2^31", origin: origin, amount: 5, skip: 1 << 31, reverse: true, want: []uint64{10}},
+		{name: "reverse skip 2^32-2", origin: origin, amount: 5, skip: 1<<32 - 2, reverse: true, want: []uint64{10}},
+		{name: "reverse skip 2^32-1", origin: origin, amount: 5, skip: 1<<32 - 1, reverse: true, want: []uint64{10}},
+	})
 }
 
 func (s *Suite) TestGetNonexistentBlockHeaders(t *utesting.T) {
