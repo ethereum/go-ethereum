@@ -17,6 +17,7 @@
 package core
 
 import (
+	"errors"
 	"math/big"
 	"testing"
 
@@ -94,5 +95,46 @@ func TestFrameKeyedNoncePrefix(t *testing.T) {
 		if address, slotWarm := sdb.SlotInAccessList(params.NonceManagerAddress, slot); address || slotWarm {
 			t.Fatal("protocol nonce access warmed the access list")
 		}
+	}
+}
+
+func TestFrameKeyedNonceWithoutManagerCode(t *testing.T) {
+	// The sender is a smart account whose code approves execution and payment.
+	approve := program.New().Push(types.ApproveExecutionAndPayment).Push(0).Push(0).Op(vm.APPROVE).Bytes()
+
+	// Each case breaks the activation requirement of EIP-8250 in one way:
+	//
+	//     absent     : no account at the manager address
+	//     codeless   : an account with a balance but no code
+	//     other code : an account whose code is not the canonical code
+	for name, manager := range map[string]*types.Account{
+		"absent":     nil,
+		"codeless":   {Balance: big.NewInt(1)},
+		"other code": {Nonce: 1, Code: []byte{byte(vm.STOP)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			alloc := types.GenesisAlloc{senderAddr: {Balance: big.NewInt(1e18), Code: approve}}
+			if manager != nil {
+				alloc[params.NonceManagerAddress] = *manager
+			}
+			sdb := mkState(alloc)
+			evm := prefixTestEVM(sdb, 5, 0)
+
+			// One verify frame with enough state gas for the first use of one key.
+			frame := prefixVerifyFrame()
+			frame.GasLimits.State = params.StorageCreationSize * params.CostPerStateByte
+
+			// Key 1 at sequence 0 reads as unused, so only the manager's code can reject it.
+			tx := types.NewTx(&types.FrameTx{
+				ChainID: uint256.MustFromBig(cfg8037.ChainID), NonceKeys: []uint256.Int{*uint256.NewInt(1)}, Sender: senderAddr,
+				Frames: []types.Frame{frame},
+				Fees:   types.Fees{MaxFee: uint256.NewInt(10_000_000), MaxPriorityFeePerGas: uint256.NewInt(2)},
+			})
+
+			// Without the rejection the write is lost and the same key can be replayed.
+			if _, err := ApplyFramePrefix(evm, prefixTestMessage(t, evm, tx), nil, 0); !errors.Is(err, ErrNonceManagerMissing) {
+				t.Fatalf("got error %v, want %v", err, ErrNonceManagerMissing)
+			}
+		})
 	}
 }

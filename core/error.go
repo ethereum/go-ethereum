@@ -130,6 +130,11 @@ var (
 
 	// -- EIP-8141 errors --
 	ErrFrameTxInvalidExecution = errors.New("invalid frame execution")
+
+	// -- EIP-8250 errors --
+
+	// ErrNonceManagerMissing is returned if a transaction selects nonce keys while the nonce manager lacks its canonical code.
+	ErrNonceManagerMissing = errors.New("nonce manager missing")
 )
 
 // EIP-7702 state transition errors.

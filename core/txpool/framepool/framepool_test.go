@@ -136,6 +136,9 @@ func setupFramePool(t *testing.T, slots uint64, change func(*state.StateDB)) (*F
 		statedb.SetBalance(poolAddress(t, id+1), uint256.NewInt(1e18), tracing.BalanceChangeUnspecified)
 	}
 	statedb.SetCode(params.FrameTxExpiryVerifier, params.FrameTxExpiryVerifierCode, tracing.CodeChangeUnspecified)
+	// Deploy the nonce manager as at activation, so keyed nonces are valid.
+	statedb.SetNonce(params.NonceManagerAddress, 1, tracing.NonceChangeUnspecified)
+	statedb.SetCode(params.NonceManagerAddress, params.NonceManagerCode, tracing.CodeChangeUnspecified)
 	if change != nil {
 		change(statedb)
 	}
