@@ -51,12 +51,17 @@ func ConvertType(in interface{}, proto interface{}) interface{} {
 }
 
 // indirect recursively dereferences the value until it either gets the value
-// or finds a big.Int
-func indirect(v reflect.Value) reflect.Value {
-	if v.Kind() == reflect.Pointer && v.Elem().Type() != reflect.TypeFor[big.Int]() {
-		return indirect(v.Elem())
+// or finds a big.Int. A nil pointer cannot be dereferenced and is rejected.
+func indirect(v reflect.Value) (reflect.Value, error) {
+	if v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return reflect.Value{}, fmt.Errorf("abi: cannot use nil %v", v.Type())
+		}
+		if v.Elem().Type() != reflect.TypeFor[big.Int]() {
+			return indirect(v.Elem())
+		}
 	}
-	return v
+	return v, nil
 }
 
 // reflectIntType returns the reflect using the given size and
@@ -139,7 +144,11 @@ func setSlice(dst, src reflect.Value) error {
 
 func setArray(dst, src reflect.Value) error {
 	if src.Kind() == reflect.Pointer {
-		return set(dst, indirect(src))
+		value, err := indirect(src)
+		if err != nil {
+			return err
+		}
+		return set(dst, value)
 	}
 	array := reflect.New(dst.Type()).Elem()
 	min := src.Len()
