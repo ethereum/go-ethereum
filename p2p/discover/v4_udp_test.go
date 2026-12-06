@@ -176,6 +176,52 @@ func TestUDPv4_RequestENRNoUDPEndpoint(t *testing.T) {
 	}
 }
 
+// TestUDPv4_RequestENRIPChange checks that RequestENR only accepts a record with
+// a changed IP after the node has answered a ping on the new IP.
+func TestUDPv4_RequestENRIPChange(t *testing.T) {
+	t.Parallel()
+	test := newUDPTest(t)
+	defer test.close()
+
+	node := enode.NewV4(&test.remotekey.PublicKey, test.remoteaddr.Addr().AsSlice(), 0, int(test.remoteaddr.Port()))
+	test.db.UpdateLastPingReceived(node.ID(), test.remoteaddr.Addr(), time.Now())
+
+	var r enr.Record
+	newaddr := netip.MustParseAddrPort("1.2.3.4:30303")
+	r.Set(enr.IPv4Addr(newaddr.Addr()))
+	r.Set(enr.UDP(newaddr.Port()))
+	r.SetSeq(1)
+	if err := enode.SignV4(&r, test.remotekey); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, answerPing := range []bool{false, true} {
+		errc := make(chan error, 1)
+		go func() {
+			_, err := test.udp.RequestENR(node)
+			errc <- err
+		}()
+		test.waitPacketOut(func(p *v4wire.ENRRequest, to netip.AddrPort, hash []byte) {
+			test.packetIn(nil, &v4wire.ENRResponse{ReplyTok: hash, Record: r})
+		})
+		test.waitPacketOut(func(p *v4wire.Ping, to netip.AddrPort, hash []byte) {
+			if to != newaddr {
+				t.Errorf("ping sent to %v, want %v", to, newaddr)
+			}
+			if answerPing {
+				test.packetInFrom(nil, test.remotekey, newaddr, &v4wire.Pong{ReplyTok: hash, Expiration: futureExp})
+			}
+		})
+		err := <-errc
+		if answerPing && err != nil {
+			t.Errorf("RequestENR failed after endpoint proof: %v", err)
+		}
+		if !answerPing && err == nil {
+			t.Error("RequestENR accepted record without endpoint proof")
+		}
+	}
+}
+
 type testPacket byte
 
 func (req testPacket) Kind() byte   { return byte(req) }

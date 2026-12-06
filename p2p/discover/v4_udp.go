@@ -394,6 +394,13 @@ func (t *UDPv4) RequestENR(n *enode.Node) (*enode.Node, error) {
 	if err := netutil.CheckRelayAddr(addr.Addr(), respN.IPAddr()); err != nil {
 		return nil, fmt.Errorf("invalid IP in response record: %v", err)
 	}
+	// If the record announces a different IP, require an endpoint proof for it.
+	// Otherwise the node could make us contact an arbitrary third-party address.
+	if respN.IPAddr() != addr.Addr() {
+		if _, err := t.ping(respN); err != nil {
+			return nil, fmt.Errorf("endpoint proof for response record failed: %v", err)
+		}
+	}
 	return respN, nil
 }
 
