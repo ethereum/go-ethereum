@@ -831,6 +831,25 @@ func TestRequestNullMembersAreOmitted(t *testing.T) {
 	}
 }
 
+// Tests that call members are matched case-insensitively, as eth_call does.
+func TestCallMembersCaseInsensitive(t *testing.T) {
+	input := []byte(`{"From":"0x000000000000000000000000000000000000dead","TO":"0x000000000000000000000000000000000000beef","Value":"0x1","Type":"0x2"}`)
+	var have CallArgs
+	if err := json.Unmarshal(input, &have); err != nil {
+		t.Fatal(err)
+	}
+	var want ethapi.TransactionArgs
+	if err := json.Unmarshal(input, &want); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(have.TransactionArgs, want) {
+		t.Fatalf("call members: have %+v, want %+v", have.TransactionArgs, want)
+	}
+	if have.Type == nil || *have.Type != 2 {
+		t.Fatalf("type: have %v, want 2", have.Type)
+	}
+}
+
 func TestStateErrorUnavailableHistory(t *testing.T) {
 	for _, err := range []error{
 		fmt.Errorf("%w: missing block %v %d", database.ErrStateUnavailable, common.Hash{1}, 7),
