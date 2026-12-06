@@ -87,6 +87,15 @@ func (b *simBlock) UnmarshalJSON(input []byte) error {
 		if err := json.Unmarshal(dec.BlockOverrides, &res.BlockOverrides); err != nil {
 			return err
 		}
+		// JSON decoding accepts null withdrawal entries as nil pointers, which
+		// execution would dereference. The schema only allows withdrawal objects.
+		if res.BlockOverrides != nil && res.BlockOverrides.Withdrawals != nil {
+			for i, w := range *res.BlockOverrides.Withdrawals {
+				if w == nil {
+					return fmt.Errorf("block override withdrawals[%d] is null", i)
+				}
+			}
+		}
 	}
 	if dec.StateOverrides != nil {
 		overrides := make(override.StateOverride, len(dec.StateOverrides))

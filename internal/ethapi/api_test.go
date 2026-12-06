@@ -2999,6 +2999,19 @@ func TestSimulateV1WithdrawalsByFork(t *testing.T) {
 	})
 }
 
+// TestSimulateV1NullWithdrawal checks that a null withdrawal entry in a block
+// override is rejected while decoding the request. JSON decodes null entries as
+// nil pointers, which execution would dereference.
+func TestSimulateV1NullWithdrawal(t *testing.T) {
+	t.Parallel()
+
+	var block simBlock
+	raw := []byte(`{"blockOverrides":{"withdrawals":[null]},"calls":[]}`)
+	if err := json.Unmarshal(raw, &block); err == nil {
+		t.Fatal("expected a decoding error for a null withdrawal entry")
+	}
+}
+
 func TestSimulateV1DifficultyOverride(t *testing.T) {
 	t.Parallel()
 
