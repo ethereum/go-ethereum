@@ -222,6 +222,37 @@ func TestUDPv4_RequestENRIPChange(t *testing.T) {
 	}
 }
 
+// TestUDPv4_RequestENRMappedIP checks that an IPv4-mapped IPv6 address of the
+// requested endpoint is not treated as an IP change.
+func TestUDPv4_RequestENRMappedIP(t *testing.T) {
+	t.Parallel()
+	test := newUDPTest(t)
+	defer test.close()
+
+	node := enode.NewV4(&test.remotekey.PublicKey, test.remoteaddr.Addr().AsSlice(), 0, int(test.remoteaddr.Port()))
+	test.db.UpdateLastPingReceived(node.ID(), test.remoteaddr.Addr(), time.Now())
+
+	var r enr.Record
+	r.Set(enr.IPv6Addr(netip.AddrFrom16(test.remoteaddr.Addr().As16())))
+	r.Set(enr.UDP(test.remoteaddr.Port()))
+	r.SetSeq(1)
+	if err := enode.SignV4(&r, test.remotekey); err != nil {
+		t.Fatal(err)
+	}
+
+	errc := make(chan error, 1)
+	go func() {
+		_, err := test.udp.RequestENR(node)
+		errc <- err
+	}()
+	test.waitPacketOut(func(p *v4wire.ENRRequest, to netip.AddrPort, hash []byte) {
+		test.packetIn(nil, &v4wire.ENRResponse{ReplyTok: hash, Record: r})
+	})
+	if err := <-errc; err != nil {
+		t.Fatalf("RequestENR failed: %v", err)
+	}
+}
+
 type testPacket byte
 
 func (req testPacket) Kind() byte   { return byte(req) }

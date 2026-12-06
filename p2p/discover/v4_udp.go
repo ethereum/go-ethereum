@@ -396,7 +396,7 @@ func (t *UDPv4) RequestENR(n *enode.Node) (*enode.Node, error) {
 	}
 	// If the record announces a different IP, require an endpoint proof for it.
 	// Otherwise the node could make us contact an arbitrary third-party address.
-	if respN.IPAddr() != addr.Addr() {
+	if respN.IPAddr().Unmap() != addr.Addr().Unmap() {
 		if _, err := t.ping(respN); err != nil {
 			return nil, fmt.Errorf("endpoint proof for response record failed: %v", err)
 		}
@@ -412,7 +412,8 @@ func (t *UDPv4) TableBuckets() [][]BucketNode {
 // see the documentation of type replyMatcher for a detailed explanation.
 func (t *UDPv4) pending(id enode.ID, ip netip.Addr, ptype byte, callback replyMatchFunc) *replyMatcher {
 	ch := make(chan error, 1)
-	p := &replyMatcher{from: id, ip: ip, ptype: ptype, callback: callback, errc: ch}
+	// Replies are matched against the unmapped source address, see handlePacket.
+	p := &replyMatcher{from: id, ip: ip.Unmap(), ptype: ptype, callback: callback, errc: ch}
 	select {
 	case t.addReplyMatcher <- p:
 		// loop will handle it
