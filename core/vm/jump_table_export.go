@@ -63,6 +63,11 @@ func (op *operation) Stack() (int, int) {
 	return op.minStack, op.maxStack
 }
 
+// Undefined returns true if the opcode is not defined in the instruction set.
+func (op *operation) Undefined() bool {
+	return op.undefined
+}
+
 // HasCost returns true if the opcode has a cost. Opcodes which do _not_ have
 // a cost assigned are one of two things:
 // - undefined, a.k.a invalid opcodes,

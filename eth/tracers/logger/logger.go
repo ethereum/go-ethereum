@@ -237,10 +237,10 @@ func formatMemoryWord(chunk []byte) string {
 }
 
 // toLegacyJSON converts the structLog to legacy json-encoded legacy form.
-func (s *StructLog) toLegacyJSON() json.RawMessage {
+func (s *StructLog) toLegacyJSON(op string) json.RawMessage {
 	msg := structLogLegacy{
 		Pc:                s.Pc,
-		Op:                s.Op.String(),
+		Op:                op,
 		Gas:               s.Gas,
 		GasCost:           s.GasCost,
 		StateGasCost:      s.StateGasCost,
@@ -290,8 +290,9 @@ func (s *StructLog) toLegacyJSON() json.RawMessage {
 // A StructLogger can stream text with one pending opcode or store JSON logs for
 // later retrieval.
 type StructLogger struct {
-	cfg Config
-	env *tracing.VMContext
+	cfg   Config
+	env   *tracing.VMContext
+	table *vm.JumpTable // instruction set of the fork, built on the first step
 
 	storage map[common.Address]Storage
 	output  []byte
@@ -423,7 +424,7 @@ func (l *StructLogger) OnOpcode(pc uint64, opcode byte, gas tracing.Gas, cost tr
 
 	// create a log
 	if l.writer == nil {
-		entry := log.toLegacyJSON()
+		entry := log.toLegacyJSON(l.opName(op))
 		l.resultSize += len(entry)
 		l.logs = append(l.logs, entry)
 		return
@@ -489,7 +490,7 @@ func (l *StructLogger) updateCachedFault(pc uint64, op vm.OpCode, depth int, err
 	if err := json.Unmarshal(entry, &log); err != nil {
 		return
 	}
-	if log.Pc != pc || log.Op != op.String() || log.Depth != depth {
+	if log.Pc != pc || log.Op != l.opName(op) || log.Depth != depth {
 		return
 	}
 	log.Error = err.Error()
@@ -562,7 +563,24 @@ func (l *StructLogger) Stop(err error) {
 func (l *StructLogger) OnTxStart(env *tracing.VMContext, tx *types.Transaction, from common.Address) {
 	l.canUpdate = false
 	l.env = env
+	l.table = nil
 }
+
+// opName returns the name of the opcode at the fork of the transaction.
+func (l *StructLogger) opName(op vm.OpCode) string {
+	if l.table == nil {
+		table, _ := vm.LookupInstructionSet(l.env.Rules)
+		l.table = &table
+	}
+	if l.table[op].Undefined() {
+		return fmt.Sprintf("opcode %#x not defined", int(op))
+	}
+	if op == vm.DIFFICULTY && l.env.Rules.IsMerge {
+		return "PREVRANDAO"
+	}
+	return op.String()
+}
+
 func (l *StructLogger) OnSystemCallStart(env *tracing.VMContext) {
 	l.finishOpcode()
 	l.skip = true

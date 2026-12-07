@@ -135,9 +135,71 @@ func TestStructLogLegacyJSONSpecFormatting(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			have := string(tt.log.toLegacyJSON())
+			have := string(tt.log.toLegacyJSON(tt.log.Op.String()))
 			if have != tt.want {
 				t.Fatalf("mismatched results\n\thave: %v\n\twant: %v", have, tt.want)
+			}
+		})
+	}
+}
+
+// Tests that the op name comes from the opcode set of the fork: a byte that
+// the fork does not define has no name, and 0x44 is PREVRANDAO from Paris.
+func TestForkOpNames(t *testing.T) {
+	fork := func(modify func(*params.ChainConfig)) *params.ChainConfig {
+		config := *params.MergedTestChainConfig
+		modify(&config)
+		return &config
+	}
+	var (
+		paris = fork(func(c *params.ChainConfig) {
+			c.ShanghaiTime, c.CancunTime, c.PragueTime, c.OsakaTime = nil, nil, nil, nil
+		})
+		shanghai = fork(func(c *params.ChainConfig) { c.CancunTime, c.PragueTime, c.OsakaTime = nil, nil, nil })
+		prague   = fork(func(c *params.ChainConfig) { c.OsakaTime = nil })
+		osaka    = params.MergedTestChainConfig
+	)
+	tests := []struct {
+		name    string
+		config  *params.ChainConfig
+		code    []byte
+		step    int
+		wantOp  string
+		wantErr string
+	}{
+		{"difficulty before paris", params.TestChainConfig, []byte{byte(vm.DIFFICULTY)}, 0, "DIFFICULTY", ""},
+		{"prevrandao at paris", paris, []byte{byte(vm.DIFFICULTY)}, 0, "PREVRANDAO", ""},
+		{"prevrandao at osaka", osaka, []byte{byte(vm.DIFFICULTY)}, 0, "PREVRANDAO", ""},
+		{"push0 at paris", paris, []byte{byte(vm.PUSH0)}, 0, "opcode 0x5f not defined", "invalid opcode: PUSH0"},
+		{"push0 at shanghai", shanghai, []byte{byte(vm.PUSH0)}, 0, "PUSH0", ""},
+		{"clz at prague", prague, []byte{byte(vm.PUSH0), byte(vm.CLZ)}, 1, "opcode 0x1e not defined", "invalid opcode: CLZ"},
+		{"clz at osaka", osaka, []byte{byte(vm.PUSH0), byte(vm.CLZ)}, 1, "CLZ", ""},
+		{"never defined", osaka, []byte{0x0c}, 0, "opcode 0xc not defined", "invalid opcode: opcode 0xc not defined"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			blockCtx := vm.BlockContext{BlockNumber: new(big.Int), Difficulty: new(big.Int)}
+			if tt.config != params.TestChainConfig {
+				blockCtx.Random = new(common.Hash)
+			}
+			var (
+				logger   = NewStructLogger(nil)
+				evm      = vm.NewEVM(blockCtx, &dummyStatedb{}, tt.config, vm.Config{Tracer: logger.Hooks()})
+				contract = vm.NewContract(common.Address{}, common.Address{}, new(uint256.Int), vm.NewGasBudget(100000, 0), nil)
+			)
+			contract.Code = tt.code
+			logger.OnTxStart(evm.GetVMContext(), nil, common.Address{})
+			evm.Run(contract, []byte{}, false)
+
+			var have structLogLegacy
+			if err := json.Unmarshal(logger.logs[tt.step], &have); err != nil {
+				t.Fatal(err)
+			}
+			if have.Op != tt.wantOp {
+				t.Errorf("op mismatch: have %q, want %q", have.Op, tt.wantOp)
+			}
+			if have.Error != tt.wantErr {
+				t.Errorf("error mismatch: have %q, want %q", have.Error, tt.wantErr)
 			}
 		})
 	}
