@@ -141,6 +141,8 @@ func txValidationError(err error) *invalidTxError {
 		return &invalidTxError{Message: err.Error(), Code: ErrCodeIntrinsicGas}
 	case errors.Is(err, core.ErrInsufficientFundsForTransfer):
 		return &invalidTxError{Message: err.Error(), Code: ErrCodeInsufficientFunds}
+	case errors.Is(err, core.ErrGasLimitTooHigh):
+		return &invalidTxError{Message: err.Error(), Code: ErrCodeInvalidParams}
 	case errors.Is(err, vm.ErrMaxInitCodeSizeExceeded):
 		return &invalidTxError{Message: err.Error(), Code: ErrCodeMaxInitCodeSizeExceeded}
 	}
