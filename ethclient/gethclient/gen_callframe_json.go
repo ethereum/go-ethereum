@@ -27,6 +27,10 @@ func (c CallFrame) MarshalJSON() ([]byte, error) {
 		Calls        []CallFrame     `json:"calls,omitempty"`
 		Logs         []CallLog       `json:"logs,omitempty"`
 		Value        *hexutil.Big    `json:"value,omitempty"`
+		RegularGasUsed *hexutil.Uint64 `json:"regularGasUsed,omitempty"`
+		StateGasUsed *hexutil.Uint64 `json:"stateGasUsed,omitempty"`
+		GasRefund *hexutil.Uint64 `json:"gasRefund,omitempty"`
+		StateGasReservoir *hexutil.Uint64 `json:"stateGasReservoir,omitempty"`
 	}
 	var enc CallFrame0
 	enc.Type = c.Type
@@ -41,6 +45,10 @@ func (c CallFrame) MarshalJSON() ([]byte, error) {
 	enc.Calls = c.Calls
 	enc.Logs = c.Logs
 	enc.Value = (*hexutil.Big)(c.Value)
+	enc.RegularGasUsed = (*hexutil.Uint64)(c.RegularGasUsed)
+	enc.StateGasUsed = (*hexutil.Uint64)(c.StateGasUsed)
+	enc.GasRefund = (*hexutil.Uint64)(c.GasRefund)
+	enc.StateGasReservoir = (*hexutil.Uint64)(c.StateGasReservoir)
 	return json.Marshal(&enc)
 }
 
@@ -59,6 +67,10 @@ func (c *CallFrame) UnmarshalJSON(input []byte) error {
 		Calls        []CallFrame     `json:"calls,omitempty"`
 		Logs         []CallLog       `json:"logs,omitempty"`
 		Value        *hexutil.Big    `json:"value,omitempty"`
+		RegularGasUsed *hexutil.Uint64 `json:"regularGasUsed,omitempty"`
+		StateGasUsed *hexutil.Uint64 `json:"stateGasUsed,omitempty"`
+		GasRefund *hexutil.Uint64 `json:"gasRefund,omitempty"`
+		StateGasReservoir *hexutil.Uint64 `json:"stateGasReservoir,omitempty"`
 	}
 	var dec CallFrame0
 	if err := json.Unmarshal(input, &dec); err != nil {
@@ -99,6 +111,18 @@ func (c *CallFrame) UnmarshalJSON(input []byte) error {
 	}
 	if dec.Value != nil {
 		c.Value = (*big.Int)(dec.Value)
+	}
+	if dec.RegularGasUsed != nil {
+		c.RegularGasUsed = (*uint64)(dec.RegularGasUsed)
+	}
+	if dec.StateGasUsed != nil {
+		c.StateGasUsed = (*uint64)(dec.StateGasUsed)
+	}
+	if dec.GasRefund != nil {
+		c.GasRefund = (*uint64)(dec.GasRefund)
+	}
+	if dec.StateGasReservoir != nil {
+		c.StateGasReservoir = (*uint64)(dec.StateGasReservoir)
 	}
 	return nil
 }
