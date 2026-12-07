@@ -33,6 +33,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/quic-go/webtransport-go"
+	"golang.org/x/time/rate"
 
 	"github.com/ethereum/go-ethereum/p2p/netutil"
 	p2pquic "github.com/ethereum/go-ethereum/p2p/quic"
@@ -45,6 +46,10 @@ const quicWTPath = "/devp2p"
 // quicConnectTimeout is the time a client has to send its CONNECT request after
 // the QUIC connection is established.
 const quicConnectTimeout = 2 * time.Second
+
+// quicUnverifiedRate is the number of connection attempts per second which are
+// accepted without source address verification.
+const quicUnverifiedRate = 10
 
 // quicConfig is the QUIC config shared by the listener and dialer.
 // Both are required by WebTransport.
@@ -79,11 +84,13 @@ func newQUICListener(addr string, tlsConf *tls.Config, check func(netip.Addr) er
 	}
 	l := &quicListener{conn: udp, ipConns: make(map[netip.Addr]int)}
 	l.ctx, l.cancel = context.WithCancel(context.Background())
+	unverified := rate.NewLimiter(quicUnverifiedRate, quicUnverifiedRate)
 	l.tr = &quic.Transport{
 		Conn: udp,
-		// Source addresses are verified when all peer slots are in use.
+		// Source addresses are verified when all peer slots are in use,
+		// or when connection requests arrive faster than the rate limit.
 		VerifySourceAddress: func(net.Addr) bool {
-			return int(l.conns.Load()) >= maxPeers
+			return int(l.conns.Load()) >= maxPeers || !unverified.Allow()
 		},
 		ConnContext: func(ctx context.Context, info *quic.ClientInfo) (context.Context, error) {
 			// address check
