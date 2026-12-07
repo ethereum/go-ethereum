@@ -172,6 +172,13 @@ func (n *Backend) Commit() common.Hash {
 	return n.beacon.Commit()
 }
 
+// CommitAt seals a simulated block using a caller-provided Unix timestamp.
+// Timestamps must increase. This controls only time; other attributes such as
+// PREVRANDAO may still vary, so identical block hashes are not guaranteed.
+func (n *Backend) CommitAt(timestamp uint64) (common.Hash, error) {
+	return n.beacon.CommitAt(timestamp)
+}
+
 // Rollback removes all pending transactions, reverting to the last committed state.
 func (n *Backend) Rollback() {
 	n.beacon.Rollback()
