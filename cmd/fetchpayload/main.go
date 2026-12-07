@@ -45,6 +45,49 @@ type Payload struct {
 	Witness *stateless.Witness
 }
 
+// rpcWitness is the result of debug_executionWitness. The method is not part
+// of the execution-apis specification, and clients disagree on the encoding of
+// the headers: geth returns them as JSON objects, reth as the hex strings of
+// their RLP encoding. Both are accepted.
+type rpcWitness stateless.ExtWitness
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (w *rpcWitness) UnmarshalJSON(input []byte) error {
+	var dec struct {
+		Headers []json.RawMessage `json:"headers"`
+		Codes   []hexutil.Bytes   `json:"codes"`
+		State   []hexutil.Bytes   `json:"state"`
+		Keys    []hexutil.Bytes   `json:"keys"`
+	}
+	if err := json.Unmarshal(input, &dec); err != nil {
+		return err
+	}
+	headers := make([]*types.Header, len(dec.Headers))
+	for i, raw := range dec.Headers {
+		header, err := decodeHeader(raw)
+		if err != nil {
+			return fmt.Errorf("invalid witness header %d: %w", i, err)
+		}
+		headers[i] = header
+	}
+	*w = rpcWitness{Headers: headers, Codes: dec.Codes, State: dec.State, Keys: dec.Keys}
+	return nil
+}
+
+// decodeHeader decodes a block header given as a JSON object or as the hex
+// string of its RLP encoding.
+func decodeHeader(raw json.RawMessage) (*types.Header, error) {
+	header := new(types.Header)
+	if len(raw) == 0 || raw[0] != '"' {
+		return header, json.Unmarshal(raw, header)
+	}
+	var enc hexutil.Bytes
+	if err := json.Unmarshal(raw, &enc); err != nil {
+		return nil, err
+	}
+	return header, rlp.DecodeBytes(enc, header)
+}
+
 func main() {
 	var (
 		rpcURL   = flag.String("rpc", "http://localhost:8545", "RPC endpoint URL")
@@ -84,11 +127,12 @@ func main() {
 	fmt.Printf("Fetched block %d (%#x)\n", block.NumberU64(), block.Hash())
 
 	// Fetch the execution witness via the debug namespace.
-	var extWitness stateless.ExtWitness
-	err = client.Client().CallContext(ctx, &extWitness, "debug_executionWitness", rpc.BlockNumber(block.NumberU64()))
+	var result rpcWitness
+	err = client.Client().CallContext(ctx, &result, "debug_executionWitness", rpc.BlockNumber(block.NumberU64()))
 	if err != nil {
 		fatal("failed to fetch execution witness: %v", err)
 	}
+	extWitness := stateless.ExtWitness(result)
 
 	witness := new(stateless.Witness)
 	err = witness.FromExtWitness(&extWitness)
