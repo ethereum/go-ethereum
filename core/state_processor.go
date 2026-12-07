@@ -236,6 +236,16 @@ func PostExecution(ctx context.Context, config *params.ChainConfig, number *big.
 			return nil, nil, fmt.Errorf("failed to process builder exit queue: %w", err)
 		}
 	}
+
+	if rules.IsBogota {
+		// EIP-8483
+		if err := ProcessValidatorPQRegistrationQueue(&requests, rules, evm, blockAccessIndex, blockAccessList); err != nil {
+			return nil, nil, fmt.Errorf("failed to process validator PQ registration queue: %w", err)
+		}
+		if err := ProcessBuilderPQRegistrationQueue(&requests, rules, evm, blockAccessIndex, blockAccessList); err != nil {
+			return nil, nil, fmt.Errorf("failed to process builder PQ registration queue: %w", err)
+		}
+	}
 	return requests, blockAccessList, nil
 }
 
@@ -474,6 +484,19 @@ func ProcessBuilderDepositQueue(requests *[][]byte, rules params.Rules, evm *vm.
 // It returns the opaque request data returned by the contract.
 func ProcessBuilderExitQueue(requests *[][]byte, rules params.Rules, evm *vm.EVM, blockAccessIndex uint32, blockAccessList *bal.ConstructionBlockAccessList) error {
 	return processRequestsSystemCall(requests, rules, evm, 0x04, params.BuilderExitAddress, blockAccessIndex, blockAccessList)
+}
+
+// ProcessValidatorPQRegistrationQueue calls the EIP-8483 validator PQ
+// registration contract. It returns the opaque request data returned by the
+// contract.
+func ProcessValidatorPQRegistrationQueue(requests *[][]byte, rules params.Rules, evm *vm.EVM, blockAccessIndex uint32, blockAccessList *bal.ConstructionBlockAccessList) error {
+	return processRequestsSystemCall(requests, rules, evm, 0x05, params.ValidatorPQRegistrationAddress, blockAccessIndex, blockAccessList)
+}
+
+// ProcessBuilderPQRegistrationQueue calls the EIP-8483 builder PQ registration
+// contract. It returns the opaque request data returned by the contract.
+func ProcessBuilderPQRegistrationQueue(requests *[][]byte, rules params.Rules, evm *vm.EVM, blockAccessIndex uint32, blockAccessList *bal.ConstructionBlockAccessList) error {
+	return processRequestsSystemCall(requests, rules, evm, 0x06, params.BuilderPQRegistrationAddress, blockAccessIndex, blockAccessList)
 }
 
 func processRequestsSystemCall(requests *[][]byte, rules params.Rules, evm *vm.EVM, requestType byte, addr common.Address, blockAccessIndex uint32, blockAccessList *bal.ConstructionBlockAccessList) error {
