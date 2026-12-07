@@ -356,3 +356,22 @@ func TestCheckSimBackendGoroutineLeak(t *testing.T) {
 	createAndCloseSimBackend()
 	goleak.VerifyNone(t, ignoreCur, ignoreLdb)
 }
+
+func TestCommitAtExplicitTimestamp(t *testing.T) {
+	var first, second uint64
+	for i, result := range []*uint64{&first, &second} {
+		sim := NewBackend(types.GenesisAlloc{})
+		ctx := context.Background()
+		head, err := sim.Client().HeaderByNumber(ctx, nil)
+		if err != nil { sim.Close(); t.Fatal(err) }
+		stamp := head.Time + 60
+		if _, err := sim.CommitAt(head.Time); err == nil { sim.Close(); t.Fatal("accepted nonincreasing timestamp") }
+		if _, err := sim.CommitAt(stamp); err != nil { sim.Close(); t.Fatal(err) }
+		head, err = sim.Client().HeaderByNumber(ctx, nil)
+		if err != nil { sim.Close(); t.Fatal(err) }
+		*result = head.Time
+		if head.Time != stamp { sim.Close(); t.Fatalf("run %d timestamp=%d want=%d", i, head.Time, stamp) }
+		if err := sim.Close(); err != nil { t.Fatal(err) }
+	}
+	if first != second { t.Fatalf("timestamps differ: %d vs %d", first, second) }
+}
