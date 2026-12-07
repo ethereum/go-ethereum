@@ -682,6 +682,10 @@ func SystemContractAllocs() types.GenesisAlloc {
 		params.BuilderDepositAddress: {Nonce: 1, Code: params.BuilderDepositCode, Balance: common.Big0},
 		params.BuilderExitAddress:    {Nonce: 1, Code: params.BuilderExitCode, Balance: common.Big0},
 
+		// EIP-8483 - Post-quantum material registration
+		params.ValidatorPQRegistrationAddress: {Nonce: 1, Code: params.ValidatorPQRegistrationCode, Balance: common.Big0},
+		params.BuilderPQRegistrationAddress:   {Nonce: 1, Code: params.BuilderPQRegistrationCode, Balance: common.Big0},
+
 		// EIP-7997 - Deterministic deployment factory
 		params.DeterministicFactoryAddress: {Nonce: 1, Code: params.DeterministicFactoryCode, Balance: common.Big0},
 	}
