@@ -368,6 +368,22 @@ func (c *SimulatedBeacon) Commit() common.Hash {
 	return c.eth.BlockChain().CurrentBlock().Hash()
 }
 
+// CommitAt seals a block at an explicit timestamp for manually driven simulated
+// chains. The timestamp must be newer than both the current head and the last
+// sealed block. It is not available in periodically mined mode.
+func (c *SimulatedBeacon) CommitAt(timestamp uint64) (common.Hash, error) {
+	if c.period != 0 {
+		return common.Hash{}, errors.New("explicit timestamps require manual simulated mining")
+	}
+	if timestamp <= c.lastBlockTime || timestamp <= c.eth.BlockChain().CurrentBlock().Time {
+		return common.Hash{}, errors.New("explicit block timestamp must increase")
+	}
+	if err := c.sealBlock(c.withdrawals.pop(10), timestamp); err != nil {
+		return common.Hash{}, err
+	}
+	return c.eth.BlockChain().CurrentBlock().Hash(), nil
+}
+
 // Rollback un-sends previously added transactions.
 func (c *SimulatedBeacon) Rollback() {
 	c.eth.TxPool().Clear()
