@@ -1105,6 +1105,11 @@ func (c *ChainConfig) BlobConfig(fork forks.Fork) *BlobConfig {
 func (c *ChainConfig) ActiveSystemContracts(time uint64) map[string]common.Address {
 	fork := c.LatestFork(time)
 	active := make(map[string]common.Address)
+	if fork >= forks.Bogota {
+		// EIP-8483 - Post-quantum material registration
+		active["BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"] = BuilderPQRegistrationAddress
+		active["VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"] = ValidatorPQRegistrationAddress
+	}
 	if fork >= forks.Amsterdam {
 		// EIP-8282 - Builder Execution Requests
 		active["BUILDER_DEPOSIT_CONTRACT_ADDRESS"] = BuilderDepositAddress
