@@ -39,7 +39,9 @@ func isSystemContract(addr common.Address) bool {
 		params.WithdrawalQueueAddress,
 		params.ConsolidationQueueAddress,
 		params.BuilderDepositAddress,
-		params.BuilderExitAddress:
+		params.BuilderExitAddress,
+		params.ValidatorPQRegistrationAddress,
+		params.BuilderPQRegistrationAddress:
 		return true
 	}
 	return false
