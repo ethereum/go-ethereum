@@ -19,15 +19,19 @@ package eth
 import (
 	"context"
 	"crypto/ecdsa"
+	"encoding/json"
 	"errors"
 	"math"
 	"math/big"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/consensus/beacon"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
+	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -60,6 +64,10 @@ var (
 )
 
 func initBackend(withLocal bool) *EthAPIBackend {
+	return initBackendWithConfig(withLocal, legacypool.DefaultConfig)
+}
+
+func initBackendWithConfig(withLocal bool, txconfig legacypool.Config) *EthAPIBackend {
 	var (
 		// Create a database pre-initialize with a genesis block
 		db     = rawdb.NewMemoryDatabase()
@@ -67,7 +75,6 @@ func initBackend(withLocal bool) *EthAPIBackend {
 	)
 	chain, _ := core.NewBlockChain(db, gspec, engine, nil)
 
-	txconfig := legacypool.DefaultConfig
 	txconfig.Journal = "" // Don't litter the disk with test journals
 
 	blobPool := blobpool.New(blobpool.Config{Datadir: ""}, chain, nil)
@@ -263,5 +270,64 @@ func TestBlobBaseFeeNextBlock(t *testing.T) {
 	b := &EthAPIBackend{eth: &Ethereum{blockchain: chain, chainDb: db}}
 	if have := b.BlobBaseFee(context.Background()); have == nil || have.Cmp(want) != 0 {
 		t.Errorf("blob base fee mismatch: have %v, want %v", have, want)
+	}
+}
+
+// Tests that txpool_transactionStatus reports what the legacy pool withholds
+// from peers, and why, with delayed announcements and without.
+func TestPoolTransactionStatus(t *testing.T) {
+	t.Parallel()
+
+	var (
+		lowfee  = makeTx(0, big.NewInt(params.GWei/2), nil, key) // Far below the next base fee
+		blocked = makeTx(1, big.NewInt(params.GWei), nil, key)   // Fits the next block, behind lowfee
+		queued  = makeTx(3, big.NewInt(params.GWei), nil, key)   // Behind a nonce gap
+		unknown = makeTx(4, big.NewInt(params.GWei), nil, key)   // Never added
+	)
+	for _, delay := range []bool{false, true} {
+		config := legacypool.DefaultConfig
+		config.NoDelayAnnounce = !delay
+		b := initBackendWithConfig(false, config)
+		t.Cleanup(func() {
+			b.eth.txPool.Close()
+			b.eth.blockchain.Stop()
+		})
+
+		for i, err := range b.TxPool().Add([]*types.Transaction{lowfee, blocked, queued}, true) {
+			if err != nil {
+				t.Fatalf("delay %v: failed to add transaction %d: %v", delay, i, err)
+			}
+		}
+		var (
+			api       = ethapi.NewTxPoolAPI(b)
+			wantLow   = &ethapi.PoolTransactionStatus{Status: "pending"}
+			wantBlock = &ethapi.PoolTransactionStatus{Status: "pending"}
+		)
+		if delay {
+			// The lowest base fee of the next block, on the head or replacing it
+			head := b.CurrentHeader()
+			lowest := eip1559.CalcBaseFee(b.ChainConfig(), head)
+			if head.BaseFee.Cmp(lowest) < 0 {
+				lowest = head.BaseFee
+			}
+			wantLow = &ethapi.PoolTransactionStatus{Status: "pending", Withheld: "lowfee", MinFeeCaps: []ethapi.PoolFeeCaps{{MaxFeePerGas: (*hexutil.Big)(lowest)}}}
+			wantBlock = &ethapi.PoolTransactionStatus{Status: "pending", Withheld: "blocked"}
+		}
+		for _, tt := range []struct {
+			name string
+			tx   *types.Transaction
+			want *ethapi.PoolTransactionStatus
+		}{
+			{"lowfee", lowfee, wantLow},
+			{"blocked", blocked, wantBlock},
+			{"queued", queued, &ethapi.PoolTransactionStatus{Status: "queued"}},
+			{"unknown", unknown, nil},
+		} {
+			if have := api.TransactionStatus(tt.tx.Hash()); !reflect.DeepEqual(have, tt.want) {
+				haveJSON, _ := json.Marshal(have)
+				wantJSON, _ := json.Marshal(tt.want)
+				t.Errorf("delay %v, %s: have %s, want %s", delay, tt.name, haveJSON, wantJSON)
+			}
+		}
 	}
 }

@@ -36,6 +36,7 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/forkid"
 	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -252,6 +253,57 @@ func (api *TxPoolAPI) Status() map[string]hexutil.Uint {
 		"pending": hexutil.Uint(pending),
 		"queued":  hexutil.Uint(queue),
 	}
+}
+
+// PoolTransactionStatus is what the pool knows of a transaction it holds.
+type PoolTransactionStatus struct {
+	Status     string        `json:"status"`               // pending or queued
+	Withheld   string        `json:"withheld,omitempty"`   // lowfee, blocked or review, if withheld from peers
+	MinFeeCaps []PoolFeeCaps `json:"minFeeCaps,omitempty"` // Thresholds for its own fee check, if lowfee
+}
+
+// PoolFeeCaps are fee caps that pass a transaction's own fee check for its
+// announcement at the current head.
+type PoolFeeCaps struct {
+	MaxFeePerGas     *hexutil.Big `json:"maxFeePerGas"`
+	MaxFeePerBlobGas *hexutil.Big `json:"maxFeePerBlobGas,omitempty"`
+}
+
+// TransactionStatus returns whether the pool holds a transaction as pending or
+// queued, and whether the node withholds it from its peers, and why. A pending
+// transaction is withheld while a block can't include it by its own fee caps
+// (lowfee), while an earlier transaction of its sender is withheld (blocked),
+// or while it waits for the pool's next announcement check (review). With
+// lowfee, the result also gives the lowest fee caps that pass the
+// transaction's own fee check at the current head: its own must reach those of
+// one entry. It returns nil if the pool doesn't hold the transaction.
+func (api *TxPoolAPI) TransactionStatus(hash common.Hash) *PoolTransactionStatus {
+	status, withheld, fees := api.b.GetPoolTransactionStatus(hash)
+
+	result := new(PoolTransactionStatus)
+	switch status {
+	case txpool.TxStatusPending:
+		result.Status = "pending"
+	case txpool.TxStatusQueued:
+		result.Status = "queued"
+	default:
+		return nil
+	}
+	switch withheld {
+	case txpool.WithheldBlocked:
+		result.Withheld = "blocked"
+	case txpool.WithheldReview:
+		result.Withheld = "review"
+	case txpool.WithheldLowFee:
+		result.Withheld = "lowfee"
+		for _, fee := range fees {
+			result.MinFeeCaps = append(result.MinFeeCaps, PoolFeeCaps{
+				MaxFeePerGas:     (*hexutil.Big)(fee.BaseFee),
+				MaxFeePerBlobGas: (*hexutil.Big)(fee.BlobFee),
+			})
+		}
+	}
+	return result
 }
 
 // Inspect retrieves the content of the transaction pool and flattens it into an
