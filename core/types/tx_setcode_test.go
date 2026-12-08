@@ -49,8 +49,12 @@ func TestParseDelegation(t *testing.T) {
 		{ // wrong prefix size
 			val: append(DelegationPrefix[:2], addr.Bytes()...),
 		},
+		{ // EIP-7851 delegation
+			val:  append(EIP7851DelegationPrefix, addr.Bytes()...),
+			want: &addr,
+		},
 		{ // wrong prefix
-			val: append([]byte{0xef, 0x01, 0x01}, addr.Bytes()...),
+			val: append([]byte{0xef, 0x01, 0x02}, addr.Bytes()...),
 		},
 		{ // wrong prefix
 			val: append([]byte{0xef, 0x00, 0x00}, addr.Bytes()...),

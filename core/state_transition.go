@@ -600,8 +600,8 @@ func (st *stateTransition) preCheck(rules params.Rules) error {
 		// Make sure the sender is an EOA
 		code := st.state.GetCode(msg.From)
 		// EIP-7702 exempts the delegation designator from EIP-3607, from Prague on.
-		_, delegated := types.ParseDelegation(code)
-		if len(code) > 0 && !(delegated && rules.IsPrague) {
+		// An EIP-7851 delegation is not exempt, since its ECDSA key is disabled.
+		if len(code) > 0 && !(types.IsEIP7702Delegation(code) && rules.IsPrague) {
 			return fmt.Errorf("%w: address %v, len(code): %d", ErrSenderNoEOA, msg.From.Hex(), len(code))
 		}
 	}
@@ -1152,7 +1152,8 @@ func (st *stateTransition) validateAuthorization(auth *types.SetCodeAuthorizatio
 	// Note it is added to the access list even if the authorization is invalid.
 	st.state.AddAddressToAccessList(authority)
 	code := st.state.GetCode(authority)
-	if _, ok := types.ParseDelegation(code); len(code) != 0 && !ok {
+	// An EIP-7851 delegation fails this check, so its ECDSA key can't authorize.
+	if len(code) != 0 && !types.IsEIP7702Delegation(code) {
 		return authority, ErrAuthorizationDestinationHasCode
 	}
 	if have := st.state.GetNonce(authority); have != auth.Nonce {

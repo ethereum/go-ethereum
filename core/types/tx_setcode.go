@@ -34,12 +34,23 @@ import (
 // another account.
 var DelegationPrefix = []byte{0xef, 0x01, 0x00}
 
-// ParseDelegation tries to parse the address from a delegation slice.
+// EIP7851DelegationPrefix denotes a delegation whose account can no longer be
+// authorized by its ECDSA key.
+var EIP7851DelegationPrefix = []byte{0xef, 0x01, 0x01}
+
+// ParseDelegation tries to parse the address from a delegation slice. It
+// accepts both the EIP-7702 and the EIP-7851 prefix.
 func ParseDelegation(b []byte) (common.Address, bool) {
-	if len(b) != 23 || !bytes.HasPrefix(b, DelegationPrefix) {
+	if len(b) != 23 || !(bytes.HasPrefix(b, DelegationPrefix) || bytes.HasPrefix(b, EIP7851DelegationPrefix)) {
 		return common.Address{}, false
 	}
 	return common.BytesToAddress(b[len(DelegationPrefix):]), true
+}
+
+// IsEIP7702Delegation reports whether b is an EIP-7702 delegation, and not an
+// EIP-7851 one.
+func IsEIP7702Delegation(b []byte) bool {
+	return len(b) == 23 && bytes.HasPrefix(b, DelegationPrefix)
 }
 
 // AddressToDelegation adds the delegation prefix to the specified address.
