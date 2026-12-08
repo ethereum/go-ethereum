@@ -59,7 +59,7 @@ func TestWithCallGasLimitOption(t *testing.T) {
 	// Construct a simulator, targeting a different gas limit
 	sim := NewBackend(types.GenesisAlloc{
 		testAddr: {Balance: big.NewInt(10000000000000000)},
-	}, WithCallGasLimit(params.TxGas-1))
+	}, WithCallGasLimit(params.TxBaseCost2780-1))
 	defer sim.Close()
 
 	client := sim.Client()

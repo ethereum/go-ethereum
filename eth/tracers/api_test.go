@@ -1572,7 +1572,7 @@ func TestTraceBlockWithBasefee(t *testing.T) {
 		// Trace head block
 		{
 			blockNumber: rpc.BlockNumber(genBlocks),
-			want:        fmt.Sprintf(`[{"txHash":"%#x","result":{"gas":21002,"failed":false,"returnValue":"0x","structLogs":[{"pc":0,"op":"BASEFEE","gas":84000,"gasCost":2,"depth":1,"stack":[]},{"pc":1,"op":"STOP","gas":83998,"gasCost":0,"depth":1,"stack":["%#x"]}]}}]`, txHash, baseFee),
+			want:        fmt.Sprintf(`[{"txHash":"%#x","result":{"gas":15002,"failed":false,"returnValue":"0x","structLogs":[{"pc":0,"op":"BASEFEE","gas":90000,"gasCost":2,"depth":1,"stack":[]},{"pc":1,"op":"STOP","gas":89998,"gasCost":0,"depth":1,"stack":["%#x"]}],"regularGasUsed":15002,"stateGasUsed":0,"gasRefund":0}}]`, txHash, baseFee),
 		},
 	}
 	for i, tc := range testSuite {

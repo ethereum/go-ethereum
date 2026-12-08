@@ -48,7 +48,15 @@ import (
 var testSender = common.HexToAddress("0xcafe0001")
 var testTarget = common.HexToAddress("0xcafe0002")
 
+// callIntrinsicGas is the EIP-2780 intrinsic gas of a plain call to another account.
+const callIntrinsicGas = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam
+
 func newTestAPI(t *testing.T, code []byte, extra types.GenesisAlloc) (*API, *testBackend) {
+	t.Helper()
+	return newTestAPIWithConfig(t, params.AllDevChainProtocolChanges, code, extra)
+}
+
+func newTestAPIWithConfig(t *testing.T, chainConfig *params.ChainConfig, code []byte, extra types.GenesisAlloc) (*API, *testBackend) {
 	t.Helper()
 	alloc := types.GenesisAlloc{
 		testSender: {Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(24), nil)},
@@ -57,10 +65,19 @@ func newTestAPI(t *testing.T, code []byte, extra types.GenesisAlloc) (*API, *tes
 	for a, v := range extra {
 		alloc[a] = v
 	}
-	config := *params.AllDevChainProtocolChanges
+	config := *chainConfig
 	backend := newTestBackend(t, 0, &core.Genesis{Config: &config, Alloc: alloc, GasLimit: 30_000_000, Difficulty: big.NewInt(0), BaseFee: big.NewInt(params.InitialBaseFee)}, nil)
 	t.Cleanup(backend.teardown)
 	return NewAPI(backend), backend
+}
+
+// preAmsterdamConfig is the dev config without Amsterdam, where a CREATE that
+// fails its precheck still opens a frame.
+func preAmsterdamConfig() *params.ChainConfig {
+	config := *params.AllDevChainProtocolChanges
+	config.AmsterdamTime = nil
+	config.BogotaTime = nil
+	return &config
 }
 
 func testCallArgs(to *common.Address, data []byte) CallArgs {
@@ -464,6 +481,7 @@ func TestErrorLabels(t *testing.T) {
 		nonce, gas        uint64
 		frame             int
 		want              string
+		preAmsterdam      bool
 	}{
 		{name: "revert", code: "60006000fd", want: "Reverted"},
 		{name: "out of gas", code: "5b600056", want: "Out of gas"},
@@ -476,13 +494,18 @@ func TestErrorLabels(t *testing.T) {
 		{name: "static tstore", code: static, inner: "600160005d", frame: 1, want: "Mutable Call In Static Context"},
 		{name: "returndata bounds", code: "6001600060003e", want: "Out of bounds"},
 		{name: "precompile", to: &common.Address{19: 6}, input: bytes.Repeat([]byte{1}, 128), want: "Built-in failed"},
-		{name: "collision", code: create2 + create2 + "00", frame: 2, want: "Contract address collision"},
-		{name: "code deposit", input: common.FromHex("6110006000f3"), want: "Out of gas"},
+		{name: "collision", code: create2 + create2 + "00", gas: 1_000_000, frame: 2, want: "Contract address collision"},
+		{name: "code deposit", input: common.FromHex("6110006000f3"), gas: 1_000_000, want: "Out of gas"},
 		{name: "code size", input: common.FromHex("62010001" + "6000f3"), gas: 25_000_000, want: "Out of gas"},
-		{name: "code prefix", input: common.FromHex("60ef60005360016000f3"), want: "Invalid code"},
-		{name: "nonce overflow", code: "600060006000f000", nonce: math.MaxUint64, frame: 1, want: "Nonce overflow"},
+		{name: "code prefix", input: common.FromHex("60ef60005360016000f3"), gas: 1_000_000, want: "Invalid code"},
+		// Since Amsterdam the nonce check fails the CREATE in the parent frame.
+		{name: "nonce overflow", code: "600060006000f000", nonce: math.MaxUint64, frame: 1, want: "Nonce overflow", preAmsterdam: true},
 	} {
-		api, _ := newTestAPI(t, nil, nil)
+		config := params.AllDevChainProtocolChanges
+		if tc.preAmsterdam {
+			config = preAmsterdamConfig()
+		}
+		api, _ := newTestAPIWithConfig(t, config, nil, nil)
 		overrides := override.StateOverride{}
 		to := tc.to
 		if tc.code != "" {
@@ -652,9 +675,10 @@ func TestPrecheckFailuresKeepFailedFrames(t *testing.T) {
 		return "60006000600060006" + value + "73" + common.Bytes2Hex(empty.Bytes()) + "61fffff150"
 	}
 	// The target holds one wei: a CALL and a CREATE transferring two wei fail
-	// their balance precheck, then a zero-value CALL succeeds.
+	// their balance precheck, then a zero-value CALL succeeds. Since Amsterdam
+	// the CREATE precheck fails in the parent frame, so run before it.
 	code := common.FromHex(call("002") + "600060006002f050" + call("000") + "00")
-	api, _ := newTestAPI(t, code, nil)
+	api, _ := newTestAPIWithConfig(t, preAmsterdamConfig(), code, nil)
 	result, err := api.Call(context.Background(), testCallArgs(&testTarget, nil), Outputs{"trace", "vmTrace"}, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -692,6 +716,7 @@ func TestPrecheckFailureCost(t *testing.T) {
 	code := common.FromHex("60006000600060006002" + "73" + common.Bytes2Hex(empty.Bytes()) + "61fffff150" + "600060006002f05000")
 	config := *params.AllDevChainProtocolChanges
 	config.OsakaTime = nil
+	config.AmsterdamTime = nil
 	config.BogotaTime = nil
 	backend := newTestBackend(t, 0, &core.Genesis{Config: &config, GasLimit: 30_000_000, Difficulty: big.NewInt(0), BaseFee: big.NewInt(params.InitialBaseFee), Alloc: types.GenesisAlloc{
 		testSender: {Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(24), nil)}, testTarget: {Code: code, Balance: big.NewInt(1)},
@@ -759,6 +784,7 @@ func TestCreateCost(t *testing.T) {
 	code := common.FromHex("65602a600055006000526006601a6000f05060006006601a6000f55000")
 	config := *params.AllDevChainProtocolChanges
 	config.OsakaTime = nil
+	config.AmsterdamTime = nil
 	config.BogotaTime = nil
 	backend := newTestBackend(t, 0, &core.Genesis{Config: &config, GasLimit: 30_000_000, Difficulty: big.NewInt(0), BaseFee: big.NewInt(params.InitialBaseFee), Alloc: types.GenesisAlloc{
 		testSender: {Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(24), nil)}, testTarget: {Code: code},
