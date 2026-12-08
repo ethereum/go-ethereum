@@ -965,7 +965,7 @@ func (p *BlobPool) trackTransaction(meta *blobTxMeta, sender common.Address) err
 	p.index[sender] = append(p.index[sender], meta)
 	p.spent[sender] = new(uint256.Int).Add(p.spent[sender], meta.costCap)
 
-	p.lookup.track(meta)
+	p.lookup.track(meta, sender)
 	p.stored += uint64(meta.storageSize)
 	return nil
 }
@@ -1600,7 +1600,7 @@ func (p *BlobPool) reinject(addr common.Address, txhash common.Hash) error {
 		p.index[addr] = append(p.index[addr], meta)
 		p.spent[addr] = new(uint256.Int).Add(p.spent[addr], meta.costCap)
 	}
-	p.lookup.track(meta)
+	p.lookup.track(meta, addr)
 	p.stored += uint64(meta.storageSize)
 	return nil
 }
@@ -2254,7 +2254,7 @@ func (p *BlobPool) addLocked(ptx *BlobTxForPool, checkGapped bool) (announcable 
 		p.spent[from] = new(uint256.Int).Add(p.spent[from], meta.costCap)
 
 		p.lookup.untrack(prev)
-		p.lookup.track(meta)
+		p.lookup.track(meta, from)
 		p.stored += uint64(meta.storageSize) - uint64(prev.storageSize)
 	} else {
 		// Transaction extends previously scheduled ones
@@ -2264,7 +2264,7 @@ func (p *BlobPool) addLocked(ptx *BlobTxForPool, checkGapped bool) (announcable 
 			newacc = true
 		}
 		p.spent[from] = new(uint256.Int).Add(p.spent[from], meta.costCap)
-		p.lookup.track(meta)
+		p.lookup.track(meta, from)
 		p.stored += uint64(meta.storageSize)
 	}
 	// Recompute the rolling eviction fields. In case of a replacement, this will
@@ -2773,6 +2773,60 @@ func (p *BlobPool) Status(hash common.Hash) txpool.TxStatus {
 		return txpool.TxStatusQueued
 	}
 	return txpool.TxStatusUnknown
+}
+
+// Withheld implements txpool.SubPool, telling the status of a transaction and,
+// if it is pending, whether it is withheld from peers and why, and if its fee
+// caps are too low, the fees they must reach: both fees of one of the pairs.
+func (p *BlobPool) Withheld(hash common.Hash) (txpool.TxStatus, txpool.Withholding, []txpool.Fees) {
+	p.lock.RLock()
+	defer p.lock.RUnlock()
+
+	from, ok := p.lookup.senderOfTx(hash)
+	if !ok {
+		if _, gapped := p.gappedSource[hash]; gapped {
+			return txpool.TxStatusQueued, txpool.NotWithheld, nil
+		}
+		return txpool.TxStatusUnknown, txpool.NotWithheld, nil
+	}
+	txs := p.index[from]
+	for i, meta := range txs {
+		if meta.hash != hash {
+			continue
+		}
+		switch {
+		case meta.announced:
+			return txpool.TxStatusPending, txpool.NotWithheld, nil
+		case !p.isAnnouncable(meta):
+			return txpool.TxStatusPending, txpool.WithheldLowFee, p.reachFees()
+		case i > 0 && !txs[i-1].announced:
+			return txpool.TxStatusPending, txpool.WithheldBlocked, nil
+		default:
+			// Its predecessor was announced after it arrived, by a replacement:
+			// the next head checks it
+			return txpool.TxStatusPending, txpool.WithheldReview, nil
+		}
+	}
+	return txpool.TxStatusPending, txpool.NotWithheld, nil
+}
+
+// reachFees returns the pairs of lowest fees that a transaction's fee caps
+// must reach for it to be announced, leaving out a pair that the other one is
+// at or below in both fees.
+func (p *BlobPool) reachFees() []txpool.Fees {
+	var (
+		head, parent = p.reach[0], p.reach[1]
+		onHead       = txpool.Fees{BaseFee: head.baseFee.ToBig(), BlobFee: head.blobFee.ToBig()}
+		onParent     = txpool.Fees{BaseFee: parent.baseFee.ToBig(), BlobFee: parent.blobFee.ToBig()}
+	)
+	switch {
+	case head.baseFee.Cmp(parent.baseFee) <= 0 && head.blobFee.Cmp(parent.blobFee) <= 0:
+		return []txpool.Fees{onHead}
+	case parent.baseFee.Cmp(head.baseFee) <= 0 && parent.blobFee.Cmp(head.blobFee) <= 0:
+		return []txpool.Fees{onParent}
+	default:
+		return []txpool.Fees{onHead, onParent}
+	}
 }
 
 // Clear implements txpool.SubPool, removing all tracked transactions

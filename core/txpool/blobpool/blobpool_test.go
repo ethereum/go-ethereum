@@ -316,6 +316,10 @@ func verifyPoolInternals(t *testing.T, pool *BlobPool) {
 				t.Errorf("duplicate hash #%x in transaction index: address %s, nonce %d", tx.hash, addr, tx.nonce)
 			}
 			seen[tx.hash] = struct{}{}
+
+			if sender, ok := pool.lookup.senderOfTx(tx.hash); ok && sender != addr {
+				t.Errorf("tx lookup entry of the wrong sender: hash #%x, have %s, want %s", tx.hash, sender, addr)
+			}
 		}
 	}
 	for hash, id := range pool.lookup.txIndex {
@@ -1491,6 +1495,121 @@ func TestBlobCountLimit(t *testing.T) {
 
 	verifyPoolInternals(t, pool)
 	pool.Close()
+}
+
+// Tests that the pool tells the status of a transaction and why it is withheld
+// from peers: its own fee caps too low, an earlier one of its sender withheld,
+// or neither, after a replacement of the earlier one, until the next head. With
+// its fee caps too low, it tells the fees they must reach: the pair of the next
+// block on the head or on the head's parent if it is at or below the other in
+// both fees, both pairs otherwise.
+func TestWithheld(t *testing.T) {
+	for _, head := range []string{"empty", "full without blobs", "full"} {
+		var (
+			key1, _ = crypto.GenerateKey()
+			key2, _ = crypto.GenerateKey()
+			key3, _ = crypto.GenerateKey()
+		)
+		statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		for _, key := range []*ecdsa.PrivateKey{key1, key2, key3} {
+			statedb.AddBalance(crypto.PubkeyToAddress(key.PublicKey), uint256.NewInt(params.Ether), tracing.BalanceChangeUnspecified)
+		}
+		statedb.SetNonce(crypto.PubkeyToAddress(key3.PublicKey), 9, tracing.NonceChangeUnspecified) // Allowed a gap
+		statedb.Commit(params.Rules{IsEIP158: true}, 0)
+
+		chain := &testBlockChain{
+			config:  params.MainnetChainConfig,
+			basefee: uint256.NewInt(1000),
+			blobfee: uint256.NewInt(1000),
+			statedb: statedb,
+		}
+		// An empty head lowers both of the next block's fees below the head's
+		// own, a full head without blobs raises the base fee only, and a full
+		// head raises both
+		block := chain.CurrentBlock()
+		if head != "empty" {
+			block.GasUsed = block.GasLimit
+		}
+		if head == "full" {
+			*block.BlobGasUsed = uint64(eip4844.MaxBlobsPerBlock(chain.config, block.Time)) * params.BlobTxBlobGasPerBlob
+		}
+		pool := New(Config{Datadir: t.TempDir()}, chain, nil)
+		if err := pool.Init(1, block, newReserver()); err != nil {
+			t.Fatalf("failed to create blob pool: %v", err)
+		}
+		var (
+			onHead   = txpool.Fees{BaseFee: eip1559.CalcBaseFee(chain.config, block), BlobFee: eip4844.CalcNextBlobFee(chain.config, block)}
+			onParent = txpool.Fees{BaseFee: block.BaseFee, BlobFee: eip4844.CalcBlobFee(chain.config, block)}
+			reach    = map[string][]txpool.Fees{"empty": {onHead}, "full without blobs": {onHead, onParent}, "full": {onParent}}[head]
+			highest  = max(onHead.BaseFee.Uint64(), onParent.BaseFee.Uint64())
+			lowest   = min(onHead.BaseFee.Uint64(), onParent.BaseFee.Uint64())
+			blobCap  = 2 * max(onHead.BlobFee.Uint64(), onParent.BlobFee.Uint64())
+		)
+		var (
+			announced = makeTx(0, 1, highest, blobCap, key1)  // Fits either next block
+			lowfee    = makeTx(0, 1, lowest-1, blobCap, key2) // Fits neither
+			blocked   = makeTx(1, 1, highest, blobCap, key2)  // Fits either, behind lowfee
+			gapped    = makeTx(10, 1, highest, blobCap, key3) // Behind a nonce gap
+		)
+		for i, err := range pool.Add([]*types.Transaction{announced, lowfee, blocked, gapped}, true) {
+			if err != nil {
+				t.Fatalf("%s head: failed to add transaction %d: %v", head, i, err)
+			}
+		}
+		type answer struct {
+			status   txpool.TxStatus
+			withheld txpool.Withholding
+			fees     []txpool.Fees
+		}
+		check := func(step string, want map[string]answer, hashes map[string]common.Hash) {
+			t.Helper()
+			for name, want := range want {
+				status, withheld, fees := pool.Withheld(hashes[name])
+				if status != want.status || withheld != want.withheld || !reflect.DeepEqual(fees, want.fees) {
+					t.Errorf("%s head, %s, %s: %d, withheld as %d with fees %v, want %d, %d with %v", head, step, name, status, withheld, fees, want.status, want.withheld, want.fees)
+				}
+			}
+			verifyPoolInternals(t, pool)
+		}
+		hashes := map[string]common.Hash{"announced": announced.Hash(), "low fee": lowfee.Hash(), "blocked": blocked.Hash(), "gapped": gapped.Hash(), "unknown": {1}}
+		check("added", map[string]answer{
+			"announced": {txpool.TxStatusPending, txpool.NotWithheld, nil},
+			"low fee":   {txpool.TxStatusPending, txpool.WithheldLowFee, reach},
+			"blocked":   {txpool.TxStatusPending, txpool.WithheldBlocked, nil},
+			"gapped":    {txpool.TxStatusQueued, txpool.NotWithheld, nil},
+			"unknown":   {txpool.TxStatusUnknown, txpool.NotWithheld, nil},
+		}, hashes)
+
+		// A replacement of lowfee that fits either next block is announced,
+		// and the one behind it waits for the next head
+		replacement := makeTx(0, 2, 2*highest, 2*blobCap, key2)
+		if err := pool.Add([]*types.Transaction{replacement}, true)[0]; err != nil {
+			t.Fatalf("%s head: failed to replace: %v", head, err)
+		}
+		hashes["replacement"] = replacement.Hash()
+		check("replaced", map[string]answer{
+			"low fee":     {txpool.TxStatusUnknown, txpool.NotWithheld, nil},
+			"replacement": {txpool.TxStatusPending, txpool.NotWithheld, nil},
+			"blocked":     {txpool.TxStatusPending, txpool.WithheldReview, nil},
+		}, hashes)
+
+		excess := eip4844.CalcExcessBlobGas(chain.config, block, block.Time)
+		next := &types.Header{
+			Number:        new(big.Int).Add(block.Number, common.Big1),
+			Time:          block.Time + 12,
+			GasLimit:      block.GasLimit,
+			BaseFee:       onHead.BaseFee,
+			ExcessBlobGas: &excess,
+			BlobGasUsed:   new(uint64),
+			Difficulty:    common.Big0,
+		}
+		chain.blocks = map[uint64]*types.Block{next.Number.Uint64(): types.NewBlockWithHeader(next)}
+		pool.Reset(block, next)
+		check("at the next head", map[string]answer{
+			"blocked": {txpool.TxStatusPending, txpool.NotWithheld, nil},
+		}, hashes)
+		pool.Close()
+	}
 }
 
 // Tests that adding transaction will correctly store it in the persistent store

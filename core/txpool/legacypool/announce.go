@@ -17,6 +17,7 @@
 package legacypool
 
 import (
+	"math/big"
 	"slices"
 	"time"
 
@@ -230,4 +231,39 @@ func (t *lookup) release(hash common.Hash) (time.Time, bool) {
 	since, ok := t.unannounced[hash]
 	delete(t.unannounced, hash)
 	return since, ok
+}
+
+// Withheld implements txpool.SubPool, telling the status of a transaction and,
+// if it is pending, whether it is withheld from peers and why, and if its fee
+// cap is too low, the base fee it must reach.
+func (pool *LegacyPool) Withheld(hash common.Hash) (txpool.TxStatus, txpool.Withholding, []txpool.Fees) {
+	pool.mu.RLock()
+	defer pool.mu.RUnlock()
+
+	// Under the lock, the lists hold what the lookup holds
+	tx := pool.all.Get(hash)
+	if tx == nil {
+		return txpool.TxStatusUnknown, txpool.NotWithheld, nil
+	}
+	from, _ := types.Sender(pool.signer, tx) // already validated
+
+	list := pool.pending[from]
+	if list == nil || list.txs.items[tx.Nonce()] == nil {
+		return txpool.TxStatusQueued, txpool.NotWithheld, nil
+	}
+	if _, withheld := pool.all.withheldSince(hash); !withheld {
+		return txpool.TxStatusPending, txpool.NotWithheld, nil
+	}
+	if !pool.withinReach(tx) {
+		return txpool.TxStatusPending, txpool.WithheldLowFee, []txpool.Fees{{BaseFee: new(big.Int).Set(pool.reachBaseFee)}}
+	}
+	if tx.Nonce() > 0 {
+		if prev := list.txs.items[tx.Nonce()-1]; prev != nil {
+			if _, withheld := pool.all.withheldSince(prev.Hash()); withheld {
+				return txpool.TxStatusPending, txpool.WithheldBlocked, nil
+			}
+		}
+	}
+	// A newly pending transaction, not looked at yet
+	return txpool.TxStatusPending, txpool.WithheldReview, nil
 }

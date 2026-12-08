@@ -190,6 +190,12 @@ type SubPool interface {
 	// identified by their hashes.
 	Status(hash common.Hash) TxStatus
 
+	// Withheld returns the status of a transaction and, if it is pending,
+	// whether it is withheld from peers and why, read together. If its own fee
+	// caps are too low, it also returns the fees they must reach for it to be
+	// announced: every fee of one of them.
+	Withheld(hash common.Hash) (TxStatus, Withholding, []Fees)
+
 	// Clear removes all tracked transactions from the pool
 	Clear()
 }
