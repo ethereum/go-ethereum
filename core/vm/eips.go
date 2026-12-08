@@ -409,7 +409,7 @@ func enable8037And8038(jt *JumpTable) {
 }
 
 // opSetSelfDelegate records an EIP-7851 delegation of the current account,
-// written once the transaction ends.
+// written once the top-level frame ends.
 func opSetSelfDelegate(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	if evm.readOnly {
 		return nil, ErrWriteProtection

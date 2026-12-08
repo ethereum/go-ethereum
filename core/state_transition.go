@@ -776,6 +776,11 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 	} else {
 		ret, vmerr = st.executeCall(rules, value)
 	}
+	// Write the delegations recorded by SETSELFDELEGATE now that the top-level
+	// frame is over (EIP-7851). A failed frame has already reverted them.
+	if vmerr == nil {
+		st.state.ApplyPendingDelegations()
+	}
 
 	// Settle down the gas usage and refund the ETH back if any remaining
 	gasUsed, peakUsed, gasUsage, err := st.settleGas(rules, floorDataGas)

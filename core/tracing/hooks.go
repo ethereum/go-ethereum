@@ -780,4 +780,8 @@ const (
 	// CodeChangeRevert reverts the code to a previous value on call failure.
 	// Emitted only when the tracer opts into WrapWithJournal.
 	CodeChangeRevert CodeChangeReason = 6
+
+	// CodeChangeSetSelfDelegate is when an EIP-7851 delegation recorded by
+	// SETSELFDELEGATE is written at the end of the top-level frame.
+	CodeChangeSetSelfDelegate CodeChangeReason = 7
 )

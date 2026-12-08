@@ -57,8 +57,12 @@ type StateDB interface {
 	SetTransientState(addr common.Address, key, value common.Hash)
 
 	// SetPendingDelegation records an EIP-7851 delegation of addr to target,
-	// written once the transaction ends.
+	// written once the top-level frame ends.
 	SetPendingDelegation(addr, target common.Address)
+
+	// ApplyPendingDelegations writes the pending EIP-7851 delegations as code
+	// and clears them.
+	ApplyPendingDelegations()
 
 	SelfDestruct(common.Address)
 	HasSelfDestructed(common.Address) bool

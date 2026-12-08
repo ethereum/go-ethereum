@@ -58,6 +58,12 @@ func AddressToDelegation(addr common.Address) []byte {
 	return append(DelegationPrefix, addr.Bytes()...)
 }
 
+// AddressToEIP7851Delegation adds the EIP-7851 delegation prefix to the
+// specified address.
+func AddressToEIP7851Delegation(addr common.Address) []byte {
+	return append(EIP7851DelegationPrefix, addr.Bytes()...)
+}
+
 // SetCodeTx implements the EIP-7702 transaction type which temporarily installs
 // the code at the signer's address.
 type SetCodeTx struct {
