@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math/big"
 	"math/rand"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -521,8 +522,45 @@ func (test *announceTest) run(steps []announceStep) {
 				}
 			}
 		}
+		test.checkWithheld(fmt.Sprintf("step %d", i), withheld)
 		if err := validatePoolInternals(test.pool); err != nil {
 			test.t.Fatalf("step %d: pool internal state corrupted: %v", i, err)
+		}
+	}
+}
+
+// checkWithheld checks what the pool tells of each transaction offered so far:
+// its status, and for a pending one, withheld if it is one of the given ones,
+// for its fee cap with the next block's lowest base fee if the fee cap is out
+// of reach, and blocked by an earlier one otherwise.
+func (test *announceTest) checkWithheld(step string, withheld []announceTx) {
+	test.t.Helper()
+	for hash, name := range test.names {
+		var (
+			status = test.pool.Status(hash)
+			want   = txpool.NotWithheld
+			fees   []txpool.Fees
+		)
+		haveStatus, have, haveFees := test.pool.Withheld(hash)
+		if haveStatus != status {
+			test.t.Errorf("%s: transaction %v has status %d, want %d", step, name, haveStatus, status)
+		}
+		if status == txpool.TxStatusPending && slices.Contains(withheld, name) {
+			test.pool.mu.RLock()
+			reach := test.pool.withinReach(test.pool.all.Get(hash))
+			test.pool.mu.RUnlock()
+
+			want = txpool.WithheldBlocked
+			if !reach {
+				want = txpool.WithheldLowFee
+				fees = []txpool.Fees{{BaseFee: txpool.LowestBaseFee(test.pool.chainconfig, test.pool.currentHead.Load(), announceHeadstart)}}
+			}
+		}
+		if have != want {
+			test.t.Errorf("%s: transaction %v withheld as %d, want %d", step, name, have, want)
+		}
+		if !reflect.DeepEqual(haveFees, fees) {
+			test.t.Errorf("%s: transaction %v must reach fees %v, want %v", step, name, haveFees, fees)
 		}
 	}
 }
@@ -533,6 +571,53 @@ func runAnnounceTest(t *testing.T, config *params.ChainConfig, poolConfig Config
 		poolConfig.NoDelayAnnounce = !delay
 		newAnnounceTest(t, config, poolConfig).run(steps)
 	}
+}
+
+// Tests that the pool tells a replacement it hasn't reviewed yet as waiting for
+// the review, and a later one of its sender as blocked by it, and that the
+// review announces both.
+func TestDelayedAnnouncementReview(t *testing.T) {
+	t.Parallel()
+
+	test := newAnnounceTest(t, eip1559Config, testTxPoolConfig)
+	test.head(900, nil, nil)
+	test.add([]announceTx{{0, 0, 2000}, {0, 1, 2000}, {1, 0, 1}})
+
+	var lowfee common.Hash
+	for hash, name := range test.names {
+		if name == (announceTx{1, 0, 1}) {
+			lowfee = hash
+		}
+	}
+	// Replace as the pool does, which queues the review for later
+	replace := func(nonce uint64) common.Hash {
+		tx := dynamicFeeTx(nonce, 100000, big.NewInt(3000), big.NewInt(3000), test.keys[0])
+		test.pool.mu.Lock()
+		replaced, err := test.pool.add(tx)
+		test.pool.mu.Unlock()
+		if err != nil || !replaced {
+			t.Fatalf("failed to replace nonce %d: replaced %v, %v", nonce, replaced, err)
+		}
+		return tx.Hash()
+	}
+	check := func(step string, want map[common.Hash]txpool.Withholding) {
+		t.Helper()
+		for hash, want := range want {
+			if status, have, _ := test.pool.Withheld(hash); status != txpool.TxStatusPending || have != want {
+				t.Errorf("%s: transaction %x has status %d, withheld as %d, want pending, %d", step, hash[:4], status, have, want)
+			}
+		}
+	}
+	check("added", map[common.Hash]txpool.Withholding{lowfee: txpool.WithheldLowFee})
+
+	second := replace(1)
+	check("second replaced", map[common.Hash]txpool.Withholding{second: txpool.WithheldReview})
+
+	first := replace(0)
+	check("both replaced", map[common.Hash]txpool.Withholding{first: txpool.WithheldReview, second: txpool.WithheldBlocked})
+
+	<-test.pool.requestPromoteExecutables(newAccountSet(test.pool.signer, crypto.PubkeyToAddress(test.keys[0].PublicKey)))
+	check("reviewed", map[common.Hash]txpool.Withholding{first: txpool.NotWithheld, second: txpool.NotWithheld, lowfee: txpool.WithheldLowFee})
 }
 
 // Tests that nothing is withheld on a chain without a base fee.
@@ -765,6 +850,7 @@ func TestDelayedAnnouncementLondonFork(t *testing.T) {
 		if have := test.withheld(); !slices.Equal(have, want) {
 			t.Errorf("%s: withheld mismatch: have %v, want %v", step, have, want)
 		}
+		test.checkWithheld(step, want)
 	}
 	// A pool started on the last head before the fork
 	early := *params.TestChainConfig

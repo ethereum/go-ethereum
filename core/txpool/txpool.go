@@ -55,6 +55,17 @@ const (
 	TxStatusIncluded
 )
 
+// Withholding is whether a pending transaction is withheld from peers, and
+// why.
+type Withholding uint
+
+const (
+	NotWithheld     Withholding = iota
+	WithheldLowFee              // Its own fee caps are too low for a block to include it
+	WithheldBlocked             // An earlier transaction of its sender is withheld
+	WithheldReview              // It waits for the pool's next announcement check
+)
+
 // BlockChain defines the minimal set of methods needed to back a tx pool with
 // a chain. Exists to allow mocking the live chain out of tests.
 type BlockChain interface {
@@ -475,6 +486,19 @@ func (p *TxPool) Status(hash common.Hash) TxStatus {
 		}
 	}
 	return TxStatusUnknown
+}
+
+// Withheld returns the status of a transaction and, if it is pending, whether
+// it is withheld from peers and why, read together. If its own fee caps are
+// too low, it also returns the fees they must reach for it to be announced:
+// every fee of one of them.
+func (p *TxPool) Withheld(hash common.Hash) (TxStatus, Withholding, []Fees) {
+	for _, subpool := range p.subpools {
+		if status, withheld, fees := subpool.Withheld(hash); status != TxStatusUnknown {
+			return status, withheld, fees
+		}
+	}
+	return TxStatusUnknown, NotWithheld, nil
 }
 
 // Sync is a helper method for unit tests or simulator runs where the chain events
