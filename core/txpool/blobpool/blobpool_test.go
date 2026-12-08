@@ -41,6 +41,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/internal/testrand"
@@ -2006,6 +2007,70 @@ func TestAdd(t *testing.T) {
 		}
 		// Close down the test
 		pool.Close()
+	}
+}
+
+// TestSenderWithDisabledKey checks that the transactions of a sender that got an
+// EIP-7851 delegation are dropped, with its included one offloaded to the limbo.
+func TestSenderWithDisabledKey(t *testing.T) {
+	storage := t.TempDir()
+
+	var (
+		key, _   = crypto.GenerateKey() // delegates without transacting
+		keyI, _  = crypto.GenerateKey() // delegates in the block that includes its first transaction
+		sender   = crypto.PubkeyToAddress(key.PublicKey)
+		included = crypto.PubkeyToAddress(keyI.PublicKey)
+	)
+	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	for _, addr := range []common.Address{sender, included} {
+		statedb.AddBalance(addr, uint256.NewInt(params.Ether), tracing.BalanceChangeUnspecified)
+	}
+	chain := &testBlockChain{config: params.MainnetChainConfig, basefee: uint256.NewInt(1), blobfee: uint256.NewInt(1), statedb: statedb}
+
+	pool := New(Config{Datadir: storage}, chain, nil)
+	if err := pool.Init(1, chain.CurrentBlock(), newReserver()); err != nil {
+		t.Fatalf("failed to create blob pool: %v", err)
+	}
+	defer pool.Close()
+
+	txs := []*types.Transaction{
+		makeTx(0, 1, 1, 1, key), makeTx(1, 1, 1, 1, key),
+		makeTx(0, 1, 1, 1, keyI), makeTx(1, 1, 1, 1, keyI),
+	}
+	for i, err := range pool.Add(txs, true) {
+		if err != nil {
+			t.Fatalf("tx %d: %v", i, err)
+		}
+	}
+	// The next block includes the first transaction of one sender, and both
+	// senders get an EIP-7851 delegation.
+	code := types.AddressToEIP7851Delegation(common.Address{0xaa})
+	statedb.SetCode(sender, code, tracing.CodeChangeUnspecified)
+	statedb.SetCode(included, code, tracing.CodeChangeUnspecified)
+	statedb.SetNonce(included, 1, tracing.NonceChangeUnspecified)
+
+	changes := bal.NewConstructionBlockAccessList()
+	changes.CodeChange(sender, 1, code)
+	changes.CodeChange(included, 1, code)
+	head := chain.CurrentBlock()
+	header := &types.Header{Number: new(big.Int).Add(head.Number, common.Big1), Difficulty: common.Big0, Time: head.Time, GasLimit: head.GasLimit, BaseFee: head.BaseFee}
+	body := types.Body{Transactions: []*types.Transaction{txs[2].WithoutBlobTxSidecar()}}
+	chain.blocks = map[uint64]*types.Block{
+		header.Number.Uint64(): types.NewBlockWithHeader(header).WithBody(body).WithAccessList(changes.ToEncodingObj()),
+	}
+	pool.Reset(head, header)
+	verifyPoolInternals(t, pool)
+
+	for i, tx := range txs {
+		if pool.Has(tx.Hash()) {
+			t.Errorf("tx %d: still pooled", i)
+		}
+	}
+	if _, ok := pool.limbo.index[txs[2].Hash()]; !ok {
+		t.Error("included transaction not moved to the limbo")
+	}
+	if err := pool.Add([]*types.Transaction{makeTx(0, 1, 1, 1, key)}, true)[0]; !errors.Is(err, core.ErrSenderNoEOA) {
+		t.Errorf("adding a transaction of the sender: error %v, want %v", err, core.ErrSenderNoEOA)
 	}
 }
 

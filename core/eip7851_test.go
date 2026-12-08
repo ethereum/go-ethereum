@@ -1,0 +1,281 @@
+// Copyright 2026 The go-ethereum Authors
+// This file is part of the go-ethereum library.
+//
+// The go-ethereum library is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// The go-ethereum library is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with the go-ethereum library. If not, see <http://www.gnu.org/licenses/>.
+
+// Transaction- and block-level tests for EIP-7851 (SETSELFDELEGATE).
+
+package core
+
+import (
+	"bytes"
+	"errors"
+	"math/big"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/tracing"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/core/vm/program"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/params"
+)
+
+// bogotaConfig returns the Amsterdam test config with Bogota active from genesis.
+func bogotaConfig() *params.ChainConfig {
+	cfg := balChainConfig()
+	cfg.BogotaTime = new(uint64)
+	return cfg
+}
+
+// apply7851 applies tx on a Bogota EVM with fees disabled. Tracing hooks see the
+// state through the hooked StateDB, like block processing does.
+func apply7851(t *testing.T, sdb *state.StateDB, tx *types.Transaction, hooks *tracing.Hooks) (*ExecutionResult, error) {
+	t.Helper()
+	cfg := bogotaConfig()
+	ctx := vm.BlockContext{
+		CanTransfer:      CanTransfer,
+		Transfer:         Transfer,
+		GetHash:          func(uint64) common.Hash { return common.Hash{} },
+		BlockNumber:      big.NewInt(0),
+		Random:           &common.Hash{},
+		Difficulty:       big.NewInt(0),
+		BaseFee:          big.NewInt(0),
+		BlobBaseFee:      big.NewInt(0),
+		GasLimit:         60_000_000,
+		CostPerStateByte: params.CostPerStateByte,
+	}
+	var db vm.StateDB = sdb
+	if hooks != nil {
+		db = state.NewHookedState(sdb, hooks)
+	}
+	evm := vm.NewEVM(ctx, db, cfg, vm.Config{NoBaseFee: true, Tracer: hooks})
+	msg, err := TransactionToMessage(tx, types.LatestSigner(cfg), ctx.BaseFee)
+	if err != nil {
+		t.Fatalf("to message: %v", err)
+	}
+	evm.SetTxContext(NewEVMTxContext(msg))
+	return ApplyMessage(evm, msg, NewGasPool(ctx.GasLimit))
+}
+
+// pad7851 left-pads an address to a 32 byte word.
+func pad7851(addr common.Address) []byte {
+	return common.LeftPadBytes(addr.Bytes(), 32)
+}
+
+// TestEIP7851DisabledKey checks that an account holding an EIP-7851 delegation
+// can't use its ECDSA key, either to send a transaction or to sign an EIP-7702
+// authorization.
+func TestEIP7851DisabledKey(t *testing.T) {
+	disabled := types.AddressToEIP7851Delegation(common.HexToAddress("0xc0de"))
+
+	sdb := mkState(types.GenesisAlloc{senderAddr: {Balance: big.NewInt(1e18), Code: disabled}})
+	_, err := apply7851(t, sdb, callTx(0, common.HexToAddress("0xbeef"), 0, 100_000, nil), nil)
+	if !errors.Is(err, ErrSenderNoEOA) {
+		t.Errorf("transaction from a disabled key: error %v, want %v", err, ErrSenderNoEOA)
+	}
+
+	auth, authority := signAuth(t, authKeyA, delegate8037, 0)
+	sdb = mkState(senderAlloc(types.GenesisAlloc{authority: {Code: disabled}}))
+	if _, err := apply7851(t, sdb, setCodeTxGas(0, authority, 0, 500_000, []types.SetCodeAuthorization{auth}), nil); err != nil {
+		t.Fatalf("authorization from a disabled key: %v", err)
+	}
+	if code := sdb.GetCode(authority); !bytes.Equal(code, disabled) {
+		t.Errorf("authorization from a disabled key: authority code %x, want %x", code, disabled)
+	}
+}
+
+// TestEIP7851SetSelfDelegate checks when SETSELFDELEGATE ends up writing the
+// account's code.
+func TestEIP7851SetSelfDelegate(t *testing.T) {
+	var (
+		x = common.HexToAddress("0xc0de")
+		y = common.HexToAddress("0xbeef")
+
+		// Code run by the delegated accounts below.
+		record    = common.HexToAddress("0xa1") // sets delegate from calldata, stores the result and its own code hash
+		set       = common.HexToAddress("0xa2") // sets delegate from calldata
+		setRevert = common.HexToAddress("0xa3") // sets delegate from calldata, then reverts
+		nested    = common.HexToAddress("0xa4") // sets x, then DELEGATECALLs setY
+		setY      = common.HexToAddress("0xa5") // sets y, then reverts
+
+		recorder = common.HexToAddress("0x1001")
+		setter   = common.HexToAddress("0x1002")
+		reverter = common.HexToAddress("0x1003")
+		nester   = common.HexToAddress("0x1004")
+		disabled = common.HexToAddress("0x1005") // already holds an EIP-7851 delegation
+
+		staticCaller = common.HexToAddress("0xb1") // STATICCALLs setter with x
+		caller       = common.HexToAddress("0xb2") // CALLs reverter with x, then stops
+
+		ind   = types.AddressToDelegation
+		ind51 = types.AddressToEIP7851Delegation
+	)
+	recordCode := program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Push(0).Op(vm.SSTORE, vm.ADDRESS, vm.EXTCODEHASH).Push(1).Op(vm.SSTORE).Bytes()
+	alloc := senderAlloc(types.GenesisAlloc{
+		record:    {Code: recordCode},
+		set:       {Code: program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Bytes()},
+		setRevert: {Code: program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Push(0).Push(0).Op(vm.REVERT).Bytes()},
+		nested:    {Code: program.New().Push(x).Op(vm.SETSELFDELEGATE, vm.POP).DelegateCall(nil, setY, 0, 0, 0, 0).Bytes()},
+		setY:      {Code: program.New().Push(y).Op(vm.SETSELFDELEGATE).Push(0).Push(0).Op(vm.REVERT).Bytes()},
+
+		recorder: {Code: ind(record)},
+		setter:   {Code: ind(set)},
+		reverter: {Code: ind(setRevert)},
+		nester:   {Code: ind(nested)},
+		disabled: {Code: ind51(record)},
+
+		staticCaller: {Code: program.New().Mstore(pad7851(x), 0).StaticCall(nil, setter, 0, 32, 0, 0).Bytes()},
+		caller:       {Code: program.New().Mstore(pad7851(x), 0).Call(nil, reverter, 0, 0, 32, 0, 0).Bytes()},
+	})
+	callSetter := program.New().Mstore(pad7851(x), 0).Call(nil, setter, 0, 0, 32, 0, 0).Bytes()
+
+	for _, tc := range []struct {
+		name    string
+		tx      *types.Transaction
+		account common.Address
+		code    []byte                      // account code after the transaction
+		slots   map[common.Hash]common.Hash // account storage after the transaction
+	}{
+		{
+			// The frame still sees the old code, and the instruction pushes 1.
+			name:    "written when the frame ends",
+			tx:      callTx(0, recorder, 0, 300_000, pad7851(x)),
+			account: recorder,
+			code:    ind51(x),
+			slots:   map[common.Hash]common.Hash{{31: 0}: {31: 1}, {31: 1}: crypto.Keccak256Hash(ind(record))},
+		},
+		{
+			name:    "zero delegate changes nothing",
+			tx:      callTx(0, recorder, 0, 300_000, pad7851(common.Address{})),
+			account: recorder,
+			code:    ind(record),
+			slots:   map[common.Hash]common.Hash{{31: 0}: {}},
+		},
+		{
+			name:    "halts without a delegation",
+			tx:      callTx(0, record, 0, 300_000, pad7851(x)),
+			account: record,
+			code:    recordCode,
+		},
+		{
+			name:    "disabled account delegates again",
+			tx:      callTx(0, disabled, 0, 300_000, pad7851(x)),
+			account: disabled,
+			code:    ind51(x),
+		},
+		{
+			name:    "halts in a static call",
+			tx:      callTx(0, staticCaller, 0, 300_000, nil),
+			account: setter,
+			code:    ind(set),
+		},
+		{
+			name:    "reverted call drops it",
+			tx:      callTx(0, caller, 0, 300_000, nil),
+			account: reverter,
+			code:    ind(setRevert),
+		},
+		{
+			name:    "revert restores the earlier delegate",
+			tx:      callTx(0, nester, 0, 300_000, nil),
+			account: nester,
+			code:    ind51(x),
+		},
+		{
+			name:    "written by a creation transaction",
+			tx:      createTx(0, 500_000, callSetter),
+			account: setter,
+			code:    ind51(x),
+		},
+	} {
+		sdb := mkState(alloc)
+		if _, err := apply7851(t, sdb, tc.tx, nil); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if code := sdb.GetCode(tc.account); !bytes.Equal(code, tc.code) {
+			t.Errorf("%s: code %x, want %x", tc.name, code, tc.code)
+		}
+		for slot, want := range tc.slots {
+			if have := sdb.GetState(tc.account, slot); have != want {
+				t.Errorf("%s: slot %x is %x, want %x", tc.name, slot, have, want)
+			}
+		}
+	}
+}
+
+// TestEIP7851TracedWrite checks that tracers see the write as a code change with
+// its own reason.
+func TestEIP7851TracedWrite(t *testing.T) {
+	var (
+		x       = common.HexToAddress("0xc0de")
+		set     = common.HexToAddress("0xa1")
+		account = common.HexToAddress("0x1001")
+	)
+	sdb := mkState(senderAlloc(types.GenesisAlloc{
+		set:     {Code: program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Bytes()},
+		account: {Code: types.AddressToDelegation(set)},
+	}))
+	var (
+		addrs   []common.Address
+		codes   [][]byte
+		reasons []tracing.CodeChangeReason
+	)
+	hooks := &tracing.Hooks{
+		OnCodeChangeV2: func(addr common.Address, _ common.Hash, _ []byte, _ common.Hash, code []byte, reason tracing.CodeChangeReason) {
+			addrs, codes, reasons = append(addrs, addr), append(codes, code), append(reasons, reason)
+		},
+	}
+	if _, err := apply7851(t, sdb, callTx(0, account, 0, 300_000, pad7851(x)), hooks); err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) != 1 || addrs[0] != account || !bytes.Equal(codes[0], types.AddressToEIP7851Delegation(x)) || reasons[0] != tracing.CodeChangeSetSelfDelegate {
+		t.Fatalf("code changes: accounts %x, codes %x, reasons %v, want one to %x with reason %v",
+			addrs, codes, reasons, types.AddressToEIP7851Delegation(x), tracing.CodeChangeSetSelfDelegate)
+	}
+}
+
+// TestEIP7851BlockAccessList checks that the write is in the block access list
+// at its transaction's index, so the parallel processor runs the new delegate
+// in later transactions of the block.
+func TestEIP7851BlockAccessList(t *testing.T) {
+	var (
+		x       = common.HexToAddress("0xc0de")
+		set     = common.HexToAddress("0xa1")
+		account = common.HexToAddress("0x1001")
+	)
+	env := newBALTestEnv(types.GenesisAlloc{
+		x:       {Code: program.New().Sstore(2, 0x42).Bytes()},
+		set:     {Code: program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Bytes()},
+		account: {Code: types.AddressToDelegation(set)},
+	})
+	env.cfg.BogotaTime = new(uint64)
+
+	b, _ := env.run(t, func(g *BlockGen) {
+		g.AddTx(env.tx(0, &account, big.NewInt(0), 300_000, 0, pad7851(x)))
+		g.AddTx(env.tx(1, &account, big.NewInt(0), 300_000, 0, nil))
+	})
+	aa := findAccount(b, account)
+	if aa == nil {
+		t.Fatal("account missing from the block access list")
+	}
+	if len(aa.CodeChanges) != 1 || aa.CodeChanges[0].BlockAccessIndex != 1 || !bytes.Equal(aa.CodeChanges[0].NewCode, types.AddressToEIP7851Delegation(x)) {
+		t.Fatalf("code changes %+v, want the EIP-7851 delegation to %x at index 1", aa.CodeChanges, x)
+	}
+	if len(aa.StorageChanges) != 1 {
+		t.Fatalf("storage changes %+v, want the slot written by the new delegate", aa.StorageChanges)
+	}
+}
