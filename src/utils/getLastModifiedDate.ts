@@ -1,9 +1,13 @@
 import { LAST_COMMIT_BASE_URL } from '../constants';
 
 export const getLastModifiedDate = async (filePath: string) => {
+  // Without the token (deploy previews of fork PRs), skip the date: one anonymous call per page
+  // would use up GitHub's rate limit before the downloads page needs it
+  const token = process.env.GITHUB_TOKEN_READ_ONLY;
+  if (!token) return undefined;
   const headers = new Headers({
     // About personal access tokens https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/creating-a-personal-access-token#about-personal-access-tokens
-    Authorization: 'Token ' + process.env.GITHUB_TOKEN_READ_ONLY
+    Authorization: 'Token ' + token
   });
   const urlWithIndex = new URL(LAST_COMMIT_BASE_URL);
   urlWithIndex.searchParams.set('path', `${filePath}/index.md`);
