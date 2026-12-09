@@ -576,8 +576,8 @@ func (s *StateDB) GetTransientState(addr common.Address, key common.Hash) common
 }
 
 // SetPendingDelegation records an EIP-7851 delegation of addr to target,
-// replacing any earlier one for addr. A zero target clears it. The change is
-// journaled, so a revert restores the earlier value.
+// replacing any earlier one for addr. The change is journaled, so a revert
+// restores the earlier value.
 func (s *StateDB) SetPendingDelegation(addr, target common.Address) {
 	prev := s.pendingDelegations[addr]
 	if prev == target {
@@ -588,7 +588,8 @@ func (s *StateDB) SetPendingDelegation(addr, target common.Address) {
 }
 
 // setPendingDelegation is a lower level setter for pending delegations. It
-// is called during a revert to prevent modifications to the journal.
+// is called during a revert to prevent modifications to the journal. A zero
+// target means there was no pending delegation before, so it deletes the entry.
 func (s *StateDB) setPendingDelegation(addr, target common.Address) {
 	if target == (common.Address{}) {
 		delete(s.pendingDelegations, addr)
@@ -615,8 +616,10 @@ func (s *StateDB) applyPendingDelegations(setCode func(common.Address, []byte, t
 		if !bytes.Equal(s.GetCode(addr), code) {
 			setCode(addr, code, tracing.CodeChangeSetSelfDelegate)
 		}
-		s.SetPendingDelegation(addr, common.Address{})
 	}
+	// Nothing can revert once the top-level frame is done, so the clear
+	// isn't journaled.
+	clear(s.pendingDelegations)
 }
 
 //
@@ -1196,6 +1199,7 @@ func (s *StateDB) SetTxContext(thash common.Hash, ti int, blockAccessIndex uint3
 func (s *StateDB) clearInternal() {
 	s.journal.reset()
 	s.refund = 0
+	clear(s.pendingDelegations)
 
 	// The access list built during this scope has been handed off to the caller,
 	// which merges it into the block-level list by adopting the account objects
@@ -1560,7 +1564,6 @@ func (s *StateDB) CommitWithUpdate(rules params.Rules, block uint64) (common.Has
 // - Reset access list (Berlin)
 // - Add coinbase to access list (EIP-3651)
 // - Reset transient storage (EIP-1153)
-// - Reset pending delegations (EIP-7851)
 func (s *StateDB) Prepare(rules params.Rules, sender, coinbase common.Address, dst *common.Address, precompiles []common.Address, list types.AccessList) {
 	if rules.IsEIP2929 {
 		// Clear out any leftover from previous executions
@@ -1585,10 +1588,8 @@ func (s *StateDB) Prepare(rules params.Rules, sender, coinbase common.Address, d
 			al.AddAddress(coinbase)
 		}
 	}
-	// Reset transient storage and pending delegations at the beginning of
-	// transaction execution
+	// Reset transient storage at the beginning of transaction execution
 	s.transientStorage = newTransientStorage()
-	clear(s.pendingDelegations)
 
 	if rules.IsAmsterdam {
 		s.stateAccessList = bal.NewConstructionBlockAccessList()
