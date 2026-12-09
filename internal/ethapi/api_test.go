@@ -4526,6 +4526,78 @@ func TestBlobFeeCapWithoutHashes(t *testing.T) {
 	}
 }
 
+// TestSimulateV1ZeroBlobFeeCap tests that eth_simulateV1 with validation off
+// charges no blob fee when maxFeePerBlobGas is omitted or zero, while BLOBBASEFEE
+// still reads the simulated block's blob base fee and a non-zero cap pays it.
+func TestSimulateV1ZeroBlobFeeCap(t *testing.T) {
+	t.Parallel()
+	var (
+		funded   = newAccounts(1)[0]
+		unfunded = common.Address{0xaa}
+		to       = common.Address{0xbb}
+		// CALLER BALANCE PUSH0 MSTORE PUSH1 0x20 PUSH0 RETURN
+		balanceOf = common.Address{0xcc}
+		// BLOBBASEFEE PUSH0 MSTORE PUSH1 0x20 PUSH0 RETURN
+		blobBaseFee = common.Address{0xdd}
+		genesis     = &core.Genesis{
+			Config: params.MergedTestChainConfig,
+			Alloc: types.GenesisAlloc{
+				funded.addr: {Balance: big.NewInt(params.Ether)},
+				balanceOf:   {Code: common.FromHex("0x33315f5260205ff3")},
+				blobBaseFee: {Code: common.FromHex("0x4a5f5260205ff3")},
+			},
+		}
+	)
+	api := NewBlockChainAPI(newTestBackend(t, 1, genesis, beacon.New(ethash.NewFaker()), func(i int, b *core.BlockGen) {
+		b.SetPoS()
+	}))
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	blobHashes := []common.Hash{{0x01}}
+
+	tests := []struct {
+		name   string
+		from   common.Address
+		cap    *hexutil.Big
+		charge bool
+	}{
+		{name: "omitted cap", from: unfunded},
+		{name: "zero cap", from: unfunded, cap: new(hexutil.Big)},
+		{name: "non-zero cap", from: funded.addr, cap: (*hexutil.Big)(big.NewInt(params.GWei)), charge: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			from := tt.from
+			sim := simOpts{BlockStateCalls: []simBlock{{Calls: []TransactionArgs{
+				{From: &from, To: &to, BlobFeeCap: tt.cap, BlobHashes: blobHashes},
+				{From: &from, To: &balanceOf},
+				{From: &from, To: &blobBaseFee},
+			}}}}
+			results, err := api.SimulateV1(context.Background(), sim, &latest)
+			if err != nil {
+				t.Fatalf("simulate failed: %v", err)
+			}
+			calls := results[0].Calls
+			for i, call := range calls {
+				if call.Error != nil {
+					t.Fatalf("call %d failed: %v", i, call.Error.Message)
+				}
+			}
+			fee := new(big.Int).SetBytes(calls[2].ReturnValue)
+			if fee.Sign() == 0 {
+				t.Fatal("BLOBBASEFEE returned zero")
+			}
+			want := new(big.Int)
+			if tt.charge {
+				want.SetInt64(params.Ether)
+				want.Sub(want, new(big.Int).Mul(fee, big.NewInt(params.BlobTxBlobGasPerBlob)))
+			}
+			if have := new(big.Int).SetBytes(calls[1].ReturnValue); have.Cmp(want) != 0 {
+				t.Fatalf("unexpected sender balance: have %v, want %v", have, want)
+			}
+		})
+	}
+}
+
 func TestEstimateGasAmsterdam(t *testing.T) {
 	t.Parallel()
 	var (
