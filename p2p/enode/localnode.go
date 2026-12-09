@@ -243,7 +243,8 @@ func (ln *LocalNode) updateEndpoints() {
 	} else {
 		ln.delete(enr.IPv4{})
 	}
-	if ip6 != nil && !ip6.IsUnspecified() {
+	hasIP6 := ip6 != nil && !ip6.IsUnspecified()
+	if hasIP6 {
 		ln.set(enr.IPv6(ip6))
 	} else {
 		ln.delete(enr.IPv6{})
@@ -253,7 +254,10 @@ func (ln *LocalNode) updateEndpoints() {
 	} else {
 		ln.delete(enr.UDP(0))
 	}
-	if udp6 != 0 && udp6 != udp4 {
+	// udp6 describes the IPv6 endpoint. Without an IPv6 address the record
+	// must not carry the IPv6 port, which otherwise shows up on IPv4-only
+	// nodes whenever the predicted IPv4 port differs from the fallback port.
+	if hasIP6 && udp6 != 0 && udp6 != udp4 {
 		ln.set(enr.UDP6(udp6))
 	} else {
 		ln.delete(enr.UDP6(0))
