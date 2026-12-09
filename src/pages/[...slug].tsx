@@ -60,11 +60,13 @@ export const getStaticProps: GetStaticProps = async context => {
       frontmatter,
       content,
       navLinks,
-      lastModified: getParsedDate(lastModified, {
-        month: 'long',
-        day: 'numeric',
-        year: 'numeric'
-      })
+      lastModified: lastModified
+        ? getParsedDate(lastModified, {
+            month: 'long',
+            day: 'numeric',
+            year: 'numeric'
+          })
+        : null
     }
   };
 };
@@ -75,7 +77,7 @@ interface Props {
   };
   content: string;
   navLinks: NavLink[];
-  lastModified: string;
+  lastModified: string | null;
 }
 
 const DocPage: NextPage<Props> = ({ frontmatter, content, navLinks, lastModified }) => {
@@ -111,9 +113,11 @@ const DocPage: NextPage<Props> = ({ frontmatter, content, navLinks, lastModified
               <Heading as='h1' mt='4 !important' mb={0} {...textStyles.h1}>
                 {frontmatter.title}
               </Heading>
-              <Text as='span' mt='0 !important'>
-                Last edited on {lastModified}
-              </Text>
+              {lastModified && (
+                <Text as='span' mt='0 !important'>
+                  Last edited on {lastModified}
+                </Text>
+              )}
             </Stack>
 
             <Grid

@@ -1,12 +1,8 @@
 import { LATEST_GETH_RELEASE_URL } from '../constants';
+import { fetchGitHub } from './fetchGitHub';
 
 export const fetchLatestReleaseVersionAndName = () => {
-  const headers = new Headers({
-    // About personal access tokens https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/creating-a-personal-access-token#about-personal-access-tokens
-    Authorization: 'Token ' + process.env.GITHUB_TOKEN_READ_ONLY
-  });
-
-  return fetch(LATEST_GETH_RELEASE_URL, { headers })
+  return fetchGitHub(LATEST_GETH_RELEASE_URL)
     .then(response => response.json())
     .then(release => {
       return {
