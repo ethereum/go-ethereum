@@ -330,12 +330,19 @@ func makeReceipt(evm *vm.EVM, result *ExecutionResult, statedb *state.StateDB, b
 	}
 	receipt.TxHash = tx.Hash()
 
+	// EIP-8141 frame transaction fields.
+	if tx.Type() == types.FrameTxType {
+		receipt.Status = types.FrameTxStatus(result.FrameReceipts)
+		receipt.Payer = result.FramePayer
+		receipt.FrameReceipts = result.FrameReceipts
+	}
+
 	// GasUsed = max(tx_gas_used - gas_refund, calldata_floor_gas_cost), unchanged
 	// in the Amsterdam fork.
 	receipt.GasUsed = result.UsedGas
 	receipt.EffectiveGasPrice = evm.TxContext.GasPrice.ToBig()
 
-	if tx.Type() == types.BlobTxType {
+	if tx.Type() == types.BlobTxType || (tx.Type() == types.FrameTxType && len(tx.BlobHashes()) > 0) {
 		receipt.BlobGasUsed = uint64(len(tx.BlobHashes()) * params.BlobTxBlobGasPerBlob)
 		receipt.BlobGasPrice = evm.Context.BlobBaseFee
 	}

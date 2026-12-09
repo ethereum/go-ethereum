@@ -33,12 +33,17 @@ type txJSON struct {
 
 	ChainID              *hexutil.Big           `json:"chainId,omitempty"`
 	Nonce                *hexutil.Uint64        `json:"nonce"`
+	Sender               *common.Address        `json:"sender,omitempty"`
+	From                 *common.Address        `json:"from,omitempty"` // JSON-RPC name for a frame transaction's sender
+	Frames               []Frame                `json:"frames,omitempty"`
+	Signatures           SignatureList          `json:"signatures,omitempty"`
 	To                   *common.Address        `json:"to"`
 	Gas                  *hexutil.Uint64        `json:"gas"`
 	GasPrice             *hexutil.Big           `json:"gasPrice"`
 	MaxPriorityFeePerGas *hexutil.Big           `json:"maxPriorityFeePerGas"`
 	MaxFeePerGas         *hexutil.Big           `json:"maxFeePerGas"`
 	MaxFeePerBlobGas     *hexutil.Big           `json:"maxFeePerBlobGas,omitempty"`
+	MaxFee               *hexutil.Big           `json:"maxFee,omitempty"` // EIP-8141 fee budget of a frame transaction
 	Value                *hexutil.Big           `json:"value"`
 	Input                *hexutil.Bytes         `json:"input"`
 	AccessList           *AccessList            `json:"accessList,omitempty"`
@@ -170,6 +175,16 @@ func (tx *Transaction) MarshalJSON() ([]byte, error) {
 		enc.S = (*hexutil.Big)(itx.S.ToBig())
 		yparity := itx.V.Uint64()
 		enc.YParity = (*hexutil.Uint64)(&yparity)
+	case *FrameTx:
+		enc.ChainID = (*hexutil.Big)(itx.ChainID.ToBig())
+		enc.Nonce = (*hexutil.Uint64)(&itx.Nonce)
+		sender := itx.Sender
+		enc.Sender = &sender
+		enc.Frames = itx.Frames
+		enc.Signatures = itx.Signatures
+		enc.MaxFee = (*hexutil.Big)(itx.Fees.MaxFee.ToBig())
+		enc.MaxPriorityFeePerGas = (*hexutil.Big)(itx.Fees.MaxPriorityFeePerGas.ToBig())
+		enc.BlobVersionedHashes = itx.BlobVersionedHashes
 	}
 	return json.Marshal(&enc)
 }
@@ -508,6 +523,54 @@ func (tx *Transaction) UnmarshalJSON(input []byte) error {
 			if err := sanityCheckSignature(vbig, itx.R.ToBig(), itx.S.ToBig(), false); err != nil {
 				return err
 			}
+		}
+
+	case FrameTxType:
+		var itx FrameTx
+		inner = &itx
+		if dec.ChainID == nil {
+			return errors.New("missing required field 'chainId' in transaction")
+		}
+		var overflow bool
+		itx.ChainID, overflow = uint256.FromBig(dec.ChainID.ToInt())
+		if overflow {
+			return errors.New("'chainId' value overflows uint256")
+		}
+		if dec.Nonce == nil {
+			return errors.New("missing required field 'nonce' in transaction")
+		}
+		itx.Nonce = uint64(*dec.Nonce)
+		switch {
+		case dec.Sender != nil:
+			itx.Sender = *dec.Sender
+		case dec.From != nil:
+			itx.Sender = *dec.From
+		default:
+			return errors.New("missing required field 'sender' in transaction")
+		}
+		if dec.Frames == nil {
+			return errors.New("missing required field 'frames' in transaction")
+		}
+		itx.Frames = dec.Frames
+		itx.Signatures = dec.Signatures
+		if itx.Signatures == nil {
+			itx.Signatures = SignatureList{}
+		}
+		if dec.MaxFee == nil {
+			return errors.New("missing required field 'maxFee' for txdata")
+		}
+		if itx.Fees.MaxFee, overflow = uint256.FromBig((*big.Int)(dec.MaxFee)); overflow {
+			return errors.New("'maxFee' value overflows uint256")
+		}
+		if dec.MaxPriorityFeePerGas == nil {
+			return errors.New("missing required field 'maxPriorityFeePerGas' for txdata")
+		}
+		if itx.Fees.MaxPriorityFeePerGas, overflow = uint256.FromBig((*big.Int)(dec.MaxPriorityFeePerGas)); overflow {
+			return errors.New("'maxPriorityFeePerGas' value overflows uint256")
+		}
+		itx.BlobVersionedHashes = dec.BlobVersionedHashes
+		if itx.BlobVersionedHashes == nil {
+			itx.BlobVersionedHashes = []common.Hash{}
 		}
 
 	default:

@@ -106,6 +106,10 @@ func (s *hookedStateDB) GetTransientState(addr common.Address, key common.Hash) 
 	return s.inner.GetTransientState(addr, key)
 }
 
+func (s *hookedStateDB) ClearTransientStorage() {
+	s.inner.ClearTransientStorage()
+}
+
 func (s *hookedStateDB) SetTransientState(addr common.Address, key, value common.Hash) {
 	s.inner.SetTransientState(addr, key, value)
 }
@@ -227,6 +231,10 @@ func (s *hookedStateDB) AddLog(log *types.Log) {
 	if s.hooks.OnLog != nil {
 		s.hooks.OnLog(log)
 	}
+}
+
+func (s *hookedStateDB) GetLogs(hash common.Hash, blockNumber uint64, blockHash common.Hash, blockTime uint64) []*types.Log {
+	return s.inner.GetLogs(hash, blockNumber, blockHash, blockTime)
 }
 
 func (s *hookedStateDB) Finalise(rules params.Rules) *bal.ConstructionBlockAccessList {
