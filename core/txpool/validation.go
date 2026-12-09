@@ -84,6 +84,21 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 	if !rules.IsPrague && tx.Type() == types.SetCodeTxType {
 		return fmt.Errorf("%w: type %d rejected, pool not yet in Prague", core.ErrTxTypeNotSupported, tx.Type())
 	}
+	if !rules.IsBogota && tx.Type() == types.FrameTxType {
+		return fmt.Errorf("%w: type %d rejected, pool not yet in Bogota", core.ErrTxTypeNotSupported, tx.Type())
+	}
+	// Frame transactions may reference blobs, but the pool can't carry their
+	// sidecars and the miner doesn't count their blob gas. Admitting one would
+	// get it into a payload that fails validation.
+	if tx.Type() == types.FrameTxType && len(tx.BlobHashes()) > 0 {
+		return fmt.Errorf("%w: frame transaction with %d blob hashes", core.ErrTxTypeNotSupported, len(tx.BlobHashes()))
+	}
+	// Reject malformed frames before sender recovery or intrinsic gas calculation.
+	if tx.Type() == types.FrameTxType {
+		if err := tx.FrameTxValidateStatic(); err != nil {
+			return err
+		}
+	}
 	// Check whether the init code size has been exceeded
 	if tx.To() == nil {
 		if err := vm.CheckMaxInitCodeSize(&rules, uint64(len(tx.Data()))); err != nil {
@@ -109,8 +124,10 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 	if tx.GasTipCap().BitLen() > 256 {
 		return core.ErrTipVeryHigh
 	}
-	// Ensure gasFeeCap is greater than or equal to gasTipCap
-	if tx.GasFeeCapIntCmp(tx.GasTipCap()) < 0 {
+	// Ensure gasFeeCap is greater than or equal to gasTipCap. A frame
+	// transaction caps its total fee instead: its tip may exceed the
+	// per-gas view of that budget.
+	if tx.Type() != types.FrameTxType && tx.GasFeeCapIntCmp(tx.GasTipCap()) < 0 {
 		return core.ErrTipAboveFeeCap
 	}
 	// Make sure the transaction is signed properly
@@ -129,7 +146,12 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 	}
 	// Ensure the transaction has more gas than the bare minimum needed to cover
 	// the transaction metadata.
-	if _, _, err := core.CheckIntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations(), from, tx.To(), value, tx.Gas(), rules, false); err != nil {
+	if tx.Type() == types.FrameTxType {
+		_, _, err = core.CheckFrameTxIntrinsicGas(tx.Frames(), tx.FrameSignatures(), from, tx.Gas(), rules)
+	} else {
+		_, _, err = core.CheckIntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations(), from, tx.To(), value, tx.Gas(), rules, false)
+	}
+	if err != nil {
 		return err
 	}
 	// Ensure the gasprice is high enough to cover the requirement of the calling pool

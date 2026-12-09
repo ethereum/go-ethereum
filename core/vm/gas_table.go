@@ -93,6 +93,7 @@ var (
 	gasMcopy          = memoryCopierGas(2)
 	gasExtCodeCopy    = memoryCopierGas(3)
 	gasReturnDataCopy = memoryCopierGas(2)
+	gasFrameDataCopy  = memoryCopierGas(2)
 )
 
 func gasSStore(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
@@ -713,6 +714,13 @@ func gasSStore8037And8038(evm *EVM, contract *Contract, stack *Stack, mem *Memor
 	}
 	if original == current { // first change of the slot (2.1)
 		if original == (common.Hash{}) { // create slot (2.1.1)
+			// Within a frame transaction, record the executing frame as the
+			// outstanding charge's owner: a later refill of this slot is
+			// attributed back to it. A failed charge rolls the record back
+			// with the halting call frame's context snapshot.
+			if fc := evm.TxContext.FrameContext; fc != nil {
+				fc.ChargeOwners[FrameChargeKey{Address: contract.Address(), Slot: slot}] = fc.CurrentFrame
+			}
 			return GasCosts{
 				ExecutionGas: access + params.StorageWriteAmsterdam,
 				StateGas:     stateSet,
@@ -734,6 +742,12 @@ func gasSStore8037And8038(evm *EVM, contract *Contract, stack *Stack, mem *Memor
 	if original == value { // reset to original value (2.2.2)
 		if original == (common.Hash{}) { // reset to original inexistent slot (2.2.2.1)
 			stateRefill = stateSet
+			// Within a frame transaction the refill belongs to the frame that
+			// paid the creation charge: only the executing frame's own share
+			// refills its budget.
+			if fc := evm.TxContext.FrameContext; fc != nil {
+				stateRefill = fc.CreditStateRefund(FrameChargeKey{Address: contract.Address(), Slot: slot}, stateSet)
+			}
 		}
 		evm.StateDB.AddRefund(params.StorageWriteAmsterdam)
 	}
