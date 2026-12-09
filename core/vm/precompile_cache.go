@@ -18,6 +18,7 @@ package vm
 
 import (
 	"fmt"
+	"math/bits"
 	"sync"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -51,10 +52,10 @@ const (
 
 	// perEntryOverhead approximates what an entry costs to exist, beyond the key
 	// and value bytes already counted. TestPerEntryOverhead measures it at 115
-	// to 150 bytes, moving with how full the map is, and this takes the top of
-	// that. Erring high holds fewer entries, and caps the count, since nothing
-	// measures less.
-	perEntryOverhead = 150
+	// to 150 bytes on 64-bit and about half that on 32-bit, moving with how full
+	// the map is, and this takes the top of that. Erring high holds fewer
+	// entries, and caps the count, since nothing measures less.
+	perEntryOverhead = 150 * bits.UintSize / 64
 )
 
 // precompileEntrySize charges an entry's key plus what it costs to exist. The
