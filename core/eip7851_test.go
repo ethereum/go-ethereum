@@ -121,7 +121,7 @@ func TestEIP7851SetSelfDelegate(t *testing.T) {
 		staticCaller = common.HexToAddress("0xb1") // STATICCALLs setter with x
 		caller       = common.HexToAddress("0xb2") // CALLs reverter with x, then stops
 
-		ind   = types.AddressToDelegation
+		ind   = types.AddressToEIP7702Delegation
 		ind51 = types.AddressToEIP7851Delegation
 	)
 	recordCode := program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Push(0).Op(vm.SSTORE, vm.ADDRESS, vm.EXTCODEHASH).Push(1).Op(vm.SSTORE).Bytes()
@@ -227,7 +227,7 @@ func TestEIP7851TracedWrite(t *testing.T) {
 	)
 	sdb := mkState(senderAlloc(types.GenesisAlloc{
 		set:     {Code: program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Bytes()},
-		account: {Code: types.AddressToDelegation(set)},
+		account: {Code: types.AddressToEIP7702Delegation(set)},
 	}))
 	var (
 		addrs   []common.Address
@@ -260,7 +260,7 @@ func TestEIP7851BlockAccessList(t *testing.T) {
 	env := newBALTestEnv(types.GenesisAlloc{
 		x:       {Code: program.New().Sstore(2, 0x42).Bytes()},
 		set:     {Code: program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Bytes()},
-		account: {Code: types.AddressToDelegation(set)},
+		account: {Code: types.AddressToEIP7702Delegation(set)},
 	})
 	env.cfg.BogotaTime = new(uint64)
 

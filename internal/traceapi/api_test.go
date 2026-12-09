@@ -328,7 +328,7 @@ func TestConstructorAndDelegation(t *testing.T) {
 	}
 	authority := crypto.PubkeyToAddress(key.PublicKey)
 	code := common.FromHex("602a60005260206000f3")
-	api, _ := newTestAPI(t, code, types.GenesisAlloc{authority: {Balance: big.NewInt(1), Code: types.AddressToDelegation(testTarget)}})
+	api, _ := newTestAPI(t, code, types.GenesisAlloc{authority: {Balance: big.NewInt(1), Code: types.AddressToEIP7702Delegation(testTarget)}})
 	delegated, err := api.Call(context.Background(), testCallArgs(&authority, nil), Outputs{"vmTrace"}, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -386,7 +386,7 @@ func TestSignedValidationAndAuthorization(t *testing.T) {
 		t.Fatal("authorization was lost on execution revert")
 	}
 	change, ok := diff.Code.(map[string]any)["*"].(map[string]any)
-	if !ok || !bytes.Equal(change["to"].(hexutil.Bytes), types.AddressToDelegation(testTarget)) {
+	if !ok || !bytes.Equal(change["to"].(hexutil.Bytes), types.AddressToEIP7702Delegation(testTarget)) {
 		t.Fatalf("code diff: %+v", diff.Code)
 	}
 	bad, err := types.SignNewTx(senderKey, signer, &types.LegacyTx{Nonce: 1, Gas: 21000, GasPrice: big.NewInt(params.InitialBaseFee), To: &testTarget})
@@ -911,7 +911,7 @@ func TestAuthorityCreation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	created := fmt.Sprintf(`{"balance":{"+":"0x0"},"nonce":{"+":"0x1"},"code":{"+":"%#x"},"storage":{}}`, types.AddressToDelegation(testTarget))
+	created := fmt.Sprintf(`{"balance":{"+":"0x0"},"nonce":{"+":"0x1"},"code":{"+":"%#x"},"storage":{}}`, types.AddressToEIP7702Delegation(testTarget))
 	// The authority is created whether the call is priced by fee caps or by a
 	// legacy gasPrice.
 	for _, gasPrice := range []*hexutil.Big{nil, (*hexutil.Big)(big.NewInt(0))} {

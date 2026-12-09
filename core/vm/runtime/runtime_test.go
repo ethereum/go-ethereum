@@ -885,7 +885,7 @@ func BenchmarkTracerStepVsCallFrame(b *testing.B) {
 // delegation designator incurs the correct amount of gas based on the tracer.
 func TestDelegatedAccountAccessCost(t *testing.T) {
 	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
-	statedb.SetCode(common.HexToAddress("0xff"), types.AddressToDelegation(common.HexToAddress("0xaa")), tracing.CodeChangeUnspecified)
+	statedb.SetCode(common.HexToAddress("0xff"), types.AddressToEIP7702Delegation(common.HexToAddress("0xaa")), tracing.CodeChangeUnspecified)
 	statedb.SetCode(common.HexToAddress("0xaa"), program.New().Return(0, 0).Bytes(), tracing.CodeChangeUnspecified)
 
 	for i, tc := range []struct {
@@ -1103,7 +1103,7 @@ func TestSetSelfDelegate(t *testing.T) {
 	} {
 		st, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
 		st.SetCode(set, program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Bytes(), tracing.CodeChangeUnspecified)
-		st.SetCode(account, types.AddressToDelegation(set), tracing.CodeChangeUnspecified)
+		st.SetCode(account, types.AddressToEIP7702Delegation(set), tracing.CodeChangeUnspecified)
 		if err := tc.run(&Config{ChainConfig: &config, State: st}); err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
