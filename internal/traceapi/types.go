@@ -87,30 +87,37 @@ func (a *CallArgs) UnmarshalJSON(input []byte) error {
 		return fmt.Errorf("call must be an object")
 	}
 	*a = CallArgs{}
-	for key, value := range fields {
-		if !slices.ContainsFunc(callMembers, func(name string) bool { return strings.EqualFold(name, key) }) {
-			delete(fields, key)
+	// Collect the members in request order under their canonical names, so the
+	// last of any case variants wins, as it does when eth_call decodes the call.
+	fields = make(map[string]json.RawMessage)
+	dec := json.NewDecoder(bytes.NewReader(input))
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	for dec.More() {
+		token, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return err
+		}
+		key := token.(string)
+		i := slices.IndexFunc(callMembers, func(name string) bool { return strings.EqualFold(name, key) })
+		if i < 0 {
 			continue
 		}
+		name := callMembers[i]
 		// An explicit null is an omitted member; only a null to has a meaning
 		// of its own, contract creation.
-		if !strings.EqualFold(key, "to") && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
-			delete(fields, key)
+		if name != "to" && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			delete(fields, name)
+			continue
 		}
+		fields[name] = value
 	}
-	// Filter before decoding so fields outside the call object cannot accidentally
-	// acquire meaning from TransactionArgs (for example, blob sidecars).
-	filtered, err := json.Marshal(fields)
-	if err != nil {
-		return err
-	}
-	var typed struct {
-		Type json.RawMessage `json:"type"`
-	}
-	if err := json.Unmarshal(filtered, &typed); err != nil {
-		return err
-	}
-	if raw := typed.Type; raw != nil {
+	if raw, ok := fields["type"]; ok {
 		var encoded string
 		if err := json.Unmarshal(raw, &encoded); err != nil {
 			return err
@@ -128,6 +135,12 @@ func (a *CallArgs) UnmarshalJSON(input []byte) error {
 			return fmt.Errorf("unsigned trace calls support transaction types 0 through 4")
 		}
 		a.Type = &kind
+	}
+	// Filter before decoding so fields outside the call object cannot accidentally
+	// acquire meaning from TransactionArgs (for example, blob sidecars).
+	filtered, err := json.Marshal(fields)
+	if err != nil {
+		return err
 	}
 	return json.Unmarshal(filtered, &a.TransactionArgs)
 }
