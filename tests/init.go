@@ -780,6 +780,10 @@ func init() {
 	Forks["TangerineWhistle"] = Forks["EIP150"]
 	Forks["SpuriousDragon"] = Forks["EIP158"]
 
+	bogota := *Forks["Amsterdam"]
+	bogota.BogotaTime = u64(0)
+	Forks["Bogota"] = &bogota
+
 	// BinaryTree is Amsterdam committed with the EIP-8297 binary tree.
 	binaryTree := *Forks["Amsterdam"]
 	binaryTree.PBTTime = u64(0)
