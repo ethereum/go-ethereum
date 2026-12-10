@@ -922,8 +922,9 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 		ret, vmerr = st.executeCall(rules, value)
 	}
 	// Write the delegations recorded by SETSELFDELEGATE now that the top-level
-	// frame is over (EIP-7851). A failed frame has already reverted them.
-	if vmerr == nil {
+	// frame is over (EIP-7851). A failed frame has already reverted them. The
+	// frames of a frame transaction each wrote theirs as they ended.
+	if !isFrameTx && vmerr == nil {
 		st.state.ApplyPendingDelegations()
 	}
 
@@ -1767,6 +1768,12 @@ func (st *stateTransition) applyFrames(rules params.Rules) (*common.Address, []t
 			if frame.Mode == types.ModeVerify {
 				return nil, nil, fmt.Errorf("%w: VERIFY frame failed", ErrFrameTxInvalidExecution)
 			}
+		} else {
+			// Each frame of a frame transaction is a top-level frame: write
+			// the delegations SETSELFDELEGATE recorded in it (EIP-7851). The
+			// write is one of the frame's journaled state changes, so an
+			// atomic batch unrolled later takes it back with the rest.
+			st.state.ApplyPendingDelegations()
 		}
 		frameCtx.Receipts = append(frameCtx.Receipts, receipt)
 		logRanges = append(logRanges, frameLogRange{logStart, countLogs()})
@@ -1905,6 +1912,27 @@ func (st *stateTransition) executeFrame(frameCtx *vm.FrameContext, frame *types.
 			GasUsed: frame.GasLimits.Execution - budget.ExecutionGas,
 		}, vm.ErrInsufficientBalance
 	}
+	// A SENDER frame at a codeless sender whose data starts with the
+	// set-delegate selector runs the set-delegate operation of the protocol
+	// default code (EIP-7851).
+	if frame.Mode == types.ModeSender && target == frameCtx.Sender && len(code) == 0 && bytes.HasPrefix(frame.Data, types.FrameTxSetDelegateSelector) {
+		vmerr := st.runDefaultSetDelegateFrame(frameCtx, frame, &budget)
+		if vmerr != nil && vmerr != vm.ErrExecutionReverted {
+			// A charge its pool could not cover: the frame halts
+			// exceptionally, consuming its execution budget.
+			return types.FrameReceipt{Status: frameStatusFailed, GasUsed: frame.GasLimits.Execution}, vmerr
+		}
+		receipt := types.FrameReceipt{
+			Status:       frameStatusSuccess,
+			GasUsed:      frame.GasLimits.Execution - budget.ExecutionGas,
+			StateGasUsed: frame.GasLimits.State - budget.StateGas,
+		}
+		if vmerr != nil {
+			receipt.Status = frameStatusFailed
+			receipt.StateGasUsed = 0
+		}
+		return receipt, vmerr
+	}
 	// A value transfer reviving a dead account is permanent state growth,
 	// charged from the frame's state gas pool before its code executes.
 	if !value.IsZero() && st.state.Empty(target) {
@@ -1966,7 +1994,7 @@ func (st *stateTransition) runDefaultVerifyFrame(frameCtx *vm.FrameContext, fram
 	if len(frame.Data) != 0 {
 		return vm.ErrExecutionReverted
 	}
-	if !frameCtx.HasClaim(types.AddressClaimKey(params.Secp256k1VerifierAddress), types.AddressClaimKey(target), frameCtx.SigHash) {
+	if !frameCtx.ProvesSecp256k1Signature(target) {
 		return vm.ErrExecutionReverted
 	}
 	return vm.FrameApprove(st.state, frameCtx, budget, allowedScope)
@@ -2035,6 +2063,40 @@ func (st *stateTransition) verifyClaim(frameCtx *vm.FrameContext, frame *types.F
 	_, _, err := st.evm.StaticCall(params.FrameTxEntryPoint, verifier, input, budget)
 	st.state.RevertToSnapshot(snapshot)
 	return err == nil
+}
+
+// runDefaultSetDelegateFrame executes the set-delegate operation of the
+// EIP-8141 default code: a sender without code receives an EIP-7851
+// ECDSA-disabled delegation to the address in the frame's data.
+//
+// Malformed data, a zero delegate, or a transaction that does not prove the
+// sender's secp256k1 signature over the canonical signature hash reverts the
+// frame. Otherwise the operation records the indicator for the sender at the
+// write cost of SETSELFDELEGATE, and pays, as state gas, for the new
+// indicator and for the sender's account if it does not exist yet. The
+// delegate is not accessed, and no check beyond the zero address is made.
+func (st *stateTransition) runDefaultSetDelegateFrame(frameCtx *vm.FrameContext, frame *types.Frame, budget *vm.GasBudget) error {
+	// The selector, then the address.
+	data := frame.Data
+	if len(data) != types.FrameTxSetDelegateDataLength {
+		return vm.ErrExecutionReverted
+	}
+	delegate := common.BytesToAddress(data[len(types.FrameTxSetDelegateSelector):])
+	if delegate == (common.Address{}) {
+		return vm.ErrExecutionReverted
+	}
+	if !frameCtx.ProvesSecp256k1Signature(frameCtx.Sender) {
+		return vm.ErrExecutionReverted
+	}
+	stateCost := uint64(params.AuthorizationCreationSize) * st.evm.Context.CostPerStateByte
+	if st.state.Empty(frameCtx.Sender) {
+		stateCost += params.AccountCreationSize * st.evm.Context.CostPerStateByte
+	}
+	if _, ok := budget.Charge(vm.GasCosts{ExecutionGas: params.SetSelfDelegateWriteGas, StateGas: stateCost}); !ok {
+		return vm.ErrOutOfGas
+	}
+	st.state.SetPendingDelegation(frameCtx.Sender, delegate)
+	return nil
 }
 
 // validateAuthorization validates an EIP-7702 authorization against the state.
