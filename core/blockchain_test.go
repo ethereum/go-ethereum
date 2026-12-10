@@ -4194,10 +4194,10 @@ func TestEIP7702(t *testing.T) {
 	}
 }
 
-// TestEIP8141 inserts a block with an EIP-8141 frame transaction: a VERIFY
-// frame authorizes execution and payment through the default code using the
-// sender's signature entry, and a SENDER frame calls a storage-writing
-// contract.
+// TestEIP8141 inserts a block with an EIP-8141 frame transaction: a PROOF
+// frame proves the sender's signature, a VERIFY frame authorizes execution
+// and payment through the default code on that claim, and a SENDER frame
+// calls a storage-writing contract.
 func TestEIP8141(t *testing.T) {
 	var (
 		config  = *params.MergedTestChainConfig
