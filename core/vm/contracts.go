@@ -17,6 +17,7 @@
 package vm
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -373,11 +374,11 @@ func (c *ecrecover8151) runWithState(stateDB StateDB, input, recovered []byte, g
 	// an enclosing revert. Only the access-list addition is reverted.
 	stateDB.AddAddressToAccessList(addr)
 
-	var (
-		code         = stateDB.GetCode(addr)
-		_, delegated = types.ParseDelegation(code)
-	)
-	if len(code) != 0 && !delegated {
+	// Only empty code or exactly 0xef0100 || address passes without a vouch.
+	// Any other 23-byte 0xef01xx designation, such as an EIP-7851 ECDSA-disabled
+	// delegation, is rejected like regular code.
+	code := stateDB.GetCode(addr)
+	if len(code) != 0 && !(len(code) == 23 && bytes.HasPrefix(code, types.DelegationPrefix)) {
 		// Hash the same four words used for recovery, including right padding.
 		var words [ecRecoverInputLength]byte
 		copy(words[:], input)
