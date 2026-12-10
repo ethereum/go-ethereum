@@ -34,20 +34,20 @@ func TestParseDelegation(t *testing.T) {
 		want *common.Address
 	}{
 		{ // simple correct delegation
-			val:  append(DelegationPrefix, addr.Bytes()...),
+			val:  append(EIP7702DelegationPrefix, addr.Bytes()...),
 			want: &addr,
 		},
 		{ // wrong address size
-			val: append(DelegationPrefix, addr.Bytes()[0:19]...),
+			val: append(EIP7702DelegationPrefix, addr.Bytes()[0:19]...),
 		},
 		{ // short address
-			val: append(DelegationPrefix, 0x42),
+			val: append(EIP7702DelegationPrefix, 0x42),
 		},
 		{ // long address
-			val: append(append(DelegationPrefix, addr.Bytes()...), 0x42),
+			val: append(append(EIP7702DelegationPrefix, addr.Bytes()...), 0x42),
 		},
 		{ // wrong prefix size
-			val: append(DelegationPrefix[:2], addr.Bytes()...),
+			val: append(EIP7702DelegationPrefix[:2], addr.Bytes()...),
 		},
 		{ // EIP-7851 delegation
 			val:  append(EIP7851DelegationPrefix, addr.Bytes()...),
@@ -63,7 +63,7 @@ func TestParseDelegation(t *testing.T) {
 			val: addr.Bytes(),
 		},
 		{ // no address
-			val: DelegationPrefix,
+			val: EIP7702DelegationPrefix,
 		},
 	} {
 		got, ok := ParseDelegation(tt.val)

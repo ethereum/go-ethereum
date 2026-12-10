@@ -695,6 +695,7 @@ func (st *stateTransition) preCheck(rules params.Rules) error {
 	// from EIP-3607: smart accounts are the point.
 	if !msg.skipEOACheck && msg.Frames == nil {
 		code := st.state.GetCode(msg.From)
+
 		// EIP-7702 exempts the delegation designator from EIP-3607, from Prague on.
 		// An EIP-7851 delegation is not exempt, since its ECDSA key is disabled.
 		if len(code) > 0 && !(types.IsEIP7702Delegation(code) && rules.IsPrague) {
@@ -1453,6 +1454,7 @@ func (st *stateTransition) validateAuthorization(auth *types.SetCodeAuthorizatio
 	// Note it is added to the access list even if the authorization is invalid.
 	st.state.AddAddressToAccessList(authority)
 	code := st.state.GetCode(authority)
+
 	// An EIP-7851 delegation fails this check, so its ECDSA key can't authorize.
 	if len(code) != 0 && !types.IsEIP7702Delegation(code) {
 		return authority, ErrAuthorizationDestinationHasCode
@@ -1540,7 +1542,7 @@ func (st *stateTransition) applyAuthorization(rules params.Rules, auth *types.Se
 	}
 	// Install delegation to auth.Address if the delegation changed
 	if !curDelegated || auth.Address != oldDelegation {
-		st.state.SetCode(authority, types.AddressToDelegation(auth.Address), tracing.CodeChangeAuthorization)
+		st.state.SetCode(authority, types.AddressToEIP7702Delegation(auth.Address), tracing.CodeChangeAuthorization)
 	}
 	return nil
 }
