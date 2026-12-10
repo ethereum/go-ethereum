@@ -145,7 +145,7 @@ func testProtocolVerifierCalls(t *testing.T, verifier common.Address, input []by
 	newEVM := func(bogota bool) *EVM {
 		db, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
 		db.SetCode(verifier, code, tracing.CodeChangeUnspecified)
-		db.SetCode(authority, types.AddressToDelegation(verifier), tracing.CodeChangeUnspecified)
+		db.SetCode(authority, types.AddressToEIP7702Delegation(verifier), tracing.CodeChangeUnspecified)
 		db.SetBalance(caller, uint256.NewInt(10), tracing.BalanceChangeUnspecified)
 		cfg := amsterdam8037Config()
 		if bogota {

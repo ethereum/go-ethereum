@@ -96,6 +96,14 @@ func (fc *FrameContext) HasClaim(verifier, key, msg common.Hash) bool {
 	return ok
 }
 
+// ProvesSecp256k1Signature reports whether the transaction proves the
+// secp256k1 signature of addr over its signature hash: the claim
+// (SECP256K1_VERIFIER, addr, sig_hash) of one of its proof frames, as the
+// default code tests it.
+func (fc *FrameContext) ProvesSecp256k1Signature(addr common.Address) bool {
+	return fc.HasClaim(types.AddressClaimKey(params.Secp256k1VerifierAddress), types.AddressClaimKey(addr), fc.SigHash)
+}
+
 // FrameContextSnapshot captures the mutable, transaction-scoped fields of a
 // frame context so they can be restored when the call that changed them
 // fails. The context follows the same journaling scope as state: an approval

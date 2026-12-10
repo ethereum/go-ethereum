@@ -94,6 +94,7 @@ func validate(jt JumpTable) JumpTable {
 func newBogotaInstructionSet() JumpTable {
 	instructionSet := newAmsterdamInstructionSet()
 	enable8141(&instructionSet) // EIP-8141 frame transaction opcodes
+	enable7851(&instructionSet) // EIP-7851 (SETSELFDELEGATE opcode)
 	return validate(instructionSet)
 }
 

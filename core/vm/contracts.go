@@ -17,7 +17,6 @@
 package vm
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -378,7 +377,7 @@ func (c *ecrecover8151) runWithState(stateDB StateDB, input, recovered []byte, g
 	// Any other 23-byte 0xef01xx designation, such as an EIP-7851 ECDSA-disabled
 	// delegation, is rejected like regular code.
 	code := stateDB.GetCode(addr)
-	if len(code) != 0 && !(len(code) == 23 && bytes.HasPrefix(code, types.DelegationPrefix)) {
+	if len(code) != 0 && !types.IsEIP7702Delegation(code) {
 		// Hash the same four words used for recovery, including right padding.
 		var words [ecRecoverInputLength]byte
 		copy(words[:], input)

@@ -223,6 +223,11 @@ const (
 	HASCLAIM      OpCode = 0xb4
 )
 
+// 0xa7 - delegation operations.
+const (
+	SETSELFDELEGATE OpCode = 0xa7
+)
+
 // 0xd0 range - eof operations.
 const (
 	DATALOAD  OpCode = 0xd0
@@ -436,6 +441,9 @@ var opCodeToString = [256]string{
 	FRAMEPARAM:    "FRAMEPARAM",
 	HASCLAIM:      "HASCLAIM",
 
+	// 0xa7 - delegation ops.
+	SETSELFDELEGATE: "SETSELFDELEGATE",
+
 	// 0xd range - eof ops.
 	DATALOAD:  "DATALOAD",
 	DATALOADN: "DATALOADN",
@@ -631,6 +639,7 @@ var stringToOp = map[string]OpCode{
 	"FRAMEDATACOPY":   FRAMEDATACOPY,
 	"FRAMEPARAM":      FRAMEPARAM,
 	"HASCLAIM":        HASCLAIM,
+	"SETSELFDELEGATE": SETSELFDELEGATE,
 	"DATALOAD":        DATALOAD,
 	"DATALOADN":       DATALOADN,
 	"DATASIZE":        DATASIZE,

@@ -24,20 +24,22 @@ import (
 
 // List evm execution errors
 var (
-	ErrOutOfGas                 = errors.New("out of gas")
-	ErrCodeStoreOutOfGas        = errors.New("contract creation code storage out of gas")
-	ErrDepth                    = errors.New("max call depth exceeded")
-	ErrInsufficientBalance      = errors.New("insufficient balance for transfer")
-	ErrContractAddressCollision = errors.New("contract address collision")
-	ErrExecutionReverted        = errors.New("execution reverted")
-	ErrMaxCodeSizeExceeded      = errors.New("max code size exceeded")
-	ErrMaxInitCodeSizeExceeded  = errors.New("max initcode size exceeded")
-	ErrInvalidJump              = errors.New("invalid jump destination")
-	ErrWriteProtection          = errors.New("write protection")
-	ErrReturnDataOutOfBounds    = errors.New("return data out of bounds")
-	ErrGasUintOverflow          = errors.New("gas uint64 overflow")
-	ErrInvalidCode              = errors.New("invalid code: must not begin with 0xef")
-	ErrNonceUintOverflow        = errors.New("nonce uint64 overflow")
+	ErrOutOfGas                    = errors.New("out of gas")
+	ErrCodeStoreOutOfGas           = errors.New("contract creation code storage out of gas")
+	ErrDepth                       = errors.New("max call depth exceeded")
+	ErrInsufficientBalance         = errors.New("insufficient balance for transfer")
+	ErrContractAddressCollision    = errors.New("contract address collision")
+	ErrExecutionReverted           = errors.New("execution reverted")
+	ErrMaxCodeSizeExceeded         = errors.New("max code size exceeded")
+	ErrMaxInitCodeSizeExceeded     = errors.New("max initcode size exceeded")
+	ErrInvalidJump                 = errors.New("invalid jump destination")
+	ErrWriteProtection             = errors.New("write protection")
+	ErrReturnDataOutOfBounds       = errors.New("return data out of bounds")
+	ErrGasUintOverflow             = errors.New("gas uint64 overflow")
+	ErrInvalidCode                 = errors.New("invalid code: must not begin with 0xef")
+	ErrNonceUintOverflow           = errors.New("nonce uint64 overflow")
+	ErrSelfDelegateNoDelegation    = errors.New("self-delegate without delegation")
+	ErrSelfDelegateInvalidDelegate = errors.New("self-delegate to invalid delegate")
 
 	// errStopToken is an internal token indicating interpreter loop termination,
 	// never returned to outside callers.
@@ -153,6 +155,8 @@ const (
 	VMErrorCodeStackUnderflow
 	VMErrorCodeStackOverflow
 	VMErrorCodeInvalidOpCode
+	VMErrorCodeSelfDelegateNoDelegation
+	VMErrorCodeSelfDelegateInvalidDelegate
 
 	// VMErrorCodeUnknown explicitly marks an error as unknown, this is useful when error is converted
 	// from an actual `error` in which case if the mapping is not known, we can use this value to indicate that.
@@ -187,6 +191,10 @@ func vmErrorCodeFromErr(err error) int {
 		return VMErrorCodeInvalidCode
 	case errors.Is(err, ErrNonceUintOverflow):
 		return VMErrorCodeNonceUintOverflow
+	case errors.Is(err, ErrSelfDelegateNoDelegation):
+		return VMErrorCodeSelfDelegateNoDelegation
+	case errors.Is(err, ErrSelfDelegateInvalidDelegate):
+		return VMErrorCodeSelfDelegateInvalidDelegate
 
 	default:
 		// Dynamic errors

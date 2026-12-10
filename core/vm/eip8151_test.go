@@ -63,7 +63,7 @@ func checkECRecover(t *testing.T, evm *EVM, input []byte, gas, wantUsed uint64, 
 
 func TestEIP8151RawCode(t *testing.T) {
 	target := common.HexToAddress("0x42")
-	delegation := types.AddressToDelegation(target)
+	delegation := types.AddressToEIP7702Delegation(target)
 
 	for _, tc := range []struct {
 		name      string
@@ -74,7 +74,7 @@ func TestEIP8151RawCode(t *testing.T) {
 		{"empty", []byte{}, true},
 		{"contract", []byte{byte(STOP)}, false},
 		{"delegation", delegation, true},
-		{"zero-delegate", types.AddressToDelegation(common.Address{}), true},
+		{"zero-delegate", types.AddressToEIP7702Delegation(common.Address{}), true},
 		{"short-delegation", delegation[:22], false},
 		{"long-delegation", append(bytes.Clone(delegation), 0), false},
 		{"disabled-delegation", append([]byte{0xef, 0x01, 0x01}, target[:]...), false},
@@ -182,7 +182,7 @@ func TestEIP8151BlockAccessList(t *testing.T) {
 		{name: "absent", input: input, gas: 6100, exit: RETURN, wantStatus: 1, wantRead: true},
 
 		// A valid delegation permits recovery. The delegation target stays out of the BAL.
-		{name: "delegation", input: input, code: types.AddressToDelegation(delegate), gas: 6100, exit: RETURN, wantStatus: 1, wantRead: true},
+		{name: "delegation", input: input, code: types.AddressToEIP7702Delegation(delegate), gas: 6100, exit: RETURN, wantStatus: 1, wantRead: true},
 
 		// Unvouched contract code yields empty output with success and a paid BAL read.
 		{name: "rejected", input: input, code: contract, gas: 6100, exit: RETURN, wantStatus: 1, wantRead: true},
