@@ -44,6 +44,10 @@ type OpContext interface {
 	CallValue() *uint256.Int
 	CallInput() []byte
 	ContractCode() []byte
+
+	// RefundBeforeOpcode returns the transaction refund counter before metering
+	// the opcode.
+	RefundBeforeOpcode() uint64
 }
 
 // StateDB gives tracers access to the whole state.

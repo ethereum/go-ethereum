@@ -378,7 +378,7 @@ func (l *StructLogger) OnOpcode(pc uint64, opcode byte, gas tracing.Gas, cost tr
 		StateGasCost:      cost.State,
 		MemorySize:        len(memory),
 		Depth:             depth,
-		RefundCounter:     l.env.StateDB.GetRefund(),
+		RefundCounter:     scope.RefundBeforeOpcode(),
 		Err:               err,
 	}
 	if l.cfg.EnableMemory {
