@@ -271,7 +271,7 @@ func (s *modernSigner) Sender(tx *Transaction) (common.Address, error) {
 	}
 	if tt == FrameTxType {
 		// EIP-8141: The sender is explicit in the transaction payload; the
-		// signature entries are validated during state transition.
+		// claims of its proof frames are verified during state transition.
 		sender := tx.FrameSender()
 		if sender == nil {
 			return common.Address{}, ErrInvalidSig
