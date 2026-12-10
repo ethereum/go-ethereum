@@ -118,6 +118,10 @@ func (s *hookedStateDB) SetPendingDelegation(addr, target common.Address) {
 	s.inner.SetPendingDelegation(addr, target)
 }
 
+func (s *hookedStateDB) ApplyPendingDelegations() {
+	s.inner.applyPendingDelegations(s.SetCode)
+}
+
 func (s *hookedStateDB) HasSelfDestructed(addr common.Address) bool {
 	return s.inner.HasSelfDestructed(addr)
 }

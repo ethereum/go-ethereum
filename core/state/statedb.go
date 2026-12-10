@@ -582,12 +582,47 @@ func (s *StateDB) ClearTransientStorage() {
 }
 
 // SetPendingDelegation records an EIP-7851 delegation of addr to target,
-// replacing any earlier one for addr.
+// replacing any earlier one for addr. A zero target clears it. The change is
+// journaled, so a revert restores the earlier value.
 func (s *StateDB) SetPendingDelegation(addr, target common.Address) {
+	prev := s.pendingDelegations[addr]
+	if prev == target {
+		return
+	}
+	s.journal.pendingDelegationChange(addr, prev)
+	s.setPendingDelegation(addr, target)
+}
+
+// setPendingDelegation is a lower level setter for pending delegations. It
+// is called during a revert to prevent modifications to the journal.
+func (s *StateDB) setPendingDelegation(addr, target common.Address) {
+	if target == (common.Address{}) {
+		delete(s.pendingDelegations, addr)
+		return
+	}
 	if s.pendingDelegations == nil {
 		s.pendingDelegations = make(map[common.Address]common.Address)
 	}
 	s.pendingDelegations[addr] = target
+}
+
+// ApplyPendingDelegations writes the pending EIP-7851 delegations as code and
+// clears them. It is called when a top-level frame ends without error.
+func (s *StateDB) ApplyPendingDelegations() {
+	s.applyPendingDelegations(s.SetCode)
+}
+
+// applyPendingDelegations writes the pending delegations through setCode, so
+// the hooked state can trace them. Address order keeps the trace stable.
+func (s *StateDB) applyPendingDelegations(setCode func(common.Address, []byte, tracing.CodeChangeReason) []byte) {
+	for _, addr := range slices.SortedFunc(maps.Keys(s.pendingDelegations), common.Address.Cmp) {
+		// Skip unchanged code, like EIP-7702 authorizations do.
+		code := types.AddressToEIP7851Delegation(s.pendingDelegations[addr])
+		if !bytes.Equal(s.GetCode(addr), code) {
+			setCode(addr, code, tracing.CodeChangeSetSelfDelegate)
+		}
+		s.SetPendingDelegation(addr, common.Address{})
+	}
 }
 
 //
@@ -735,9 +770,10 @@ func (s *StateDB) Copy() *StateDB {
 		// in the middle of a transaction. However, it doesn't cost us much to copy
 		// empty lists, so we do it anyway to not blow up if we ever decide copy them
 		// in the middle of a transaction.
-		accessList:       s.accessList.Copy(),
-		transientStorage: s.transientStorage.Copy(),
-		journal:          s.journal.copy(),
+		accessList:         s.accessList.Copy(),
+		transientStorage:   s.transientStorage.Copy(),
+		pendingDelegations: maps.Clone(s.pendingDelegations),
+		journal:            s.journal.copy(),
 	}
 	if s.trie != nil {
 		state.trie = mustCopyTrie(s.trie)
@@ -1530,6 +1566,7 @@ func (s *StateDB) CommitWithUpdate(rules params.Rules, block uint64) (common.Has
 // - Reset access list (Berlin)
 // - Add coinbase to access list (EIP-3651)
 // - Reset transient storage (EIP-1153)
+// - Reset pending delegations (EIP-7851)
 func (s *StateDB) Prepare(rules params.Rules, sender, coinbase common.Address, dst *common.Address, precompiles []common.Address, list types.AccessList) {
 	if rules.IsEIP2929 {
 		// Clear out any leftover from previous executions
@@ -1556,8 +1593,10 @@ func (s *StateDB) Prepare(rules params.Rules, sender, coinbase common.Address, d
 			al.AddAddress(coinbase)
 		}
 	}
-	// Reset transient storage at the beginning of transaction execution
+	// Reset transient storage and pending delegations at the beginning of
+	// transaction execution
 	s.transientStorage = newTransientStorage()
+	clear(s.pendingDelegations)
 
 	if rules.IsAmsterdam {
 		s.stateAccessList = bal.NewConstructionBlockAccessList()
