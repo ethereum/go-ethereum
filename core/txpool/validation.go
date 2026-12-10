@@ -147,7 +147,7 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 	// Ensure the transaction has more gas than the bare minimum needed to cover
 	// the transaction metadata.
 	if tx.Type() == types.FrameTxType {
-		_, _, err = core.CheckFrameTxIntrinsicGas(tx.Frames(), tx.FrameSignatures(), from, tx.Gas(), rules)
+		_, _, err = core.CheckFrameTxIntrinsicGas(tx.Frames(), from, tx.Gas(), rules)
 	} else {
 		_, _, err = core.CheckIntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations(), from, tx.To(), value, tx.Gas(), rules, false)
 	}

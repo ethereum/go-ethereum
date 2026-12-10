@@ -49,7 +49,11 @@ type FrameContext struct {
 	MaxCost              *uint256.Int // escrow collected from the payer on payment approval
 	SigHash              common.Hash
 	Frames               []types.Frame
-	Signatures           types.SignatureList
+
+	// Claims holds the claims the transaction's proof frames prove, as
+	// HASCLAIM tests them. The proof frames run before any other frame, so
+	// the set is fixed once execution reaches code that can read it.
+	Claims map[types.Claim]struct{}
 
 	CurrentFrame int
 
@@ -75,6 +79,21 @@ type FrameContext struct {
 // CurrentTarget returns the resolved target of the currently executing frame.
 func (fc *FrameContext) CurrentTarget() common.Address {
 	return fc.Frames[fc.CurrentFrame].ResolvedTarget(fc.Sender)
+}
+
+// InPureContext reports whether the executing code runs in the pure context
+// of a PROOF frame's verifier. The pure context lasts for the whole proof
+// frame: its verifier can call nothing but the active precompiles, so every
+// call depth within the frame belongs to it.
+func (fc *FrameContext) InPureContext() bool {
+	return fc != nil && fc.Frames[fc.CurrentFrame].Mode == types.ModeProof
+}
+
+// HasClaim reports whether the transaction proves the claim (verifier, key,
+// msg), compared as whole 32-byte words with the claims of its proof frames.
+func (fc *FrameContext) HasClaim(verifier, key, msg common.Hash) bool {
+	_, ok := fc.Claims[types.Claim{Verifier: verifier, Key: key, Msg: msg}]
+	return ok
 }
 
 // FrameContextSnapshot captures the mutable, transaction-scoped fields of a
@@ -230,6 +249,25 @@ func frameByIndex(fc *FrameContext, index *uint256.Int) (*types.Frame, error) {
 	return &fc.Frames[i], nil
 }
 
+// readableFrameData returns the data of the chosen frame, or an exceptional
+// halt when the executing frame may not read it: a proof frame reads no
+// frame's data, and no frame reads the data of a proof frame. Only its
+// verifier receives the proof, so a proof never reaches the execution of
+// another frame.
+func readableFrameData(fc *FrameContext, index *uint256.Int) ([]byte, error) {
+	if fc.InPureContext() {
+		return nil, errInvalidTxParam
+	}
+	frame, err := frameByIndex(fc, index)
+	if err != nil {
+		return nil, err
+	}
+	if frame.Mode == types.ModeProof {
+		return nil, errInvalidTxParam
+	}
+	return frame.Data, nil
+}
+
 func pushWord(scope *ScopeContext, word []byte) {
 	scope.Stack.push(new(uint256.Int).SetBytes(word))
 }
@@ -274,8 +312,6 @@ func opTxParam(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	case 0x0a:
 		pushUint(scope, uint64(fc.CurrentFrame))
 	case 0x0b:
-		pushUint(scope, uint64(len(fc.Signatures)))
-	case 0x0c:
 		// State gas remaining in the executing frame's pool.
 		pushUint(scope, scope.Contract.Gas.StateGas)
 	default:
@@ -295,7 +331,7 @@ func opFrameDataLoad(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) 
 	offset := scope.Stack.pop()
 	frameIndex := scope.Stack.pop()
 
-	frame, err := frameByIndex(fc, &frameIndex)
+	data, err := readableFrameData(fc, &frameIndex)
 	if err != nil {
 		return nil, err
 	}
@@ -303,7 +339,7 @@ func opFrameDataLoad(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) 
 	if overflow {
 		off = stdmath.MaxUint64
 	}
-	pushWord(scope, getData(frame.Data, off, 32))
+	pushWord(scope, getData(data, off, 32))
 	return nil, nil
 }
 
@@ -319,7 +355,7 @@ func opFrameDataCopy(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) 
 	length := scope.Stack.pop()
 	frameIndex := scope.Stack.pop()
 
-	frame, err := frameByIndex(fc, &frameIndex)
+	data, err := readableFrameData(fc, &frameIndex)
 	if err != nil {
 		return nil, err
 	}
@@ -327,7 +363,7 @@ func opFrameDataCopy(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) 
 	if overflow {
 		off = stdmath.MaxUint64
 	}
-	scope.Memory.Set(memOffset.Uint64(), length.Uint64(), getData(frame.Data, off, length.Uint64()))
+	scope.Memory.Set(memOffset.Uint64(), length.Uint64(), getData(data, off, length.Uint64()))
 	return nil, nil
 }
 
@@ -408,84 +444,24 @@ func opFrameParam(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	return nil, nil
 }
 
-func sigByIndex(fc *FrameContext, index *uint256.Int) (*types.SignatureEntry, error) {
-	i, overflow := index.Uint64WithOverflow()
-	if overflow || i >= uint64(len(fc.Signatures)) {
-		return nil, errInvalidTxParam
-	}
-	return &fc.Signatures[i], nil
-}
-
-// opSigParam implements the SIGPARAM instruction (EIP-8141), giving access
-// to signature-scoped metadata. Each scheme family withholds the metadata
-// the protocol does not define for it: the resolved signer is available only
-// for protocol-validated entries, and the signature byte length only for
-// ARBITRARY entries — the raw signature bytes of protocol-validated schemes,
-// including their length, are not introspectable.
-func opSigParam(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+// opHasClaim implements the HASCLAIM instruction (EIP-8141), pushing 1 if
+// the transaction proves the claim (verifier, key, msg) and 0 otherwise. The
+// operands are compared as whole words: a verifier with any of its upper 12
+// bytes set matches no claim, and a zero msg is the digest zero, not a
+// stand-in for the canonical signature hash.
+func opHasClaim(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	fc := evm.TxContext.FrameContext
 	if fc == nil {
 		return nil, errNoFrameContext
 	}
-	sigIndex := scope.Stack.pop()
-	param := scope.Stack.pop()
-
-	sig, err := sigByIndex(fc, &sigIndex)
-	if err != nil {
-		return nil, err
+	verifier := scope.Stack.pop()
+	key := scope.Stack.pop()
+	msg := scope.Stack.pop()
+	if fc.HasClaim(verifier.Bytes32(), key.Bytes32(), msg.Bytes32()) {
+		pushUint(scope, 1)
+	} else {
+		pushUint(scope, 0)
 	}
-	selector, overflow := param.Uint64WithOverflow()
-	if overflow {
-		return nil, errInvalidTxParam
-	}
-	switch selector {
-	case 0x00:
-		if sig.Scheme == types.FrameTxSchemeArbitrary {
-			return nil, errInvalidTxParam
-		}
-		signer := sig.ResolvedSigner(fc.Sender)
-		pushWord(scope, signer[:])
-	case 0x01:
-		pushUint(scope, sig.Scheme)
-	case 0x02:
-		pushWord(scope, sig.Msg)
-	case 0x03:
-		if sig.Scheme != types.FrameTxSchemeArbitrary {
-			return nil, errInvalidTxParam
-		}
-		pushUint(scope, uint64(len(sig.Signature)))
-	default:
-		return nil, errInvalidTxParam
-	}
-	return nil, nil
-}
-
-// opSigDataCopy implements the SIGDATACOPY instruction (EIP-8141), copying
-// the raw bytes of an ARBITRARY signature entry into memory with
-// CALLDATACOPY semantics. The raw bytes of protocol-validated schemes are
-// not accessible.
-func opSigDataCopy(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
-	fc := evm.TxContext.FrameContext
-	if fc == nil {
-		return nil, errNoFrameContext
-	}
-	memOffset := scope.Stack.pop()
-	dataOffset := scope.Stack.pop()
-	length := scope.Stack.pop()
-	sigIndex := scope.Stack.pop()
-
-	sig, err := sigByIndex(fc, &sigIndex)
-	if err != nil {
-		return nil, err
-	}
-	if sig.Scheme != types.FrameTxSchemeArbitrary {
-		return nil, errInvalidTxParam
-	}
-	off, overflow := dataOffset.Uint64WithOverflow()
-	if overflow {
-		off = stdmath.MaxUint64
-	}
-	scope.Memory.Set(memOffset.Uint64(), length.Uint64(), getData(sig.Signature, off, length.Uint64()))
 	return nil, nil
 }
 
@@ -494,8 +470,7 @@ func memoryApprove(stack *Stack) (uint64, bool) {
 	return calcMemSize64(stack.back(0), stack.back(1))
 }
 
-// memoryFrameDataCopy returns the memory size required by FRAMEDATACOPY and
-// SIGDATACOPY.
+// memoryFrameDataCopy returns the memory size required by FRAMEDATACOPY.
 func memoryFrameDataCopy(stack *Stack) (uint64, bool) {
 	return calcMemSize64(stack.back(0), stack.back(2))
 }

@@ -169,21 +169,23 @@ func signedPoolTx(t *testing.T, senderID, payerID int, nonce, fee, tip uint64, d
 		binary.BigEndian.PutUint64(data, *deadline)
 		frames = append([]types.Frame{{Mode: types.ModeVerify, Target: &target, Data: data, GasLimits: types.Limits{Execution: 10_000}, Value: new(uint256.Int)}}, frames...)
 	}
-	inner := &types.FrameTx{
-		ChainID: uint256.MustFromBig(params.AllDevChainProtocolChanges.ChainID), Sender: sender, Nonce: nonce, Frames: frames,
-		Fees: types.Fees{MaxPriorityFeePerGas: uint256.NewInt(tip)},
+	// The proof frames lead the list; the signature hash commits to each
+	// proof's length, so they are signed over placeholders of the final
+	// length. alter sees the proof frames at the front.
+	proofs := make([]types.Frame, len(keys))
+	for i, key := range keys {
+		proofs[i] = secp256k1ProofFrame(crypto.PubkeyToAddress(key.PublicKey))
 	}
-	for _, key := range keys {
-		// The signature hash commits to each signature's length: sign over
-		// placeholders of the final length.
-		inner.Signatures = append(inner.Signatures, types.SignatureEntry{Scheme: types.FrameTxSchemeSecp256k1, Signer: crypto.PubkeyToAddress(key.PublicKey).Bytes(), Signature: make([]byte, 65)})
+	inner := &types.FrameTx{
+		ChainID: uint256.MustFromBig(params.AllDevChainProtocolChanges.ChainID), Sender: sender, Nonce: nonce, Frames: append(proofs, frames...),
+		Fees: types.Fees{MaxPriorityFeePerGas: uint256.NewInt(tip)},
 	}
 	if alter != nil {
 		alter(inner)
 	}
 	// Unless altered, the max_fee budget is fee per unit of max_gas.
 	if inner.Fees.MaxFee == nil {
-		maxGas, err := types.FrameTxMaxGas(inner.Frames, inner.Signatures, inner.Sender)
+		maxGas, err := types.FrameTxMaxGas(inner.Frames, inner.Sender)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -191,11 +193,7 @@ func signedPoolTx(t *testing.T, senderID, payerID int, nonce, fee, tip uint64, d
 	}
 	hash := types.LatestSigner(params.AllDevChainProtocolChanges).Hash(types.NewTx(inner))
 	for i, key := range keys {
-		sig, err := crypto.Sign(hash[:], key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		inner.Signatures[i].Signature = append([]byte{sig[64]}, sig[:64]...)
+		signProofFrame(t, &inner.Frames[i], hash, key)
 	}
 	return types.NewTx(inner)
 }
@@ -203,9 +201,19 @@ func signedPoolTx(t *testing.T, senderID, payerID int, nonce, fee, tip uint64, d
 func poolTxData(tx *types.Transaction) *types.FrameTx {
 	return &types.FrameTx{
 		ChainID: uint256.MustFromBig(tx.ChainId()), Nonce: tx.Nonce(), Sender: *tx.FrameSender(),
-		Frames: tx.Frames(), Signatures: append(types.SignatureList(nil), tx.FrameSignatures()...),
-		Fees: types.Fees{MaxFee: tx.FrameMaxFee(), MaxPriorityFeePerGas: uint256.MustFromBig(tx.GasTipCap())},
+		Frames: slices.Clone(tx.Frames()),
+		Fees:   types.Fees{MaxFee: tx.FrameMaxFee(), MaxPriorityFeePerGas: uint256.MustFromBig(tx.GasTipCap())},
 	}
+}
+
+// forgeProof returns tx with the proof of its first proof frame zeroed, so
+// that its claim no longer holds.
+func forgeProof(tx *types.Transaction) *types.Transaction {
+	inner := poolTxData(tx)
+	data := slices.Clone(inner.Frames[0].Data)
+	clear(data[params.FrameTxClaimLength:])
+	inner.Frames[0].Data = data
+	return types.NewTx(inner)
 }
 
 // txCost returns the payer reservation of a pool transaction: its max_fee.
@@ -316,16 +324,14 @@ func TestValidateTxBasics(t *testing.T) {
 		alter func(*types.FrameTx)
 		want  error
 	}{
-		{"shape before signature", func(tx *types.FrameTx) { tx.Frames = append(tx.Frames, verifyFrame(types.ApproveExecutionAndPayment)) }, ErrInvalidPrefix},
-		{"execution budget before signature", func(tx *types.FrameTx) { tx.Frames[0].GasLimits.Execution = MaxVerifyGas }, ErrPrefixGasLimit},
-		{"state budget before signature", func(tx *types.FrameTx) { tx.Frames[0].GasLimits.State = MaxVerifyStateGas + 1 }, ErrPrefixGasLimit},
-		{"bad signature", nil, types.ErrFrameTxInvalidSignature},
+		{"shape before proof", func(tx *types.FrameTx) { tx.Frames = append(tx.Frames, verifyFrame(types.ApproveExecutionAndPayment)) }, ErrInvalidPrefix},
+		{"execution budget before proof", func(tx *types.FrameTx) { tx.Frames[1].GasLimits.Execution = MaxVerifyGas }, ErrPrefixGasLimit},
+		{"state budget before proof", func(tx *types.FrameTx) { tx.Frames[1].GasLimits.State = MaxVerifyStateGas + 1 }, ErrPrefixGasLimit},
+		{"bad proof", nil, core.ErrFrameTxInvalidExecution},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, tc.alter)
-			inner := poolTxData(tx)
-			inner.Signatures[0].Signature = make([]byte, 65)
-			if err := pool.ValidateTxBasics(types.NewTx(inner)); !errors.Is(err, tc.want) {
+			tx := forgeProof(signedPoolTx(t, 1, 0, 0, 20, 2, nil, tc.alter))
+			if err := pool.ValidateTxBasics(tx); !errors.Is(err, tc.want) {
 				t.Fatalf("got %v, want %v", err, tc.want)
 			}
 		})
@@ -349,15 +355,13 @@ func TestForgedAdmissionAndReplacement(t *testing.T) {
 		corrupt bool
 		want    error
 	}{
-		{"invalid signature", true, types.ErrFrameTxInvalidSignature},
-		{"valid attacker signature without sender approval", false, core.ErrFrameTxInvalidExecution},
+		{"invalid proof", true, core.ErrFrameTxInvalidExecution},
+		{"valid attacker proof without sender approval", false, core.ErrFrameTxInvalidExecution},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			forged := signedPoolTx(t, 2, 0, 0, 40, 4, nil, func(tx *types.FrameTx) { tx.Sender = poolAddress(t, 1) })
 			if tc.corrupt {
-				inner := poolTxData(forged)
-				inner.Signatures[0].Signature = make([]byte, 65)
-				forged = types.NewTx(inner)
+				forged = forgeProof(forged)
 			}
 			addPoolTx(t, pool, forged, tc.want)
 			assertLive(t, pool, victim, true)
@@ -366,9 +370,7 @@ func TestForgedAdmissionAndReplacement(t *testing.T) {
 			// The same forgery for an unpooled sender must never acquire a hold.
 			fresh := signedPoolTx(t, 2, 0, 0, 40, 4, nil, func(tx *types.FrameTx) { tx.Sender = poolAddress(t, 3) })
 			if tc.corrupt {
-				inner := poolTxData(fresh)
-				inner.Signatures[0].Signature = make([]byte, 65)
-				fresh = types.NewTx(inner)
+				fresh = forgeProof(fresh)
 			}
 			addPoolTx(t, pool, fresh, tc.want)
 			assertReleased(t, other, poolAddress(t, 3))
@@ -694,9 +696,8 @@ func TestAcceptedEventsAndRemoval(t *testing.T) {
 	addPoolTx(t, pool, first, nil)
 	addPoolTx(t, pool, signedPoolTx(t, 2, 0, 0, 20, 1, nil, nil), txpool.ErrUnderpriced)
 	addPoolTx(t, pool, signedPoolTx(t, 1, 0, 0, 22, 2, nil, nil), txpool.ErrReplaceUnderpriced)
-	forged := poolTxData(signedPoolTx(t, 1, 0, 0, 40, 4, nil, nil))
-	forged.Signatures[0].Signature = make([]byte, 65)
-	addPoolTx(t, pool, types.NewTx(forged), types.ErrFrameTxInvalidSignature)
+	forged := forgeProof(signedPoolTx(t, 1, 0, 0, 40, 4, nil, nil))
+	addPoolTx(t, pool, forged, core.ErrFrameTxInvalidExecution)
 	replacement := signedPoolTx(t, 1, 0, 0, 22, 3, nil, nil)
 	addPoolTx(t, pool, replacement, nil)
 	pool.SetGasTip(big.NewInt(4))
@@ -1097,13 +1098,11 @@ func TestAdmissionCheapPoolRejections(t *testing.T) {
 			waitAnnounced(t, pool)
 			tx := tc.makeTx(t, victim)
 			if tc.want != txpool.ErrAlreadyKnown {
-				inner := poolTxData(tx)
-				inner.Signatures[0].Signature = make([]byte, 65)
-				tx = types.NewTx(inner)
-				// The standalone interface still verifies signatures instead
-				// of consulting replacement or capacity policy.
-				if err := pool.ValidateTxBasics(tx); !errors.Is(err, types.ErrFrameTxInvalidSignature) {
-					t.Fatalf("ValidateTxBasics got %v, want invalid signature", err)
+				tx = forgeProof(tx)
+				// The standalone interface still verifies claims instead of
+				// consulting replacement or capacity policy.
+				if err := pool.ValidateTxBasics(tx); !errors.Is(err, core.ErrFrameTxInvalidExecution) {
+					t.Fatalf("ValidateTxBasics got %v, want invalid claim", err)
 				}
 			}
 			var statesOpened int

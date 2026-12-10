@@ -40,13 +40,14 @@ var (
 )
 
 // Prefix describes a recognized validation prefix. Optional frame indexes are
-// -1 when absent. End is the inclusive index of the payment-approving frame,
-// always within the classified frame list, and Payer is that frame's resolved
-// target, which APPROVE makes the payer. ExecutionGas includes all
-// signature-validation gas, while StateGas includes only the declared prefix
-// state budgets. ExpiryDeadline is meaningful only when ExpiryFrame is present;
-// equality with the head timestamp is valid.
+// -1 when absent. ProofFrames counts the proof frames leading the prefix. End
+// is the inclusive index of the payment-approving frame, always within the
+// classified frame list, and Payer is that frame's resolved target, which
+// APPROVE makes the payer. ExecutionGas and StateGas are the declared prefix
+// budgets, the proof frames' included. ExpiryDeadline is meaningful only when
+// ExpiryFrame is present; equality with the head timestamp is valid.
 type Prefix struct {
+	ProofFrames    int
 	ExpiryFrame    int
 	ExpiryDeadline uint64
 	DeployFrame    int
@@ -59,23 +60,28 @@ type Prefix struct {
 }
 
 // ClassifyPrefix recognizes the public-mempool validation shapes without state
-// access or signature verification. Consensus static validation is separate.
-// A deploy must be the first shape frame: index 0, or index 1 immediately after
-// an optional expiry frame. Later DEFAULT frames are post-ops, not deploys.
-func ClassifyPrefix(frames []types.Frame, sender common.Address, signatures types.SignatureList) (Prefix, error) {
+// access or proof verification. Consensus static validation is separate. Any
+// number of proof frames may lead the prefix. A deploy must be the first shape
+// frame after them: immediately after the proof frames, or after an optional
+// expiry frame following them. Later DEFAULT frames are post-ops, not deploys.
+func ClassifyPrefix(frames []types.Frame, sender common.Address) (Prefix, error) {
 	prefix := Prefix{ExpiryFrame: -1, DeployFrame: -1, VerifyFrame: -1, PayFrame: -1, End: -1}
 	invalid := func(reason string) (Prefix, error) {
 		return Prefix{}, fmt.Errorf("%w: %s", ErrInvalidPrefix, reason)
 	}
 	start := 0
+	for start < len(frames) && frames[start].Mode == types.ModeProof {
+		start++
+	}
+	prefix.ProofFrames = start
 	for i := range frames {
 		if frames[i].IsExpiryVerifier() {
-			if i != 0 || frames[i].Flags != 0 || len(frames[i].Data) != params.FrameTxExpiryDataLen {
-				return invalid("expiry must be first with zero flags and an 8-byte deadline")
+			if i != prefix.ProofFrames || frames[i].Flags != 0 || len(frames[i].Data) != params.FrameTxExpiryDataLen {
+				return invalid("expiry must follow the proof frames with zero flags and an 8-byte deadline")
 			}
 			prefix.ExpiryFrame = i
 			prefix.ExpiryDeadline = binary.BigEndian.Uint64(frames[i].Data)
-			start = 1
+			start = i + 1
 		}
 	}
 	if start < len(frames) && frames[start].Mode == types.ModeDefault && frames[start].Flags == 0 {
@@ -118,13 +124,6 @@ func ClassifyPrefix(frames []types.Frame, sender common.Address, signatures type
 		} else if frames[i].Mode == types.ModeVerify {
 			return invalid("VERIFY after validation prefix")
 		}
-	}
-	for i := range signatures {
-		gas := types.FrameTxSignatureGas(&signatures[i])
-		if gas > MaxVerifyGas-prefix.ExecutionGas {
-			return Prefix{}, ErrPrefixGasLimit
-		}
-		prefix.ExecutionGas += gas
 	}
 	return prefix, nil
 }

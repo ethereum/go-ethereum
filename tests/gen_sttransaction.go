@@ -17,24 +17,24 @@ var _ = (*stTransactionMarshaling)(nil)
 // MarshalJSON marshals as JSON.
 func (s stTransaction) MarshalJSON() ([]byte, error) {
 	type stTransaction struct {
-		GasPrice             *math.HexOrDecimal256 `json:"gasPrice"`
-		MaxFeePerGas         *stBig                `json:"maxFeePerGas"`
-		MaxPriorityFeePerGas *stBig                `json:"maxPriorityFeePerGas"`
-		Nonce                *math.HexOrDecimal256 `json:"nonce"`
-		To                   string                `json:"to"`
-		Data                 []string              `json:"data"`
-		AccessLists          []*types.AccessList   `json:"accessLists,omitempty"`
-		GasLimit             []math.HexOrDecimal64 `json:"gasLimit"`
-		Value                []string              `json:"value"`
-		PrivateKey           hexutil.Bytes         `json:"secretKey"`
-		Sender               *common.Address       `json:"sender"`
-		BlobVersionedHashes  []common.Hash         `json:"blobVersionedHashes,omitempty"`
-		BlobGasFeeCap        *stBig                `json:"maxFeePerBlobGas,omitempty"`
-		AuthorizationList    []*stAuthorization    `json:"authorizationList,omitempty"`
-		ChainID              *math.HexOrDecimal256 `json:"chainId,omitempty"`
-		MaxFee               *stBig                `json:"maxFee,omitempty"`
-		Frames               []stFrame             `json:"frames,omitempty"`
-		Signatures           []stFrameSignature    `json:"signatures,omitempty"`
+		GasPrice             *math.HexOrDecimal256   `json:"gasPrice"`
+		MaxFeePerGas         *stBig                  `json:"maxFeePerGas"`
+		MaxPriorityFeePerGas *stBig                  `json:"maxPriorityFeePerGas"`
+		Nonce                *math.HexOrDecimal256   `json:"nonce"`
+		To                   string                  `json:"to"`
+		Data                 []string                `json:"data"`
+		AccessLists          []*types.AccessList     `json:"accessLists,omitempty"`
+		GasLimit             []math.HexOrDecimal64   `json:"gasLimit"`
+		Value                []string                `json:"value"`
+		PrivateKey           hexutil.Bytes           `json:"secretKey"`
+		Sender               *common.Address         `json:"sender"`
+		BlobVersionedHashes  []common.Hash           `json:"blobVersionedHashes,omitempty"`
+		BlobGasFeeCap        *stBig                  `json:"maxFeePerBlobGas,omitempty"`
+		AuthorizationList    []*stAuthorization      `json:"authorizationList,omitempty"`
+		ChainID              *math.HexOrDecimal256   `json:"chainId,omitempty"`
+		MaxFee               *stBig                  `json:"maxFee,omitempty"`
+		NonceKeys            []*math.HexOrDecimal256 `json:"nonceKeys,omitempty"`
+		Frames               []stFrame               `json:"frames,omitempty"`
 	}
 	var enc stTransaction
 	enc.GasPrice = (*math.HexOrDecimal256)(s.GasPrice)
@@ -58,32 +58,32 @@ func (s stTransaction) MarshalJSON() ([]byte, error) {
 	enc.AuthorizationList = s.AuthorizationList
 	enc.ChainID = (*math.HexOrDecimal256)(s.ChainID)
 	enc.MaxFee = (*stBig)(s.MaxFee)
+	enc.NonceKeys = s.NonceKeys
 	enc.Frames = s.Frames
-	enc.Signatures = s.Signatures
 	return json.Marshal(&enc)
 }
 
 // UnmarshalJSON unmarshals from JSON.
 func (s *stTransaction) UnmarshalJSON(input []byte) error {
 	type stTransaction struct {
-		GasPrice             *math.HexOrDecimal256 `json:"gasPrice"`
-		MaxFeePerGas         *stBig                `json:"maxFeePerGas"`
-		MaxPriorityFeePerGas *stBig                `json:"maxPriorityFeePerGas"`
-		Nonce                *math.HexOrDecimal256 `json:"nonce"`
-		To                   *string               `json:"to"`
-		Data                 []string              `json:"data"`
-		AccessLists          []*types.AccessList   `json:"accessLists,omitempty"`
-		GasLimit             []math.HexOrDecimal64 `json:"gasLimit"`
-		Value                []string              `json:"value"`
-		PrivateKey           *hexutil.Bytes        `json:"secretKey"`
-		Sender               *common.Address       `json:"sender"`
-		BlobVersionedHashes  []common.Hash         `json:"blobVersionedHashes,omitempty"`
-		BlobGasFeeCap        *stBig                `json:"maxFeePerBlobGas,omitempty"`
-		AuthorizationList    []*stAuthorization    `json:"authorizationList,omitempty"`
-		ChainID              *math.HexOrDecimal256 `json:"chainId,omitempty"`
-		MaxFee               *stBig                `json:"maxFee,omitempty"`
-		Frames               []stFrame             `json:"frames,omitempty"`
-		Signatures           []stFrameSignature    `json:"signatures,omitempty"`
+		GasPrice             *math.HexOrDecimal256   `json:"gasPrice"`
+		MaxFeePerGas         *stBig                  `json:"maxFeePerGas"`
+		MaxPriorityFeePerGas *stBig                  `json:"maxPriorityFeePerGas"`
+		Nonce                *math.HexOrDecimal256   `json:"nonce"`
+		To                   *string                 `json:"to"`
+		Data                 []string                `json:"data"`
+		AccessLists          []*types.AccessList     `json:"accessLists,omitempty"`
+		GasLimit             []math.HexOrDecimal64   `json:"gasLimit"`
+		Value                []string                `json:"value"`
+		PrivateKey           *hexutil.Bytes          `json:"secretKey"`
+		Sender               *common.Address         `json:"sender"`
+		BlobVersionedHashes  []common.Hash           `json:"blobVersionedHashes,omitempty"`
+		BlobGasFeeCap        *stBig                  `json:"maxFeePerBlobGas,omitempty"`
+		AuthorizationList    []*stAuthorization      `json:"authorizationList,omitempty"`
+		ChainID              *math.HexOrDecimal256   `json:"chainId,omitempty"`
+		MaxFee               *stBig                  `json:"maxFee,omitempty"`
+		NonceKeys            []*math.HexOrDecimal256 `json:"nonceKeys,omitempty"`
+		Frames               []stFrame               `json:"frames,omitempty"`
 	}
 	var dec stTransaction
 	if err := json.Unmarshal(input, &dec); err != nil {
@@ -140,11 +140,11 @@ func (s *stTransaction) UnmarshalJSON(input []byte) error {
 	if dec.MaxFee != nil {
 		s.MaxFee = (*big.Int)(dec.MaxFee)
 	}
+	if dec.NonceKeys != nil {
+		s.NonceKeys = dec.NonceKeys
+	}
 	if dec.Frames != nil {
 		s.Frames = dec.Frames
-	}
-	if dec.Signatures != nil {
-		s.Signatures = dec.Signatures
 	}
 	return nil
 }

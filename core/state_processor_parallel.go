@@ -268,7 +268,7 @@ func (p *StateProcessor) processParallel(ctx context.Context, block *types.Block
 
 		executionReservation, stateReservation := min(tx.Gas(), params.MaxTxGas), tx.Gas()
 		if tx.Type() == types.FrameTxType {
-			executionReservation, stateReservation, err = types.FrameTxGasReservation(tx.Frames(), tx.FrameSignatures(), *tx.FrameSender())
+			executionReservation, stateReservation, err = types.FrameTxGasReservation(tx.Frames(), *tx.FrameSender())
 			if err != nil {
 				return nil, fmt.Errorf("could not apply tx %d [%v]: %w", i, tx.Hash().Hex(), ErrGasUintOverflow)
 			}
