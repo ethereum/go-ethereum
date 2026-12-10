@@ -224,6 +224,11 @@ const (
 	SIGDATACOPY   OpCode = 0xb5
 )
 
+// 0xa7 - delegation operations.
+const (
+	SETSELFDELEGATE OpCode = 0xa7
+)
+
 // 0xd0 range - eof operations.
 const (
 	DATALOAD  OpCode = 0xd0
@@ -438,6 +443,9 @@ var opCodeToString = [256]string{
 	SIGPARAM:      "SIGPARAM",
 	SIGDATACOPY:   "SIGDATACOPY",
 
+	// 0xa7 - delegation ops.
+	SETSELFDELEGATE: "SETSELFDELEGATE",
+
 	// 0xd range - eof ops.
 	DATALOAD:  "DATALOAD",
 	DATALOADN: "DATALOADN",
@@ -634,6 +642,7 @@ var stringToOp = map[string]OpCode{
 	"FRAMEPARAM":      FRAMEPARAM,
 	"SIGPARAM":        SIGPARAM,
 	"SIGDATACOPY":     SIGDATACOPY,
+	"SETSELFDELEGATE": SETSELFDELEGATE,
 	"DATALOAD":        DATALOAD,
 	"DATALOADN":       DATALOADN,
 	"DATASIZE":        DATASIZE,

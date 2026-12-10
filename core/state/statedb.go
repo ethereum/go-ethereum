@@ -137,6 +137,9 @@ type StateDB struct {
 	// Transient storage
 	transientStorage transientStorage
 
+	// EIP-7851 delegations recorded by SETSELFDELEGATE, keyed by account
+	pendingDelegations map[common.Address]common.Address
+
 	// Journal of state modifications. This is the backbone of
 	// Snapshot and RevertToSnapshot.
 	journal *journal
@@ -576,6 +579,15 @@ func (s *StateDB) GetTransientState(addr common.Address, key common.Hash) common
 // an EIP-8141 frame transaction.
 func (s *StateDB) ClearTransientStorage() {
 	s.transientStorage = newTransientStorage()
+}
+
+// SetPendingDelegation records an EIP-7851 delegation of addr to target,
+// replacing any earlier one for addr.
+func (s *StateDB) SetPendingDelegation(addr, target common.Address) {
+	if s.pendingDelegations == nil {
+		s.pendingDelegations = make(map[common.Address]common.Address)
+	}
+	s.pendingDelegations[addr] = target
 }
 
 //

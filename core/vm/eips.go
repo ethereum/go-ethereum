@@ -21,6 +21,7 @@ import (
 	"sort"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -457,5 +458,40 @@ func enable8141(jt *JumpTable) {
 		minStack:    minStack(4, 0),
 		maxStack:    maxStack(4, 0),
 		memorySize:  memoryFrameDataCopy,
+	}
+}
+
+// opSetSelfDelegate records an EIP-7851 delegation of the current account,
+// written once the transaction ends.
+func opSetSelfDelegate(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+	if evm.readOnly {
+		return nil, ErrWriteProtection
+	}
+	// The account's stored code must be a delegation. Under DELEGATECALL the
+	// running code belongs to someone else, so don't look at that.
+	addr := scope.Contract.Address()
+	if _, ok := types.ParseDelegation(evm.StateDB.GetCode(addr)); !ok {
+		return nil, ErrSelfDelegateNoDelegation
+	}
+	delegate := scope.Stack.peek()
+	target := common.Address(delegate.Bytes20())
+
+	// A zero delegate changes nothing and pushes 0.
+	if target == (common.Address{}) {
+		delegate.Clear()
+		return nil, nil
+	}
+	evm.StateDB.SetPendingDelegation(addr, target)
+	delegate.SetOne()
+	return nil, nil
+}
+
+// enable7851 enables the SETSELFDELEGATE opcode as specified in EIP-7851.
+func enable7851(jt *JumpTable) {
+	jt[SETSELFDELEGATE] = &operation{
+		execute:     opSetSelfDelegate,
+		constantGas: params.SetSelfDelegateGas,
+		minStack:    minStack(1, 1),
+		maxStack:    maxStack(1, 1),
 	}
 }
