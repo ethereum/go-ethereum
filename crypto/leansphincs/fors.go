@@ -16,55 +16,64 @@
 
 package leansphincs
 
-// Every bottom leaf idx has its own FORS instance. Its addresses use the
-// bottom one-time key: layer 0, that key's tree, and its leaf as key pair.
-// Node j at height z of FORS tree k has node index k<<(forsHeight-z) + j.
+// FORS parameters: forsTrees trees of height forsHeight under each leaf of
+// the bottom layer.
+const (
+	forsTrees  = 16
+	forsHeight = 10
 
-// forsPkFromSig recovers the FORS public key of instance idx from the 24
-// openings in fsig, one per tree: the leaf secret and the authentication
-// path, for the leaves selected by the message digest.
-func (h *hasher) forsPkFromSig(fsig []byte, idx uint64, leaves *[forsTrees]uint32) node {
-	tree, leaf := otsKey(0, idx)
-	var roots [forsTrees * n]byte
-	for k := range uint32(forsTrees) {
-		opening := fsig[k*forsOpeningSize : (k+1)*forsOpeningSize]
-		s := leaves[k]
-		h.setAdrs(0, tree, adrsForsTree, leaf)
-		h.setWord3(k<<forsHeight + s)
-		y := h.thNode(node(opening[:n]))
-		root := h.fold(0, tree, adrsForsTree, leaf, k<<forsHeight, s, y, opening[n:])
-		copy(roots[k*n:], root[:])
-	}
-	h.setAdrs(0, tree, adrsForsRoots, leaf)
-	copy(h.buf[offMsg:], roots[:])
-	return h.th(len(roots))
+	forsOpeningSize = (forsHeight + 1) * n // the secret and path of one tree
+	forsSigSize     = forsTrees * forsOpeningSize
+)
+
+// forsAdrs sets the address of the node at height z and index i of tree c of
+// the FORS instance at (tree, leaf).
+func (h *hasher) forsAdrs(tree uint64, leaf, c, z, i uint32) {
+	h.setAdrs(0, tree, adrsForsTree, leaf, z, c<<(forsHeight-z)+i)
 }
 
-// forsNode computes node j at height z of FORS tree k from SK.seed. While
-// it does so, it writes the opening of leaf s into opening: the leaf secret
-// followed by the sibling at every height below the root.
-func (h *hasher) forsNode(skSeed []byte, tree uint64, leaf, k, z, j, s uint32, opening []byte) node {
-	var nd node
-	if z == 0 {
-		h.setAdrs(0, tree, adrsForsPrf, leaf)
-		h.setWord3(k<<forsHeight + j)
-		sk := h.prf(skSeed)
-		if j == s {
-			copy(opening, sk[:])
+// forsPkFromRoots hashes the roots of the trees into the FORS public key.
+func (h *hasher) forsPkFromRoots(tree uint64, leaf uint32, roots *[forsTrees * n]byte) node {
+	h.setAdrs(0, tree, adrsForsRoots, leaf, 0, 0)
+	copy(h.buf[offMsg:], roots[:])
+	return h.th(forsTrees * n)
+}
+
+// forsPkFromSig recovers the FORS public key from the openings of the secrets
+// at indices.
+func (h *hasher) forsPkFromSig(tree uint64, leaf uint32, indices *[forsTrees]uint32, sig []byte) node {
+	var roots [forsTrees * n]byte
+	for c := range uint32(forsTrees) {
+		opening, s := sig[c*forsOpeningSize:(c+1)*forsOpeningSize], indices[c]
+		h.forsAdrs(tree, leaf, c, 0, s)
+		v := node(opening[:n])
+		v = h.thNode(&v)
+		v = h.climb(v, s, opening[n:], func(z, i uint32) { h.forsAdrs(tree, leaf, c, z, i) })
+		copy(roots[c*n:], v[:])
+	}
+	return h.forsPkFromRoots(tree, leaf, &roots)
+}
+
+// forsSign appends the openings of the secrets at indices and returns the
+// FORS public key.
+func (h *hasher) forsSign(dst, seed []byte, tree uint64, leaf uint32, indices *[forsTrees]uint32) ([]byte, node) {
+	var (
+		roots  [forsTrees * n]byte
+		secret [(1 << forsHeight) * n]byte
+	)
+	for c := range uint32(forsTrees) {
+		h.setAdrs(0, tree, adrsForsPrf, leaf, 0, c<<forsHeight)
+		h.secrets(seed, secret[:])
+		leaves := make([]node, 1<<forsHeight)
+		for j := range leaves {
+			h.forsAdrs(tree, leaf, c, 0, uint32(j))
+			leaves[j] = h.thNode((*node)(secret[j*n:]))
 		}
-		h.setAdrs(0, tree, adrsForsTree, leaf)
-		h.setWord3(k<<forsHeight + j)
-		nd = h.thNode(sk)
-	} else {
-		left := h.forsNode(skSeed, tree, leaf, k, z-1, 2*j, s, opening)
-		right := h.forsNode(skSeed, tree, leaf, k, z-1, 2*j+1, s, opening)
-		h.setAdrs(0, tree, adrsForsTree, leaf)
-		h.setWord2(z)
-		h.setWord3(k<<(forsHeight-z) + j)
-		nd = h.thPair(left, right)
+		levels := h.merkle(leaves, func(z, i uint32) { h.forsAdrs(tree, leaf, c, z, i) })
+		copy(roots[c*n:], levels[forsHeight][0][:])
+		s := indices[c]
+		dst = append(dst, secret[s*n:(s+1)*n]...)
+		dst = path(dst, levels, s)
 	}
-	if z < forsHeight && j == (s>>z)^1 {
-		copy(opening[n+z*n:], nd[:])
-	}
-	return nd
+	return dst, h.forsPkFromRoots(tree, leaf, &roots)
 }
