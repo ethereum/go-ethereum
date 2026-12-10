@@ -32,6 +32,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm/program"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/holiman/uint256"
 )
 
 // bogotaConfig returns the Amsterdam test config with Bogota active from genesis.
@@ -124,12 +125,14 @@ func TestEIP7851SetSelfDelegate(t *testing.T) {
 		ind   = types.AddressToEIP7702Delegation
 		ind51 = types.AddressToEIP7851Delegation
 	)
-	recordCode := program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Push(0).Op(vm.SSTORE, vm.ADDRESS, vm.EXTCODEHASH).Push(1).Op(vm.SSTORE).Bytes()
+	recordCode := program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE, vm.ADDRESS, vm.EXTCODEHASH).Push(1).Op(vm.SSTORE).Bytes()
 	alloc := senderAlloc(types.GenesisAlloc{
+		x:         {Code: []byte{byte(vm.STOP)}},
+		y:         {Code: []byte{byte(vm.STOP)}},
 		record:    {Code: recordCode},
 		set:       {Code: program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Bytes()},
 		setRevert: {Code: program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Push(0).Push(0).Op(vm.REVERT).Bytes()},
-		nested:    {Code: program.New().Push(x).Op(vm.SETSELFDELEGATE, vm.POP).DelegateCall(nil, setY, 0, 0, 0, 0).Bytes()},
+		nested:    {Code: program.New().Push(x).Op(vm.SETSELFDELEGATE).DelegateCall(nil, setY, 0, 0, 0, 0).Bytes()},
 		setY:      {Code: program.New().Push(y).Op(vm.SETSELFDELEGATE).Push(0).Push(0).Op(vm.REVERT).Bytes()},
 
 		recorder: {Code: ind(record)},
@@ -151,19 +154,40 @@ func TestEIP7851SetSelfDelegate(t *testing.T) {
 		slots   map[common.Hash]common.Hash // account storage after the transaction
 	}{
 		{
-			// The frame still sees the old code, and the instruction pushes 1.
+			// The frame still sees the old code, and the instruction pushes nothing.
 			name:    "written when the frame ends",
 			tx:      callTx(0, recorder, 0, 300_000, pad7851(x)),
 			account: recorder,
 			code:    ind51(x),
-			slots:   map[common.Hash]common.Hash{{31: 0}: {31: 1}, {31: 1}: crypto.Keccak256Hash(ind(record))},
+			slots:   map[common.Hash]common.Hash{{31: 1}: crypto.Keccak256Hash(ind(record))},
 		},
 		{
-			name:    "zero delegate changes nothing",
+			name:    "zero delegate halts",
 			tx:      callTx(0, recorder, 0, 300_000, pad7851(common.Address{})),
 			account: recorder,
 			code:    ind(record),
-			slots:   map[common.Hash]common.Hash{{31: 0}: {}},
+			slots:   map[common.Hash]common.Hash{{31: 1}: {}},
+		},
+		{
+			name:    "codeless delegate halts",
+			tx:      callTx(0, recorder, 0, 300_000, pad7851(common.HexToAddress("0xdead"))),
+			account: recorder,
+			code:    ind(record),
+			slots:   map[common.Hash]common.Hash{{31: 1}: {}},
+		},
+		{
+			name:    "delegating delegate halts",
+			tx:      callTx(0, recorder, 0, 300_000, pad7851(setter)),
+			account: recorder,
+			code:    ind(record),
+			slots:   map[common.Hash]common.Hash{{31: 1}: {}},
+		},
+		{
+			name:    "precompile delegate halts",
+			tx:      callTx(0, recorder, 0, 300_000, pad7851(common.HexToAddress("0x01"))),
+			account: recorder,
+			code:    ind(record),
+			slots:   map[common.Hash]common.Hash{{31: 1}: {}},
 		},
 		{
 			name:    "halts without a delegation",
@@ -226,6 +250,7 @@ func TestEIP7851TracedWrite(t *testing.T) {
 		account = common.HexToAddress("0x1001")
 	)
 	sdb := mkState(senderAlloc(types.GenesisAlloc{
+		x:       {Code: []byte{byte(vm.STOP)}},
 		set:     {Code: program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Bytes()},
 		account: {Code: types.AddressToEIP7702Delegation(set)},
 	}))
@@ -277,5 +302,101 @@ func TestEIP7851BlockAccessList(t *testing.T) {
 	}
 	if len(aa.StorageChanges) != 1 {
 		t.Fatalf("storage changes %+v, want the slot written by the new delegate", aa.StorageChanges)
+	}
+}
+
+// TestEIP7851FrameTx checks the write at the end of each frame of a frame
+// transaction: the frames that follow run the new delegate, an unrolled atomic
+// batch takes the write back, and the set-delegate operation of the default
+// code gives a codeless sender its first delegation.
+func TestEIP7851FrameTx(t *testing.T) {
+	var (
+		x       = common.HexToAddress("0xc0de") // stores 7 at slot 7
+		set     = common.HexToAddress("0xa1")   // sets delegate from calldata
+		account = common.HexToAddress("0x1001") // delegates to set
+
+		ind51     = types.AddressToEIP7851Delegation
+		slot      = common.BigToHash(big.NewInt(7))
+		limits    = types.Limits{Execution: 100_000, State: 500_000}
+		setX      = pad7851(x)
+		selectorX = append(append([]byte{}, types.FrameTxSetDelegateSelector...), setX...)
+	)
+	alloc := senderAlloc(types.GenesisAlloc{
+		x:       {Code: program.New().Sstore(7, 7).Bytes()},
+		set:     {Code: program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Bytes()},
+		account: {Code: types.AddressToEIP7702Delegation(set)},
+	})
+	for _, tc := range []struct {
+		name     string
+		frames   []types.Frame
+		account  common.Address
+		code     []byte
+		statuses []uint64
+		written  bool // slot 7 of account holds 7
+	}{
+		{
+			name: "next frame runs the new delegate",
+			frames: []types.Frame{
+				prefixVerifyFrame(),
+				{Mode: types.ModeSender, Target: &account, GasLimits: limits, Value: new(uint256.Int), Data: setX},
+				{Mode: types.ModeSender, Target: &account, GasLimits: limits, Value: new(uint256.Int)},
+			},
+			account:  account,
+			code:     ind51(x),
+			statuses: []uint64{frameStatusSuccess, frameStatusSuccess, frameStatusSuccess},
+			written:  true,
+		},
+		{
+			name: "unrolled batch takes the write back",
+			frames: []types.Frame{
+				prefixVerifyFrame(),
+				{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, Target: &account, GasLimits: limits, Value: new(uint256.Int), Data: setX},
+				{Mode: types.ModeSender, Target: &account, GasLimits: types.Limits{Execution: 100}, Value: new(uint256.Int)},
+			},
+			account:  account,
+			code:     types.AddressToEIP7702Delegation(set),
+			statuses: []uint64{frameStatusSuccess, frameStatusSuccess, frameStatusFailed},
+		},
+		{
+			name: "default code sets the first delegation",
+			frames: []types.Frame{
+				prefixVerifyFrame(),
+				{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: limits, Value: new(uint256.Int), Data: selectorX},
+				{Mode: types.ModeSender, GasLimits: limits, Value: new(uint256.Int)},
+			},
+			account:  senderAddr,
+			code:     ind51(x),
+			statuses: []uint64{frameStatusSuccess, frameStatusSuccess, frameStatusSuccess},
+			written:  true,
+		},
+		{
+			name: "default code reverts outside a batch",
+			frames: []types.Frame{
+				prefixVerifyFrame(),
+				{Mode: types.ModeSender, GasLimits: limits, Value: new(uint256.Int), Data: selectorX},
+				{Mode: types.ModeSender, GasLimits: limits, Value: new(uint256.Int)},
+			},
+			account:  senderAddr,
+			code:     nil,
+			statuses: []uint64{frameStatusSuccess, frameStatusFailed, frameStatusSuccess},
+		},
+	} {
+		sdb := mkState(alloc)
+		evm := prefixTestEVM(sdb, 5, 0)
+		result, err := ApplyMessage(evm, prefixTestMessage(t, evm, prefixTestTx(t, tc.frames, 10, 2)), nil)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		for i, want := range tc.statuses {
+			if have := result.FrameReceipts[i].Status; have != want {
+				t.Errorf("%s: frame %d status %d, want %d", tc.name, i, have, want)
+			}
+		}
+		if code := sdb.GetCode(tc.account); !bytes.Equal(code, tc.code) {
+			t.Errorf("%s: code %x, want %x", tc.name, code, tc.code)
+		}
+		if written := sdb.GetState(tc.account, slot) == slot; written != tc.written {
+			t.Errorf("%s: delegate ran %v, want %v", tc.name, written, tc.written)
+		}
 	}
 }

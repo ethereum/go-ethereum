@@ -462,36 +462,58 @@ func enable8141(jt *JumpTable) {
 }
 
 // opSetSelfDelegate records an EIP-7851 delegation of the current account,
-// written once the top-level frame ends.
+// written once the top-level frame ends. It pops the delegate and pushes
+// nothing; every failure halts.
 func opSetSelfDelegate(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	if evm.readOnly {
 		return nil, ErrWriteProtection
 	}
+	delegateWord := scope.Stack.pop()
+	delegate := common.Address(delegateWord.Bytes20())
+
 	// The account's stored code must be a delegation. Under DELEGATECALL the
 	// running code belongs to someone else, so don't look at that.
 	addr := scope.Contract.Address()
 	if _, ok := types.ParseDelegation(evm.StateDB.GetCode(addr)); !ok {
 		return nil, ErrSelfDelegateNoDelegation
 	}
-	delegate := scope.Stack.peek()
-	target := common.Address(delegate.Bytes20())
-
-	// A zero delegate changes nothing and pushes 0.
-	if target == (common.Address{}) {
-		delegate.Clear()
-		return nil, nil
+	if !evm.ValidSelfDelegate(delegate) {
+		return nil, ErrSelfDelegateInvalidDelegate
 	}
-	evm.StateDB.SetPendingDelegation(addr, target)
-	delegate.SetOne()
+	evm.StateDB.SetPendingDelegation(addr, delegate)
 	return nil, nil
 }
 
-// enable7851 enables the SETSELFDELEGATE opcode as specified in EIP-7851.
+// ValidSelfDelegate reports whether delegate may be named by an EIP-7851
+// ECDSA-disabled delegation. The key is gone once the indicator is written,
+// so a delegate that has no code to run, or can still lose it, would lock the
+// account: the zero address, a precompile, an account without code or with a
+// delegation indicator, and a contract created in this transaction are all
+// refused.
+//
+// The delegate's code is read before anything else, so the account is in the
+// block access list whichever check refuses it.
+func (evm *EVM) ValidSelfDelegate(delegate common.Address) bool {
+	code := evm.StateDB.GetCode(delegate)
+	if len(code) == 0 || delegate == (common.Address{}) || evm.StateDB.IsNewContract(delegate) {
+		return false
+	}
+	if _, ok := evm.precompile(delegate); ok {
+		return false
+	}
+	_, delegated := types.ParseDelegation(code)
+	return !delegated
+}
+
+// enable7851 enables the SETSELFDELEGATE opcode as specified in EIP-7851. The
+// instruction accesses its delegate: the warm access is part of the constant
+// cost, the cold surcharge is dynamic.
 func enable7851(jt *JumpTable) {
 	jt[SETSELFDELEGATE] = &operation{
 		execute:     opSetSelfDelegate,
-		constantGas: params.SetSelfDelegateGas,
-		minStack:    minStack(1, 1),
-		maxStack:    maxStack(1, 1),
+		constantGas: params.SetSelfDelegateGas + params.WarmStorageReadCostEIP2929,
+		dynamicGas:  gasEip8038AccountCheck,
+		minStack:    minStack(1, 0),
+		maxStack:    maxStack(1, 0),
 	}
 }

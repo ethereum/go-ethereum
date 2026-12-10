@@ -1102,6 +1102,7 @@ func TestSetSelfDelegate(t *testing.T) {
 		{"call", func(cfg *Config) error { _, _, err := Call(account, input, cfg); return err }},
 	} {
 		st, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		st.SetCode(x, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified)
 		st.SetCode(set, program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Bytes(), tracing.CodeChangeUnspecified)
 		st.SetCode(account, types.AddressToEIP7702Delegation(set), tracing.CodeChangeUnspecified)
 		if err := tc.run(&Config{ChainConfig: &config, State: st}); err != nil {

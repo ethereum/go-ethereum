@@ -520,7 +520,7 @@ func (env *fuzzEnv) generate(data []byte) *fuzzCase {
 		case 3:
 			world.account(helper).balance.SetUint64(1)
 		case 4:
-			world.account(helper).code = types.AddressToDelegation(fuzzPick(in, env.targets...))
+			world.account(helper).code = types.AddressToEIP7702Delegation(fuzzPick(in, env.targets...))
 		default:
 			world.account(helper).code = []byte{byte(vm.STOP)}
 		}
@@ -589,7 +589,7 @@ func (env *fuzzEnv) generate(data []byte) *fuzzCase {
 		g.statements(factory)
 		factory.Op(vm.STOP)
 		if in.oneIn(8) { // A delegated factory runs its delegate's code.
-			world.account(fuzzFactory).code = types.AddressToDelegation(fuzzDelegate)
+			world.account(fuzzFactory).code = types.AddressToEIP7702Delegation(fuzzDelegate)
 			world.account(fuzzDelegate).code = factory.Bytes()
 		} else {
 			world.account(fuzzFactory).code = factory.Bytes()
@@ -603,14 +603,14 @@ func (env *fuzzEnv) generate(data []byte) *fuzzCase {
 			sender = env.eoas[0]
 		case 1:
 			sender = env.eoas[0]
-			world.account(sender).code = types.AddressToDelegation(fuzzDelegate)
+			world.account(sender).code = types.AddressToEIP7702Delegation(fuzzDelegate)
 			world.account(fuzzDelegate).code = g.verifier(byte(verifyFlags))
 		case 2:
 			sender = fuzzContractSender
 			world.account(sender).code = g.verifier(byte(verifyFlags))
 		default:
 			sender = env.eoas[0]
-			world.account(sender).code = types.AddressToDelegation(fuzzPick(in, fuzzHelpers...))
+			world.account(sender).code = types.AddressToEIP7702Delegation(fuzzPick(in, fuzzHelpers...))
 		}
 	}
 	senderAccount := world.account(sender)
@@ -641,7 +641,7 @@ func (env *fuzzEnv) generate(data []byte) *fuzzCase {
 			world.account(payer).code = g.verifier(byte(types.ApprovePayment))
 		case 2:
 			payer = env.eoas[1]
-			world.account(payer).code = types.AddressToDelegation(fuzzPaymaster)
+			world.account(payer).code = types.AddressToEIP7702Delegation(fuzzPaymaster)
 			world.account(fuzzPaymaster).code = g.verifier(byte(types.ApprovePayment))
 		default:
 			payer = fuzzPick(in, env.universe...)
@@ -910,7 +910,7 @@ func (c *fuzzCase) mutate(in *fuzzInput, addr common.Address, field accountField
 	case dependencyCode:
 		returnOne := program.New().Push(1).Push(0).Op(vm.MSTORE).Return(0, 32).Bytes()
 		if len(acc.code) == 0 {
-			m.code = fuzzPick(in, []byte{byte(vm.STOP)}, returnOne, types.AddressToDelegation(fuzzHelpers[0]), approveCode(program.New(), types.ApproveExecutionAndPayment))
+			m.code = fuzzPick(in, []byte{byte(vm.STOP)}, returnOne, types.AddressToEIP7702Delegation(fuzzHelpers[0]), approveCode(program.New(), types.ApproveExecutionAndPayment))
 		} else {
 			m.code = fuzzPick(in, nil, []byte{byte(vm.STOP)}, returnOne, append(slices.Clone(acc.code), byte(vm.STOP)))
 		}

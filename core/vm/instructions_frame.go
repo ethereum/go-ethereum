@@ -77,6 +77,20 @@ func (fc *FrameContext) CurrentTarget() common.Address {
 	return fc.Frames[fc.CurrentFrame].ResolvedTarget(fc.Sender)
 }
 
+// ProvesSecp256k1Signature reports whether the transaction carries the
+// secp256k1 signature of addr over the canonical signature hash: a validated
+// secp256k1 entry of the signature list with an empty msg whose resolved
+// signer is addr.
+func (fc *FrameContext) ProvesSecp256k1Signature(addr common.Address) bool {
+	for i := range fc.Signatures {
+		sig := &fc.Signatures[i]
+		if sig.Scheme == types.FrameTxSchemeSecp256k1 && len(sig.Msg) == 0 && sig.ResolvedSigner(fc.Sender) == addr {
+			return true
+		}
+	}
+	return false
+}
+
 // FrameContextSnapshot captures the mutable, transaction-scoped fields of a
 // frame context so they can be restored when the call that changed them
 // fails. The context follows the same journaling scope as state: an approval

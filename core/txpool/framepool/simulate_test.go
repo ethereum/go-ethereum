@@ -91,7 +91,7 @@ func runSimulationAlter(t *testing.T, sender common.Address, frames []types.Fram
 }
 
 func TestSimulationBannedOpcodes(t *testing.T) {
-	for _, op := range []vm.OpCode{vm.GASPRICE, vm.BLOCKHASH, vm.COINBASE, vm.TIMESTAMP, vm.NUMBER, vm.PREVRANDAO, vm.GASLIMIT, vm.BASEFEE, vm.BLOBBASEFEE, vm.SLOTNUM, vm.INVALID, vm.SELFDESTRUCT, vm.BALANCE, vm.SELFBALANCE, vm.CREATE, vm.CREATE2, vm.SSTORE, vm.GAS} {
+	for _, op := range []vm.OpCode{vm.GASPRICE, vm.BLOCKHASH, vm.COINBASE, vm.TIMESTAMP, vm.NUMBER, vm.PREVRANDAO, vm.GASLIMIT, vm.BASEFEE, vm.BLOBBASEFEE, vm.SLOTNUM, vm.INVALID, vm.SELFDESTRUCT, vm.SETSELFDELEGATE, vm.BALANCE, vm.SELFBALANCE, vm.CREATE, vm.CREATE2, vm.SSTORE, vm.GAS} {
 		t.Run(op.String(), func(t *testing.T) {
 			p := program.New()
 			for range 7 {
@@ -122,7 +122,7 @@ func TestSimulationStorageAndTargets(t *testing.T) {
 		{"delegate storage", program.New().DelegateCall(nil, simulationHelper, 0, 0, 0, 0).Op(vm.POP), load, nil, true, simulationHelper},
 		{"empty call", program.New().Call(nil, simulationHelper, 0, 0, 0, 0, 0).Op(vm.POP), nil, ErrTraceViolation, false, simulationHelper},
 		{"precompile", program.New().Call(nil, common.HexToAddress("0x04"), 0, 0, 0, 0, 0).Op(vm.POP), nil, nil, false, common.HexToAddress("0x04")},
-		{"delegated call", program.New().Call(nil, simulationHelper, 0, 0, 0, 0, 0).Op(vm.POP), types.AddressToDelegation(simulationSender), ErrTraceViolation, false, simulationHelper},
+		{"delegated call", program.New().Call(nil, simulationHelper, 0, 0, 0, 0, 0).Op(vm.POP), types.AddressToEIP7702Delegation(simulationSender), ErrTraceViolation, false, simulationHelper},
 		{"empty extcodesize", program.New().Push(simulationHelper).Op(vm.EXTCODESIZE, vm.POP), nil, ErrTraceViolation, false, simulationHelper},
 		{"contract extcodehash", program.New().Push(simulationHelper).Op(vm.EXTCODEHASH, vm.POP), []byte{byte(vm.STOP)}, nil, false, simulationHelper},
 		{"contract extcodecopy", program.New().Push(0).Push(0).Push(0).Push(simulationHelper).Op(vm.EXTCODECOPY), []byte{byte(vm.STOP)}, nil, false, simulationHelper},
@@ -268,7 +268,7 @@ func TestSimulationAuthorIndependence(t *testing.T) {
 
 func TestSimulationDelegatedSender(t *testing.T) {
 	result, err := runSimulation(t, simulationSender, []types.Frame{verifyFrame(types.ApproveExecutionAndPayment)}, map[common.Address][]byte{
-		simulationSender: types.AddressToDelegation(simulationHelper), simulationHelper: approveCode(program.New(), types.ApproveExecutionAndPayment),
+		simulationSender: types.AddressToEIP7702Delegation(simulationHelper), simulationHelper: approveCode(program.New(), types.ApproveExecutionAndPayment),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -318,7 +318,7 @@ func TestSimulationDeploy(t *testing.T) {
 		{"existing sender", sender2, create2, runtime, nil, ErrTraceViolation, false},
 		{"wrong created address", simulationSender, create2, nil, nil, ErrTraceViolation, false},
 		// A shared factory's delegation can change with one authorization.
-		{"delegated factory", sender2, types.AddressToDelegation(delegate), nil, func(sdb *state.StateDB) {
+		{"delegated factory", sender2, types.AddressToEIP7702Delegation(delegate), nil, func(sdb *state.StateDB) {
 			sdb.SetCode(delegate, create2, tracing.CodeChangeUnspecified)
 		}, ErrTraceViolation, false},
 		// CREATE2 fails its precheck at the creator's maximum nonce.
