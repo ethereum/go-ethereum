@@ -33,8 +33,8 @@ func (s stTransaction) MarshalJSON() ([]byte, error) {
 		AuthorizationList    []*stAuthorization    `json:"authorizationList,omitempty"`
 		ChainID              *math.HexOrDecimal256 `json:"chainId,omitempty"`
 		MaxFee               *stBig                `json:"maxFee,omitempty"`
+		NonceKeys            []*stBig              `json:"nonceKeys,omitempty"`
 		Frames               []stFrame             `json:"frames,omitempty"`
-		Signatures           []stFrameSignature    `json:"signatures,omitempty"`
 	}
 	var enc stTransaction
 	enc.GasPrice = (*math.HexOrDecimal256)(s.GasPrice)
@@ -58,8 +58,13 @@ func (s stTransaction) MarshalJSON() ([]byte, error) {
 	enc.AuthorizationList = s.AuthorizationList
 	enc.ChainID = (*math.HexOrDecimal256)(s.ChainID)
 	enc.MaxFee = (*stBig)(s.MaxFee)
+	if s.NonceKeys != nil {
+		enc.NonceKeys = make([]*stBig, len(s.NonceKeys))
+		for k, v := range s.NonceKeys {
+			enc.NonceKeys[k] = (*stBig)(v)
+		}
+	}
 	enc.Frames = s.Frames
-	enc.Signatures = s.Signatures
 	return json.Marshal(&enc)
 }
 
@@ -82,8 +87,8 @@ func (s *stTransaction) UnmarshalJSON(input []byte) error {
 		AuthorizationList    []*stAuthorization    `json:"authorizationList,omitempty"`
 		ChainID              *math.HexOrDecimal256 `json:"chainId,omitempty"`
 		MaxFee               *stBig                `json:"maxFee,omitempty"`
+		NonceKeys            []*stBig              `json:"nonceKeys,omitempty"`
 		Frames               []stFrame             `json:"frames,omitempty"`
-		Signatures           []stFrameSignature    `json:"signatures,omitempty"`
 	}
 	var dec stTransaction
 	if err := json.Unmarshal(input, &dec); err != nil {
@@ -140,11 +145,14 @@ func (s *stTransaction) UnmarshalJSON(input []byte) error {
 	if dec.MaxFee != nil {
 		s.MaxFee = (*big.Int)(dec.MaxFee)
 	}
+	if dec.NonceKeys != nil {
+		s.NonceKeys = make([]*big.Int, len(dec.NonceKeys))
+		for k, v := range dec.NonceKeys {
+			s.NonceKeys[k] = (*big.Int)(v)
+		}
+	}
 	if dec.Frames != nil {
 		s.Frames = dec.Frames
-	}
-	if dec.Signatures != nil {
-		s.Signatures = dec.Signatures
 	}
 	return nil
 }

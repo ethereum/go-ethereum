@@ -18,7 +18,6 @@ package types
 
 import (
 	"bytes"
-	"crypto/elliptic"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,36 +29,24 @@ import (
 	"github.com/ethereum/go-ethereum/common/math"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
-	"github.com/ethereum/go-ethereum/crypto/secp256r1"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/uint256"
 )
 
-var (
-	ErrFrameTxInvalidFormat    = errors.New("invalid frame tx format")
-	ErrFrameTxInvalidSignature = errors.New("invalid frame tx signature")
-
-	// secp256r1N and secp256r1HalfN bound canonical P-256 signature values
-	// (EIP-8141): 0 < r < N and 0 < s <= N/2.
-	secp256r1N     = elliptic.P256().Params().N
-	secp256r1HalfN = new(big.Int).Rsh(elliptic.P256().Params().N, 1)
-)
-
-// Signature schemes (EIP-8141).
-const (
-	FrameTxSchemeArbitrary uint64 = 0x0
-	FrameTxSchemeSecp256k1 uint64 = 0x1
-	FrameTxSchemeP256      uint64 = 0x2
-)
+var ErrFrameTxInvalidFormat = errors.New("invalid frame tx format")
 
 // FrameTx represents an EIP-8141 frame transaction.
 type FrameTx struct {
-	ChainID             *uint256.Int
+	ChainID *uint256.Int
+	// NonceKeys is reserved and must be empty: a later fork may let the
+	// transaction take its replay protection from keyed nonce sequences
+	// (EIP-8250). Reserving the list keeps the payload encoding and the
+	// canonical signature hash unchanged when keys are allowed.
+	NonceKeys           []*uint256.Int
 	Nonce               uint64
 	Sender              common.Address
 	Frames              []Frame
-	Signatures          SignatureList
 	Fees                Fees
 	BlobVersionedHashes []common.Hash
 }
@@ -91,38 +78,18 @@ func (tx *FrameTx) ValidateStatic() error {
 			return fmt.Errorf("%w: blob %d has invalid hash version", ErrFrameTxInvalidFormat, i)
 		}
 	}
+	if len(tx.NonceKeys) != 0 {
+		return fmt.Errorf("%w: nonce keys must be empty", ErrFrameTxInvalidFormat)
+	}
 	if len(tx.Frames) == 0 || len(tx.Frames) > params.FrameTxMaxFrames {
 		return fmt.Errorf("%w: frame count must be greater than 0 and at most %d", ErrFrameTxInvalidFormat, params.FrameTxMaxFrames)
-	}
-	for _, sig := range tx.Signatures {
-		switch sig.Scheme {
-		case FrameTxSchemeSecp256k1, FrameTxSchemeP256:
-			if len(sig.Signer) != 0 && len(sig.Signer) != common.AddressLength {
-				return fmt.Errorf("%w: signer must be empty or a 20-byte address", ErrFrameTxInvalidFormat)
-			}
-		case FrameTxSchemeArbitrary:
-			if len(sig.Signer) != 0 {
-				return fmt.Errorf("%w: arbitrary signature signer must be empty", ErrFrameTxInvalidFormat)
-			}
-		default:
-			return fmt.Errorf("%w: unknown signature scheme", ErrFrameTxInvalidFormat)
-		}
-		switch len(sig.Msg) {
-		case 0:
-		case common.HashLength:
-			if common.Hash(sig.Msg) == (common.Hash{}) {
-				return fmt.Errorf("%w: explicit zero digest is invalid", ErrFrameTxInvalidFormat)
-			}
-		default:
-			return fmt.Errorf("%w: signature msg must be empty or 32 bytes", ErrFrameTxInvalidFormat)
-		}
 	}
 	var (
 		totalFrameGas        uint64
 		expiryVerifierFrames int
 	)
 	for i, frame := range tx.Frames {
-		if frame.Mode > ModeSender {
+		if frame.Mode > ModeProof {
 			return fmt.Errorf("%w: unknown frame mode", ErrFrameTxInvalidFormat)
 		}
 		if frame.Flags >= FlagsLimit {
@@ -133,6 +100,27 @@ func (tx *FrameTx) ValidateStatic() error {
 		}
 		if frame.Mode != ModeSender && !frame.Value.IsZero() {
 			return fmt.Errorf("%w: non-zero value outside SENDER mode", ErrFrameTxInvalidFormat)
+		}
+		// Proof frames lead the frame list, so every claim is verified
+		// before any other frame executes. A proof frame sets no flags,
+		// its state gas budget is zero, and its data starts with a claim
+		// whose key is not zero.
+		if frame.Mode == ModeProof {
+			if i > 0 && tx.Frames[i-1].Mode != ModeProof {
+				return fmt.Errorf("%w: proof frames must lead the frame list", ErrFrameTxInvalidFormat)
+			}
+			if frame.Flags != 0 {
+				return fmt.Errorf("%w: proof frame flags must be zero", ErrFrameTxInvalidFormat)
+			}
+			if frame.GasLimits.State != 0 {
+				return fmt.Errorf("%w: proof frame with state gas", ErrFrameTxInvalidFormat)
+			}
+			if len(frame.Data) < params.FrameTxClaimLength {
+				return fmt.Errorf("%w: proof frame data must hold a claim", ErrFrameTxInvalidFormat)
+			}
+			if common.Hash(frame.Data[:common.HashLength]) == (common.Hash{}) {
+				return fmt.Errorf("%w: proof frame key cannot be zero", ErrFrameTxInvalidFormat)
+			}
 		}
 		// The frames' total gas budget, over both dimensions, must fit the
 		// encoding limit.
@@ -202,11 +190,11 @@ func (tx *FrameTx) ValidateStatic() error {
 	// budgets, with the calldata floor checked against the same cap. State
 	// gas is bounded only by the encoding limit and the block's state gas
 	// capacity.
-	intrinsicGas, err := FrameTxIntrinsicGas(tx.Frames, tx.Signatures, tx.Sender)
+	intrinsicGas, err := FrameTxIntrinsicGas(tx.Frames, tx.Sender)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrFrameTxInvalidFormat, err)
 	}
-	floorGas, err := FrameTxFloorGas(tx.Frames, tx.Signatures, tx.Sender)
+	floorGas, err := FrameTxFloorGas(tx.Frames, tx.Sender)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrFrameTxInvalidFormat, err)
 	}
@@ -220,42 +208,89 @@ func (tx *FrameTx) ValidateStatic() error {
 	return nil
 }
 
+// elidedFrame is the signature-hash view of a frame: the frame with the
+// proof of a PROOF frame's data elided to the list of its claim and the
+// proof's length.
+type elidedFrame struct {
+	Mode      uint64
+	Flags     uint64
+	Target    *common.Address `rlp:"nil"`
+	GasLimits Limits
+	Value     *uint256.Int
+	Data      any
+}
+
+type elidedProofData struct {
+	Claim  []byte
+	Length uint64
+}
+
 // sigHash returns the canonical signature hash of the frame transaction.
-// The raw signature bytes of every entry with an empty msg are replaced by
-// their length, encoded as an unsigned integer.
+// The proof of every PROOF frame is elided and replaced by its byte length,
+// so a proof over the hash can commit to its own size without containing
+// itself.
 func (tx *FrameTx) sigHash(chainID *big.Int) common.Hash {
 	if chainID == nil {
 		chainID = tx.chainID()
 	}
-	sigs := make(SignatureList, len(tx.Signatures))
-	for i, sig := range tx.Signatures {
-		sigs[i] = sig
-		if len(sig.Msg) == 0 {
-			// The big-endian bytes of the length RLP-encode exactly
-			// as the integer does.
-			sigs[i].Signature = new(big.Int).SetUint64(uint64(len(sig.Signature))).Bytes()
+	frames := make([]elidedFrame, len(tx.Frames))
+	for i := range tx.Frames {
+		frame := &tx.Frames[i]
+		frames[i] = elidedFrame{
+			Mode:      frame.Mode,
+			Flags:     frame.Flags,
+			Target:    frame.Target,
+			GasLimits: frame.GasLimits,
+			Value:     frame.Value,
+			Data:      frame.Data,
+		}
+		if frame.Mode == ModeProof {
+			claim, proof := splitProofData(frame.Data)
+			frames[i].Data = elidedProofData{Claim: claim, Length: uint64(len(proof))}
 		}
 	}
 	return prefixedRlpHash(
 		FrameTxType,
 		[]any{
 			chainID,
+			tx.NonceKeys,
 			tx.Nonce,
 			tx.Sender,
-			tx.Frames,
-			sigs,
+			frames,
 			tx.Fees,
 			tx.BlobVersionedHashes,
 		},
 	)
 }
 
+// hash returns the identifying hash of the frame transaction, which binds
+// its canonical signature hash to the witnesses in its proof frames: each
+// proof frame contributes the keccak256 digest of its proof, in frame order,
+// and the digests are hashed together into the witness hash. Replacing a
+// proof therefore changes this hash even though the signature hash does not
+// commit to it.
+func (tx *FrameTx) hash() common.Hash {
+	var (
+		hasher  = crypto.NewKeccakState()
+		digests []byte
+	)
+	for i := range tx.Frames {
+		if tx.Frames[i].Mode != ModeProof {
+			continue
+		}
+		_, proof := splitProofData(tx.Frames[i].Data)
+		digests = append(digests, crypto.HashData(hasher, proof).Bytes()...)
+	}
+	witnessHash := crypto.HashData(hasher, digests)
+	return prefixedRlpHash(FrameTxType, []common.Hash{tx.sigHash(nil), witnessHash})
+}
+
 func (tx *FrameTx) copy() TxData {
 	cpy := &FrameTx{
+		NonceKeys:           make([]*uint256.Int, len(tx.NonceKeys)),
 		Nonce:               tx.Nonce,
 		Sender:              tx.Sender,
 		Frames:              make([]Frame, len(tx.Frames)),
-		Signatures:          make(SignatureList, len(tx.Signatures)),
 		BlobVersionedHashes: make([]common.Hash, len(tx.BlobVersionedHashes)),
 
 		ChainID: new(uint256.Int),
@@ -283,12 +318,9 @@ func (tx *FrameTx) copy() TxData {
 			Data:      common.CopyBytes(frame.Data),
 		}
 	}
-	for i, sig := range tx.Signatures {
-		cpy.Signatures[i] = SignatureEntry{
-			Scheme:    sig.Scheme,
-			Signer:    common.CopyBytes(sig.Signer),
-			Msg:       common.CopyBytes(sig.Msg),
-			Signature: common.CopyBytes(sig.Signature),
+	for i, key := range tx.NonceKeys {
+		if key != nil {
+			cpy.NonceKeys[i] = new(uint256.Int).Set(key)
 		}
 	}
 	copy(cpy.BlobVersionedHashes, tx.BlobVersionedHashes)
@@ -342,7 +374,7 @@ func (tx *FrameTx) gasPrice() *big.Int { return tx.gasFeeCap() }
 // gas returns the inclusion-facing derived gas limit of the frame
 // transaction: its max_gas anchor.
 func (tx *FrameTx) gas() uint64 {
-	total, err := FrameTxMaxGas(tx.Frames, tx.Signatures, tx.Sender)
+	total, err := FrameTxMaxGas(tx.Frames, tx.Sender)
 	if err != nil {
 		return 0
 	}
@@ -385,6 +417,7 @@ const (
 	ModeDefault uint64 = 0
 	ModeVerify  uint64 = 1
 	ModeSender  uint64 = 2
+	ModeProof   uint64 = 3
 )
 
 // Frame flags (EIP-8141). Bits 0-1 hold the allowed approval scope, bit 2
@@ -494,53 +527,66 @@ type Limits struct {
 	State     uint64
 }
 
-// SignatureList is the signature list of a frame transaction.
-type SignatureList []SignatureEntry
-
-// SignatureEntry is the element type of a signature list.
-type SignatureEntry struct {
-	Scheme    uint64
-	Signer    []byte // 20-byte address for SECP256K1 and P256, empty for ARBITRARY
-	Msg       []byte // empty (canonical signature hash) or an explicit 32-byte digest
-	Signature []byte
+// Claim is the claim of a PROOF frame, (verifier, key, msg): the verifier,
+// the frame's resolved target left-padded to 32 bytes, attests that key
+// authorizes msg. For a signature scheme, key identifies the signer and msg
+// is the signed digest.
+type Claim struct {
+	Verifier common.Hash
+	Key      common.Hash
+	Msg      common.Hash
 }
 
-type frameTxSignatureJSON struct {
-	Scheme    math.HexOrDecimal64 `json:"scheme"`
-	Signer    hexutil.Bytes       `json:"signer"`
-	Msg       hexutil.Bytes       `json:"msg"`
-	Signature hexutil.Bytes       `json:"signature"`
+// AddressClaimKey returns the 32-byte claim key or verifier naming the
+// 20-byte address, left-padded.
+func AddressClaimKey(addr common.Address) common.Hash {
+	return common.BytesToHash(addr[:])
 }
 
-func (s SignatureEntry) MarshalJSON() ([]byte, error) {
-	enc := frameTxSignatureJSON{
-		Scheme:    math.HexOrDecimal64(s.Scheme),
-		Signer:    s.Signer,
-		Msg:       s.Msg,
-		Signature: s.Signature,
+// splitProofData splits a PROOF frame's data into its claim and proof. Data
+// too short to hold a claim is statically invalid; the hashes of such a
+// transaction are still defined, so the short data is taken as the claim.
+func splitProofData(data []byte) (claim, proof []byte) {
+	if len(data) < params.FrameTxClaimLength {
+		return data, nil
 	}
-	return json.Marshal(&enc)
+	return data[:params.FrameTxClaimLength], data[params.FrameTxClaimLength:]
 }
 
-func (s *SignatureEntry) UnmarshalJSON(input []byte) error {
-	var dec frameTxSignatureJSON
-	if err := json.Unmarshal(input, &dec); err != nil {
-		return err
+// ResolveClaim splits a statically valid PROOF frame's data into its key,
+// msg and proof, substituting the canonical signature hash for a zero msg.
+func (f *Frame) ResolveClaim(sigHash common.Hash) (key, msg common.Hash, proof []byte) {
+	key = common.Hash(f.Data[:common.HashLength])
+	msg = common.Hash(f.Data[common.HashLength:params.FrameTxClaimLength])
+	if msg == (common.Hash{}) {
+		msg = sigHash
 	}
-	s.Scheme = uint64(dec.Scheme)
-	s.Signer = dec.Signer
-	s.Msg = dec.Msg
-	s.Signature = dec.Signature
-	return nil
+	return key, msg, f.Data[params.FrameTxClaimLength:]
 }
 
-// ResolvedSigner returns the signer address of a protocol-validated
-// signature entry, resolving an empty signer to the transaction sender.
-func (s *SignatureEntry) ResolvedSigner(sender common.Address) common.Address {
-	if len(s.Signer) == 0 {
-		return sender
+// Claim returns the claim of a PROOF frame resolved against the sender and
+// the canonical signature hash.
+func (f *Frame) Claim(sender common.Address, sigHash common.Hash) Claim {
+	key, msg, _ := f.ResolveClaim(sigHash)
+	return Claim{Verifier: AddressClaimKey(f.ResolvedTarget(sender)), Key: key, Msg: msg}
+}
+
+// FrameTxClaims collects the claims the proof frames of a frame transaction
+// prove, as HASCLAIM tests them: the result depends only on the set of
+// claims, not on their order, on how many prove the same claim, or on their
+// proofs.
+func FrameTxClaims(frames []Frame, sender common.Address, sigHash common.Hash) map[Claim]struct{} {
+	var claims map[Claim]struct{}
+	for i := range frames {
+		if frames[i].Mode != ModeProof {
+			break // Proof frames lead the frame list.
+		}
+		if claims == nil {
+			claims = make(map[Claim]struct{})
+		}
+		claims[frames[i].Claim(sender, sigHash)] = struct{}{}
 	}
-	return common.BytesToAddress(s.Signer)
+	return claims
 }
 
 // Fees groups the fee parameters of a frame transaction, encoded as
@@ -550,40 +596,18 @@ type Fees struct {
 	MaxPriorityFeePerGas *uint256.Int
 }
 
-// FrameTxSignatureGas returns the gas charged for the protocol validation of
-// a single signature entry.
-func FrameTxSignatureGas(sig *SignatureEntry) uint64 {
-	switch sig.Scheme {
-	case FrameTxSchemeSecp256k1:
-		return params.FrameTxSecp256k1SigGas
-	case FrameTxSchemeP256:
-		return params.FrameTxP256SigGas
-	default:
-		return params.FrameTxArbitrarySigGas
-	}
-}
-
-// frameTxChargedData measures the byte fields priced as calldata: the data
-// of every frame and the signer, msg and signature of every signature entry.
-// It returns their total length and the number of zero bytes among them. The
-// signature bytes of an entry with an empty msg count as non-zero whatever
-// their value: the canonical signature hash commits only to their length.
-func frameTxChargedData(frames []Frame, sigs SignatureList) (length, zeros uint64) {
-	count := func(data []byte) {
-		length += uint64(len(data))
-		zeros += uint64(bytes.Count(data, []byte{0}))
-	}
+// frameTxChargedData measures the byte fields priced as calldata, the data
+// of every frame, returning their total length and the number of zero bytes
+// among them. The proof of a PROOF frame counts as non-zero whatever its
+// value: the canonical signature hash commits only to its length.
+func frameTxChargedData(frames []Frame) (length, zeros uint64) {
 	for i := range frames {
-		count(frames[i].Data)
-	}
-	for i := range sigs {
-		count(sigs[i].Signer)
-		count(sigs[i].Msg)
-		if len(sigs[i].Msg) == 0 {
-			length += uint64(len(sigs[i].Signature))
-		} else {
-			count(sigs[i].Signature)
+		data := frames[i].Data
+		length += uint64(len(data))
+		if frames[i].Mode == ModeProof {
+			data, _ = splitProofData(data)
 		}
+		zeros += uint64(bytes.Count(data, []byte{0}))
 	}
 	return length, zeros
 }
@@ -600,14 +624,11 @@ func FrameTxBudgetTotals(frames []Frame) (execution, state uint64) {
 }
 
 // frameTxMandatoryGas computes the costs a frame transaction always pays
-// regardless of execution: the base cost, the per-frame cost, the signature
-// verification cost, and the value transfer cost of each value-bearing frame
-// with an explicit target other than the sender.
-func frameTxMandatoryGas(frames []Frame, sigs SignatureList, sender common.Address) uint64 {
+// regardless of execution: the base cost, the per-frame cost, and the value
+// transfer cost of each value-bearing frame with an explicit target other
+// than the sender.
+func frameTxMandatoryGas(frames []Frame, sender common.Address) uint64 {
 	gas := params.FrameTxIntrinsicGas + uint64(len(frames))*params.FrameTxPerFrameGas
-	for i := range sigs {
-		gas += FrameTxSignatureGas(&sigs[i])
-	}
 	for i := range frames {
 		frame := &frames[i]
 		if frame.Value != nil && !frame.Value.IsZero() && frame.Target != nil && *frame.Target != sender {
@@ -619,12 +640,12 @@ func frameTxMandatoryGas(frames []Frame, sigs SignatureList, sender common.Addre
 
 // FrameTxIntrinsicGas computes the intrinsic execution gas of an EIP-8141
 // frame transaction: the mandatory costs plus the standard calldata cost of
-// the frame and signature byte fields. Unlike other transaction types there
-// is no recipient component: target access is paid during frame execution
-// from each frame's own execution gas budget.
-func FrameTxIntrinsicGas(frames []Frame, sigs SignatureList, sender common.Address) (uint64, error) {
-	gas := frameTxMandatoryGas(frames, sigs, sender)
-	dataLen, z := frameTxChargedData(frames, sigs)
+// the frames' data. Unlike other transaction types there is no recipient
+// component: target access is paid during frame execution from each frame's
+// own execution gas budget, and verifying a proof from its proof frame's.
+func FrameTxIntrinsicGas(frames []Frame, sender common.Address) (uint64, error) {
+	gas := frameTxMandatoryGas(frames, sender)
+	dataLen, z := frameTxChargedData(frames)
 	if dataLen > 0 {
 		nz := dataLen - z
 		// Frame transactions exist only post-Istanbul.
@@ -646,12 +667,12 @@ func FrameTxIntrinsicGas(frames []Frame, sigs SignatureList, sender common.Addre
 // priced at the floor token cost, uniformly and independently of its value.
 // The floor is anchored on the mandatory costs, so it never undercuts the
 // transaction's own intrinsic base.
-func FrameTxFloorGas(frames []Frame, sigs SignatureList, sender common.Address) (uint64, error) {
-	dataLen, _ := frameTxChargedData(frames, sigs)
+func FrameTxFloorGas(frames []Frame, sender common.Address) (uint64, error) {
+	dataLen, _ := frameTxChargedData(frames)
 	if gomath.MaxUint64/(params.TxTokenPerNonZeroByte*params.TxCostFloorPerToken7976) < dataLen {
 		return 0, errors.New("gas uint64 overflow")
 	}
-	floorGas := frameTxMandatoryGas(frames, sigs, sender)
+	floorGas := frameTxMandatoryGas(frames, sender)
 	dataGas := dataLen * params.TxTokenPerNonZeroByte * params.TxCostFloorPerToken7976
 	if gomath.MaxUint64-floorGas < dataGas {
 		return 0, errors.New("gas uint64 overflow")
@@ -662,8 +683,8 @@ func FrameTxFloorGas(frames []Frame, sigs SignatureList, sender common.Address) 
 // FrameTxStandardGasLimit computes the settlement anchor of a frame
 // transaction: its intrinsic execution gas plus the sum of the frames' gas
 // budgets in both dimensions.
-func FrameTxStandardGasLimit(frames []Frame, sigs SignatureList, sender common.Address) (uint64, error) {
-	intrinsicGas, err := FrameTxIntrinsicGas(frames, sigs, sender)
+func FrameTxStandardGasLimit(frames []Frame, sender common.Address) (uint64, error) {
+	intrinsicGas, err := FrameTxIntrinsicGas(frames, sender)
 	if err != nil {
 		return 0, err
 	}
@@ -682,12 +703,12 @@ func FrameTxStandardGasLimit(frames []Frame, sigs SignatureList, sender common.A
 // larger of its standard gas limit and its calldata floor plus the frames'
 // total state gas budget. The fee budget must cover this anchor at the base
 // fee.
-func FrameTxMaxGas(frames []Frame, sigs SignatureList, sender common.Address) (uint64, error) {
-	standard, err := FrameTxStandardGasLimit(frames, sigs, sender)
+func FrameTxMaxGas(frames []Frame, sender common.Address) (uint64, error) {
+	standard, err := FrameTxStandardGasLimit(frames, sender)
 	if err != nil {
 		return 0, err
 	}
-	floorGas, err := FrameTxFloorGas(frames, sigs, sender)
+	floorGas, err := FrameTxFloorGas(frames, sender)
 	if err != nil {
 		return 0, err
 	}
@@ -702,12 +723,12 @@ func FrameTxMaxGas(frames []Frame, sigs SignatureList, sender common.Address) (u
 // in each EIP-8037 dimension before it executes: the execution reservation
 // is the larger of its intrinsic cost plus the frames' execution budgets and
 // its calldata floor, the state reservation is the frames' state budget.
-func FrameTxGasReservation(frames []Frame, sigs SignatureList, sender common.Address) (execution, state uint64, err error) {
-	intrinsicGas, err := FrameTxIntrinsicGas(frames, sigs, sender)
+func FrameTxGasReservation(frames []Frame, sender common.Address) (execution, state uint64, err error) {
+	intrinsicGas, err := FrameTxIntrinsicGas(frames, sender)
 	if err != nil {
 		return 0, 0, err
 	}
-	floorGas, err := FrameTxFloorGas(frames, sigs, sender)
+	floorGas, err := FrameTxFloorGas(frames, sender)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -754,93 +775,4 @@ func FrameTxFeeBudget(maxFee, tip *uint256.Int, maxGas, blobGas uint64, baseFee,
 		gasPrice.Add(gasPrice, new(uint256.Int).Div(priority, uint256.NewInt(maxGas)))
 	}
 	return required.Add(required, priority), gasPrice, true
-}
-
-// ErrFrameTxSignerMismatch reports a well-formed signature entry that
-// authenticates a different signer than its resolved signer. EIP-8141
-// classifies it as a malformed transaction, not an invalid signature.
-var ErrFrameTxSignerMismatch = fmt.Errorf("%w: signer mismatch", ErrFrameTxInvalidFormat)
-
-// ValidateFrameTxSignatures validates all signature entries of a frame
-// transaction against the canonical signature hash, per EIP-8141.
-func ValidateFrameTxSignatures(sigs SignatureList, sender common.Address, sigHash common.Hash) error {
-	for i := range sigs {
-		if err := validateFrameTxSignature(&sigs[i], sender, sigHash); err != nil {
-			return fmt.Errorf("%w: entry %d", err, i)
-		}
-	}
-	return nil
-}
-
-func validateFrameTxSignature(sig *SignatureEntry, sender common.Address, sigHash common.Hash) error {
-	var msg common.Hash
-	switch len(sig.Msg) {
-	case 0:
-		msg = sigHash
-	case common.HashLength:
-		msg = common.Hash(sig.Msg)
-		if msg == (common.Hash{}) {
-			return ErrFrameTxInvalidFormat
-		}
-	default:
-		return ErrFrameTxInvalidFormat
-	}
-
-	switch sig.Scheme {
-	case FrameTxSchemeSecp256k1:
-		if len(sig.Signature) != 65 {
-			return ErrFrameTxInvalidSignature
-		}
-		v := sig.Signature[0]
-		r := new(big.Int).SetBytes(sig.Signature[1:33])
-		s := new(big.Int).SetBytes(sig.Signature[33:65])
-		if !crypto.ValidateSignatureValues(v, r, s, true) {
-			return ErrFrameTxInvalidSignature
-		}
-		// Ecrecover expects the signature as r || s || v.
-		rsv := make([]byte, 65)
-		copy(rsv, sig.Signature[1:65])
-		rsv[64] = v
-		pub, err := crypto.Ecrecover(msg[:], rsv)
-		if err != nil {
-			return ErrFrameTxInvalidSignature
-		}
-		var signer common.Address
-		copy(signer[:], crypto.Keccak256(pub[1:])[12:])
-		if sig.ResolvedSigner(sender) != signer {
-			return ErrFrameTxSignerMismatch
-		}
-		return nil
-
-	case FrameTxSchemeP256:
-		if len(sig.Signature) != 128 {
-			return ErrFrameTxInvalidSignature
-		}
-		r := new(big.Int).SetBytes(sig.Signature[0:32])
-		s := new(big.Int).SetBytes(sig.Signature[32:64])
-		x := new(big.Int).SetBytes(sig.Signature[64:96])
-		y := new(big.Int).SetBytes(sig.Signature[96:128])
-		// r and s must be canonical, with low-s, so each signature has one
-		// encoding. P256 verification itself accepts high-s values.
-		if r.Sign() <= 0 || s.Sign() <= 0 || r.Cmp(secp256r1N) >= 0 || s.Cmp(secp256r1HalfN) > 0 {
-			return ErrFrameTxInvalidSignature
-		}
-		resolved := sig.ResolvedSigner(sender)
-		if !bytes.Equal(resolved[:], crypto.Keccak256(sig.Signature[64:128])[12:]) {
-			return ErrFrameTxSignerMismatch
-		}
-		if !secp256r1.Verify(msg[:], r, s, x, y) {
-			return ErrFrameTxInvalidSignature
-		}
-		return nil
-
-	case FrameTxSchemeArbitrary:
-		if len(sig.Signer) != 0 {
-			return ErrFrameTxInvalidFormat
-		}
-		return nil
-
-	default:
-		return ErrFrameTxInvalidFormat
-	}
 }

@@ -17,6 +17,7 @@
 package framepool
 
 import (
+	"crypto/ecdsa"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -44,6 +45,33 @@ func approveCode(p *program.Program, scope uint64) []byte {
 
 func verifyFrame(scope uint64) types.Frame {
 	return types.Frame{Mode: types.ModeVerify, Flags: scope, GasLimits: types.Limits{Execution: 40_000}, Value: new(uint256.Int)}
+}
+
+// secp256k1ProofGas is the budget of a secp256k1 proof frame: the verifier's
+// warm access and its cost.
+const secp256k1ProofGas = params.WarmAccountAccessAmsterdam + params.Secp256k1VerifierGas
+
+// secp256k1ProofFrame returns a proof frame claiming that signer signed the
+// canonical signature hash, with a zero placeholder proof of the final length
+// for signProofFrame to fill in.
+func secp256k1ProofFrame(signer common.Address) types.Frame {
+	verifier := params.Secp256k1VerifierAddress
+	data := make([]byte, params.FrameTxClaimLength+65)
+	copy(data[common.HashLength-common.AddressLength:], signer[:])
+	return types.Frame{Mode: types.ModeProof, Target: &verifier, GasLimits: types.Limits{Execution: secp256k1ProofGas}, Value: new(uint256.Int), Data: data}
+}
+
+// signProofFrame fills a secp256k1 proof frame with key's signature of hash,
+// encoded v || r || s.
+func signProofFrame(t testing.TB, frame *types.Frame, hash common.Hash, key *ecdsa.PrivateKey) {
+	t.Helper()
+	sig, err := crypto.Sign(hash[:], key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := frame.Data[params.FrameTxClaimLength:]
+	proof[0] = sig[64]
+	copy(proof[1:], sig[:64])
 }
 
 func runSimulation(t *testing.T, sender common.Address, frames []types.Frame, code map[common.Address][]byte) (*simResult, error) {
@@ -74,14 +102,23 @@ func runSimulationAlter(t *testing.T, sender common.Address, frames []types.Fram
 	if alter != nil {
 		alter(sdb)
 	}
-	signatures := types.SignatureList{{Scheme: types.FrameTxSchemeSecp256k1, Signature: make([]byte, 65)}}
+	// Codeless accounts approve through the default code, which needs the
+	// account's claim; the simulation takes protocol claims as verified, so
+	// the proofs stay unsigned placeholders.
+	var proofs []types.Frame
+	if len(sdb.GetCode(sender)) == 0 {
+		proofs = append(proofs, secp256k1ProofFrame(sender))
+	}
 	if len(frames) > 1 && frames[len(frames)-1].Flags == types.ApprovePayment {
 		payer := frames[len(frames)-1].ResolvedTarget(sender)
 		sdb.SetBalance(payer, uint256.NewInt(1e18), tracing.BalanceChangeUnspecified)
-		signatures = append(signatures, types.SignatureEntry{Scheme: types.FrameTxSchemeSecp256k1, Signer: payer.Bytes(), Signature: make([]byte, 65)})
+		if len(sdb.GetCode(payer)) == 0 {
+			proofs = append(proofs, secp256k1ProofFrame(payer))
+		}
 	}
-	tx := types.NewTx(&types.FrameTx{ChainID: uint256.MustFromBig(config.ChainID), Sender: sender, Frames: frames, Signatures: signatures, Fees: types.Fees{MaxFee: uint256.NewInt(1_000_000), MaxPriorityFeePerGas: new(uint256.Int)}})
-	prefix, err := ClassifyPrefix(frames, sender, signatures)
+	frames = append(proofs, frames...)
+	tx := types.NewTx(&types.FrameTx{ChainID: uint256.MustFromBig(config.ChainID), Sender: sender, Frames: frames, Fees: types.Fees{MaxFee: uint256.NewInt(1_000_000), MaxPriorityFeePerGas: new(uint256.Int)}})
+	prefix, err := ClassifyPrefix(frames, sender)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,9 +276,8 @@ func TestSimulationAuthorIndependence(t *testing.T) {
 				pay.Target = &paymaster
 				frames = []types.Frame{verifyFrame(types.ApproveExecution), pay}
 			}
-			signatures := types.SignatureList{{Scheme: types.FrameTxSchemeArbitrary}}
-			tx := types.NewTx(&types.FrameTx{ChainID: uint256.MustFromBig(config.ChainID), Sender: simulationSender, Frames: frames, Signatures: signatures, Fees: types.Fees{MaxFee: uint256.NewInt(10_000_000), MaxPriorityFeePerGas: uint256.NewInt(1)}})
-			prefix, err := ClassifyPrefix(frames, simulationSender, signatures)
+			tx := types.NewTx(&types.FrameTx{ChainID: uint256.MustFromBig(config.ChainID), Sender: simulationSender, Frames: frames, Fees: types.Fees{MaxFee: uint256.NewInt(10_000_000), MaxPriorityFeePerGas: uint256.NewInt(1)}})
+			prefix, err := ClassifyPrefix(frames, simulationSender)
 			if err != nil {
 				t.Fatal(err)
 			}

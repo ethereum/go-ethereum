@@ -89,8 +89,9 @@ func signUnsignedTransactions(txs []*txWithKey, signer types.Signer) (types.Tran
 	var signedTxs []*types.Transaction
 	for i, tx := range txs {
 		if tx.tx.Type() == types.FrameTxType {
-			// EIP-8141 frame transactions carry an explicit sender and a
-			// signature entry list instead of an ECDSA signature.
+			// EIP-8141 frame transactions carry an explicit sender and
+			// prove its signature in a PROOF frame instead of an ECDSA
+			// signature.
 			if tx.key != nil {
 				return nil, NewError(ErrorJson, fmt.Errorf("tx %d: frame transaction cannot be signed with secretKey", i))
 			}

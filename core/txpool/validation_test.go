@@ -253,7 +253,6 @@ func TestValidateFrameTransactionBlobs(t *testing.T) {
 				{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 5000}, Value: uint256.NewInt(0)},
 				{Mode: types.ModeSender, Target: &target, GasLimits: types.Limits{Execution: 30000}, Value: uint256.NewInt(0)},
 			},
-			Signatures: types.SignatureList{{Scheme: types.FrameTxSchemeSecp256k1, Signer: sender.Bytes(), Signature: make([]byte, 65)}},
 			Fees: types.Fees{
 				MaxFee:               uint256.NewInt(100_000_000),
 				MaxPriorityFeePerGas: uint256.NewInt(1),
@@ -300,7 +299,7 @@ func TestValidateFrameTransactionStatic(t *testing.T) {
 		},
 		{
 			name:    "unknown mode",
-			mutate:  func(tx *types.FrameTx) { tx.Frames[0].Mode = types.ModeSender + 1 },
+			mutate:  func(tx *types.FrameTx) { tx.Frames[0].Mode = types.ModeProof + 1 },
 			wantErr: true,
 		},
 		{

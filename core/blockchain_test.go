@@ -4194,10 +4194,10 @@ func TestEIP7702(t *testing.T) {
 	}
 }
 
-// TestEIP8141 inserts a block with an EIP-8141 frame transaction: a VERIFY
-// frame authorizes execution and payment through the default code using the
-// sender's signature entry, and a SENDER frame calls a storage-writing
-// contract.
+// TestEIP8141 inserts a block with an EIP-8141 frame transaction: a PROOF
+// frame proves the sender's signature, a VERIFY frame authorizes execution
+// and payment through the default code on that claim, and a SENDER frame
+// calls a storage-writing contract.
 func TestEIP8141(t *testing.T) {
 	var (
 		config  = *params.MergedTestChainConfig
@@ -4227,6 +4227,9 @@ func TestEIP8141(t *testing.T) {
 		ChainID: uint256.MustFromBig(config.ChainID),
 		Sender:  addr1,
 		Frames: []types.Frame{
+			// The signature hash commits to the proof's length: sign over
+			// a placeholder of the final length.
+			secp256k1ProofFrame(addr1),
 			{
 				Mode:      types.ModeVerify,
 				Flags:     types.ApproveExecutionAndPayment,
@@ -4246,26 +4249,14 @@ func TestEIP8141(t *testing.T) {
 				Value:     uint256.NewInt(0),
 			},
 		},
-		// The signature hash commits to the signature's length: sign over
-		// a placeholder of the final length.
-		Signatures: types.SignatureList{{
-			Scheme:    types.FrameTxSchemeSecp256k1,
-			Signer:    addr1.Bytes(),
-			Signature: make([]byte, 65),
-		}},
 		Fees: types.Fees{
 			MaxFee:               uint256.NewInt(1e16),
 			MaxPriorityFeePerGas: uint256.NewInt(2),
 		},
 	}
 	// Sign the canonical signature hash with the sender key and fill in the
-	// signature entry as v || r || s.
-	sigHash := signer.Hash(types.NewTx(frametx))
-	sig, err := crypto.Sign(sigHash[:], key1)
-	if err != nil {
-		t.Fatalf("failed to sign frame transaction: %v", err)
-	}
-	frametx.Signatures[0].Signature = append([]byte{sig[64]}, sig[:64]...)
+	// proof as v || r || s.
+	signProofFrame(t, &frametx.Frames[0], signer.Hash(types.NewTx(frametx)), key1)
 	tx := types.NewTx(frametx)
 
 	_, blocks, generated := GenerateChainWithGenesis(gspec, engine, 1, func(i int, b *BlockGen) {
@@ -4309,7 +4300,7 @@ func TestEIP8141(t *testing.T) {
 	if receipt.Payer == nil || *receipt.Payer != addr1 {
 		t.Fatalf("receipt payer wrong: expected %v, got %v", addr1, receipt.Payer)
 	}
-	wantFrames := []uint64{types.ReceiptStatusSuccessful, types.ReceiptStatusSuccessful, types.ReceiptStatusFailed}
+	wantFrames := []uint64{types.ReceiptStatusSuccessful, types.ReceiptStatusSuccessful, types.ReceiptStatusSuccessful, types.ReceiptStatusFailed}
 	if len(receipt.FrameReceipts) != len(wantFrames) {
 		t.Fatalf("expected %d frame receipts, got %d", len(wantFrames), len(receipt.FrameReceipts))
 	}
@@ -4352,21 +4343,16 @@ func TestEIP8141FrameLogsWithTracer(t *testing.T) {
 		ChainID: uint256.MustFromBig(config.ChainID),
 		Sender:  addr1,
 		Frames: []types.Frame{
+			secp256k1ProofFrame(addr1),
 			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 100_000}, Value: uint256.NewInt(0)},
 			{Mode: types.ModeSender, Target: &aa, GasLimits: types.Limits{Execution: 100_000}, Value: uint256.NewInt(0)},
 		},
-		Signatures: types.SignatureList{{Scheme: types.FrameTxSchemeSecp256k1, Signer: addr1.Bytes(), Signature: make([]byte, 65)}},
 		Fees: types.Fees{
 			MaxFee:               uint256.NewInt(1e16),
 			MaxPriorityFeePerGas: uint256.NewInt(2),
 		},
 	}
-	sigHash := signer.Hash(types.NewTx(frametx))
-	sig, err := crypto.Sign(sigHash[:], key1)
-	if err != nil {
-		t.Fatalf("failed to sign frame transaction: %v", err)
-	}
-	frametx.Signatures[0].Signature = append([]byte{sig[64]}, sig[:64]...)
+	signProofFrame(t, &frametx.Frames[0], signer.Hash(types.NewTx(frametx)), key1)
 
 	_, blocks, _ := GenerateChainWithGenesis(gspec, engine, 1, func(i int, b *BlockGen) {
 		b.SetParentBeaconRoot(common.Hash{})
@@ -4387,10 +4373,10 @@ func TestEIP8141FrameLogsWithTracer(t *testing.T) {
 		t.Fatalf("tracer saw %d logs, want 1", traced)
 	}
 	receipt := chain.GetReceiptsByHash(blocks[0].Hash())[0]
-	if n := len(receipt.FrameReceipts[0].Logs); n != 0 {
-		t.Fatalf("VERIFY frame has %d logs, want 0", n)
+	if n := len(receipt.FrameReceipts[0].Logs) + len(receipt.FrameReceipts[1].Logs); n != 0 {
+		t.Fatalf("PROOF and VERIFY frames have %d logs, want 0", n)
 	}
-	if logs := receipt.FrameReceipts[1].Logs; len(logs) != 1 || logs[0].Address != aa {
+	if logs := receipt.FrameReceipts[2].Logs; len(logs) != 1 || logs[0].Address != aa {
 		t.Fatalf("SENDER frame logs wrong: %v", logs)
 	}
 }
@@ -4417,20 +4403,15 @@ func TestEIP8141ParallelStateReservation(t *testing.T) {
 		ChainID: uint256.MustFromBig(config.ChainID),
 		Sender:  addr1,
 		Frames: []types.Frame{
+			secp256k1ProofFrame(addr1),
 			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 50_000, State: gspec.GasLimit}, Value: uint256.NewInt(0)},
 		},
-		Signatures: types.SignatureList{{Scheme: types.FrameTxSchemeSecp256k1, Signer: addr1.Bytes(), Signature: make([]byte, 65)}},
 		Fees: types.Fees{
 			MaxFee:               uint256.NewInt(1e16),
 			MaxPriorityFeePerGas: uint256.NewInt(2),
 		},
 	}
-	sigHash := signer.Hash(types.NewTx(frametx))
-	sig, err := crypto.Sign(sigHash[:], key1)
-	if err != nil {
-		t.Fatalf("failed to sign frame transaction: %v", err)
-	}
-	frametx.Signatures[0].Signature = append([]byte{sig[64]}, sig[:64]...)
+	signProofFrame(t, &frametx.Frames[0], signer.Hash(types.NewTx(frametx)), key1)
 
 	_, blocks, _ := GenerateChainWithGenesis(gspec, engine, 1, func(i int, b *BlockGen) {
 		b.SetParentBeaconRoot(common.Hash{})

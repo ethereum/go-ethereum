@@ -129,10 +129,10 @@ type stTransaction struct {
 	AuthorizationList    []*stAuthorization  `json:"authorizationList,omitempty"`
 
 	// Frame transaction fields (EIP-8141).
-	ChainID    *big.Int           `json:"chainId,omitempty"`
-	MaxFee     *big.Int           `json:"maxFee,omitempty"`
-	Frames     []stFrame          `json:"frames,omitempty"`
-	Signatures []stFrameSignature `json:"signatures,omitempty"`
+	ChainID   *big.Int   `json:"chainId,omitempty"`
+	MaxFee    *big.Int   `json:"maxFee,omitempty"`
+	NonceKeys []*big.Int `json:"nonceKeys,omitempty"`
+	Frames    []stFrame  `json:"frames,omitempty"`
 }
 
 type stTransactionMarshaling struct {
@@ -145,6 +145,7 @@ type stTransactionMarshaling struct {
 	BlobGasFeeCap        *stBig
 	ChainID              *math.HexOrDecimal256
 	MaxFee               *stBig
+	NonceKeys            []*stBig
 }
 
 // stBig is an arbitrary-precision hex or decimal integer. Unlike
@@ -206,14 +207,6 @@ func stUint64(v *math.HexOrDecimal256, name string) (uint64, error) {
 		return 0, fmt.Errorf("%s exceeds 64 bits", name)
 	}
 	return b.Uint64(), nil
-}
-
-// stFrameSignature is a signature entry of an EIP-8141 frame transaction.
-type stFrameSignature struct {
-	Scheme    math.HexOrDecimal64 `json:"scheme"`
-	Signer    hexutil.Bytes       `json:"signer"`
-	Msg       hexutil.Bytes       `json:"msg"`
-	Signature hexutil.Bytes       `json:"signature"`
 }
 
 //go:generate go run github.com/fjl/gencodec -type stAuthorization -field-override stAuthorizationMarshaling -out gen_stauthorization.go
@@ -550,13 +543,10 @@ func (tx *stTransaction) toMessage(ps stPostState, baseFee *big.Int, signer type
 				Data:      frame.Data,
 			}
 		}
-		signatures := make(types.SignatureList, len(tx.Signatures))
-		for i, sig := range tx.Signatures {
-			signatures[i] = types.SignatureEntry{
-				Scheme:    uint64(sig.Scheme),
-				Signer:    sig.Signer,
-				Msg:       sig.Msg,
-				Signature: sig.Signature,
+		nonceKeys := make([]*uint256.Int, len(tx.NonceKeys))
+		for i, key := range tx.NonceKeys {
+			if nonceKeys[i], err = toU256(key); err != nil {
+				return nil, fmt.Errorf("nonce key %d: %v", i, err)
 			}
 		}
 		blobHashes := tx.BlobVersionedHashes
@@ -564,11 +554,11 @@ func (tx *stTransaction) toMessage(ps stPostState, baseFee *big.Int, signer type
 			blobHashes = []common.Hash{}
 		}
 		ftx := &types.FrameTx{
-			ChainID:    chainID,
-			Nonce:      nonce,
-			Sender:     from,
-			Frames:     frames,
-			Signatures: signatures,
+			ChainID:   chainID,
+			NonceKeys: nonceKeys,
+			Nonce:     nonce,
+			Sender:    from,
+			Frames:    frames,
 			Fees: types.Fees{
 				MaxFee:               maxFee,
 				MaxPriorityFeePerGas: tip,
