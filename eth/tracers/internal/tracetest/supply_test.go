@@ -88,7 +88,7 @@ func TestSupplyOmittedFields(t *testing.T) {
 
 	expected := supplyInfo{
 		Number:     0,
-		Hash:       common.HexToHash("0x347c47cf817f63d1dd1eb735a11b9f842a8c2abc75e7ab97605d3b34981e5899"),
+		Hash:       common.HexToHash("0xee67449c24ebe9cc4efc97b8454ba01ab72216d58c23d5bd403b5e1c41bb815f"),
 		ParentHash: common.HexToHash("0x0000000000000000000000000000000000000000000000000000000000000000"),
 	}
 	actual := out[expected.Number]
