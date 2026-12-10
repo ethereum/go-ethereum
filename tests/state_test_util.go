@@ -129,10 +129,10 @@ type stTransaction struct {
 	AuthorizationList    []*stAuthorization  `json:"authorizationList,omitempty"`
 
 	// Frame transaction fields (EIP-8141).
-	ChainID   *big.Int                `json:"chainId,omitempty"`
-	MaxFee    *big.Int                `json:"maxFee,omitempty"`
-	NonceKeys []*math.HexOrDecimal256 `json:"nonceKeys,omitempty"`
-	Frames    []stFrame               `json:"frames,omitempty"`
+	ChainID   *big.Int   `json:"chainId,omitempty"`
+	MaxFee    *big.Int   `json:"maxFee,omitempty"`
+	NonceKeys []*big.Int `json:"nonceKeys,omitempty"`
+	Frames    []stFrame  `json:"frames,omitempty"`
 }
 
 type stTransactionMarshaling struct {
@@ -145,6 +145,7 @@ type stTransactionMarshaling struct {
 	BlobGasFeeCap        *stBig
 	ChainID              *math.HexOrDecimal256
 	MaxFee               *stBig
+	NonceKeys            []*stBig
 }
 
 // stBig is an arbitrary-precision hex or decimal integer. Unlike
@@ -544,9 +545,8 @@ func (tx *stTransaction) toMessage(ps stPostState, baseFee *big.Int, signer type
 		}
 		nonceKeys := make([]*uint256.Int, len(tx.NonceKeys))
 		for i, key := range tx.NonceKeys {
-			var overflow bool
-			if nonceKeys[i], overflow = uint256.FromBig((*big.Int)(key)); overflow {
-				return nil, fmt.Errorf("nonce key %d exceeds 256 bits", i)
+			if nonceKeys[i], err = toU256(key); err != nil {
+				return nil, fmt.Errorf("nonce key %d: %v", i, err)
 			}
 		}
 		blobHashes := tx.BlobVersionedHashes
