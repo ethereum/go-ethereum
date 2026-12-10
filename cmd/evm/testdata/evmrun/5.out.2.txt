@@ -2,15 +2,17 @@ Pre-execution info:
   - from: `0x000000000000000000000000000073656E646572`
   - to: `0x0000000000000000000000007265636569766572`
   - data: ``
-  - gas: `10000000000`
+  - gas: `16777216`
+  - state gas reservoir: `9983222784`
   - value: `0` wei
 
-|  Pc   |      Op     | Cost |   Refund  |   Stack   | Error |
-|-------|-------------|------|-----------|-----------|-------|
-|    0  |      PUSH1  |    3 |         0 |        [] |  |
-|    2  |       STOP  |    0 |         0 |    [0x40] |  |
+|  Pc   |      Op     | Cost | StateCost | Reservoir |   Refund  |   Stack   | Error |
+|-------|-------------|------|-----------|-----------|-----------|-----------|-------|
+|    0  |      PUSH1  |    3 |         0 |9983222784 |         0 |        [] |  |
+|    2  |       STOP  |    0 |         0 |9983222784 |         0 |    [0x40] |  |
 
 Post-execution info:
   - output: ``
-  - consumed gas: `3`
+  - consumed execution gas: `3`
+  - consumed state gas: `0`
   - error: `<nil>`

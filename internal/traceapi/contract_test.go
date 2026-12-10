@@ -131,7 +131,7 @@ func TestRawRejectionCodes(t *testing.T) {
 			case "high nonce":
 				legacy.Nonce = 2
 			case "intrinsic gas":
-				legacy.Gas = 20000
+				legacy.Gas = callIntrinsicGas - 1
 			case "balance":
 				legacy.Value = new(big.Int).Exp(big.NewInt(10), big.NewInt(20), nil)
 			case "fee":
@@ -155,7 +155,7 @@ func TestRawRejectionCodes(t *testing.T) {
 	var result json.RawMessage
 	requireErrorCode(t, client.Call(&result, "trace_rawTransaction", "0x01", Outputs{}), -32602)
 	// Valid transactions which fail inside the EVM still return execution results.
-	for _, gas := range []uint64{21000, 100000} {
+	for _, gas := range []uint64{callIntrinsicGas, 100000} {
 		tx := types.MustSignNewTx(key, types.LatestSigner(backend.ChainConfig()), &types.LegacyTx{Nonce: 1, Gas: gas, GasPrice: big.NewInt(params.InitialBaseFee), To: &testTarget})
 		encoded, _ := tx.MarshalBinary()
 		var result Execution
@@ -179,7 +179,7 @@ func TestCallRejectionCodes(t *testing.T) {
 	}{
 		{map[string]any{"gasPrice": "0x1"}, -38012},
 		{map[string]any{"maxFeePerGas": "0x1"}, -38012},
-		{map[string]any{"gas": "0x5207"}, -38013},
+		{map[string]any{"gas": hexutil.Uint64(callIntrinsicGas - 1)}, -38013},
 		{map[string]any{"from": unfunded, "value": "0x1"}, -38014},
 		{map[string]any{"from": unfunded, "gasPrice": hexutil.EncodeBig(base)}, -38014},
 		{map[string]any{"to": nil, "input": hexutil.Bytes(make([]byte, 1<<20)), "gas": hexutil.Uint64(backend.RPCGasCap())}, -38025},
@@ -214,7 +214,7 @@ func TestCallRejectionFallback(t *testing.T) {
 
 	// A transaction type not active at the selected fork.
 	config := *params.AllDevChainProtocolChanges
-	config.PragueTime, config.OsakaTime, config.BogotaTime = nil, nil, nil
+	config.PragueTime, config.OsakaTime, config.AmsterdamTime, config.BogotaTime = nil, nil, nil, nil
 	backend := newTestBackend(t, 0, &core.Genesis{Config: &config, GasLimit: 30_000_000, Difficulty: big.NewInt(0), BaseFee: big.NewInt(params.InitialBaseFee), Alloc: types.GenesisAlloc{
 		testSender: {Balance: big.NewInt(1e18)},
 	}}, nil)
@@ -350,7 +350,7 @@ func TestCallGasAboveCapRunsAtCap(t *testing.T) {
 	client := newTestClient(t, api)
 	args := map[string]any{"from": testSender, "to": testTarget, "gas": hexutil.Uint64(backend.RPCGasCap() + 1)}
 	// As in eth_call, the unsigned call runs with the RPC gas cap.
-	want := hexutil.Uint64(backend.RPCGasCap() - params.TxGas)
+	want := hexutil.Uint64(backend.RPCGasCap() - callIntrinsicGas)
 	var single struct {
 		Trace []struct {
 			Action struct {
@@ -386,7 +386,7 @@ func TestCallOmittedGasWithoutCap(t *testing.T) {
 	client := newTestClient(t, NewAPI(uncappedBackend{backend}))
 	args := map[string]any{"from": testSender, "to": testTarget}
 	// As in eth_call, omitted gas runs at the maximum when there is no cap.
-	want := hexutil.Uint64(math.MaxUint64 - params.TxGas)
+	want := hexutil.Uint64(math.MaxUint64 - callIntrinsicGas)
 	var result struct {
 		Trace []struct {
 			Action struct {
@@ -506,7 +506,7 @@ func TestCallManyItemErrors(t *testing.T) {
 		code    int
 	}{
 		{map[string]any{"from": testSender, "to": testTarget, "gasPrice": "0x1"}, 1, -38012},
-		{map[string]any{"from": testSender, "to": testTarget, "gas": "0x5207"}, 2, -38013},
+		{map[string]any{"from": testSender, "to": testTarget, "gas": hexutil.Uint64(callIntrinsicGas - 1)}, 2, -38013},
 		{map[string]any{"to": testTarget, "data": "0x01", "input": "0x02"}, 0, -32602},
 	} {
 		calls := []any{valid, valid, valid}
