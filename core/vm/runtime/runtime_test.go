@@ -17,6 +17,7 @@
 package runtime
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math/big"
@@ -1074,6 +1075,40 @@ func TestTracedCreateAccessList(t *testing.T) {
 		}
 		if hashes[0] != hashes[1] {
 			t.Errorf("%s: block access list differs when traced: untraced %x, traced %x", tc.name, hashes[0], hashes[1])
+		}
+	}
+}
+
+// TestSetSelfDelegate checks that Execute, Create and Call write the delegation
+// recorded by SETSELFDELEGATE once their frame ends (EIP-7851).
+func TestSetSelfDelegate(t *testing.T) {
+	config := *params.MergedTestChainConfig
+	config.AmsterdamTime = new(uint64)
+	config.BogotaTime = new(uint64)
+
+	var (
+		x           = common.HexToAddress("0xc0de")
+		set         = common.HexToAddress("0xa1")
+		account     = common.HexToAddress("0x1001")
+		input       = common.LeftPadBytes(x.Bytes(), 32)
+		callAccount = program.New().Mstore(input, 0).Call(nil, account, 0, 0, 32, 0, 0).Bytes()
+	)
+	for _, tc := range []struct {
+		name string
+		run  func(cfg *Config) error
+	}{
+		{"execute", func(cfg *Config) error { _, _, err := Execute(callAccount, nil, cfg); return err }},
+		{"create", func(cfg *Config) error { _, _, _, err := Create(callAccount, cfg); return err }},
+		{"call", func(cfg *Config) error { _, _, err := Call(account, input, cfg); return err }},
+	} {
+		st, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		st.SetCode(set, program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Bytes(), tracing.CodeChangeUnspecified)
+		st.SetCode(account, types.AddressToDelegation(set), tracing.CodeChangeUnspecified)
+		if err := tc.run(&Config{ChainConfig: &config, State: st}); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if code, want := st.GetCode(account), types.AddressToEIP7851Delegation(x); !bytes.Equal(code, want) {
+			t.Errorf("%s: code %x, want %x", tc.name, code, want)
 		}
 	}
 }

@@ -2652,6 +2652,27 @@ func TestSetCodeTransactions(t *testing.T) {
 				}
 			},
 		},
+		{
+			// A sender that got an EIP-7851 delegation can no longer sign
+			// transactions, so its pending and queued ones are dropped on reset.
+			name: "drop-sender-with-eip7851-delegation-on-reset",
+			run: func(name string) {
+				key, _ := crypto.GenerateKey()
+				addr := crypto.PubkeyToAddress(key.PublicKey)
+				testAddBalance(pool, addr, big.NewInt(params.Ether))
+				if err := pool.addRemoteSync(pricedTransaction(0, 100000, big.NewInt(1), key)); err != nil {
+					t.Fatalf("%s: failed to add pending transaction: %v", name, err)
+				}
+				if err := pool.addRemoteSync(pricedTransaction(2, 100000, big.NewInt(1), key)); err != nil {
+					t.Fatalf("%s: failed to add queued transaction: %v", name, err)
+				}
+				statedb.SetCode(addr, types.AddressToEIP7851Delegation(common.Address{0xaa}), tracing.CodeChangeUnspecified)
+				<-pool.requestReset(nil, nil)
+				if err := pool.addRemoteSync(pricedTransaction(1, 100000, big.NewInt(1), key)); !errors.Is(err, core.ErrSenderNoEOA) {
+					t.Fatalf("%s: error mismatch: want %v, have %v", name, core.ErrSenderNoEOA, err)
+				}
+			},
+		},
 	} {
 		tt.run(tt.name)
 		pending, queued := pool.Stats()
