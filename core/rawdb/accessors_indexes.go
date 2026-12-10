@@ -150,7 +150,9 @@ func findTxInBlockBody(blockbody rlp.RawValue, target common.Hash) (*types.Trans
 		// The preimage for the hash calculation of legacy transactions
 		// is just their RLP encoding. For typed (EIP-2718) transactions,
 		// which are encoded as byte arrays, the preimage is the content of
-		// the byte array, so trim their prefix here.
+		// the byte array, so trim their prefix here. The hash of a frame
+		// transaction (EIP-8141) is not the digest of its encoding, so it
+		// is decoded and hashed in full.
 		txRLP := iter.Value()
 		kind, txHashPayload, _, err := rlp.Split(txRLP)
 		if err != nil {
@@ -159,7 +161,15 @@ func findTxInBlockBody(blockbody rlp.RawValue, target common.Hash) (*types.Trans
 		if kind == rlp.List { // Legacy transaction
 			txHashPayload = txRLP
 		}
-		if crypto.Keccak256Hash(txHashPayload) == target {
+		if len(txHashPayload) > 0 && txHashPayload[0] == types.FrameTxType {
+			var tx types.Transaction
+			if err := rlp.DecodeBytes(txRLP, &tx); err != nil {
+				return nil, 0, err
+			}
+			if tx.Hash() == target {
+				return &tx, txIndex, nil
+			}
+		} else if crypto.Keccak256Hash(txHashPayload) == target {
 			var tx types.Transaction
 			if err := rlp.DecodeBytes(txRLP, &tx); err != nil {
 				return nil, 0, err
