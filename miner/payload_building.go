@@ -315,6 +315,26 @@ func (miner *Miner) buildPayload(ctx context.Context, args *BuildPayloadArgs, wi
 		// by the timestamp parameter.
 		endTimer := time.NewTimer(time.Second * 12)
 
+		// With an append interval, the payload keeps the environment of the
+		// last re-creation it took open, and adds the pool's new transactions
+		// to it every interval, until the next re-creation is due.
+		var (
+			open        *environment
+			appendTimer *time.Timer
+			appendC     <-chan time.Time
+			recreateAt  time.Time
+		)
+		if miner.config.AppendInterval > 0 && !witness {
+			appendTimer = time.NewTimer(miner.config.AppendInterval)
+			appendC = appendTimer.C
+			defer func() {
+				appendTimer.Stop()
+				if open != nil {
+					open.discard()
+				}
+			}()
+		}
+
 		fullParams := &generateParams{
 			timestamp:      args.Timestamp,
 			forceTime:      true,
@@ -344,8 +364,20 @@ func (miner *Miner) buildPayload(ctx context.Context, args *BuildPayloadArgs, wi
 				}
 				start := time.Now()
 				iteration++
-				miner.runBuildIteration(bCtx, start, iteration, payload, fullParams, witness)
+				if appendC != nil {
+					open = miner.runOpenBuildIteration(bCtx, start, iteration, payload, fullParams, open)
+					appendTimer.Reset(miner.config.AppendInterval)
+					recreateAt = start.Add(miner.config.Recommit)
+				} else {
+					miner.runBuildIteration(bCtx, start, iteration, payload, fullParams, witness)
+				}
 				timer.Reset(max(0, miner.config.Recommit-time.Since(start)))
+			case <-appendC:
+				start := time.Now()
+				if budget := min(miner.config.AppendInterval, recreateAt.Sub(start)); budget > 0 {
+					open = miner.runAppendIteration(bCtx, start, budget, payload, fullParams, open)
+				}
+				appendTimer.Reset(miner.config.AppendInterval)
 			case <-payload.stop:
 				payload.updateSpanForDelivery(bSpan)
 				log.Info("Stopping work on payload", "id", payload.id, "reason", "delivery")
