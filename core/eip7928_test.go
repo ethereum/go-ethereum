@@ -67,13 +67,15 @@ func newBALTestEnv(extra types.GenesisAlloc) *balTestEnv {
 	from := crypto.PubkeyToAddress(key.PublicKey)
 
 	alloc := types.GenesisAlloc{
-		from:                             {Balance: newGwei(1_000_000_000)},
-		params.BeaconRootsAddress:        {Nonce: 1, Code: params.BeaconRootsCode, Balance: common.Big0},
-		params.HistoryStorageAddress:     {Nonce: 1, Code: params.HistoryStorageCode, Balance: common.Big0},
-		params.WithdrawalQueueAddress:    {Nonce: 1, Code: params.WithdrawalQueueCode, Balance: common.Big0},
-		params.ConsolidationQueueAddress: {Nonce: 1, Code: params.ConsolidationQueueCode, Balance: common.Big0},
-		params.BuilderDepositAddress:     {Nonce: 1, Code: params.BuilderDepositCode, Balance: common.Big0},
-		params.BuilderExitAddress:        {Nonce: 1, Code: params.BuilderExitCode, Balance: common.Big0},
+		from:                                  {Balance: newGwei(1_000_000_000)},
+		params.BeaconRootsAddress:             {Nonce: 1, Code: params.BeaconRootsCode, Balance: common.Big0},
+		params.HistoryStorageAddress:          {Nonce: 1, Code: params.HistoryStorageCode, Balance: common.Big0},
+		params.WithdrawalQueueAddress:         {Nonce: 1, Code: params.WithdrawalQueueCode, Balance: common.Big0},
+		params.ConsolidationQueueAddress:      {Nonce: 1, Code: params.ConsolidationQueueCode, Balance: common.Big0},
+		params.BuilderDepositAddress:          {Nonce: 1, Code: params.BuilderDepositCode, Balance: common.Big0},
+		params.BuilderExitAddress:             {Nonce: 1, Code: params.BuilderExitCode, Balance: common.Big0},
+		params.ValidatorPQRegistrationAddress: {Nonce: 1, Code: params.ValidatorPQRegistrationCode, Balance: common.Big0},
+		params.BuilderPQRegistrationAddress:   {Nonce: 1, Code: params.BuilderPQRegistrationCode, Balance: common.Big0},
 	}
 	maps.Copy(alloc, extra)
 	return &balTestEnv{

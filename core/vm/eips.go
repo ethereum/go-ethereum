@@ -479,9 +479,9 @@ func opSetSelfDelegate(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error
 // ValidSelfDelegate reports whether delegate may be named by an EIP-7851
 // ECDSA-disabled delegation. The key is gone once the indicator is written,
 // so a delegate that has no code to run, or can still lose it, would lock the
-// account: the zero address, a precompile, an account without code or with a
-// delegation indicator, and a contract created in this transaction are all
-// refused.
+// account: the zero address, a precompile or protocol verifier (claim-only,
+// evm.precompile covers both), an account without code or with a delegation
+// indicator, and a contract created in this transaction are all refused.
 //
 // The delegate's code is read before anything else, so the account is in the
 // block access list whichever check refuses it.

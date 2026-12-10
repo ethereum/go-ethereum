@@ -306,7 +306,7 @@ func TestEIP7851BlockAccessList(t *testing.T) {
 }
 
 // TestEIP7851FrameTx checks the write at the end of each frame of a frame
-// transaction: the frames that follow run the new delegate, an unrolled atomic
+// transaction (the sender's proof frame leads every one): the frames that follow run the new delegate, an unrolled atomic
 // batch takes the write back, and the set-delegate operation of the default
 // code gives a codeless sender its first delegation.
 func TestEIP7851FrameTx(t *testing.T) {
@@ -343,7 +343,7 @@ func TestEIP7851FrameTx(t *testing.T) {
 			},
 			account:  account,
 			code:     ind51(x),
-			statuses: []uint64{frameStatusSuccess, frameStatusSuccess, frameStatusSuccess},
+			statuses: []uint64{frameStatusSuccess, frameStatusSuccess, frameStatusSuccess, frameStatusSuccess},
 			written:  true,
 		},
 		{
@@ -355,7 +355,7 @@ func TestEIP7851FrameTx(t *testing.T) {
 			},
 			account:  account,
 			code:     types.AddressToEIP7702Delegation(set),
-			statuses: []uint64{frameStatusSuccess, frameStatusSuccess, frameStatusFailed},
+			statuses: []uint64{frameStatusSuccess, frameStatusSuccess, frameStatusSuccess, frameStatusFailed},
 		},
 		{
 			name: "default code sets the first delegation",
@@ -366,7 +366,7 @@ func TestEIP7851FrameTx(t *testing.T) {
 			},
 			account:  senderAddr,
 			code:     ind51(x),
-			statuses: []uint64{frameStatusSuccess, frameStatusSuccess, frameStatusSuccess},
+			statuses: []uint64{frameStatusSuccess, frameStatusSuccess, frameStatusSuccess, frameStatusSuccess},
 			written:  true,
 		},
 		{
@@ -378,7 +378,7 @@ func TestEIP7851FrameTx(t *testing.T) {
 			},
 			account:  senderAddr,
 			code:     nil,
-			statuses: []uint64{frameStatusSuccess, frameStatusFailed, frameStatusSuccess},
+			statuses: []uint64{frameStatusSuccess, frameStatusSuccess, frameStatusFailed, frameStatusSuccess},
 		},
 	} {
 		sdb := mkState(alloc)

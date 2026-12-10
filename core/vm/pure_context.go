@@ -59,8 +59,9 @@ func opInvalidInPureContext(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, 
 
 // newPureInstructionSet derives the instruction set of the pure context from
 // a fork's instruction set: every instruction the pure context does not admit
-// halts, and STATICCALL halts unless its target is an active precompile,
-// before any gas is charged or state accessed for it.
+// halts, and STATICCALL halts unless its target is an active precompile that
+// reads no state (EIP-8151's ECRECOVER reads the signer's code), before any
+// gas is charged or state accessed for it.
 func newPureInstructionSet(base *JumpTable) *JumpTable {
 	halt := &operation{execute: opInvalidInPureContext, maxStack: maxStack(0, 0)}
 	jt := new(JumpTable)
@@ -75,7 +76,11 @@ func newPureInstructionSet(base *JumpTable) *JumpTable {
 	staticCall := *base[STATICCALL]
 	callGas := staticCall.dynamicGas
 	staticCall.dynamicGas = func(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
-		if _, ok := evm.precompiles[common.Address(stack.back(1).Bytes20())]; !ok {
+		p, ok := evm.precompiles[common.Address(stack.back(1).Bytes20())]
+		if !ok {
+			return GasCosts{}, ErrInvalidInPureContext
+		}
+		if _, stateful := p.(statefulPrecompile); stateful {
 			return GasCosts{}, ErrInvalidInPureContext
 		}
 		return callGas(evm, contract, stack, mem, memorySize)
