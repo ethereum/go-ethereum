@@ -245,10 +245,8 @@ func (tx *FrameTx) sigHash(chainID *big.Int) common.Hash {
 			Data:      frame.Data,
 		}
 		if frame.Mode == ModeProof {
-			frames[i].Data = elidedProofData{
-				Claim:  frame.Data[:params.FrameTxClaimLength],
-				Length: uint64(len(frame.Data) - params.FrameTxClaimLength),
-			}
+			claim, proof := splitProofData(frame.Data)
+			frames[i].Data = elidedProofData{Claim: claim, Length: uint64(len(proof))}
 		}
 	}
 	return prefixedRlpHash(
@@ -280,7 +278,8 @@ func (tx *FrameTx) hash() common.Hash {
 		if tx.Frames[i].Mode != ModeProof {
 			continue
 		}
-		digests = append(digests, crypto.HashData(hasher, tx.Frames[i].Data[params.FrameTxClaimLength:]).Bytes()...)
+		_, proof := splitProofData(tx.Frames[i].Data)
+		digests = append(digests, crypto.HashData(hasher, proof).Bytes()...)
 	}
 	witnessHash := crypto.HashData(hasher, digests)
 	return prefixedRlpHash(FrameTxType, []common.Hash{tx.sigHash(nil), witnessHash})
@@ -544,8 +543,18 @@ func AddressClaimKey(addr common.Address) common.Hash {
 	return common.BytesToHash(addr[:])
 }
 
-// ResolveClaim splits a PROOF frame's data into its key, msg and proof,
-// substituting the canonical signature hash for a zero msg.
+// splitProofData splits a PROOF frame's data into its claim and proof. Data
+// too short to hold a claim is statically invalid; the hashes of such a
+// transaction are still defined, so the short data is taken as the claim.
+func splitProofData(data []byte) (claim, proof []byte) {
+	if len(data) < params.FrameTxClaimLength {
+		return data, nil
+	}
+	return data[:params.FrameTxClaimLength], data[params.FrameTxClaimLength:]
+}
+
+// ResolveClaim splits a statically valid PROOF frame's data into its key,
+// msg and proof, substituting the canonical signature hash for a zero msg.
 func (f *Frame) ResolveClaim(sigHash common.Hash) (key, msg common.Hash, proof []byte) {
 	key = common.Hash(f.Data[:common.HashLength])
 	msg = common.Hash(f.Data[common.HashLength:params.FrameTxClaimLength])
@@ -596,7 +605,7 @@ func frameTxChargedData(frames []Frame) (length, zeros uint64) {
 		data := frames[i].Data
 		length += uint64(len(data))
 		if frames[i].Mode == ModeProof {
-			data = data[:params.FrameTxClaimLength]
+			data, _ = splitProofData(data)
 		}
 		zeros += uint64(bytes.Count(data, []byte{0}))
 	}
