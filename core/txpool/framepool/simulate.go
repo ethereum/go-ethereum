@@ -77,8 +77,10 @@ func (p *FramePool) simulate(head *types.Header, statedb *state.StateDB, tx *typ
 	return simulate(p.chain.Config(), head, statedb, tx, prefix)
 }
 
-// simulate consumes a fresh disposable StateDB at head.Root. Signatures must
-// already have been verified and prefix classified. The full transaction is
+// simulate consumes a fresh disposable StateDB at head.Root. Protocol-verifier
+// claims must already have been verified and the prefix classified; proof
+// frames with contract verifiers run here, in the pure context, and a claim
+// that does not hold fails the simulation. The full transaction is
 // retained for introspection and maximum-cost approval accounting.
 // APPROVE's nonce increment and full maximum-cost debit remain in statedb;
 // callers must discard it on both success and failure. Dependencies describe
@@ -195,6 +197,10 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 					reject("timestamp outside canonical expiry verifier")
 				}
 			case vm.GAS:
+				// A proof frame's gas depends only on the transaction.
+				if msg.Frames[frame].Mode == types.ModeProof {
+					break
+				}
 				code := scope.ContractCode()
 				if pc+1 >= uint64(len(code)) {
 					reject("gas not followed by call")

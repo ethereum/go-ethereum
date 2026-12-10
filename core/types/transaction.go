@@ -597,16 +597,6 @@ func (tx *Transaction) Frames() []Frame {
 	return frametx.Frames
 }
 
-// FrameSignatures returns the signature entries of a frame transaction,
-// nil otherwise.
-func (tx *Transaction) FrameSignatures() SignatureList {
-	frametx, ok := tx.inner.(*FrameTx)
-	if !ok {
-		return nil
-	}
-	return frametx.Signatures
-}
-
 // FrameSender returns the explicit sender of a frame transaction, nil
 // otherwise.
 func (tx *Transaction) FrameSender() *common.Address {
@@ -671,10 +661,16 @@ func (tx *Transaction) Hash() common.Hash {
 	}
 
 	var h common.Hash
-	if tx.Type() == LegacyTxType {
-		h = rlpHash(tx.inner)
-	} else {
-		h = prefixedRlpHash(tx.Type(), tx.inner)
+	switch inner := tx.inner.(type) {
+	case *LegacyTx:
+		h = rlpHash(inner)
+	case *FrameTx:
+		// The identifying hash of a frame transaction binds its canonical
+		// signature hash to the digests of its proofs (EIP-8141); the
+		// transaction trie still stores the typed encoding.
+		h = inner.hash()
+	default:
+		h = prefixedRlpHash(tx.Type(), inner)
 	}
 	tx.hash.Store(&h)
 	return h

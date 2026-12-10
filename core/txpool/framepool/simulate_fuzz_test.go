@@ -70,6 +70,7 @@ var (
 	fuzzFactory        = common.HexToAddress("0xfafa000000000000000000000000000000000001")
 	fuzzDelegate       = common.HexToAddress("0xdede000000000000000000000000000000000001")
 	fuzzUnused         = common.HexToAddress("0xeeee000000000000000000000000000000000001")
+	fuzzVerifier       = common.HexToAddress("0x8141000000000000000000000000000000000001")
 	fuzzHelpers        = []common.Address{
 		common.HexToAddress("0x4e4e000000000000000000000000000000000001"),
 		common.HexToAddress("0x4e4e000000000000000000000000000000000002"),
@@ -222,7 +223,7 @@ type fuzzCodeGen struct {
 	in      *fuzzInput
 	targets []common.Address
 	frames  int
-	sigs    int
+	proofs  int
 }
 
 func fuzzPrologue(scope byte) []byte {
@@ -411,7 +412,15 @@ func (g *fuzzCodeGen) expr(p *program.Program, depth int) {
 	case 13:
 		p.Push(g.in.intn(g.frames + 1)).Push(g.in.intn(40)).Op(vm.FRAMEDATALOAD)
 	case 14:
-		p.Push(g.in.intn(5)).Push(g.in.intn(g.sigs + 1)).Op(vm.SIGPARAM)
+		// A claim: of a protocol verifier or the contract verifier, for an
+		// account in play, over the canonical signature hash or a digest.
+		if g.in.intn(2) == 0 {
+			p.Push(8).Op(vm.TXPARAM)
+		} else {
+			p.Push(g.in.intn(2))
+		}
+		g.address(p)
+		p.Push(fuzzPick(g.in, params.Secp256k1VerifierAddress, fuzzVerifier, params.P256VerifierAddress, common.Address{}).Bytes()).Op(vm.HASCLAIM)
 	case 15:
 		p.Op(fuzzPick(g.in, fuzzEnvOps...))
 	case 16:
@@ -490,16 +499,16 @@ func (env *fuzzEnv) generate(data []byte) *fuzzCase {
 	world := make(fuzzWorld)
 	shape := in.byte()
 	var (
-		sponsored = shape&1 != 0
-		deploy    = shape&6 == 6
-		expiry    = shape&0x18 == 0x18
-		postOps   = int(shape>>5) % 3
-		extraSig  = in.oneIn(8)
+		sponsored  = shape&1 != 0
+		deploy     = shape&6 == 6
+		expiry     = shape&0x18 == 0x18
+		postOps    = int(shape>>5) % 3
+		extraProof = in.oneIn(8)
 	)
-	frameCount, sigCount := 1+postOps, 1
+	frameCount, proofCount := 1+postOps, 1
 	if sponsored {
 		frameCount++
-		sigCount++
+		proofCount++
 	}
 	if deploy {
 		frameCount++
@@ -507,10 +516,11 @@ func (env *fuzzEnv) generate(data []byte) *fuzzCase {
 	if expiry {
 		frameCount++
 	}
-	if extraSig {
-		sigCount++
+	if extraProof {
+		proofCount++
 	}
-	g := &fuzzCodeGen{in: in, targets: env.targets, frames: frameCount, sigs: sigCount}
+	frameCount += proofCount
+	g := &fuzzCodeGen{in: in, targets: env.targets, frames: frameCount, proofs: proofCount}
 
 	for _, helper := range fuzzHelpers {
 		switch in.intn(6) {
@@ -657,7 +667,7 @@ func (env *fuzzEnv) generate(data []byte) *fuzzCase {
 	}
 
 	// Frames, with prefix budgets clamped to the policy caps.
-	executionLeft, stateLeft := MaxVerifyGas-uint64(sigCount)*params.FrameTxSecp256k1SigGas, MaxVerifyStateGas
+	executionLeft, stateLeft := MaxVerifyGas, MaxVerifyStateGas
 	limits := func(execution, state uint64) types.Limits {
 		execution, state = min(execution, executionLeft), min(state, stateLeft)
 		executionLeft, stateLeft = executionLeft-execution, stateLeft-state
@@ -665,7 +675,48 @@ func (env *fuzzEnv) generate(data []byte) *fuzzCase {
 	}
 	creation := uint64(params.AccountCreationSize * params.CostPerStateByte)
 	frameData := func() []byte { return in.bytes(fuzzPick(in, 0, 4, 32, 33)) }
-	var frames []types.Frame
+
+	// Proof frames lead the list: secp256k1 claims signed with real keys, or
+	// a claim for the contract verifier, which runs in the pure context.
+	var (
+		frames  = make([]types.Frame, proofCount)
+		signers = make([]*ecdsa.PrivateKey, proofCount)
+	)
+	contract := func(i int) {
+		target := fuzzVerifier
+		world.account(fuzzVerifier).code = fuzzPick(in,
+			[]byte{byte(vm.STOP)},
+			[]byte{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT)},
+			[]byte{byte(vm.ADDRESS), byte(vm.POP), byte(vm.STOP)}, // Halts in the pure context.
+			program.New().StaticCall(nil, common.BytesToAddress([]byte{0x04}), 0, 0, 0, 0).Op(vm.POP, vm.STOP).Bytes(),
+		)
+		data := in.bytes(params.FrameTxClaimLength + in.intn(66))
+		data[31] |= 1 // A zero key is statically invalid.
+		frames[i] = types.Frame{Mode: types.ModeProof, Target: &target, Data: data, GasLimits: limits(fuzzPick(in, uint64(10_000), 2_600, 2_599), 0), Value: new(uint256.Int)}
+	}
+	secp := func(i, key int) {
+		frames[i] = secp256k1ProofFrame(env.eoas[key])
+		frames[i].GasLimits = limits(fuzzPick(in, secp256k1ProofGas, 10_000, secp256k1ProofGas-1), 0)
+		if in.oneIn(16) {
+			copy(frames[i].Data[common.HashLength:], crypto.Keccak256(in.bytes(4)))
+		}
+		signers[i] = env.keys[key]
+	}
+	if sender == env.eoas[0] && !in.oneIn(4) || in.intn(2) == 1 {
+		secp(0, 0)
+	} else {
+		contract(0)
+	}
+	if sponsored {
+		if payer == env.eoas[1] && !in.oneIn(4) || in.intn(2) == 1 {
+			secp(1, 1)
+		} else {
+			contract(1)
+		}
+	}
+	if extraProof {
+		contract(proofCount - 1)
+	}
 	if expiry {
 		deadline := make([]byte, params.FrameTxExpiryDataLen)
 		binary.BigEndian.PutUint64(deadline, fuzzPick(in, uint64(1000), 1001, 4600, 999))
@@ -703,50 +754,13 @@ func (env *fuzzEnv) generate(data []byte) *fuzzCase {
 		frames = append(frames, frame)
 	}
 
-	// Signatures: protocol entries signed with real keys, ARBITRARY otherwise.
-	var (
-		signatures = make(types.SignatureList, sigCount)
-		signers    = make([]*ecdsa.PrivateKey, sigCount)
-	)
-	arbitrary := func(i int) {
-		signatures[i] = types.SignatureEntry{Scheme: types.FrameTxSchemeArbitrary, Signature: in.bytes(in.intn(66))}
-	}
-	secp := func(i, key int, explicit bool) {
-		// The signature hash commits to the signature's length.
-		signatures[i] = types.SignatureEntry{Scheme: types.FrameTxSchemeSecp256k1, Signature: make([]byte, 65)}
-		if explicit {
-			signatures[i].Signer = env.eoas[key].Bytes()
-		}
-		if in.oneIn(16) {
-			signatures[i].Msg = crypto.Keccak256(in.bytes(4))
-		}
-		signers[i] = env.keys[key]
-	}
-	if sender == env.eoas[0] && !in.oneIn(4) {
-		secp(0, 0, in.intn(2) == 1)
-	} else if in.intn(2) == 1 {
-		secp(0, 0, true)
-	} else {
-		arbitrary(0)
-	}
-	if sponsored {
-		if payer == env.eoas[1] && !in.oneIn(4) || in.intn(2) == 1 {
-			secp(1, 1, true)
-		} else {
-			arbitrary(1)
-		}
-	}
-	if extraSig {
-		arbitrary(sigCount - 1)
-	}
-
 	feeCap := fuzzPick(in, uint64(10), 1, 1000, 1_000_000_000)
 	inner := &types.FrameTx{
-		ChainID: uint256.MustFromBig(env.config.ChainID), Nonce: txNonce, Sender: sender, Frames: frames, Signatures: signatures,
+		ChainID: uint256.MustFromBig(env.config.ChainID), Nonce: txNonce, Sender: sender, Frames: frames,
 		Fees: types.Fees{MaxPriorityFeePerGas: uint256.NewInt(min(feeCap, fuzzPick(in, uint64(1), 0, feeCap)))},
 	}
 	// The max_fee budget is feeCap per unit of max_gas.
-	maxGas, err := types.FrameTxMaxGas(frames, signatures, sender)
+	maxGas, err := types.FrameTxMaxGas(frames, sender)
 	if err != nil {
 		return nil
 	}
@@ -756,30 +770,35 @@ func (env *fuzzEnv) generate(data []byte) *fuzzCase {
 		BaseFee: new(big.Int).SetUint64(fuzzPick(in, feeCap, 1, feeCap/2)), ExcessBlobGas: new(uint64), BlobGasUsed: new(uint64),
 	}
 	signer := types.MakeSigner(env.config, head.Number, head.Time)
-	sign := func(i int, hash []byte) {
-		sig, err := crypto.Sign(hash, signers[i])
+	sign := func(i int, hash common.Hash) {
+		sig, err := crypto.Sign(hash[:], signers[i])
 		if err != nil {
 			panic(err)
 		}
-		signatures[i].Signature = append([]byte{sig[64]}, sig[:64]...)
+		proof := frames[i].Data[params.FrameTxClaimLength:]
+		proof[0] = sig[64]
+		copy(proof[1:], sig[:64])
 	}
 	// Signatures over an explicit message are part of the canonical hash.
-	for i := range signatures {
-		if signers[i] != nil && len(signatures[i].Msg) != 0 {
-			sign(i, signatures[i].Msg)
+	for i := range signers {
+		if msg := common.Hash(frames[i].Data[common.HashLength:params.FrameTxClaimLength]); signers[i] != nil && msg != (common.Hash{}) {
+			sign(i, msg)
 		}
 	}
 	hash := signer.Hash(types.NewTx(inner))
-	for i := range signatures {
-		if signers[i] != nil && len(signatures[i].Msg) == 0 {
-			sign(i, hash[:])
+	for i := range signers {
+		if msg := common.Hash(frames[i].Data[common.HashLength:params.FrameTxClaimLength]); signers[i] != nil && msg == (common.Hash{}) {
+			sign(i, hash)
 		}
 	}
 	tx := types.NewTx(inner)
-	if tx.FrameTxValidateStatic() != nil || types.ValidateFrameTxSignatures(signatures, sender, signer.Hash(tx)) != nil {
+	rules := env.config.Rules(head.Number, true, head.Time)
+	// The pool verifies protocol claims before simulating, which takes them
+	// as holding; a frame whose budget cannot cover its verifier fails here.
+	if tx.FrameTxValidateStatic() != nil || verifyProtocolClaims(frames[:proofCount], sender, hash, rules) != nil {
 		return nil
 	}
-	prefix, err := ClassifyPrefix(frames, sender, signatures)
+	prefix, err := ClassifyPrefix(frames, sender)
 	if err != nil {
 		return nil
 	}
@@ -795,7 +814,7 @@ func (env *fuzzEnv) generate(data []byte) *fuzzCase {
 		world.account(payer).balance.SetUint64(1)
 	}
 	return &fuzzCase{
-		env: env, rules: env.config.Rules(head.Number, true, head.Time), head: head, world: world, tx: tx, prefix: prefix,
+		env: env, rules: rules, head: head, world: world, tx: tx, prefix: prefix,
 		sender: sender, payer: frames[prefix.End].ResolvedTarget(sender), maxCost: maxCost, rest: in,
 	}
 }
@@ -817,9 +836,6 @@ func (c *fuzzCase) String() string {
 	fmt.Fprintf(&b, "sender %v nonce %d payer %v maxCost %v prefix %+v\n", c.sender, c.tx.Nonce(), c.payer, c.maxCost, c.prefix)
 	for i, frame := range c.tx.Frames() {
 		fmt.Fprintf(&b, "frame %d: mode %d flags %d target %v data %x limits %+v value %v\n", i, frame.Mode, frame.Flags, frame.ResolvedTarget(c.sender), frame.Data, frame.GasLimits, frame.Value)
-	}
-	for i, sig := range c.tx.FrameSignatures() {
-		fmt.Fprintf(&b, "signature %d: scheme %d signer %x msg %x\n", i, sig.Scheme, sig.Signer, sig.Msg)
 	}
 	for _, addr := range slices.SortedFunc(maps.Keys(c.world), common.Address.Cmp) {
 		acc := c.world[addr]

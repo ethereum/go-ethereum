@@ -31,13 +31,17 @@ const (
 	MaxTxGas      uint64 = 1 << 24   // Maximum transaction gas limit after eip-7825 (16,777,216).
 	MaxTxTotalGas uint64 = 1<<32 - 1 // Maximum total transaction gas limit after eip-8037 (4,294,967,295).
 
-	FrameTxIntrinsicGas    uint64 = 12000 // Base intrinsic cost of an EIP-8141 frame transaction (EIP-2780 TX_BASE_COST).
-	FrameTxPerFrameGas     uint64 = 475   // Fixed cost per frame in an EIP-8141 frame transaction.
-	FrameTxMaxFrames              = 64    // Maximum number of frames in an EIP-8141 frame transaction.
-	FrameTxSecp256k1SigGas uint64 = 2800  // Gas charged for validating a secp256k1 signature entry (EIP-8141).
-	FrameTxP256SigGas      uint64 = 6700  // Gas charged for validating a P-256 signature entry (EIP-8141).
-	FrameTxArbitrarySigGas uint64 = 100   // Gas charged per ARBITRARY signature entry (EIP-8141).
-	FrameTxExpiryDataLen          = 8     // Required calldata length of an expiry verifier frame (EIP-8141).
+	FrameTxIntrinsicGas  uint64 = 12000 // Base intrinsic cost of an EIP-8141 frame transaction (EIP-2780 TX_BASE_COST).
+	FrameTxPerFrameGas   uint64 = 475   // Fixed cost per frame in an EIP-8141 frame transaction.
+	FrameTxMaxFrames            = 64    // Maximum number of frames in an EIP-8141 frame transaction.
+	FrameTxExpiryDataLen        = 8     // Required calldata length of an expiry verifier frame (EIP-8141).
+	FrameTxClaimLength          = 64    // Length of the claim, key || msg, leading a PROOF frame's data (EIP-8141).
+
+	// Gas the protocol verifiers of EIP-8141 charge a PROOF frame on every
+	// input, after the frame's entry access charge.
+	Secp256k1VerifierGas   uint64 = 3000
+	P256VerifierGas        uint64 = 6900
+	LeanSphincsVerifierGas uint64 = 13200
 
 	MaximumExtraDataSize  uint64 = 32    // Maximum size extra data may be after Genesis.
 	CallValueTransferGas  uint64 = 9000  // Paid for CALL when the value transfer is non-zero.
@@ -255,6 +259,13 @@ var (
 
 	// FrameTxEntryPoint is the caller of DEFAULT and VERIFY mode frames (EIP-8141).
 	FrameTxEntryPoint = common.HexToAddress("0x00000000000000000000000000000000000000aa")
+
+	// Claim-only addresses of the EIP-8141 protocol verifiers, provisional
+	// devnet assignments per EIP-8141@d44d2fd4. Only a PROOF frame targeting
+	// one directly can invoke the verifier; every message call to it halts.
+	Secp256k1VerifierAddress   = common.HexToAddress("0x81a1")
+	P256VerifierAddress        = common.HexToAddress("0x81a2")
+	LeanSphincsVerifierAddress = common.HexToAddress("0x81a3")
 
 	// FrameTxExpiryVerifier is the expiry verifier contract address
 	// (EIP-8141). The verifier is an ordinary contract deployed by a keyless

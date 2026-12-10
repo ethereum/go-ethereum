@@ -34,9 +34,9 @@ type txJSON struct {
 	ChainID              *hexutil.Big           `json:"chainId,omitempty"`
 	Nonce                *hexutil.Uint64        `json:"nonce"`
 	Sender               *common.Address        `json:"sender,omitempty"`
-	From                 *common.Address        `json:"from,omitempty"` // JSON-RPC name for a frame transaction's sender
+	From                 *common.Address        `json:"from,omitempty"`      // JSON-RPC name for a frame transaction's sender
+	NonceKeys            []hexutil.U256         `json:"nonceKeys,omitempty"` // reserved, empty list of a frame transaction
 	Frames               []Frame                `json:"frames,omitempty"`
-	Signatures           SignatureList          `json:"signatures,omitempty"`
 	To                   *common.Address        `json:"to"`
 	Gas                  *hexutil.Uint64        `json:"gas"`
 	GasPrice             *hexutil.Big           `json:"gasPrice"`
@@ -180,8 +180,11 @@ func (tx *Transaction) MarshalJSON() ([]byte, error) {
 		enc.Nonce = (*hexutil.Uint64)(&itx.Nonce)
 		sender := itx.Sender
 		enc.Sender = &sender
+		enc.NonceKeys = make([]hexutil.U256, len(itx.NonceKeys))
+		for i, key := range itx.NonceKeys {
+			enc.NonceKeys[i] = hexutil.U256(*key)
+		}
 		enc.Frames = itx.Frames
-		enc.Signatures = itx.Signatures
 		enc.MaxFee = (*hexutil.Big)(itx.Fees.MaxFee.ToBig())
 		enc.MaxPriorityFeePerGas = (*hexutil.Big)(itx.Fees.MaxPriorityFeePerGas.ToBig())
 		enc.BlobVersionedHashes = itx.BlobVersionedHashes
@@ -552,9 +555,9 @@ func (tx *Transaction) UnmarshalJSON(input []byte) error {
 			return errors.New("missing required field 'frames' in transaction")
 		}
 		itx.Frames = dec.Frames
-		itx.Signatures = dec.Signatures
-		if itx.Signatures == nil {
-			itx.Signatures = SignatureList{}
+		itx.NonceKeys = make([]*uint256.Int, len(dec.NonceKeys))
+		for i := range dec.NonceKeys {
+			itx.NonceKeys[i] = (*uint256.Int)(&dec.NonceKeys[i])
 		}
 		if dec.MaxFee == nil {
 			return errors.New("missing required field 'maxFee' for txdata")

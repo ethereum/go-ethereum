@@ -1098,7 +1098,6 @@ type RPCTransaction struct {
 	BlobVersionedHashes []common.Hash                `json:"blobVersionedHashes,omitempty"`
 	AuthorizationList   []types.SetCodeAuthorization `json:"authorizationList,omitempty"`
 	Frames              []rpcFrame                   `json:"frames,omitempty"`
-	Signatures          types.SignatureList          `json:"signatures,omitempty"`
 	V                   *hexutil.Big                 `json:"v"`
 	R                   *hexutil.Big                 `json:"r"`
 	S                   *hexutil.Big                 `json:"s"`
@@ -1232,7 +1231,6 @@ func newRPCTransaction(tx *types.Transaction, blockHash common.Hash, blockNumber
 				Data:         f.Data,
 			})
 		}
-		result.Signatures = tx.FrameSignatures()
 		result.MaxFee = (*hexutil.Big)(tx.FrameMaxFee().ToBig())
 		result.GasTipCap = (*hexutil.Big)(tx.GasTipCap())
 		// The gas price of a frame transaction is its max_fee budget spread

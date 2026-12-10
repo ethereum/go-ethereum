@@ -97,15 +97,12 @@ func (tt *TransactionTest) Run() error {
 		}
 		var cost uint64
 		if tx.Type() == types.FrameTxType {
-			// The EIP-8141 static constraints and signature entries are
-			// part of a frame transaction's validity.
+			// The EIP-8141 static constraints are part of a frame
+			// transaction's validity; its claims are checked at execution.
 			if err = tx.FrameTxValidateStatic(); err != nil {
 				return
 			}
-			if err = types.ValidateFrameTxSignatures(tx.FrameSignatures(), sender, signer.Hash(tx)); err != nil {
-				return
-			}
-			cost, err = core.FrameTxIntrinsicGas(tx.Frames(), tx.FrameSignatures(), sender)
+			cost, err = core.FrameTxIntrinsicGas(tx.Frames(), sender)
 		} else {
 			cost, err = core.IntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations(), sender, tx.To(), value, rules)
 		}

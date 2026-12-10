@@ -168,12 +168,12 @@ func IntrinsicGas(data []byte, accessList types.AccessList, authList []types.Set
 }
 
 // FrameTxIntrinsicGas computes the intrinsic execution gas of an EIP-8141
-// frame transaction: the mandatory costs — base, per-frame, signature
-// verification, and value transfer — plus the standard calldata cost of the
-// frame and signature byte fields. Frame transactions carry no intrinsic
-// state gas; state charges draw from the per-frame state budgets at runtime.
-func FrameTxIntrinsicGas(frames []types.Frame, frameSigs types.SignatureList, sender common.Address) (uint64, error) {
-	gas, err := types.FrameTxIntrinsicGas(frames, frameSigs, sender)
+// frame transaction: the mandatory costs — base, per-frame, and value
+// transfer — plus the standard calldata cost of the frames' data. Frame
+// transactions carry no intrinsic state gas; state charges draw from the
+// per-frame state budgets at runtime.
+func FrameTxIntrinsicGas(frames []types.Frame, sender common.Address) (uint64, error) {
+	gas, err := types.FrameTxIntrinsicGas(frames, sender)
 	if err != nil {
 		return 0, ErrGasUintOverflow
 	}
@@ -303,10 +303,9 @@ type Message struct {
 	// Frame transaction fields (EIP-8141). FrameMaxFee is the fee budget
 	// covering all of the transaction's gas; GasFeeCap only carries its
 	// per-gas view.
-	Frames          []types.Frame
-	FrameSignatures types.SignatureList
-	FrameSigHash    common.Hash
-	FrameMaxFee     *uint256.Int
+	Frames       []types.Frame
+	FrameSigHash common.Hash
+	FrameMaxFee  *uint256.Int
 
 	BlobHashes            []common.Hash
 	SetCodeAuthorizations []types.SetCodeAuthorization
@@ -412,7 +411,6 @@ func TransactionToMessage(tx *types.Transaction, s types.Signer, baseFee *big.In
 			return nil, err
 		}
 		msg.Frames = tx.Frames()
-		msg.FrameSignatures = tx.FrameSignatures()
 		msg.FrameSigHash = s.Hash(tx)
 		msg.FrameMaxFee = tx.FrameMaxFee()
 		msg.To = nil
@@ -458,8 +456,11 @@ type FramePrefixResult struct {
 }
 
 // ApplyFramePrefix executes at most the validation prefix ending at prefixEnd,
-// stopping after a successful frame sets the payer. Callers must have validated
-// all transaction signatures and classified the prefix before calling this entry.
+// stopping after a successful frame sets the payer. Callers must have verified
+// the claims of the proof frames evaluated by protocol verifiers, which depend
+// on no state, and classified the prefix before calling this entry: the
+// simulation checks those frames' gas but takes their claims as holding.
+// Proof frames with contract verifiers run in the pure context as in a block.
 // The complete message is retained for introspection and maximum-cost accounting.
 // Unlike ApplyMessage, the fee cap may be below the block base fee. No settlement,
 // refunds, receipt logs or coinbase payment are performed.
@@ -554,7 +555,7 @@ func (st *stateTransition) buyGas() error {
 		// Frame transactions have no upfront gas purchase: the payer is
 		// charged during execution via APPROVE. Only reserve room in the
 		// block gas pool, exactly per dimension.
-		execution, state, err := types.FrameTxGasReservation(st.msg.Frames, st.msg.FrameSignatures, st.msg.From)
+		execution, state, err := types.FrameTxGasReservation(st.msg.Frames, st.msg.From)
 		if err != nil {
 			return ErrGasUintOverflow
 		}
@@ -857,14 +858,7 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 		err                        error
 	)
 	if isFrameTx {
-		if !st.prefixOnly {
-			// The protocol signature entries are validated against the
-			// canonical signature hash before any frame executes.
-			if err := types.ValidateFrameTxSignatures(msg.FrameSignatures, msg.From, msg.FrameSigHash); err != nil {
-				return nil, err
-			}
-		}
-		intrinsicGas, floorDataGas, err = CheckFrameTxIntrinsicGas(msg.Frames, msg.FrameSignatures, msg.From, msg.GasLimit, rules)
+		intrinsicGas, floorDataGas, err = CheckFrameTxIntrinsicGas(msg.Frames, msg.From, msg.GasLimit, rules)
 	} else {
 		intrinsicGas, floorDataGas, err = CheckIntrinsicGas(msg.Data, msg.AccessList, msg.SetCodeAuthorizations, msg.From, msg.To, msg.Value, msg.GasLimit, rules, msg.skipExecutionGasCap)
 	}
@@ -1015,11 +1009,11 @@ func CheckIntrinsicGas(data []byte, accessList types.AccessList, authList []type
 
 // CheckFrameTxIntrinsicGas is the frame transaction counterpart of
 // CheckIntrinsicGas: it computes the intrinsic gas and calldata floor of the
-// frames and signature entries and checks them against the derived gas limit.
-// The execution dimension alone is capped by params.MaxTxGas; the frames'
-// state budgets are bounded by the encoding limit and the block capacity.
-func CheckFrameTxIntrinsicGas(frames []types.Frame, sigs types.SignatureList, from common.Address, gasLimit uint64, rules params.Rules) (uint64, uint64, error) {
-	intrinsicGas, err := FrameTxIntrinsicGas(frames, sigs, from)
+// frames and checks them against the derived gas limit. The execution
+// dimension alone is capped by params.MaxTxGas; the frames' state budgets
+// are bounded by the encoding limit and the block capacity.
+func CheckFrameTxIntrinsicGas(frames []types.Frame, from common.Address, gasLimit uint64, rules params.Rules) (uint64, uint64, error) {
+	intrinsicGas, err := FrameTxIntrinsicGas(frames, from)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -1028,7 +1022,7 @@ func CheckFrameTxIntrinsicGas(frames []types.Frame, sigs types.SignatureList, fr
 	}
 	var floorDataGas uint64
 	if rules.IsPrague {
-		floorDataGas, err = types.FrameTxFloorGas(frames, sigs, from)
+		floorDataGas, err = types.FrameTxFloorGas(frames, from)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -1229,7 +1223,8 @@ func (st *stateTransition) chargeCallRecipientEIP2780(value *uint256.Int) bool {
 			return false
 		}
 	}
-	if target, delegated := types.ParseDelegation(st.state.GetCode(to)); delegated {
+	// A delegation at a protocol verifier's address is not followed (EIP-8141).
+	if target, delegated := types.ParseDelegation(st.state.GetCode(to)); delegated && !st.evm.IsProtocolVerifier(to) {
 		// Pay the delegation-target access before the target is warmed and
 		// its code resolved (loaded).
 		cost := vm.GasCosts{ExecutionGas: params.ColdAccountAccessAmsterdam}
@@ -1336,7 +1331,7 @@ func (st *stateTransition) settleGas(rules params.Rules, floorDataGas uint64) (g
 // which the caller credits to the coinbase.
 func (st *stateTransition) settleFrameGas(receipts []types.FrameReceipt, floorDataGas uint64) (gasUsed, peakUsed uint64, priorityFee *uint256.Int, usage *tracing.TxGasUsage, err error) {
 	msg := st.msg
-	standardGasLimit, err := types.FrameTxStandardGasLimit(msg.Frames, msg.FrameSignatures, msg.From)
+	standardGasLimit, err := types.FrameTxStandardGasLimit(msg.Frames, msg.From)
 	if err != nil {
 		return 0, 0, nil, nil, ErrGasUintOverflow
 	}
@@ -1655,7 +1650,7 @@ func (st *stateTransition) applyFrames(rules params.Rules) (*common.Address, []t
 		MaxCost:              st.frameMaxCost,
 		SigHash:              msg.FrameSigHash,
 		Frames:               msg.Frames,
-		Signatures:           msg.FrameSignatures,
+		Claims:               types.FrameTxClaims(msg.Frames, msg.From, msg.FrameSigHash),
 		ChargeOwners:         make(map[vm.FrameChargeKey]int),
 	}
 	st.evm.TxContext.FrameContext = frameCtx
@@ -1728,6 +1723,20 @@ func (st *stateTransition) applyFrames(rules params.Rules) (*common.Address, []t
 		// depths, and transient storage is discarded between frames.
 		st.evm.TxContext.Origin = caller
 		st.state.ClearTransientStorage()
+
+		if frame.Mode == types.ModeProof {
+			// A proof frame evaluates its verifier; if its claim does not
+			// hold, the transaction is invalid. It is charged its full
+			// execution budget, so its usage does not depend on the proof,
+			// and it leaves nothing behind: its access sets are its own.
+			if !st.verifyClaim(frameCtx, frame, precompiles) {
+				return nil, nil, fmt.Errorf("%w: proof frame claim does not hold", ErrFrameTxInvalidExecution)
+			}
+			logCount := countLogs()
+			frameCtx.Receipts = append(frameCtx.Receipts, types.FrameReceipt{Status: frameStatusSuccess, GasUsed: frame.GasLimits.Execution})
+			logRanges = append(logRanges, frameLogRange{logCount, logCount})
+			continue
+		}
 
 		// Checkpoint at frame entry, before any charge: a failing frame's
 		// context — its state gas, plus any edits it made to earlier
@@ -1822,7 +1831,9 @@ func (st *stateTransition) applyFrames(rules params.Rules) (*common.Address, []t
 // the target's code is how the protocol dispatches the frame. A VERIFY frame
 // whose resolved target has no code then runs the protocol default code
 // instead of an EVM, unless that target is a precompile, which dispatches in
-// every mode. As with an ordinary CALL, a caller that cannot cover the
+// every mode, or a protocol verifier, which halts the frame exceptionally in
+// every mode: only a proof frame, which verifyClaim evaluates instead, may
+// target one. As with an ordinary CALL, a caller that cannot cover the
 // transferred value fails the frame, consuming the gas charged so far; the
 // remaining entry charges — the state gas of a value transfer reviving a
 // dead account and the access for resolving an EIP-7702 delegation — halt
@@ -1856,7 +1867,8 @@ func (st *stateTransition) executeFrame(frameCtx *vm.FrameContext, frame *types.
 	// Codeless, non-precompile targets of VERIFY frames execute the
 	// protocol default code, which draws no execution gas of its own.
 	_, isPrecompile := precompiles[target]
-	if frame.Mode == types.ModeVerify && !isPrecompile && len(code) == 0 {
+	isProtocolVerifier := st.evm.IsProtocolVerifier(target)
+	if frame.Mode == types.ModeVerify && !isPrecompile && !isProtocolVerifier && len(code) == 0 {
 		vmerr := st.runDefaultVerifyFrame(frameCtx, frame, target, &budget)
 		if vmerr != nil && vmerr != vm.ErrExecutionReverted {
 			// The APPROVE could not cover the sender-creation state
@@ -1896,8 +1908,9 @@ func (st *stateTransition) executeFrame(frameCtx *vm.FrameContext, frame *types.
 		}
 	}
 	// Resolving an EIP-7702 delegation loads the delegated code: a warm or
-	// cold account access from the frame's execution budget.
-	if addr, ok := types.ParseDelegation(code); ok {
+	// cold account access from the frame's execution budget. A delegation at
+	// a protocol verifier's address is not followed: the call halts anyway.
+	if addr, ok := types.ParseDelegation(code); ok && !isProtocolVerifier {
 		delegationCost := params.ColdAccountAccessAmsterdam
 		if st.state.AddressInAccessList(addr) {
 			delegationCost = params.WarmAccountAccessAmsterdam
@@ -1934,33 +1947,89 @@ func (st *stateTransition) executeFrame(frameCtx *vm.FrameContext, frame *types.
 
 // runDefaultVerifyFrame executes the EIP-8141 default code for a VERIFY
 // frame whose resolved target has no code: the frame approves the scope
-// allowed by its flags, provided the scope's signature entry is a secp256k1
-// signature over the canonical signature hash whose resolved signer is the
-// frame's resolved target. Frames allowed to approve execution authorize
-// with the entry at index 0; payment-only frames authorize with the entry
-// at index 1. The default code draws no execution gas of its own; it can
-// consume state gas through APPROVE, when incrementing the nonce creates
-// the sender account.
+// allowed by its flags, provided its data is empty and the transaction
+// proves the claim of the secp256k1 protocol verifier for the resolved
+// target as key and the canonical signature hash as msg, as HASCLAIM tests
+// it. The default code draws no execution gas of its own; it can consume
+// state gas through APPROVE, when incrementing the nonce creates the sender
+// account.
 func (st *stateTransition) runDefaultVerifyFrame(frameCtx *vm.FrameContext, frame *types.Frame, target common.Address, budget *vm.GasBudget) error {
 	allowedScope := frame.Flags & types.ApproveScopeMask
 	if allowedScope == types.ApproveNone {
 		return vm.ErrExecutionReverted
 	}
-	sigIndex := 1
-	if allowedScope&types.ApproveExecution != 0 {
-		sigIndex = 0
+	if len(frame.Data) != 0 {
+		return vm.ErrExecutionReverted
 	}
-	hasSignature := false
-	if len(frameCtx.Signatures) > sigIndex {
-		sig := &frameCtx.Signatures[sigIndex]
-		hasSignature = sig.Scheme == types.FrameTxSchemeSecp256k1 &&
-			len(sig.Msg) == 0 &&
-			sig.ResolvedSigner(frameCtx.Sender) == target
-	}
-	if !hasSignature {
+	if !frameCtx.HasClaim(types.AddressClaimKey(params.Secp256k1VerifierAddress), types.AddressClaimKey(target), frameCtx.SigHash) {
 		return vm.ErrExecutionReverted
 	}
 	return vm.FrameApprove(st.state, frameCtx, budget, allowedScope)
+}
+
+// verifyClaim evaluates a proof frame's verifier, returning whether its
+// claim holds.
+//
+// The input is key || msg || proof, the signature hash standing in for a
+// zero msg. A protocol verifier is evaluated natively: its claim holds if
+// the proof is valid and the frame's gas covers the verifier's cost, and it
+// reads no state. Any other verifier is called in the pure context; its
+// claim holds if the call succeeds, whatever it returns. A prefix simulation
+// takes a protocol verifier's claim as holding, see ApplyFramePrefix.
+//
+// The frame has its own access sets, holding only the precompiles and the
+// protocol verifiers, so a contract verifier is always charged cold and
+// nothing it touches stays warm for later frames: its state effects, the
+// warming included, are rolled back when the frame exits. A verifier that is
+// a precompile, has no code, or has a delegation indicator, fails.
+func (st *stateTransition) verifyClaim(frameCtx *vm.FrameContext, frame *types.Frame, precompiles map[common.Address]struct{}) bool {
+	var (
+		verifier      = frame.ResolvedTarget(frameCtx.Sender)
+		budget        = vm.NewFrameGasBudget(frame.GasLimits.Execution, 0)
+		_, precompile = precompiles[verifier]
+		rules         = st.evm.GetRules()
+	)
+	protocolVerifier, isProtocolVerifier := vm.LookupProtocolVerifier(rules, verifier)
+	accessCost := params.ColdAccountAccessAmsterdam
+	if precompile || isProtocolVerifier {
+		accessCost = params.WarmAccountAccessAmsterdam
+	}
+	if !budget.ChargeExecutionOnly(accessCost) {
+		return false
+	}
+	key, msg, proof := frame.ResolveClaim(frameCtx.SigHash)
+	if isProtocolVerifier {
+		if !budget.ChargeExecutionOnly(protocolVerifier.Gas) {
+			return false
+		}
+		if st.prefixOnly {
+			return true
+		}
+		input := make([]byte, 0, params.FrameTxClaimLength+len(proof))
+		input = append(append(append(input, key[:]...), msg[:]...), proof...)
+		return protocolVerifier.Verify(input)
+	}
+	if precompile {
+		return false
+	}
+	code := st.state.GetCode(verifier)
+	if len(code) == 0 {
+		return false
+	}
+	if _, delegated := types.ParseDelegation(code); delegated {
+		return false
+	}
+	// The verifier takes frame.Data with the signature hash in place of a
+	// zero msg; the proof is left in place.
+	input := frame.Data
+	if msg != common.Hash(frame.Data[common.HashLength:params.FrameTxClaimLength]) {
+		input = bytes.Clone(frame.Data)
+		copy(input[common.HashLength:], msg[:])
+	}
+	snapshot := st.state.Snapshot()
+	_, _, err := st.evm.StaticCall(params.FrameTxEntryPoint, verifier, input, budget)
+	st.state.RevertToSnapshot(snapshot)
+	return err == nil
 }
 
 // validateAuthorization validates an EIP-7702 authorization against the state.

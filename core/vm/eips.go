@@ -444,18 +444,10 @@ func enable8141(jt *JumpTable) {
 		minStack:    minStack(2, 1),
 		maxStack:    maxStack(2, 1),
 	}
-	jt[SIGPARAM] = &operation{
-		execute:     opSigParam,
-		constantGas: GasQuickStep,
-		minStack:    minStack(2, 1),
-		maxStack:    maxStack(2, 1),
-	}
-	jt[SIGDATACOPY] = &operation{
-		execute:     opSigDataCopy,
+	jt[HASCLAIM] = &operation{
+		execute:     opHasClaim,
 		constantGas: GasFastestStep,
-		dynamicGas:  gasFrameDataCopy,
-		minStack:    minStack(4, 0),
-		maxStack:    maxStack(4, 0),
-		memorySize:  memoryFrameDataCopy,
+		minStack:    minStack(3, 1),
+		maxStack:    maxStack(3, 1),
 	}
 }

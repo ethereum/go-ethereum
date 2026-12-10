@@ -73,7 +73,6 @@ var stressAddErrors = []error{
 	txpool.ErrReplaceUnderpriced, txpool.ErrTxGasPriceTooLow, txpool.ErrUnderpriced,
 	ErrSenderPending, ErrHeadChanged, ErrClosed, ErrTraceViolation,
 	core.ErrInsufficientFunds, core.ErrNonceTooLow, core.ErrNonceTooHigh, core.ErrFrameTxInvalidExecution,
-	types.ErrFrameTxInvalidSignature, types.ErrFrameTxSignerMismatch,
 }
 
 // auditReserver records double holds and releases of the pool's own senders,
@@ -324,9 +323,13 @@ func (s *poolStress) replacement(rng *rand.Rand, bump bool) *types.Transaction {
 
 func (s *poolStress) forged(rng *rand.Rand) *types.Transaction {
 	inner := poolTxData(s.fresh(rng, nil))
-	sig := &inner.Signatures[rng.IntN(len(inner.Signatures))]
-	sig.Signature = slices.Clone(sig.Signature)
-	sig.Signature[1+rng.IntN(64)] ^= 0x01
+	prefix, err := ClassifyPrefix(inner.Frames, inner.Sender)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	frame := &inner.Frames[rng.IntN(prefix.ProofFrames)]
+	frame.Data = slices.Clone(frame.Data)
+	frame.Data[params.FrameTxClaimLength+1+rng.IntN(64)] ^= 0x01
 	return types.NewTx(inner)
 }
 
@@ -334,7 +337,7 @@ func (s *poolStress) forged(rng *rand.Rand) *types.Transaction {
 // and then fails; every variant has a unique hash.
 func (s *poolStress) burner(rng *rand.Rand) *types.Transaction {
 	return signedPoolTx(s.t, stressBurner, 0, s.nonce(stressBurner), 20+rng.Uint64N(1000), 1+rng.Uint64N(6), nil, func(tx *types.FrameTx) {
-		tx.Frames[0].GasLimits.Execution = MaxVerifyGas - types.FrameTxSignatureGas(&tx.Signatures[0])
+		tx.Frames[len(tx.Frames)-1].GasLimits.Execution = MaxVerifyGas - tx.Frames[0].GasLimits.Execution
 	})
 }
 
@@ -668,7 +671,7 @@ func (s *poolStress) buildBlock(rng *rand.Rand, parent *types.Header, carry []*t
 		if scratch.GetNonce(sender) != tx.Nonce() {
 			continue
 		}
-		prefix, err := ClassifyPrefix(tx.Frames(), sender, tx.FrameSignatures())
+		prefix, err := ClassifyPrefix(tx.Frames(), sender)
 		if err != nil {
 			s.fail("pooled transaction %v has no prefix: %v", tx.Hash(), err)
 			continue
