@@ -107,6 +107,15 @@ const (
 	// so reconnecting does not discard it; least recently charged peers are
 	// forgotten first.
 	maxFrameDebtors = 4096
+
+	// frameNodeRejectThrottle is the debt the node as a whole incurs per
+	// executed rejection, whichever peer delivered it. The per-peer debt
+	// bounds each peer to a share of a core, but not their sum: with enough
+	// peers, every one below its own ceiling, the shares add up to several
+	// cores. The node-wide debt is charged, decays and is slept off like a
+	// peer's, and is held to the same ceiling, so all peers together are
+	// bounded to roughly one executed rejection per 5ms: under one core.
+	frameNodeRejectThrottle = frameRejectThrottle / 8
 )
 
 // frameDebt is a peer's unpaid validation throttle, decaying with wall time.
@@ -258,8 +267,9 @@ type TxFetcher struct {
 	rand     *mrand.Rand         // Randomizer to use in tests instead of map range loops (soft-random)
 	sleep    func(time.Duration) // Delivery throttle, replaced in tests to avoid real sleeping
 
-	debtLock sync.Mutex                       // Protects debts, used outside the fetcher loop
+	debtLock sync.Mutex                       // Protects debts and nodeDebt, used outside the fetcher loop
 	debts    lru.BasicLRU[string, *frameDebt] // Validation throttle debt per peer ID, kept across disconnects
+	nodeDebt frameDebt                        // Validation throttle debt of all peers together
 }
 
 // NewTxFetcher creates a transaction fetcher to retrieve transaction
@@ -438,8 +448,9 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 			end = len(txs)
 		}
 		batch := txs[i:end]
-		// A peer deep in validation debt gets no further validation work, and
-		// its frame transactions stay undelivered, so others may supply them.
+		// A peer deep in validation debt, or any peer while the node as a
+		// whole is, gets no further validation work, and its frame
+		// transactions stay undelivered, so others may supply them.
 		if f.chargeFrameDebt(peer, 0) > frameDebtCeiling {
 			kept := make([]*types.Transaction, 0, len(batch))
 			for _, tx := range batch {
@@ -554,15 +565,23 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 	return nil
 }
 
-// chargeFrameDebt decays the peer's validation debt by the time elapsed since
-// its last update, adds charge, and returns the outstanding debt. Time spent
-// sleeping for the peer pays its debt like any other elapsed time. Fully
-// decayed entries are forgotten.
+// chargeFrameDebt decays the peer's and the node's validation debt by the
+// time elapsed since their last update, adds charge to the peer's and the
+// node's share of it to the node's, and returns the larger outstanding debt.
+// Time spent sleeping for the peer pays its debt like any other elapsed time.
+// Fully decayed entries are forgotten.
 func (f *TxFetcher) chargeFrameDebt(peer string, charge time.Duration) time.Duration {
 	f.debtLock.Lock()
 	defer f.debtLock.Unlock()
 
 	now := f.clock.Now()
+	f.nodeDebt.owed = f.nodeDebt.remaining(now) + charge*frameNodeRejectThrottle/frameRejectThrottle
+	f.nodeDebt.updated = now
+	return max(f.chargePeerFrameDebt(peer, charge, now), f.nodeDebt.owed)
+}
+
+// chargePeerFrameDebt is chargeFrameDebt for the peer's debt alone.
+func (f *TxFetcher) chargePeerFrameDebt(peer string, charge time.Duration, now mclock.AbsTime) time.Duration {
 	if _, oldest, ok := f.debts.GetOldest(); ok && oldest.remaining(now) == 0 {
 		f.debts.RemoveOldest()
 	}
