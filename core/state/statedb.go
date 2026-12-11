@@ -575,6 +575,11 @@ func (s *StateDB) GetTransientState(addr common.Address, key common.Hash) common
 	return s.transientStorage.Get(addr, key)
 }
 
+// GetPendingDelegation returns the pending EIP-7851 target, or zero if unset.
+func (s *StateDB) GetPendingDelegation(addr common.Address) common.Address {
+	return s.pendingDelegations[addr]
+}
+
 // SetPendingDelegation records an EIP-7851 delegation of addr to target,
 // replacing any earlier one for addr. The change is journaled, so a revert
 // restores the earlier value.

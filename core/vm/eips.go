@@ -17,6 +17,7 @@
 package vm
 
 import (
+	"bytes"
 	"fmt"
 	"sort"
 
@@ -43,6 +44,7 @@ var activators = map[int]func(*JumpTable){
 	7843: enable7843,
 	8037: enable8037And8038,
 	8038: enable8037And8038,
+	7851: enable7851,
 }
 
 // EnableEIP enables the given EIP on the config.
@@ -408,37 +410,71 @@ func enable8037And8038(jt *JumpTable) {
 	jt[SELFDESTRUCT].dynamicGas = gasSelfdestruct8037And8038
 }
 
-// opSetSelfDelegate records an EIP-7851 delegation of the current account,
-// written once the top-level frame ends.
-func opSetSelfDelegate(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+// checkSelfDelegate returns the current account's stored code if it may
+// schedule a delegation to target.
+func checkSelfDelegate(evm *EVM, addr, target common.Address) ([]byte, error) {
+	// Executed in a static context => exceptional halt
 	if evm.readOnly {
 		return nil, ErrWriteProtection
 	}
-	// The account's stored code must be a delegation. Under DELEGATECALL the
-	// running code belongs to someone else, so don't look at that.
-	addr := scope.Contract.Address()
-	if _, ok := types.ParseDelegation(evm.StateDB.GetCode(addr)); !ok {
+	// Code is not a 23-byte delegation indicator starting with 0xef0100 or 0xef0101,
+	// exceptional halt.
+	//
+	// Let code be the raw account code stored in state for authority, not the code
+	// obtained by following the delegation indicator for the current frame.
+	code := evm.StateDB.GetCode(addr)
+	if _, ok := types.ParseDelegation(code); !ok {
 		return nil, ErrSelfDelegateNoDelegation
 	}
-	delegate := scope.Stack.peek()
-	target := common.Address(delegate.Bytes20())
-
-	// A zero delegate changes nothing and pushes 0.
+	// delegate_address == address(0) => exceptional halt
 	if target == (common.Address{}) {
-		delegate.Clear()
-		return nil, nil
+		return nil, ErrSelfDelegateZeroTarget
 	}
+	return code, nil
+}
+
+func gasSetSelfDelegate(evm *EVM, contract *Contract, stack *Stack, _ *Memory, _ uint64) (GasCosts, error) {
+	var (
+		addr   = contract.Address()
+		target = common.Address(stack.peek().Bytes20())
+	)
+	code, err := checkSelfDelegate(evm, addr, target)
+	if err != nil {
+		return GasCosts{}, nil
+	}
+	// If indicator differs from the pending delegation indicator of authority,
+	// or from code if none is pending, charge SETSELFDELEGATE_WRITE_GAS.
+	if pending := evm.StateDB.GetPendingDelegation(addr); pending != (common.Address{}) {
+		if pending == target {
+			return GasCosts{}, nil
+		}
+	} else if bytes.Equal(code, types.AddressToEIP7851Delegation(target)) {
+		return GasCosts{}, nil
+	}
+	return GasCosts{ExecutionGas: params.SetSelfDelegateWriteGas}, nil
+}
+
+// opSetSelfDelegate schedules an EIP-7851 delegation and exits the frame
+// successfully with empty return data. The write is deferred to the end of
+// the top-level frame.
+func opSetSelfDelegate(_ *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+	addr := scope.Contract.Address()
+	target := common.Address(scope.Stack.peek().Bytes20())
+	if _, err := checkSelfDelegate(evm, addr, target); err != nil {
+		return nil, err
+	}
+	scope.Stack.pop()
 	evm.StateDB.SetPendingDelegation(addr, target)
-	delegate.SetOne()
-	return nil, nil
+	return nil, errStopToken
 }
 
 // enable7851 enables the SETSELFDELEGATE opcode as specified in EIP-7851.
 func enable7851(jt *JumpTable) {
 	jt[SETSELFDELEGATE] = &operation{
 		execute:     opSetSelfDelegate,
-		constantGas: params.SetSelfDelegateGas,
-		minStack:    minStack(1, 1),
-		maxStack:    maxStack(1, 1),
+		constantGas: params.WarmAccountAccessAmsterdam,
+		dynamicGas:  gasSetSelfDelegate,
+		minStack:    minStack(1, 0),
+		maxStack:    maxStack(1, 0),
 	}
 }

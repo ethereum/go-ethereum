@@ -46,6 +46,7 @@ func bogotaConfig() *params.ChainConfig {
 func apply7851(t *testing.T, sdb *state.StateDB, tx *types.Transaction, hooks *tracing.Hooks) (*ExecutionResult, error) {
 	t.Helper()
 	cfg := bogotaConfig()
+
 	ctx := vm.BlockContext{
 		CanTransfer:      CanTransfer,
 		Transfer:         Transfer,
@@ -105,115 +106,149 @@ func TestEIP7851SetSelfDelegate(t *testing.T) {
 		x = common.HexToAddress("0xc0de")
 		y = common.HexToAddress("0xbeef")
 
-		// Code run by the delegated accounts below.
-		record    = common.HexToAddress("0xa1") // sets delegate from calldata, stores the result and its own code hash
-		set       = common.HexToAddress("0xa2") // sets delegate from calldata
-		setRevert = common.HexToAddress("0xa3") // sets delegate from calldata, then reverts
-		nested    = common.HexToAddress("0xa4") // sets x, then DELEGATECALLs setY
-		setY      = common.HexToAddress("0xa5") // sets y, then reverts
+		set             = common.HexToAddress("0xa1")
+		setInSubcall    = common.HexToAddress("0xa2")
+		overwriteRevert = common.HexToAddress("0xa3")
+		setter          = common.HexToAddress("0x1001")
+		nester          = common.HexToAddress("0x1002")
+		disabled        = common.HexToAddress("0x1003")
+		observer        = common.HexToAddress("0xb1")
+		staticCaller    = common.HexToAddress("0xb2")
+		revertCaller    = common.HexToAddress("0xb3")
+		catcher         = common.HexToAddress("0xb4")
 
-		recorder = common.HexToAddress("0x1001")
-		setter   = common.HexToAddress("0x1002")
-		reverter = common.HexToAddress("0x1003")
-		nester   = common.HexToAddress("0x1004")
-		disabled = common.HexToAddress("0x1005") // already holds an EIP-7851 delegation
-
-		staticCaller = common.HexToAddress("0xb1") // STATICCALLs setter with x
-		caller       = common.HexToAddress("0xb2") // CALLs reverter with x, then stops
-
-		ind   = types.AddressToEIP7702Delegation
-		ind51 = types.AddressToEIP7851Delegation
+		ind7702 = types.AddressToEIP7702Delegation
+		ind7851 = types.AddressToEIP7851Delegation
 	)
-	recordCode := program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Push(0).Op(vm.SSTORE, vm.ADDRESS, vm.EXTCODEHASH).Push(1).Op(vm.SSTORE).Bytes()
+	// The explicit return is reachable only if SETSELFDELEGATE fails to end the frame.
+	setCode := program.New().Push0().Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).ReturnData([]byte{1}).Bytes()
+	callSetter := func() *program.Program {
+		return program.New().Mstore(pad7851(x), 0).Call(nil, setter, 0, 0, 32, 0, 0)
+	}
 	alloc := senderAlloc(types.GenesisAlloc{
-		record:    {Code: recordCode},
-		set:       {Code: program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Bytes()},
-		setRevert: {Code: program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Push(0).Push(0).Op(vm.REVERT).Bytes()},
-		nested:    {Code: program.New().Push(x).Op(vm.SETSELFDELEGATE, vm.POP).DelegateCall(nil, setY, 0, 0, 0, 0).Bytes()},
-		setY:      {Code: program.New().Push(y).Op(vm.SETSELFDELEGATE).Push(0).Push(0).Op(vm.REVERT).Bytes()},
+		// set runs SETSELFDELEGATE with the target supplied in calldata.
+		set: {Code: setCode},
 
-		recorder: {Code: ind(record)},
-		setter:   {Code: ind(set)},
-		reverter: {Code: ind(setRevert)},
-		nester:   {Code: ind(nested)},
-		disabled: {Code: ind51(record)},
+		// setInSubcall records x, then calls overwriteRevert in the same account
+		// context and returns its revert data.
+		setInSubcall: {Code: program.New().Mstore(pad7851(x), 0).
+			DelegateCall(nil, set, 0, 32, 0, 0).Op(vm.POP).
+			DelegateCall(nil, overwriteRevert, 0, 0, 0, 32).Return(0, 32).Bytes()},
 
-		staticCaller: {Code: program.New().Mstore(pad7851(x), 0).StaticCall(nil, setter, 0, 32, 0, 0).Bytes()},
-		caller:       {Code: program.New().Mstore(pad7851(x), 0).Call(nil, reverter, 0, 0, 32, 0, 0).Bytes()},
+		// overwriteRevert records y in a subcall, then rolls it back. The revert
+		// data contains the subcall's success bit to prove it ran.
+		overwriteRevert: {Code: program.New().Mstore(pad7851(y), 0).
+			DelegateCall(nil, set, 0, 32, 0, 0).Push0().Op(vm.MSTORE).Push(32).Push0().Op(vm.REVERT).Bytes()},
+
+		// setter starts with an EIP-7702 delegation to set.
+		setter: {Code: ind7702(set)},
+
+		// nester runs the nested rollback and should keep x as its new delegate.
+		nester: {Code: ind7702(setInSubcall)},
+
+		// disabled starts with an EIP-7851 delegation and exercises redelegation.
+		disabled: {Code: ind7851(set)},
+
+		// observer reads setter's code hash after the call, while the write is pending.
+		observer: {Code: callSetter().Push(setter).Op(vm.EXTCODEHASH).Push0().Op(vm.MSTORE).Return(0, 32).Bytes()},
+
+		// staticCaller returns the success bit from calling setter in a static context.
+		staticCaller: {Code: program.New().Mstore(pad7851(x), 0).StaticCall(nil, setter, 0, 32, 0, 0).
+			Push0().Op(vm.MSTORE).Return(0, 32).Bytes()},
+
+		// revertCaller calls setter, then reverts with the call's success bit.
+		revertCaller: {Code: callSetter().Push0().Op(vm.MSTORE).Push(32).Push0().Op(vm.REVERT).Bytes()},
+
+		// catcher returns that revert data from a successful top-level frame.
+		catcher: {Code: program.New().Call(nil, revertCaller, 0, 0, 0, 0, 32).Return(0, 32).Bytes()},
 	})
-	callSetter := program.New().Mstore(pad7851(x), 0).Call(nil, setter, 0, 0, 32, 0, 0).Bytes()
+	callSucceeded := common.LeftPadBytes([]byte{1}, 32)
 
 	for _, tc := range []struct {
 		name    string
 		tx      *types.Transaction
 		account common.Address
-		code    []byte                      // account code after the transaction
-		slots   map[common.Hash]common.Hash // account storage after the transaction
+		code    []byte // account code after the transaction
+		output  []byte
+		err     error
 	}{
 		{
-			// The frame still sees the old code, and the instruction pushes 1.
-			name:    "written when the frame ends",
-			tx:      callTx(0, recorder, 0, 300_000, pad7851(x)),
-			account: recorder,
-			code:    ind51(x),
-			slots:   map[common.Hash]common.Hash{{31: 0}: {31: 1}, {31: 1}: crypto.Keccak256Hash(ind(record))},
+			name:    "exits the frame with empty return data",
+			tx:      callTx(0, setter, 0, 300_000, pad7851(x)),
+			account: setter,
+			code:    ind7851(x),
 		},
 		{
-			name:    "zero delegate changes nothing",
-			tx:      callTx(0, recorder, 0, 300_000, pad7851(common.Address{})),
-			account: recorder,
-			code:    ind(record),
-			slots:   map[common.Hash]common.Hash{{31: 0}: {}},
+			name:    "caller observes old code until the top-level frame ends",
+			tx:      callTx(0, observer, 0, 300_000, nil),
+			account: setter,
+			code:    ind7851(x),
+			output:  crypto.Keccak256(ind7702(set)),
+		},
+		{
+			name:    "halts on a zero delegate",
+			tx:      callTx(0, setter, 0, 300_000, pad7851(common.Address{})),
+			account: setter,
+			code:    ind7702(set),
+			err:     vm.ErrSelfDelegateZeroTarget,
 		},
 		{
 			name:    "halts without a delegation",
-			tx:      callTx(0, record, 0, 300_000, pad7851(x)),
-			account: record,
-			code:    recordCode,
+			tx:      callTx(0, set, 0, 300_000, pad7851(x)),
+			account: set,
+			code:    setCode,
+			err:     vm.ErrSelfDelegateNoDelegation,
 		},
 		{
 			name:    "disabled account delegates again",
 			tx:      callTx(0, disabled, 0, 300_000, pad7851(x)),
 			account: disabled,
-			code:    ind51(x),
+			code:    ind7851(x),
 		},
 		{
 			name:    "halts in a static call",
 			tx:      callTx(0, staticCaller, 0, 300_000, nil),
 			account: setter,
-			code:    ind(set),
+			code:    ind7702(set),
+			output:  make([]byte, 32),
 		},
 		{
 			name:    "reverted call drops it",
-			tx:      callTx(0, caller, 0, 300_000, nil),
-			account: reverter,
-			code:    ind(setRevert),
+			tx:      callTx(0, catcher, 0, 300_000, nil),
+			account: setter,
+			code:    ind7702(set),
+			output:  callSucceeded,
 		},
 		{
 			name:    "revert restores the earlier delegate",
 			tx:      callTx(0, nester, 0, 300_000, nil),
 			account: nester,
-			code:    ind51(x),
+			code:    ind7851(x),
+			output:  callSucceeded,
 		},
 		{
 			name:    "written by a creation transaction",
-			tx:      createTx(0, 500_000, callSetter),
+			tx:      createTx(0, 500_000, callSetter().Bytes()),
 			account: setter,
-			code:    ind51(x),
+			code:    ind7851(x),
 		},
 	} {
-		sdb := mkState(alloc)
-		if _, err := apply7851(t, sdb, tc.tx, nil); err != nil {
-			t.Fatalf("%s: %v", tc.name, err)
-		}
-		if code := sdb.GetCode(tc.account); !bytes.Equal(code, tc.code) {
-			t.Errorf("%s: code %x, want %x", tc.name, code, tc.code)
-		}
-		for slot, want := range tc.slots {
-			if have := sdb.GetState(tc.account, slot); have != want {
-				t.Errorf("%s: slot %x is %x, want %x", tc.name, slot, have, want)
+		t.Run(tc.name, func(t *testing.T) {
+			sdb := mkState(alloc)
+			res, err := apply7851(t, sdb, tc.tx, nil)
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
+			if !errors.Is(res.Err, tc.err) {
+				t.Errorf("execution error %v, want %v", res.Err, tc.err)
+			}
+			if !bytes.Equal(res.ReturnData, tc.output) {
+				t.Errorf("return data %x, want %x", res.ReturnData, tc.output)
+			}
+			if code := sdb.GetCode(tc.account); !bytes.Equal(code, tc.code) {
+				t.Errorf("code %x, want %x", code, tc.code)
+			}
+		})
 	}
 }
 
