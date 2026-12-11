@@ -499,7 +499,7 @@ func (api *BlockChainAPI) GetHeaderByNumber(ctx context.Context, number rpc.Bloc
 	}
 	header, err := api.b.HeaderByNumber(ctx, number)
 	if err != nil {
-		if errors.Is(err, ErrSafeBlockNotFound) || errors.Is(err, ErrFinalizedBlockNotFound) {
+		if isUnresolvedTag(err) {
 			return nil, nil
 		}
 		return nil, err
@@ -508,6 +508,13 @@ func (api *BlockChainAPI) GetHeaderByNumber(ctx context.Context, number rpc.Bloc
 		return nil, nil
 	}
 	return RPCMarshalHeader(header), nil
+}
+
+// isUnresolvedTag reports whether err says that the safe or finalized tag
+// cannot be resolved to a block yet. Per the specification, the method then
+// responds as it does for an unknown block.
+func isUnresolvedTag(err error) bool {
+	return errors.Is(err, ErrSafeBlockNotFound) || errors.Is(err, ErrFinalizedBlockNotFound)
 }
 
 // GetHeaderByHash returns the requested header by hash.
@@ -526,8 +533,14 @@ func (api *BlockChainAPI) GetHeaderByHash(ctx context.Context, hash common.Hash)
 //   - When number is -4 the chain safe block is returned.
 //   - When fullTx is true all transactions in the block are returned, otherwise
 //     only the transaction hash is returned.
+//
+// Per the specification, the result is null for a safe or finalized tag that
+// cannot be resolved to a block.
 func (api *BlockChainAPI) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber, fullTx bool) (map[string]interface{}, error) {
 	block, err := api.b.BlockByNumber(ctx, number)
+	if isUnresolvedTag(err) {
+		return nil, nil
+	}
 	if block != nil && err == nil {
 		response := RPCMarshalBlock(block, true, fullTx, api.b.ChainConfig())
 		if number == rpc.PendingBlockNumber {
@@ -679,6 +692,9 @@ func (api *BlockChainAPI) GetBlockReceipts(ctx context.Context, blockNrOrHash rp
 		}
 	} else {
 		block, err = api.b.BlockByNumberOrHash(ctx, blockNrOrHash)
+		if isUnresolvedTag(err) {
+			return nil, nil
+		}
 		if block == nil || err != nil {
 			return nil, err
 		}
@@ -1475,6 +1491,9 @@ func NewTransactionAPI(b Backend, nonceLock *AddrLocker) *TransactionAPI {
 // GetBlockTransactionCountByNumber returns the number of transactions in the block with the given block number.
 func (api *TransactionAPI) GetBlockTransactionCountByNumber(ctx context.Context, blockNr rpc.BlockNumber) (*hexutil.Uint, error) {
 	block, err := api.b.BlockByNumber(ctx, blockNr)
+	if isUnresolvedTag(err) {
+		return nil, nil
+	}
 	if block != nil {
 		n := hexutil.Uint(len(block.Transactions()))
 		return &n, nil
@@ -1495,6 +1514,9 @@ func (api *TransactionAPI) GetBlockTransactionCountByHash(ctx context.Context, b
 // GetTransactionByBlockNumberAndIndex returns the transaction for the given block number and index.
 func (api *TransactionAPI) GetTransactionByBlockNumberAndIndex(ctx context.Context, blockNr rpc.BlockNumber, index hexutil.Uint) (*RPCTransaction, error) {
 	block, err := api.b.BlockByNumber(ctx, blockNr)
+	if isUnresolvedTag(err) {
+		return nil, nil
+	}
 	if block != nil {
 		return newRPCTransactionFromBlockIndex(block, uint64(index), api.b.ChainConfig()), nil
 	}
