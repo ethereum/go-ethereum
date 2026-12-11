@@ -18,9 +18,6 @@ package vm
 
 import (
 	"bytes"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"errors"
 	"math/big"
 	"testing"
@@ -30,11 +27,17 @@ import (
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/crypto/leansphincs"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 )
 
+// TestLeanSphincsVerifier checks the verifier against the vectors of the
+// execution specs, and against the package's own signer.
 func TestLeanSphincsVerifier(t *testing.T) {
+	if params.LeanSphincsPublicKeyLength != leansphincs.PublicKeySize || params.LeanSphincsSignatureLength != leansphincs.SignatureSize {
+		t.Fatalf("params sizes %d/%d, crypto/leansphincs sizes %d/%d", params.LeanSphincsPublicKeyLength, params.LeanSphincsSignatureLength, leansphincs.PublicKeySize, leansphincs.SignatureSize)
+	}
 	v := protocolVerifiersBogota[params.LeanSphincsVerifierAddress]
 	valid, err := loadJson("leanSphincsVerify")
 	if err != nil {
@@ -55,6 +58,38 @@ func TestLeanSphincsVerifier(t *testing.T) {
 	for _, test := range invalid {
 		if v.Verify(common.Hex2Bytes(test.Input)) {
 			t.Errorf("%s: invalid proof accepted", test.Name)
+		}
+	}
+
+	key, err := leansphincs.GenerateKey(crypto.Keccak256([]byte("leanSPHINCS")), leansphincs.Standard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk := key.PublicKey()
+	msg := crypto.Keccak256([]byte("msg"))
+	sig, err := key.Sign(append(bytes.Clone(msg), 0, 0, 0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := func(key, msg, pk, sig []byte) []byte {
+		return bytes.Join([][]byte{key, msg, pk, sig}, nil)
+	}
+	otherSig, _ := key.Sign(append(bytes.Clone(msg), 0, 0, 0, 1))
+	for _, test := range []struct {
+		name  string
+		input []byte
+		want  bool
+	}{
+		{"valid", input(crypto.Keccak256(pk), msg, pk, sig), true},
+		{"key is the address of pk", input(common.LeftPadBytes(crypto.Keccak256(pk)[12:], 32), msg, pk, sig), false},
+		{"other key", input(make([]byte, 32), msg, pk, sig), false},
+		{"other message", input(crypto.Keccak256(pk), make([]byte, 32), pk, sig), false},
+		{"message padded with one", input(crypto.Keccak256(pk), msg, pk, otherSig), false},
+		{"one byte short", input(crypto.Keccak256(pk), msg, pk, sig[1:]), false},
+		{"one byte long", append(input(crypto.Keccak256(pk), msg, pk, sig), 0), false},
+	} {
+		if got := v.Verify(test.input); got != test.want {
+			t.Errorf("%s: got %v, want %v", test.name, got, test.want)
 		}
 	}
 }
@@ -79,38 +114,6 @@ func TestSecp256k1Verifier(t *testing.T) {
 		{"recovery id 27", input(signer, sig[64]+27, sig[:64]), false},
 		{"other signer", input(make([]byte, 32), sig[64], sig[:64]), false},
 		{"one byte long", append(input(signer, sig[64], sig[:64]), 0), false},
-	} {
-		if got := verify(test.input); got != test.want {
-			t.Errorf("%s: got %v, want %v", test.name, got, test.want)
-		}
-	}
-}
-
-func TestP256Verifier(t *testing.T) {
-	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	msg := crypto.Keccak256([]byte("msg"))
-	r, s, _ := ecdsa.Sign(rand.Reader, key, msg)
-	n := elliptic.P256().Params().N
-	if s.Cmp(new(big.Int).Rsh(n, 1)) > 0 {
-		s.Sub(n, s)
-	}
-	q := append(key.X.FillBytes(make([]byte, 32)), key.Y.FillBytes(make([]byte, 32))...)
-	signer := common.LeftPadBytes(crypto.Keccak256(q)[12:], 32)
-	input := func(key []byte, s *big.Int, q []byte) []byte {
-		return bytes.Join([][]byte{key, msg, r.FillBytes(make([]byte, 32)), s.FillBytes(make([]byte, 32)), q}, nil)
-	}
-	offCurve := append(bytes.Clone(q[:32]), make([]byte, 32)...)
-	verify := protocolVerifiersBogota[params.P256VerifierAddress].Verify
-	for _, test := range []struct {
-		name  string
-		input []byte
-		want  bool
-	}{
-		{"valid", input(signer, s, q), true},
-		{"high s", input(signer, new(big.Int).Sub(n, s), q), false},
-		{"other signer", input(make([]byte, 32), s, q), false},
-		{"off-curve key", input(common.LeftPadBytes(crypto.Keccak256(offCurve)[12:], 32), s, offCurve), false},
-		{"one byte long", append(input(signer, s, q), 0), false},
 	} {
 		if got := verify(test.input); got != test.want {
 			t.Errorf("%s: got %v, want %v", test.name, got, test.want)

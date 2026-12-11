@@ -18,14 +18,12 @@ package vm
 
 import (
 	"bytes"
-	"crypto/elliptic"
 	"errors"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/leansphincs"
-	"github.com/ethereum/go-ethereum/crypto/secp256r1"
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -41,7 +39,6 @@ type ProtocolVerifier struct {
 // protocolVerifiersBogota are the protocol verifiers active in Bogota.
 var protocolVerifiersBogota = map[common.Address]ProtocolVerifier{
 	params.Secp256k1VerifierAddress:   {Gas: params.Secp256k1VerifierGas, Verify: secp256k1Verifier},
-	params.P256VerifierAddress:        {Gas: params.P256VerifierGas, Verify: p256Verifier},
 	params.LeanSphincsVerifierAddress: {Gas: params.LeanSphincsVerifierGas, Verify: leanSphincsVerifier},
 }
 
@@ -92,30 +89,19 @@ func secp256k1Verifier(input []byte) bool {
 	return bytes.Equal(input[:32], common.LeftPadBytes(crypto.Keccak256(pub[1:])[12:], 32))
 }
 
-// p256Verifier implements the P256_VERIFIER protocol verifier: it reports
-// whether proof, r || s || qx || qy with low s, is a P-256 signature of msg by
-// the public key whose address, keccak256(qx || qy)[12:], is key.
-func p256Verifier(input []byte) bool {
-	if len(input) != params.FrameTxClaimLength+128 {
-		return false
-	}
-	r, s := new(big.Int).SetBytes(input[64:96]), new(big.Int).SetBytes(input[96:128])
-	n := elliptic.P256().Params().N
-	if r.Sign() == 0 || r.Cmp(n) >= 0 || s.Sign() == 0 || s.Cmp(new(big.Int).Rsh(n, 1)) > 0 {
-		return false
-	}
-	if !bytes.Equal(input[:32], common.LeftPadBytes(crypto.Keccak256(input[128:192])[12:], 32)) {
-		return false
-	}
-	x, y := new(big.Int).SetBytes(input[128:160]), new(big.Int).SetBytes(input[160:192])
-	return secp256r1.Verify(input[32:64], r, s, x, y)
-}
-
 // leanSphincsVerifier implements the LEANSPHINCS_VERIFIER protocol verifier: it
-// reports whether proof is a valid leanSPHINCS signature of msg under key.
+// reports whether proof, pk || signature, is a leanSPHINCS signature of msg
+// followed by four zero bytes under the public key pk whose hash, keccak256(pk),
+// is key.
 func leanSphincsVerifier(input []byte) bool {
-	if len(input) != leansphincs.PublicKeySize+leansphincs.MessageSize+leansphincs.SignatureSize {
+	if len(input) != params.FrameTxClaimLength+params.LeanSphincsPublicKeyLength+params.LeanSphincsSignatureLength {
 		return false
 	}
-	return leansphincs.Verify(input[:32], input[32:64], input[64:])
+	pk := input[64 : 64+params.LeanSphincsPublicKeyLength]
+	if !bytes.Equal(input[:32], crypto.Keccak256(pk)) {
+		return false
+	}
+	var msg [leansphincs.MessageSize]byte
+	copy(msg[:], input[32:64])
+	return leansphincs.Verify(pk, msg[:], input[64+params.LeanSphincsPublicKeyLength:])
 }
