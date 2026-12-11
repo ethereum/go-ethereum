@@ -231,6 +231,9 @@ func (api *ConsensusAPI) ForkchoiceUpdatedV4(ctx context.Context, update engine.
 
 // verifyAttributesV2 checks the payload attributes given to forkchoiceUpdatedV2.
 func (api *ConsensusAPI) verifyAttributesV2(params *engine.PayloadAttributes) error {
+	if err := checkWithdrawals(params.Withdrawals); err != nil {
+		return err
+	}
 	switch {
 	case params.BeaconRoot != nil:
 		return attributesErr("unexpected beacon root")
@@ -246,6 +249,9 @@ func (api *ConsensusAPI) verifyAttributesV2(params *engine.PayloadAttributes) er
 
 // verifyAttributesV3 checks the payload attributes given to forkchoiceUpdatedV3.
 func (api *ConsensusAPI) verifyAttributesV3(params *engine.PayloadAttributes) error {
+	if err := checkWithdrawals(params.Withdrawals); err != nil {
+		return err
+	}
 	switch {
 	case params.Withdrawals == nil:
 		return attributesErr("missing withdrawals")
@@ -259,6 +265,9 @@ func (api *ConsensusAPI) verifyAttributesV3(params *engine.PayloadAttributes) er
 
 // verifyAttributesV4 checks the payload attributes given to forkchoiceUpdatedV4.
 func (api *ConsensusAPI) verifyAttributesV4(params *engine.PayloadAttributes) error {
+	if err := checkWithdrawals(params.Withdrawals); err != nil {
+		return err
+	}
 	switch {
 	case params.Withdrawals == nil:
 		return attributesErr("missing withdrawals")
@@ -270,6 +279,18 @@ func (api *ConsensusAPI) verifyAttributesV4(params *engine.PayloadAttributes) er
 		return attributesErr("missing target gas limit")
 	case !api.checkFork(params.Timestamp, forks.Amsterdam, forks.BPO3, forks.BPO4, forks.BPO5, forks.Bogota):
 		return unsupportedForkErr("fcuV4 must only be called for amsterdam payloads")
+	}
+	return nil
+}
+
+// checkWithdrawals rejects null entries in the withdrawals list. The engine API
+// schema only allows withdrawal objects, but JSON decoding accepts null entries
+// as nil pointers, which payload building would dereference.
+func checkWithdrawals(withdrawals []*types.Withdrawal) error {
+	for i, w := range withdrawals {
+		if w == nil {
+			return attributesErr(fmt.Sprintf("withdrawal %d is null", i))
+		}
 	}
 	return nil
 }
