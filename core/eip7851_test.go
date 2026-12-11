@@ -99,6 +99,54 @@ func TestEIP7851DisabledKey(t *testing.T) {
 	}
 }
 
+func TestEIP7851DelegationFork(t *testing.T) {
+	const (
+		forkTime = 15
+		gasLimit = 100_000
+	)
+	var (
+		account = common.HexToAddress("0x1001")
+		target  = common.HexToAddress("0xc0de")
+	)
+	for _, tc := range []struct {
+		name      string
+		timestamp uint64
+		code      []byte
+		delegated bool
+	}{
+		{"EIP-7851 before Bogota", forkTime - 1, types.AddressToEIP7851Delegation(target), false},
+		{"EIP-7851 at Bogota", forkTime, types.AddressToEIP7851Delegation(target), true},
+		{"EIP-7702 before Bogota", forkTime - 1, types.AddressToEIP7702Delegation(target), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newBALTestEnv(types.GenesisAlloc{
+				account: {Code: tc.code},
+				target:  {Code: []byte{byte(vm.STOP)}},
+			})
+			env.cfg.BogotaTime = new(uint64)
+			*env.cfg.BogotaTime = forkTime
+
+			accessList, receipts := env.run(t, func(g *BlockGen) {
+				g.OffsetTime(int64(tc.timestamp) - int64(g.Timestamp()))
+				g.AddTx(env.tx(0, &account, common.Big0, gasLimit, 0, nil))
+			})
+			// The raw 0xef byte halts exceptionally. A delegation executes STOP
+			// after paying for both the recipient and cold target accesses.
+			wantStatus, wantGas := uint64(types.ReceiptStatusFailed), uint64(gasLimit)
+			if tc.delegated {
+				wantStatus = types.ReceiptStatusSuccessful
+				wantGas = params.TxBaseCost2780 + 2*params.ColdAccountAccessAmsterdam
+			}
+			if got := receipts[0]; got.Status != wantStatus || got.GasUsed != wantGas {
+				t.Errorf("receipt status %d and gas used %d, want %d and %d", got.Status, got.GasUsed, wantStatus, wantGas)
+			}
+			if got := findAccount(accessList, target) != nil; got != tc.delegated {
+				t.Errorf("delegation target present in BAL = %t, want %t", got, tc.delegated)
+			}
+		})
+	}
+}
+
 // TestEIP7851SetSelfDelegate checks when SETSELFDELEGATE ends up writing the
 // account's code.
 func TestEIP7851SetSelfDelegate(t *testing.T) {

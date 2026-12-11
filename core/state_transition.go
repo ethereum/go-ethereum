@@ -925,12 +925,9 @@ func (st *stateTransition) executeCall(rules params.Rules, value *uint256.Int) (
 		// Apply EIP-7702 authorizations.
 		st.applyAuthorizations(rules, msg.SetCodeAuthorizations)
 
-		// Perform convenience warming of sender's delegation target. Although the
-		// sender is already warmed in Prepare(..), it's possible a delegation to
-		// the account was deployed during this transaction. To handle correctly,
-		// simply wait until the final state of delegations is determined before
-		// performing the resolution and warming.
-		if addr, ok := types.ParseDelegation(st.state.GetCode(*msg.To)); ok {
+		// Warm the recipient's delegation target after processing authorizations,
+		// which may have changed the recipient's delegation.
+		if addr, ok := types.ParseDelegationForFork(st.state.GetCode(*msg.To), rules.IsBogota); ok {
 			st.state.AddAddressToAccessList(addr)
 		}
 	}
@@ -1021,7 +1018,7 @@ func (st *stateTransition) chargeRuntimeGas(cost vm.GasCosts) bool {
 //   - if the recipient is EIP-161 empty and the transaction carries value,
 //     the durable state growth of the new account;
 //
-//   - if the recipient is an EIP-7702 delegated account, resolving the
+//   - if the recipient is a delegated account, resolving the
 //     delegation loads the target's code: a cold account access, or a warm
 //     access if the target is already warm.
 //
@@ -1039,7 +1036,7 @@ func (st *stateTransition) chargeCallRecipientEIP2780(value *uint256.Int) bool {
 			return false
 		}
 	}
-	if target, delegated := types.ParseDelegation(st.state.GetCode(to)); delegated {
+	if target, delegated := types.ParseDelegationForFork(st.state.GetCode(to), st.evm.GetRules().IsBogota); delegated {
 		// Pay the delegation-target access before the target is warmed and
 		// its code resolved (loaded).
 		cost := vm.GasCosts{ExecutionGas: params.ColdAccountAccessAmsterdam}

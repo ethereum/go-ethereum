@@ -44,7 +44,13 @@ var EIP7851DelegationPrefix = []byte{0xef, 0x01, 0x01}
 // ParseDelegation tries to parse the address from a delegation slice. It
 // accepts both the EIP-7702 and the EIP-7851 prefix.
 func ParseDelegation(b []byte) (common.Address, bool) {
-	if len(b) != 23 || !(bytes.HasPrefix(b, EIP7702DelegationPrefix) || bytes.HasPrefix(b, EIP7851DelegationPrefix)) {
+	return ParseDelegationForFork(b, true)
+}
+
+// ParseDelegationForFork parses EIP-7702 indicators and accepts EIP-7851
+// indicators when Bogota is active.
+func ParseDelegationForFork(b []byte, isBogota bool) (common.Address, bool) {
+	if len(b) != 23 || !(bytes.HasPrefix(b, EIP7702DelegationPrefix) || (isBogota && bytes.HasPrefix(b, EIP7851DelegationPrefix))) {
 		return common.Address{}, false
 	}
 	return common.BytesToAddress(b[DelegationPrefixLength:]), true
