@@ -607,6 +607,13 @@ func (s *StateDB) setPendingDelegation(addr, target common.Address) {
 	s.pendingDelegations[addr] = target
 }
 
+// PendingDelegation returns the delegate of the EIP-7851 delegation pending
+// for addr, if one is.
+func (s *StateDB) PendingDelegation(addr common.Address) (common.Address, bool) {
+	target, ok := s.pendingDelegations[addr]
+	return target, ok
+}
+
 // ApplyPendingDelegations writes the pending EIP-7851 delegations as code and
 // clears them. It is called when a top-level frame ends without error.
 func (s *StateDB) ApplyPendingDelegations() {

@@ -118,6 +118,10 @@ func (s *hookedStateDB) SetPendingDelegation(addr, target common.Address) {
 	s.inner.SetPendingDelegation(addr, target)
 }
 
+func (s *hookedStateDB) PendingDelegation(addr common.Address) (common.Address, bool) {
+	return s.inner.PendingDelegation(addr)
+}
+
 func (s *hookedStateDB) ApplyPendingDelegations() {
 	s.inner.applyPendingDelegations(s.SetCode)
 }

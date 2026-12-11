@@ -61,6 +61,10 @@ type StateDB interface {
 	// written once the top-level frame ends.
 	SetPendingDelegation(addr, target common.Address)
 
+	// PendingDelegation returns the delegate of the EIP-7851 delegation
+	// pending for addr, if one is.
+	PendingDelegation(addr common.Address) (common.Address, bool)
+
 	// ApplyPendingDelegations writes the pending EIP-7851 delegations as code
 	// and clears them.
 	ApplyPendingDelegations()

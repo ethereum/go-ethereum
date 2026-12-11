@@ -30,7 +30,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/core/vm/program"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 )
@@ -100,49 +99,47 @@ func TestEIP7851DisabledKey(t *testing.T) {
 }
 
 // TestEIP7851SetSelfDelegate checks when SETSELFDELEGATE ends up writing the
-// account's code.
+// account's code, and that it ends the frame like RETURN.
 func TestEIP7851SetSelfDelegate(t *testing.T) {
 	var (
 		x = common.HexToAddress("0xc0de")
 		y = common.HexToAddress("0xbeef")
 
 		// Code run by the delegated accounts below.
-		record    = common.HexToAddress("0xa1") // sets delegate from calldata, stores the result and its own code hash
-		set       = common.HexToAddress("0xa2") // sets delegate from calldata
-		setRevert = common.HexToAddress("0xa3") // sets delegate from calldata, then reverts
-		nested    = common.HexToAddress("0xa4") // sets x, then DELEGATECALLs setY
-		setY      = common.HexToAddress("0xa5") // sets y, then reverts
+		record = common.HexToAddress("0xa1") // sets delegate from calldata, then stores its own code hash: never reached
+		set    = common.HexToAddress("0xa2") // sets delegate from calldata
+		nested = common.HexToAddress("0xa4") // sets x through set, then DELEGATECALLs setY
+		setY   = common.HexToAddress("0xa5") // sets y through set, then reverts
 
 		recorder = common.HexToAddress("0x1001")
 		setter   = common.HexToAddress("0x1002")
-		reverter = common.HexToAddress("0x1003")
 		nester   = common.HexToAddress("0x1004")
 		disabled = common.HexToAddress("0x1005") // already holds an EIP-7851 delegation
 
 		staticCaller = common.HexToAddress("0xb1") // STATICCALLs setter with x
-		caller       = common.HexToAddress("0xb2") // CALLs reverter with x, then stops
+		revertCaller = common.HexToAddress("0xb2") // CALLs setter with x, then reverts
+		returnCaller = common.HexToAddress("0xb3") // CALLs setter with x, then returns the call's return data size
 
 		ind   = types.AddressToEIP7702Delegation
 		ind51 = types.AddressToEIP7851Delegation
 	)
 	recordCode := program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE, vm.ADDRESS, vm.EXTCODEHASH).Push(1).Op(vm.SSTORE).Bytes()
 	alloc := senderAlloc(types.GenesisAlloc{
-		x:         {Code: []byte{byte(vm.STOP)}},
-		y:         {Code: []byte{byte(vm.STOP)}},
-		record:    {Code: recordCode},
-		set:       {Code: program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Bytes()},
-		setRevert: {Code: program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Push(0).Push(0).Op(vm.REVERT).Bytes()},
-		nested:    {Code: program.New().Push(x).Op(vm.SETSELFDELEGATE).DelegateCall(nil, setY, 0, 0, 0, 0).Bytes()},
-		setY:      {Code: program.New().Push(y).Op(vm.SETSELFDELEGATE).Push(0).Push(0).Op(vm.REVERT).Bytes()},
+		x:      {Code: []byte{byte(vm.STOP)}},
+		y:      {Code: []byte{byte(vm.STOP)}},
+		record: {Code: recordCode},
+		set:    {Code: program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Bytes()},
+		nested: {Code: program.New().Mstore(pad7851(x), 0).DelegateCall(nil, set, 0, 32, 0, 0).DelegateCall(nil, setY, 0, 0, 0, 0).Bytes()},
+		setY:   {Code: program.New().Mstore(pad7851(y), 0).DelegateCall(nil, set, 0, 32, 0, 0).Push(0).Push(0).Op(vm.REVERT).Bytes()},
 
 		recorder: {Code: ind(record)},
 		setter:   {Code: ind(set)},
-		reverter: {Code: ind(setRevert)},
 		nester:   {Code: ind(nested)},
 		disabled: {Code: ind51(record)},
 
 		staticCaller: {Code: program.New().Mstore(pad7851(x), 0).StaticCall(nil, setter, 0, 32, 0, 0).Bytes()},
-		caller:       {Code: program.New().Mstore(pad7851(x), 0).Call(nil, reverter, 0, 0, 32, 0, 0).Bytes()},
+		revertCaller: {Code: program.New().Mstore(pad7851(x), 0).Call(nil, setter, 0, 0, 32, 0, 0).Push(0).Push(0).Op(vm.REVERT).Bytes()},
+		returnCaller: {Code: program.New().Mstore(pad7851(x), 0).Call(nil, setter, 0, 0, 32, 0, 0).Op(vm.RETURNDATASIZE).Push(1).Op(vm.SSTORE).Bytes()},
 	})
 	callSetter := program.New().Mstore(pad7851(x), 0).Call(nil, setter, 0, 0, 32, 0, 0).Bytes()
 
@@ -154,12 +151,19 @@ func TestEIP7851SetSelfDelegate(t *testing.T) {
 		slots   map[common.Hash]common.Hash // account storage after the transaction
 	}{
 		{
-			// The frame still sees the old code, and the instruction pushes nothing.
+			// The instruction ends the frame, so the store after it never runs.
 			name:    "written when the frame ends",
 			tx:      callTx(0, recorder, 0, 300_000, pad7851(x)),
 			account: recorder,
 			code:    ind51(x),
-			slots:   map[common.Hash]common.Hash{{31: 1}: crypto.Keccak256Hash(ind(record))},
+			slots:   map[common.Hash]common.Hash{{31: 1}: {}},
+		},
+		{
+			// Success with empty return data, like RETURN of a zero-length region.
+			name:    "ends the frame with empty return data",
+			tx:      callTx(0, returnCaller, 0, 300_000, nil),
+			account: setter,
+			code:    ind51(x),
 		},
 		{
 			name:    "zero delegate halts",
@@ -169,25 +173,24 @@ func TestEIP7851SetSelfDelegate(t *testing.T) {
 			slots:   map[common.Hash]common.Hash{{31: 1}: {}},
 		},
 		{
-			name:    "codeless delegate halts",
+			// Any other delegate is the wallet's business: no code, a
+			// delegation, a precompile.
+			name:    "codeless delegate is accepted",
 			tx:      callTx(0, recorder, 0, 300_000, pad7851(common.HexToAddress("0xdead"))),
 			account: recorder,
-			code:    ind(record),
-			slots:   map[common.Hash]common.Hash{{31: 1}: {}},
+			code:    ind51(common.HexToAddress("0xdead")),
 		},
 		{
-			name:    "delegating delegate halts",
+			name:    "delegating delegate is accepted",
 			tx:      callTx(0, recorder, 0, 300_000, pad7851(setter)),
 			account: recorder,
-			code:    ind(record),
-			slots:   map[common.Hash]common.Hash{{31: 1}: {}},
+			code:    ind51(setter),
 		},
 		{
-			name:    "precompile delegate halts",
+			name:    "precompile delegate is accepted",
 			tx:      callTx(0, recorder, 0, 300_000, pad7851(common.HexToAddress("0x01"))),
 			account: recorder,
-			code:    ind(record),
-			slots:   map[common.Hash]common.Hash{{31: 1}: {}},
+			code:    ind51(common.HexToAddress("0x01")),
 		},
 		{
 			name:    "halts without a delegation",
@@ -208,10 +211,10 @@ func TestEIP7851SetSelfDelegate(t *testing.T) {
 			code:    ind(set),
 		},
 		{
-			name:    "reverted call drops it",
-			tx:      callTx(0, caller, 0, 300_000, nil),
-			account: reverter,
-			code:    ind(setRevert),
+			name:    "reverted caller drops it",
+			tx:      callTx(0, revertCaller, 0, 300_000, nil),
+			account: setter,
+			code:    ind(set),
 		},
 		{
 			name:    "revert restores the earlier delegate",
@@ -237,6 +240,71 @@ func TestEIP7851SetSelfDelegate(t *testing.T) {
 			if have := sdb.GetState(tc.account, slot); have != want {
 				t.Errorf("%s: slot %x is %x, want %x", tc.name, slot, have, want)
 			}
+		}
+	}
+}
+
+// TestEIP7851SetSelfDelegateGas checks the instruction's cost: the write cost
+// is paid only when the indicator changes, and the delegate is not accessed.
+func TestEIP7851SetSelfDelegateGas(t *testing.T) {
+	var (
+		x = common.HexToAddress("0xc0de")
+		y = common.HexToAddress("0xbeef")
+
+		set      = common.HexToAddress("0xa2")   // sets delegate from calldata
+		setter   = common.HexToAddress("0x1002") // delegates to set
+		disabled = common.HexToAddress("0x1005") // already delegates to x through set, ECDSA-disabled
+		caller   = common.HexToAddress("0xb0")
+	)
+	// The caller takes the account and the delegate as calldata, CALLs the
+	// account with the delegate twice, storing the gas each call took at
+	// slots 0 and 1, then stores the cost of BALANCE on the delegate at slot 2.
+	callerCode := program.New().Push(0).Op(vm.CALLDATALOAD).Push(0).Op(vm.MSTORE).Push(32).Op(vm.CALLDATALOAD).Push(32).Op(vm.MSTORE)
+	// Warm the account and its delegate, so the calls differ in the write alone.
+	callerCode.Push(0).Op(vm.MLOAD, vm.EXTCODESIZE, vm.POP).Push(set).Op(vm.EXTCODESIZE, vm.POP)
+	for slot := 0; slot < 2; slot++ {
+		callerCode.Op(vm.GAS).Push(0).Push(0).Push(32).Push(32).Push(0).Push(0).Op(vm.MLOAD).Push(200_000).Op(vm.CALL, vm.POP, vm.GAS, vm.SWAP1, vm.SUB).Push(slot).Op(vm.SSTORE)
+	}
+	callerCode.Op(vm.GAS).Push(32).Op(vm.MLOAD, vm.BALANCE, vm.POP, vm.GAS, vm.SWAP1, vm.SUB).Push(2).Op(vm.SSTORE)
+	alloc := senderAlloc(types.GenesisAlloc{
+		x:        {Code: []byte{byte(vm.STOP)}},
+		y:        {Code: []byte{byte(vm.STOP)}},
+		set:      {Code: program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Bytes()},
+		setter:   {Code: types.AddressToEIP7702Delegation(set)},
+		disabled: {Code: types.AddressToEIP7851Delegation(set)},
+		caller:   {Code: callerCode.Bytes()},
+	})
+	for _, tc := range []struct {
+		name     string
+		account  common.Address
+		delegate common.Address
+		write    uint64 // write gas of the first call; the second finds the indicator pending and pays none
+		cold     bool   // the delegate is still cold afterwards
+	}{
+		{"changed indicator", setter, x, params.SetSelfDelegateWriteGas, true},
+		{"unchanged indicator", disabled, set, 0, false}, // warm: it is the code the account runs
+		{"redelegation", disabled, y, params.SetSelfDelegateWriteGas, true},
+	} {
+		sdb := mkState(alloc)
+		data := append(pad7851(tc.account), pad7851(tc.delegate)...)
+		if _, err := apply7851(t, sdb, callTx(0, caller, 0, 1_000_000, data), nil); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		first := sdb.GetState(caller, common.Hash{}).Big().Uint64()
+		second := sdb.GetState(caller, common.Hash{31: 1}).Big().Uint64()
+		if first-second != tc.write {
+			t.Errorf("%s: first call %d gas, second %d: write gas %d, want %d", tc.name, first, second, first-second, tc.write)
+		}
+		// PUSH1 + MLOAD + BALANCE + POP + GAS around the measured BALANCE.
+		access := params.WarmAccountAccessAmsterdam
+		if tc.cold {
+			access = params.ColdAccountAccessAmsterdam
+		}
+		if cost := sdb.GetState(caller, common.Hash{31: 2}).Big().Uint64(); cost != 3+3+access+2+2 {
+			t.Errorf("%s: BALANCE of the delegate cost %d, want %d", tc.name, cost-10, access)
+		}
+		if code := sdb.GetCode(tc.account); !bytes.Equal(code, types.AddressToEIP7851Delegation(tc.delegate)) {
+			t.Errorf("%s: code %x, want delegation to %x", tc.name, code, tc.delegate)
 		}
 	}
 }
@@ -306,9 +374,10 @@ func TestEIP7851BlockAccessList(t *testing.T) {
 }
 
 // TestEIP7851FrameTx checks the write at the end of each frame of a frame
-// transaction (the sender's proof frame leads every one): the frames that follow run the new delegate, an unrolled atomic
-// batch takes the write back, and the set-delegate operation of the default
-// code gives a codeless sender its first delegation.
+// transaction (the sender's proof frame leads every one): the frames that
+// follow run the new delegate, an unrolled atomic batch takes the write back,
+// and the set-delegate operation of the default code gives a codeless sender
+// its first delegation.
 func TestEIP7851FrameTx(t *testing.T) {
 	var (
 		x       = common.HexToAddress("0xc0de") // stores 7 at slot 7
@@ -319,7 +388,8 @@ func TestEIP7851FrameTx(t *testing.T) {
 		slot      = common.BigToHash(big.NewInt(7))
 		limits    = types.Limits{Execution: 100_000, State: 500_000}
 		setX      = pad7851(x)
-		selectorX = append(append([]byte{}, types.FrameTxSetDelegateSelector...), setX...)
+		selectorX = append(append([]byte{}, types.FrameTxSetDelegateSelector...), x.Bytes()...)
+		paddedX   = append(append([]byte{}, types.FrameTxSetDelegateSelector...), setX...)
 	)
 	alloc := senderAlloc(types.GenesisAlloc{
 		x:       {Code: program.New().Sstore(7, 7).Bytes()},
@@ -361,7 +431,7 @@ func TestEIP7851FrameTx(t *testing.T) {
 			name: "default code sets the first delegation",
 			frames: []types.Frame{
 				prefixVerifyFrame(),
-				{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: limits, Value: new(uint256.Int), Data: selectorX},
+				{Mode: types.ModeSender, GasLimits: limits, Value: new(uint256.Int), Data: selectorX},
 				{Mode: types.ModeSender, GasLimits: limits, Value: new(uint256.Int)},
 			},
 			account:  senderAddr,
@@ -370,10 +440,10 @@ func TestEIP7851FrameTx(t *testing.T) {
 			written:  true,
 		},
 		{
-			name: "default code reverts outside a batch",
+			name: "default code reverts on malformed data",
 			frames: []types.Frame{
 				prefixVerifyFrame(),
-				{Mode: types.ModeSender, GasLimits: limits, Value: new(uint256.Int), Data: selectorX},
+				{Mode: types.ModeSender, GasLimits: limits, Value: new(uint256.Int), Data: paddedX},
 				{Mode: types.ModeSender, GasLimits: limits, Value: new(uint256.Int)},
 			},
 			account:  senderAddr,

@@ -17,6 +17,7 @@
 package vm
 
 import (
+	"bytes"
 	"fmt"
 	"sort"
 
@@ -453,8 +454,9 @@ func enable8141(jt *JumpTable) {
 	}
 }
 
-// opSetSelfDelegate records an EIP-7851 delegation of the current account,
-// written once the top-level frame ends. It pops the delegate and pushes
+// opSetSelfDelegate records an EIP-7851 delegation of the current account as
+// pending, written once the top-level frame ends, and ends the frame as
+// RETURN with an empty region would. It pops the delegate and pushes
 // nothing; every failure halts.
 func opSetSelfDelegate(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	if evm.readOnly {
@@ -469,42 +471,43 @@ func opSetSelfDelegate(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error
 	if _, ok := types.ParseDelegation(evm.StateDB.GetCode(addr)); !ok {
 		return nil, ErrSelfDelegateNoDelegation
 	}
-	if !evm.ValidSelfDelegate(delegate) {
-		return nil, ErrSelfDelegateInvalidDelegate
+	// The zero address is the only delegate the instruction refuses: any
+	// other check is the wallet's.
+	if delegate == (common.Address{}) {
+		return nil, ErrSelfDelegateZeroAddress
 	}
 	evm.StateDB.SetPendingDelegation(addr, delegate)
-	return nil, nil
+	return nil, errStopToken
 }
 
-// ValidSelfDelegate reports whether delegate may be named by an EIP-7851
-// ECDSA-disabled delegation. The key is gone once the indicator is written,
-// so a delegate that has no code to run, or can still lose it, would lock the
-// account: the zero address, a precompile or protocol verifier (claim-only,
-// evm.precompile covers both), an account without code or with a delegation
-// indicator, and a contract created in this transaction are all refused.
-//
-// The delegate's code is read before anything else, so the account is in the
-// block access list whichever check refuses it.
-func (evm *EVM) ValidSelfDelegate(delegate common.Address) bool {
-	code := evm.StateDB.GetCode(delegate)
-	if len(code) == 0 || delegate == (common.Address{}) || evm.StateDB.IsNewContract(delegate) {
-		return false
+// gasSetSelfDelegate prices the write of SETSELFDELEGATE: the write cost is
+// charged when the new indicator differs from the account's pending one, or
+// from its code if none is pending. The delegate is never accessed. The
+// access cost is the constant part; a halting execution consumes all gas, so
+// the checks it makes need not be repeated here.
+func gasSetSelfDelegate(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
+	var (
+		addr     = contract.Address()
+		delegate = common.Address(stack.peek().Bytes20())
+		current  common.Address
+	)
+	if pending, ok := evm.StateDB.PendingDelegation(addr); ok {
+		current = pending
+	} else if code := evm.StateDB.GetCode(addr); len(code) == types.DelegationPrefixLength+common.AddressLength && bytes.HasPrefix(code, types.EIP7851DelegationPrefix) {
+		current = common.BytesToAddress(code[types.DelegationPrefixLength:])
 	}
-	if _, ok := evm.precompile(delegate); ok {
-		return false
+	if delegate == current {
+		return GasCosts{}, nil
 	}
-	_, delegated := types.ParseDelegation(code)
-	return !delegated
+	return GasCosts{ExecutionGas: params.SetSelfDelegateWriteGas}, nil
 }
 
-// enable7851 enables the SETSELFDELEGATE opcode as specified in EIP-7851. The
-// instruction accesses its delegate: the warm access is part of the constant
-// cost, the cold surcharge is dynamic.
+// enable7851 enables the SETSELFDELEGATE opcode as specified in EIP-7851.
 func enable7851(jt *JumpTable) {
 	jt[SETSELFDELEGATE] = &operation{
 		execute:     opSetSelfDelegate,
-		constantGas: params.SetSelfDelegateGas + params.WarmStorageReadCostEIP2929,
-		dynamicGas:  gasEip8038AccountCheck,
+		constantGas: params.SetSelfDelegateAccessGas,
+		dynamicGas:  gasSetSelfDelegate,
 		minStack:    minStack(1, 0),
 		maxStack:    maxStack(1, 0),
 	}

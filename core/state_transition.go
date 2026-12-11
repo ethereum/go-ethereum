@@ -1921,9 +1921,8 @@ func (st *stateTransition) executeFrame(frameCtx *vm.FrameContext, frame *types.
 	if frame.Mode == types.ModeSender && target == frameCtx.Sender && len(code) == 0 && bytes.HasPrefix(frame.Data, types.FrameTxSetDelegateSelector) {
 		vmerr := st.runDefaultSetDelegateFrame(frameCtx, frame, &budget)
 		if vmerr != nil && vmerr != vm.ErrExecutionReverted {
-			// A charge its pool could not cover, or a delegate the
-			// instruction refuses: the frame halts exceptionally,
-			// consuming its execution budget.
+			// A charge its pool could not cover: the frame halts
+			// exceptionally, consuming its execution budget.
 			return types.FrameReceipt{Status: frameStatusFailed, GasUsed: frame.GasLimits.Execution}, vmerr
 		}
 		receipt := types.FrameReceipt{
@@ -2073,54 +2072,30 @@ func (st *stateTransition) verifyClaim(frameCtx *vm.FrameContext, frame *types.F
 // EIP-8141 default code: a sender without code receives an EIP-7851
 // ECDSA-disabled delegation to the address in the frame's data.
 //
-// The frame must open an atomic batch whose next frame is a SENDER frame at
-// the sender, so the new delegate runs in the same batch, and the transaction
-// must carry the sender's secp256k1 signature over the canonical signature
-// hash. Anything else reverts the frame. The operation then applies
-// SETSELFDELEGATE for the sender: the delegate's access is charged from the
-// execution budget and the delegate is checked as the instruction does,
-// halting the frame exceptionally on a delegate it refuses. The instruction's
-// own cost is not charged; the new indicator is paid as state gas instead,
-// with the sender's creation when the account does not exist yet.
+// Malformed data, a zero delegate, or a transaction that does not prove the
+// sender's secp256k1 signature over the canonical signature hash reverts the
+// frame. Otherwise the operation records the indicator for the sender at the
+// write cost of SETSELFDELEGATE, and pays, as state gas, for the new
+// indicator and for the sender's account if it does not exist yet. The
+// delegate is not accessed, and no check beyond the zero address is made.
 func (st *stateTransition) runDefaultSetDelegateFrame(frameCtx *vm.FrameContext, frame *types.Frame, budget *vm.GasBudget) error {
-	// The selector, 12 bytes of zero padding, then the address.
+	// The selector, then the address.
 	data := frame.Data
-	if len(data) != types.FrameTxSetDelegateDataLength || !bytes.Equal(data[4:16], make([]byte, 12)) {
+	if len(data) != types.FrameTxSetDelegateDataLength {
 		return vm.ErrExecutionReverted
 	}
-	delegate := common.BytesToAddress(data[16:])
-
-	if frame.Flags&types.AtomicBatchFlag == 0 {
-		return vm.ErrExecutionReverted
-	}
-	next := frameCtx.CurrentFrame + 1
-	if next >= len(frameCtx.Frames) {
-		return vm.ErrExecutionReverted
-	}
-	nextFrame := &frameCtx.Frames[next]
-	if nextFrame.Mode != types.ModeSender || nextFrame.ResolvedTarget(frameCtx.Sender) != frameCtx.Sender {
+	delegate := common.BytesToAddress(data[len(types.FrameTxSetDelegateSelector):])
+	if delegate == (common.Address{}) {
 		return vm.ErrExecutionReverted
 	}
 	if !frameCtx.ProvesSecp256k1Signature(frameCtx.Sender) {
 		return vm.ErrExecutionReverted
 	}
-	accessCost := params.ColdAccountAccessAmsterdam
-	if st.state.AddressInAccessList(delegate) {
-		accessCost = params.WarmAccountAccessAmsterdam
-	}
-	if !budget.ChargeExecutionOnly(accessCost) {
-		return vm.ErrOutOfGas
-	}
-	st.state.AddAddressToAccessList(delegate)
-
-	if !st.evm.ValidSelfDelegate(delegate) {
-		return vm.ErrSelfDelegateInvalidDelegate
-	}
 	stateCost := uint64(params.AuthorizationCreationSize) * st.evm.Context.CostPerStateByte
 	if st.state.Empty(frameCtx.Sender) {
 		stateCost += params.AccountCreationSize * st.evm.Context.CostPerStateByte
 	}
-	if _, ok := budget.Charge(vm.GasCosts{StateGas: stateCost}); !ok {
+	if _, ok := budget.Charge(vm.GasCosts{ExecutionGas: params.SetSelfDelegateWriteGas, StateGas: stateCost}); !ok {
 		return vm.ErrOutOfGas
 	}
 	st.state.SetPendingDelegation(frameCtx.Sender, delegate)

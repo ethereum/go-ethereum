@@ -434,11 +434,11 @@ const (
 
 // FrameTxSetDelegateSelector selects the set-delegate operation of the
 // protocol default code (EIP-7851): a SENDER frame at a codeless sender whose
-// data is the selector, 12 zero bytes and the delegate address.
+// data is the selector followed by the delegate address.
 var FrameTxSetDelegateSelector = []byte{0xca, 0x5e, 0xb5, 0xe1}
 
 // FrameTxSetDelegateDataLength is the data length of a set-delegate frame.
-const FrameTxSetDelegateDataLength = 4 + common.AddressLength + 12
+const FrameTxSetDelegateDataLength = 4 + common.AddressLength
 
 // Frame is a single frame in a frame transaction.
 type Frame struct {
