@@ -242,6 +242,7 @@ type LegacyPool struct {
 
 	pending map[common.Address]*list // All currently processable transactions
 	size    *pendingSize             // Count of the pending transactions, kept by their lists
+	heads   *headIndex               // Accounts of pending by their first transaction's fee cap
 	queue   *queue
 	all     *lookup     // All transactions to allow lookups
 	priced  *pricedList // All transactions sorted by price
@@ -276,6 +277,7 @@ func New(config Config, chain BlockChain) *LegacyPool {
 		signer:          signer,
 		pending:         make(map[common.Address]*list),
 		size:            newPendingSize(config.AccountSlots),
+		heads:           newHeadIndex(),
 		queue:           newQueue(config, signer),
 		all:             newLookup(),
 		reqResetCh:      make(chan *txpoolResetRequest),
@@ -505,6 +507,9 @@ func (pool *LegacyPool) Pending(filter txpool.PendingFilter) (map[common.Address
 	pool.mu.RLock()
 	defer pool.mu.RUnlock()
 
+	if filter.MinTip != nil && filter.BaseFee != nil {
+		return pool.pendingPayable(filter)
+	}
 	var count int
 	pending := make(map[common.Address][]*txpool.LazyTransaction, len(pool.pending))
 	for addr, list := range pool.pending {
@@ -513,6 +518,24 @@ func (pool *LegacyPool) Pending(filter txpool.PendingFilter) (map[common.Address
 			count += len(txs)
 		}
 	}
+	return pending, count
+}
+
+// pendingPayable is Pending for a filter with a minimum tip and a base fee,
+// which ends each list before its first transaction below the base fee, so
+// only the accounts the head index finds can contribute. The caller holds
+// pool.mu.
+func (pool *LegacyPool) pendingPayable(filter txpool.PendingFilter) (map[common.Address][]*txpool.LazyTransaction, int) {
+	var (
+		count   int
+		pending = make(map[common.Address][]*txpool.LazyTransaction)
+	)
+	pool.heads.atLeast(filter.BaseFee, func(addr common.Address, list *list) {
+		if txs := list.txs.lazyPending(pool, filter); len(txs) > 0 {
+			pending[addr] = txs
+			count += len(txs)
+		}
+	})
 	return pending, count
 }
 
@@ -818,7 +841,7 @@ func (pool *LegacyPool) enqueueTx(hash common.Hash, tx *types.Transaction, addAl
 func (pool *LegacyPool) promoteTx(addr common.Address, hash common.Hash, tx *types.Transaction) bool {
 	// Try to insert the transaction into the pending queue
 	if pool.pending[addr] == nil {
-		pool.pending[addr] = newPendingList(addr, pool.size)
+		pool.pending[addr] = newPendingList(addr, pool.size, pool.heads)
 		pendingAddrsGauge.Inc(1)
 	}
 	list := pool.pending[addr]
@@ -1811,6 +1834,7 @@ func (pool *LegacyPool) Clear() {
 	pool.priced.Reheap()
 	pool.pending = make(map[common.Address]*list)
 	pool.size = newPendingSize(pool.config.AccountSlots)
+	pool.heads = newHeadIndex()
 	pool.queue = newQueue(pool.config, pool.signer)
 	pool.pendingNonces = newNoncer(pool.currentState)
 

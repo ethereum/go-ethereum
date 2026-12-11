@@ -314,6 +314,12 @@ func (m *SortedMap) lazies(pool txpool.LazyResolver) *lazyList {
 	return m.lazy
 }
 
+// first returns the transaction with the lowest nonce; the map must not be
+// empty.
+func (m *SortedMap) first() *types.Transaction {
+	return m.items[(*m.index)[0]]
+}
+
 // LastElement returns the last element of a flattened list, thus, the
 // transaction with the highest nonce
 func (m *SortedMap) LastElement() *types.Transaction {
@@ -333,15 +339,16 @@ type list struct {
 	gascap    uint64       // Gas limit of the highest spending transaction (reset only if exceeds block limit)
 	totalcost *uint256.Int // Total cost of all transactions in the list
 
-	size *pendingSize   // Counter of the pool's pending transactions (pending lists only)
-	addr common.Address // Account of the list, for size
+	size  *pendingSize   // Counter of the pool's pending transactions (pending lists only)
+	heads *headIndex     // Index of the pending accounts' first transactions (pending lists only)
+	addr  common.Address // Account of the list, for size and heads
 }
 
 // newPendingList creates the pending list of addr, which reports the changes
-// of its length to size.
-func newPendingList(addr common.Address, size *pendingSize) *list {
+// of its length to size and keeps addr's entry in heads up to date.
+func newPendingList(addr common.Address, size *pendingSize, heads *headIndex) *list {
 	l := newList(true)
-	l.addr, l.size = addr, size
+	l.addr, l.size, l.heads = addr, size, heads
 	return l
 }
 
@@ -350,6 +357,13 @@ func newPendingList(addr common.Address, size *pendingSize) *list {
 func (l *list) resized(before int) {
 	if l.size != nil {
 		l.size.update(l.addr, before, l.Len())
+	}
+}
+
+// changed updates the list's account in the index of first transactions.
+func (l *list) changed() {
+	if l.heads != nil {
+		l.heads.update(l.addr, l)
 	}
 }
 
@@ -443,13 +457,18 @@ func (l *list) Add(tx *types.Transaction, priceBump uint64) (bool, *types.Transa
 		l.subTotalCost([]*types.Transaction{old})
 	}
 
-	// Otherwise overwrite the old transaction with the current one
+	// Otherwise overwrite the old transaction with the current one. Only one at
+	// or below the first nonce can change the list's first transaction.
+	head := l.txs.index.Len() == 0 || tx.Nonce() <= (*l.txs.index)[0]
 	l.txs.Put(tx)
 	if l.costcap.Cmp(cost) < 0 {
 		l.costcap = cost
 	}
 	if gas := tx.Gas(); l.gascap < gas {
 		l.gascap = gas
+	}
+	if head {
+		l.changed()
 	}
 	return true, old
 }
@@ -461,6 +480,9 @@ func (l *list) Forward(threshold uint64) types.Transactions {
 	defer l.resized(l.Len())
 	txs := l.txs.Forward(threshold)
 	l.subTotalCost(txs)
+	if len(txs) > 0 {
+		l.changed()
+	}
 	return txs
 }
 
@@ -505,6 +527,7 @@ func (l *list) Filter(costLimit *uint256.Int, gasLimit uint64) (types.Transactio
 	l.subTotalCost(removed)
 	l.subTotalCost(invalids)
 	l.txs.reheap()
+	l.changed()
 	return removed, invalids
 }
 
@@ -514,6 +537,9 @@ func (l *list) Cap(threshold int) types.Transactions {
 	defer l.resized(l.Len())
 	txs := l.txs.Cap(threshold)
 	l.subTotalCost(txs)
+	if len(txs) > 0 {
+		l.changed()
+	}
 	return txs
 }
 
@@ -528,6 +554,7 @@ func (l *list) Remove(tx *types.Transaction) (bool, types.Transactions) {
 		return false, nil
 	}
 	l.subTotalCost([]*types.Transaction{tx})
+	defer l.changed()
 	// In strict mode, filter out non-executable transactions
 	if l.strict {
 		txs := l.txs.Filter(func(tx *types.Transaction) bool { return tx.Nonce() > nonce })
@@ -548,6 +575,9 @@ func (l *list) Ready(start uint64) types.Transactions {
 	defer l.resized(l.Len())
 	txs := l.txs.Ready(start)
 	l.subTotalCost(txs)
+	if len(txs) > 0 {
+		l.changed()
+	}
 	return txs
 }
 
