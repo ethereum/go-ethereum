@@ -43,13 +43,36 @@ type FrameTx struct {
 	// transaction take its replay protection from keyed nonce sequences
 	// (EIP-8250). Reserving the list keeps the payload encoding and the
 	// canonical signature hash unchanged when keys are allowed.
-	NonceKeys           []*uint256.Int
+	NonceKeys           FrameNonceKeys
 	Nonce               uint64
 	Sender              common.Address
 	Frames              []Frame
 	Fees                Fees
 	BlobVersionedHashes []common.Hash
 }
+
+// FrameNonceKeys is the reserved nonce key list of a frame transaction.
+type FrameNonceKeys []*uint256.Int
+
+// DecodeRLP decodes the nonce key list. The list must be empty under the
+// current rules, so a non-empty one is rejected as soon as its first element
+// is seen, without decoding it: the list would otherwise be the one unbounded
+// allocation of a decoded frame transaction.
+func (keys *FrameNonceKeys) DecodeRLP(s *rlp.Stream) error {
+	if _, err := s.List(); err != nil {
+		return err
+	}
+	if _, _, err := s.Kind(); err != rlp.EOL {
+		if err != nil {
+			return err
+		}
+		return errNonceKeysNotEmpty
+	}
+	*keys = nil
+	return s.ListEnd()
+}
+
+var errNonceKeysNotEmpty = errors.New("nonce keys must be empty")
 
 // FrameTxValidateStatic runs the EIP-8141 static-constraint checks if tx is
 // a frame transaction, and reports nil for every other transaction type.
@@ -79,7 +102,7 @@ func (tx *FrameTx) ValidateStatic() error {
 		}
 	}
 	if len(tx.NonceKeys) != 0 {
-		return fmt.Errorf("%w: nonce keys must be empty", ErrFrameTxInvalidFormat)
+		return fmt.Errorf("%w: %v", ErrFrameTxInvalidFormat, errNonceKeysNotEmpty)
 	}
 	if len(tx.Frames) == 0 || len(tx.Frames) > params.FrameTxMaxFrames {
 		return fmt.Errorf("%w: frame count must be greater than 0 and at most %d", ErrFrameTxInvalidFormat, params.FrameTxMaxFrames)
