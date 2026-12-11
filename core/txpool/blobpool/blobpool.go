@@ -1445,6 +1445,10 @@ func (p *BlobPool) reorg(oldHead, newHead *types.Header) (map[common.Address]str
 		return nil, nil, nil
 	}
 	// Walk both branches to collect transactions and code changes on the new branch.
+	var (
+		config            = p.chain.Config()
+		missingAccessList bool
+	)
 	for rem.NumberU64() > add.NumberU64() {
 		for _, tx := range rem.Transactions() {
 			from, _ := types.Sender(p.signer, tx)
@@ -1463,7 +1467,9 @@ func (p *BlobPool) reorg(oldHead, newHead *types.Header) (map[common.Address]str
 			included[from] = append(included[from], tx)
 			inclusions[tx.Hash()] = add.NumberU64()
 		}
-		markCodeChanges(add, rechecks)
+		if !markCodeChanges(add, rechecks) && config.IsBogota(add.Number(), add.Time()) {
+			missingAccessList = true
+		}
 		if add = p.chain.GetBlock(add.ParentHash(), add.NumberU64()-1); add == nil {
 			log.Error("Unrooted new chain seen by blobpool", "block", newHead.Number, "hash", newHead.Hash())
 			return nil, nil, nil
@@ -1485,7 +1491,9 @@ func (p *BlobPool) reorg(oldHead, newHead *types.Header) (map[common.Address]str
 			included[from] = append(included[from], tx)
 			inclusions[tx.Hash()] = add.NumberU64()
 		}
-		markCodeChanges(add, rechecks)
+		if !markCodeChanges(add, rechecks) && config.IsBogota(add.Number(), add.Time()) {
+			missingAccessList = true
+		}
 		if add = p.chain.GetBlock(add.ParentHash(), add.NumberU64()-1); add == nil {
 			log.Error("Unrooted new chain seen by blobpool", "block", newHead.Number, "hash", newHead.Hash())
 			return nil, nil, nil
@@ -1510,20 +1518,31 @@ func (p *BlobPool) reorg(oldHead, newHead *types.Header) (map[common.Address]str
 			}
 		}
 	}
+	// A block without an access list can still disable an account that did
+	// not send a transaction. Check pending senders against the new head state.
+	if missingAccessList {
+		for addr := range p.index {
+			if _, scheduled := rechecks[addr]; !scheduled && !txpool.IsEOA(p.state, addr) {
+				rechecks[addr] = struct{}{}
+			}
+		}
+	}
 	return rechecks, reinject, inclusions
 }
 
 // markCodeChanges adds the accounts whose code the block changed to the ones to
-// recheck. An account that got an EIP-7851 delegation can no longer send
-// transactions.
-func markCodeChanges(block *types.Block, accounts map[common.Address]struct{}) {
-	if al := block.AccessList(); al != nil {
-		for _, account := range *al {
-			if len(account.CodeChanges) > 0 {
-				accounts[account.Address] = struct{}{}
-			}
+// recheck. It returns whether the block access list was available.
+func markCodeChanges(block *types.Block, accounts map[common.Address]struct{}) bool {
+	al := block.AccessList()
+	if al == nil {
+		return false
+	}
+	for _, account := range *al {
+		if len(account.CodeChanges) > 0 {
+			accounts[account.Address] = struct{}{}
 		}
 	}
+	return true
 }
 
 // reinject blindly pushes a transaction previously included in the chain - and
