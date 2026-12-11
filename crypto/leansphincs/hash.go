@@ -17,112 +17,141 @@
 package leansphincs
 
 import (
+	"crypto/sha3"
 	"encoding/binary"
 
 	"github.com/ethereum/go-ethereum/crypto"
 )
 
-// n is the byte length of a hash value, a Merkle node and PK.seed.
-const n = 16
+// n is the byte length of a hash value, a Merkle node and the public seed P.
+const n = 18
 
-// node is a 16-byte hash value.
+// node is an 18-byte hash value.
 type node = [n]byte
 
-// Address types. All but adrsWotsEnc are the FIPS 205 address types.
+// Address types. 0 to 6 are the FIPS 205 address types.
 const (
-	adrsWotsHash  uint32 = 0 // one step along a WOTS+ chain
-	adrsWotsPk    uint32 = 1 // Merkle leaf of a one-time key, from its chain ends
-	adrsTree      uint32 = 2 // Merkle node of the hypertree
-	adrsForsTree  uint32 = 3 // FORS leaf or node
-	adrsForsRoots uint32 = 4 // FORS public key, from the roots of its trees
-	adrsWotsPrf   uint32 = 5 // start of one WOTS+ chain, derived from SK.seed
-	adrsForsPrf   uint32 = 6 // secret of one FORS leaf, derived from SK.seed
-	adrsWotsEnc   uint32 = 7 // WOTS+C digest a one-time key signs
+	adrsChain     byte = 0 // one step along a WOTS+C chain
+	adrsWotsPk    byte = 1 // Merkle leaf of a one-time key, from its chain ends
+	adrsTree      byte = 2 // Merkle node of the hypertree
+	adrsForsTree  byte = 3 // FORS leaf or node
+	adrsForsRoots byte = 4 // FORS public key, from the roots of its trees
+	adrsWotsPrf   byte = 5 // chain starts of a one-time key, derived from the secret seed
+	adrsForsPrf   byte = 6 // leaf secrets of a FORS tree, derived from the secret seed
+	adrsEncoding  byte = 7 // WOTS+C digits a one-time key signs
+	adrsSurrogate byte = 8 // pseudorandom nodes of the top tree above the kept subtree
+	adrsKeys      byte = 9 // P and the message PRF key, derived from the secret seed
 )
 
-// hasher owns one Keccak state and the input buffer of the tweakable hash.
-// The buffer holds PK.seed (16 bytes), the 32-byte address and then the
-// message, so every tweakable hash is a single Reset/Write/Read with no
-// allocation. The largest message is the 64 chain ends of a WOTS+ key.
+// Layout of the tweakable hash input P || ADRSc || message, where ADRSc is the
+// 22-byte compressed address of FIPS 205 (Section 11.2): layer (1 byte), tree
+// (8), type (1), then the key pair and two words (4 each), big-endian.
+const (
+	offLayer   = n
+	offTree    = n + 1
+	offType    = n + 9
+	offKeyPair = n + 10
+	offWord2   = n + 14 // chain index or tree height
+	offWord3   = n + 18 // chain position or node index
+	offMsg     = n + 22
+)
+
+// hasher owns one Keccak state and the input buffer of the tweakable hash, so
+// that verification does not allocate. The largest message is the 36 chain
+// ends of a one-time key.
 type hasher struct {
-	kh     crypto.KeccakState
-	buf    [48 + chains*n]byte
-	out    [32]byte
-	digest [64]byte // two Keccak outputs of H_msg
+	kh  crypto.KeccakState
+	buf [offMsg + chains*n]byte
+	out [32]byte
 }
 
-func newHasher() *hasher {
-	return &hasher{kh: crypto.NewKeccakState()}
+func newHasher(pubSeed []byte) *hasher {
+	h := &hasher{kh: crypto.NewKeccakState()}
+	copy(h.buf[:n], pubSeed)
+	return h
 }
 
-// Layout of buf[16:48], the address, as byte offsets into buf.
-const (
-	offLayer   = 16 // 4 bytes
-	offTree    = 20 // 12 bytes, a big-endian 64-bit value in the last 8
-	offType    = 32 // 4 bytes
-	offKeyPair = 36 // 4 bytes
-	offWord2   = 40 // 4 bytes: chain index or tree height
-	offWord3   = 44 // 4 bytes: chain position or node index
-	offMsg     = 48
-)
-
-func (h *hasher) setPkSeed(pkSeed []byte) {
-	copy(h.buf[:n], pkSeed)
-}
-
-// setAdrs sets the layer, tree, type and key pair words and zeroes the rest.
-func (h *hasher) setAdrs(layer uint32, tree uint64, typ, keyPair uint32) {
-	binary.BigEndian.PutUint32(h.buf[offLayer:], layer)
-	clear(h.buf[offTree : offTree+4])
-	binary.BigEndian.PutUint64(h.buf[offTree+4:], tree)
-	binary.BigEndian.PutUint32(h.buf[offType:], typ)
+func (h *hasher) setAdrs(layer byte, tree uint64, typ byte, keyPair, word2, word3 uint32) {
+	h.buf[offLayer] = layer
+	binary.BigEndian.PutUint64(h.buf[offTree:], tree)
+	h.buf[offType] = typ
 	binary.BigEndian.PutUint32(h.buf[offKeyPair:], keyPair)
-	clear(h.buf[offWord2:offMsg])
+	binary.BigEndian.PutUint32(h.buf[offWord2:], word2)
+	binary.BigEndian.PutUint32(h.buf[offWord3:], word3)
 }
 
-func (h *hasher) setWord2(v uint32) {
-	binary.BigEndian.PutUint32(h.buf[offWord2:], v)
-}
-
-func (h *hasher) setWord3(v uint32) {
-	binary.BigEndian.PutUint32(h.buf[offWord3:], v)
-}
-
-// th is the tweakable hash Trunc_n(Keccak256(PK.seed || ADRS || M)) over the
-// msgLen message bytes already placed at buf[offMsg:].
-func (h *hasher) th(msgLen int) (out node) {
+// keccak is Keccak-256 of the input buffer up to the msgLen message bytes at
+// buf[offMsg:], written to h.out.
+func (h *hasher) keccak(msgLen int) {
 	h.kh.Reset()
 	h.kh.Write(h.buf[:offMsg+msgLen])
-	h.kh.Read(h.out[:])
+	h.kh.Read(h.out[:]) //nolint:errcheck
+}
+
+// th is the tweakable hash: the first n bytes of Keccak-256(P || ADRSc || msg).
+func (h *hasher) th(msgLen int) (out node) {
+	h.keccak(msgLen)
 	copy(out[:], h.out[:n])
 	return out
 }
 
-// thNode hashes a single node under the current address.
-func (h *hasher) thNode(v node) node {
+// thNode hashes one node under the current address.
+func (h *hasher) thNode(v *node) node {
 	copy(h.buf[offMsg:], v[:])
 	return h.th(n)
 }
 
 // thPair hashes the concatenation of two nodes under the current address.
-func (h *hasher) thPair(left, right node) node {
-	copy(h.buf[offMsg:], left[:])
-	copy(h.buf[offMsg+n:], right[:])
+func (h *hasher) thPair(left, right []byte) node {
+	copy(h.buf[offMsg:], left)
+	copy(h.buf[offMsg+n:], right)
 	return h.th(2 * n)
 }
 
-// prf derives a secret value from SK.seed under the current address.
-func (h *hasher) prf(skSeed []byte) node {
-	copy(h.buf[offMsg:], skSeed)
-	return h.th(SeedSize)
+// secrets fills out with SHAKE256(P || ADRSc || seed), the secrets of the
+// current address, n bytes each.
+func (h *hasher) secrets(seed, out []byte) {
+	s := sha3.NewSHAKE256()
+	s.Write(h.buf[:offMsg])
+	s.Write(seed)
+	s.Read(out)
 }
 
-// sum is a plain Keccak-256 over the concatenation of the inputs. It is used
-// for the key expansion and message hashes, which are not tweakable hashes.
-func (h *hasher) sum(out []byte, data ...[]byte) {
-	h.kh.Reset()
-	for _, d := range data {
-		h.kh.Write(d)
+// climb computes a Merkle root from a node at index and its siblings; adrs
+// sets the address of the node at height z and index i.
+func (h *hasher) climb(value node, index uint32, path []byte, adrs func(z, i uint32)) node {
+	for z := uint32(1); len(path) > 0; z++ {
+		adrs(z, index>>z)
+		if (index>>(z-1))&1 == 0 {
+			value = h.thPair(value[:], path[:n])
+		} else {
+			value = h.thPair(path[:n], value[:])
+		}
+		path = path[n:]
 	}
-	h.kh.Read(out)
+	return value
+}
+
+// merkle returns the levels of a tree, leaves first; adrs sets the address of
+// the node at height z and index i.
+func (h *hasher) merkle(leaves []node, adrs func(z, i uint32)) [][]node {
+	levels := [][]node{leaves}
+	for z := uint32(1); len(levels[z-1]) > 1; z++ {
+		low := levels[z-1]
+		level := make([]node, len(low)/2)
+		for i := range level {
+			adrs(z, uint32(i))
+			level[i] = h.thPair(low[2*i][:], low[2*i+1][:])
+		}
+		levels = append(levels, level)
+	}
+	return levels
+}
+
+// path appends the siblings of leaf index from the levels of its tree.
+func path(dst []byte, levels [][]node, index uint32) []byte {
+	for z := range len(levels) - 1 {
+		dst = append(dst, levels[z][(index>>z)^1][:]...)
+	}
+	return dst
 }
