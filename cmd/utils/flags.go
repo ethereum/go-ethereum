@@ -1936,13 +1936,6 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
 		cfg.StateScheme = ctx.String(StateSchemeFlag.Name)
 	}
 	setTransactionHistory(ctx, cfg)
-
-	// Cap transaction history to history blocks in rolling expiry mode.
-	// Block bodies have been anyway pruned and the txes are not accessible.
-	if cfg.HistoryMode.Mode == history.KeepRecent && cfg.TransactionHistory > cfg.HistoryBlocks {
-		log.Warn("Cap transaction history to history.blocks window", "was", cfg.TransactionHistory, "now", cfg.HistoryBlocks)
-		cfg.TransactionHistory = cfg.HistoryBlocks
-	}
 	if ctx.IsSet(LogHistoryFlag.Name) {
 		cfg.LogHistory = ctx.Uint64(LogHistoryFlag.Name)
 	}

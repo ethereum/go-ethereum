@@ -588,8 +588,15 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 	}
 
 	// Start tx indexer if it's enabled.
-	if bc.cfg.TxLookupLimit >= 0 {
-		bc.txIndexer = newTxIndexer(uint64(bc.cfg.TxLookupLimit), bc)
+	if limit := bc.cfg.TxLookupLimit; limit >= 0 {
+		// With a rolling history window, the indexer is responsible for removing
+		// the index entries of the blocks leaving it, and the pruner waits for it
+		// to do so. The index therefore can't cover more than the window.
+		if window := bc.cfg.HistoryPolicy.Window; bc.cfg.HistoryPolicy.Mode == history.KeepRecent && (limit == 0 || uint64(limit) > window) {
+			log.Warn("Capping transaction history to the rolling history window", "configured", limit, "window", window)
+			limit = int64(window)
+		}
+		bc.txIndexer = newTxIndexer(uint64(limit), bc)
 	}
 
 	// Start rolling history pruner if configured.

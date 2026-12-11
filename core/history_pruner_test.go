@@ -132,6 +132,9 @@ func TestPruneChainHistory(t *testing.T) {
 	if cutoff != 50 {
 		t.Errorf("prune cutoff: got %d, want 50", cutoff)
 	}
+	if tail, _ := db.Tail(rawdb.ChainFreezerBALGroup); tail != 50 {
+		t.Errorf("block access list tail: got %d, want 50", tail)
+	}
 
 	// Prune again to a higher target.
 	if err := chain.pruneChainHistory(100); err != nil {
@@ -254,5 +257,67 @@ func TestInitHistoryPruningStaticModeBeyondTarget(t *testing.T) {
 	_, err := reopenChain(db, gspec, policy)
 	if err == nil {
 		t.Fatal("expected 'pruned beyond' error for static mode, got nil")
+	}
+}
+
+func TestHistoryPrunerWaitsForUnindexing(t *testing.T) {
+	db, gspec, blocks := newTestChain(t, 200)
+	defer db.Close()
+
+	chain, err := reopenChain(db, gspec, history.HistoryPolicy{Mode: history.KeepAll})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer chain.Stop()
+	defer chain.currentBlock.Store(chain.CurrentBlock()) // Stop persists the head
+	chain.currentBlock.Store(blocks[len(blocks)-1].Header())
+
+	// Plug in an idle indexer, so the index tail is only moved by the test.
+	indexer := &txIndexer{term: make(chan chan struct{}), closed: make(chan struct{})}
+	close(indexer.closed)
+	chain.txIndexer = indexer
+	pruner := &historyPruner{historyBlocks: 50, chain: chain}
+
+	// The window wants the tail at 200-50=150, but the indexer has only
+	// unindexed up to 120, so pruning must stop there.
+	rawdb.WriteTxIndexTail(db, 120)
+	pruner.prune()
+	if tail, _ := db.Tail(rawdb.ChainFreezerBlockDataGroup); tail != 120 {
+		t.Fatalf("tail while waiting for unindexing: got %d, want 120", tail)
+	}
+	// Once the indexer has caught up, pruning reaches the window.
+	rawdb.WriteTxIndexTail(db, 151)
+	pruner.prune()
+	if tail, _ := db.Tail(rawdb.ChainFreezerBlockDataGroup); tail != 150 {
+		t.Fatalf("tail after unindexing: got %d, want 150", tail)
+	}
+	if tail, _ := db.Tail(rawdb.ChainFreezerBALGroup); tail != 150 {
+		t.Errorf("block access list tail: got %d, want 150", tail)
+	}
+}
+
+func TestHistoryPolicyCapsTxIndex(t *testing.T) {
+	for _, tt := range []struct {
+		configured int64
+		want       uint64
+	}{
+		{0, 50},  // entire chain
+		{80, 50}, // more than the window
+		{30, 30}, // within the window
+	} {
+		db, gspec, _ := newTestChain(t, 10)
+
+		cfg := DefaultConfig().WithStateScheme(rawdb.HashScheme)
+		cfg.HistoryPolicy = history.HistoryPolicy{Mode: history.KeepRecent, Window: 50}
+		cfg.TxLookupLimit = tt.configured
+		chain, err := NewBlockChain(db, gspec, beacon.New(ethash.NewFaker()), cfg)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if chain.txIndexer.limit != tt.want {
+			t.Errorf("limit %d: indexer limit %d, want %d", tt.configured, chain.txIndexer.limit, tt.want)
+		}
+		chain.Stop()
+		db.Close()
 	}
 }

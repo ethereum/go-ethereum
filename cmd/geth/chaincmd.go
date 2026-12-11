@@ -773,13 +773,15 @@ func pruneHistory(ctx *cli.Context) error {
 			return nil
 		}
 		if freezerTail > targetBlock {
-			// A rolling window is benign to have been pruned further (e.g. it was
-			// shrunk since the last run), but a fixed target can't be unpruned.
+			// Nothing to prune. A rolling window is benign to have been pruned
+			// further (e.g. it was shrunk since the last run), but the history of
+			// a fixed target is missing until it's imported back.
 			if mode == history.KeepRecent {
-				log.Info("Database already pruned beyond target", "tail", freezerTail, "target", targetBlock)
-				return nil
+				log.Info("Database already pruned beyond target block", "tail", freezerTail, "target", targetBlock)
+			} else {
+				log.Warn("Database already pruned beyond target block, history can be restored with 'geth import-history'", "tail", freezerTail, "target", targetBlock)
 			}
-			return fmt.Errorf("database is already pruned to block %d, which is beyond target %d. Cannot unprune. To restore history, use 'geth import-history'", freezerTail, targetBlock)
+			return nil
 		}
 		// freezerTail < targetBlock: we can prune further, continue below.
 	}
@@ -804,6 +806,9 @@ func pruneHistory(ctx *cli.Context) error {
 	rawdb.PruneTransactionIndex(chaindb, targetBlock)
 	if _, err := chaindb.TruncateTail(rawdb.ChainFreezerBlockDataGroup, targetBlock); err != nil {
 		return fmt.Errorf("failed to truncate ancient data: %v", err)
+	}
+	if _, err := chaindb.TruncateTail(rawdb.ChainFreezerBALGroup, targetBlock); err != nil {
+		return fmt.Errorf("failed to truncate block access lists: %v", err)
 	}
 	log.Info("History pruning completed", "tail", targetBlock, "elapsed", common.PrettyDuration(time.Since(start)))
 

@@ -133,10 +133,11 @@ type Downloader struct {
 	snapPeerWarn  atomic.Int64 // Unix time of the last warning about having no usable snap peer
 	ancientLimit  uint64       // The maximum block number which can be regarded as ancient data.
 
-	// History pruning policy and derived cutoff. The policy is the configured
-	// intent; cutoff number/hash are computed from it (possibly deferred for
-	// KeepRecent until the sync pivot is known).
-	histPolicy        history.HistoryPolicy
+	// The cutoff block number and hash before which chain segments (bodies
+	// and receipts) are skipped during synchronization. 0 means the entire
+	// chain segment is aimed for synchronization. They are derived from the
+	// chain's history policy, which for KeepRecent is deferred until the sync
+	// target is known.
 	chainCutoffNumber uint64
 	chainCutoffHash   common.Hash
 
@@ -261,7 +262,6 @@ func New(stateDb ethdb.Database, mode ethconfig.SyncMode, chain BlockChain, drop
 		queue:             newQueue(blockCacheMaxItems, blockCacheInitialItems),
 		peers:             newPeerSet(),
 		blockchain:        chain,
-		histPolicy:        policy,
 		chainCutoffNumber: cutoffNumber,
 		chainCutoffHash:   cutoffHash,
 		dropPeer:          dropPeer,
@@ -627,8 +627,8 @@ func (d *Downloader) syncToHead(beaconPing chan struct{}) (err error) {
 		}
 	}
 	// For KeepRecent mode, compute the cutoff now that we know the sync target.
-	if mode == ethconfig.SnapSync && d.histPolicy.Mode == history.KeepRecent && d.histPolicy.Window != 0 && height > d.histPolicy.Window {
-		cutoff := height - d.histPolicy.Window
+	if policy := d.blockchain.HistoryPolicy(); mode == ethconfig.SnapSync && policy.Mode == history.KeepRecent && policy.Window != 0 && height > policy.Window {
+		cutoff := height - policy.Window
 
 		// The cutoff header is normally in the skeleton, but it may already be
 		// in the local chain if a previous sync cycle got past it.
@@ -639,10 +639,10 @@ func (d *Downloader) syncToHead(beaconPing chan struct{}) (err error) {
 			hash = rawdb.ReadCanonicalHash(d.stateDB, cutoff)
 		}
 		if hash == (common.Hash{}) {
-			return fmt.Errorf("header at rolling history cutoff %d is not available (head %d, window %d)", cutoff, height, d.histPolicy.Window)
+			return fmt.Errorf("header at rolling history cutoff %d is not available (head %d, window %d)", cutoff, height, policy.Window)
 		}
 		d.chainCutoffNumber, d.chainCutoffHash = cutoff, hash
-		log.Info("Computed rolling history cutoff for sync", "cutoff", cutoff, "hash", hash, "window", d.histPolicy.Window, "head", height)
+		log.Info("Computed rolling history cutoff for sync", "cutoff", cutoff, "hash", hash, "window", policy.Window, "head", height)
 	}
 	// Skip ancient chain segments if Geth is running with a configured chain cutoff.
 	// These segments are not guaranteed to be available in the network.
