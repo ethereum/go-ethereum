@@ -238,7 +238,10 @@ func PostExecution(ctx context.Context, config *params.ChainConfig, number *big.
 	}
 
 	if rules.IsBogota {
-		// EIP-8483
+		// EIP-8483. Two full dequeues read 9,216 payload storage slots. These
+		// reads count toward the BAL without consuming block gas, so they can
+		// push the combined BAL over EIP-7928's gasLimit / BALItemCost limit
+		// and cause block validation to fail.
 		if err := ProcessValidatorPQRegistrationQueue(&requests, rules, evm, blockAccessIndex, blockAccessList); err != nil {
 			return nil, nil, fmt.Errorf("failed to process validator PQ registration queue: %w", err)
 		}
