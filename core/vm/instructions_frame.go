@@ -72,8 +72,39 @@ type FrameContext struct {
 	// outstanding, the frame that paid it. A refill of the slot lowers the
 	// owner's attributed state gas — the executing frame's pool when the
 	// owner is still executing, its receipt entry otherwise — and clears
-	// the entry either way.
+	// the entry either way. Entries are written through SetChargeOwner and
+	// CreditStateRefund, which journal them.
 	ChargeOwners map[FrameChargeKey]int
+
+	// journal records every change to the fields above that a failing call
+	// takes back, so a snapshot is a journal position and a revert replays
+	// the entries past it. Nothing is copied on a call.
+	journal []frameJournalEntry
+}
+
+// frameJournalKind names the change a frameJournalEntry undoes.
+type frameJournalKind uint8
+
+const (
+	// frameJournalApproval restores SenderApproved and Payer.
+	frameJournalApproval frameJournalKind = iota
+	// frameJournalRefund restores the state gas a refill took off a
+	// completed frame's receipt.
+	frameJournalRefund
+	// frameJournalOwner restores a ChargeOwners entry.
+	frameJournalOwner
+)
+
+// frameJournalEntry is one undo record of the frame context journal.
+type frameJournalEntry struct {
+	kind frameJournalKind
+
+	approved bool            // frameJournalApproval: previous SenderApproved
+	payer    *common.Address // frameJournalApproval: previous Payer
+
+	owner  int            // frameJournalRefund: edited receipt; frameJournalOwner: previous owner, -1 when the slot had none
+	amount uint64         // frameJournalRefund: state gas to give back
+	key    FrameChargeKey // frameJournalOwner: the slot
 }
 
 // CurrentTarget returns the resolved target of the currently executing frame.
@@ -104,16 +135,15 @@ func (fc *FrameContext) ProvesSecp256k1Signature(addr common.Address) bool {
 	return fc.HasClaim(types.AddressClaimKey(params.Secp256k1VerifierAddress), types.AddressClaimKey(addr), fc.SigHash)
 }
 
-// FrameContextSnapshot captures the mutable, transaction-scoped fields of a
-// frame context so they can be restored when the call that changed them
-// fails. The context follows the same journaling scope as state: an approval
-// granted, a receipt edited by a cross-frame refill, or an ownership change
-// made in a child call is discarded together with that call's state changes.
+// FrameContextSnapshot marks a point of the frame context's history to which
+// it can be restored when the call that changed it fails. The context
+// follows the same journaling scope as state: an approval granted, a receipt
+// edited by a cross-frame refill, or an ownership change made in a child call
+// is discarded together with that call's state changes. Taking a snapshot
+// costs nothing: it is a journal position and a receipt count.
 type FrameContextSnapshot struct {
-	senderApproved bool
-	payer          *common.Address
-	receipts       []types.FrameReceipt
-	chargeOwners   map[FrameChargeKey]int
+	journal  int
+	receipts int
 }
 
 // Snapshot captures the current frame context.
@@ -121,35 +151,52 @@ func (fc *FrameContext) Snapshot() FrameContextSnapshot {
 	if fc == nil {
 		return FrameContextSnapshot{}
 	}
-	receipts := make([]types.FrameReceipt, len(fc.Receipts))
-	copy(receipts, fc.Receipts)
-	var owners map[FrameChargeKey]int
-	if len(fc.ChargeOwners) > 0 {
-		owners = make(map[FrameChargeKey]int, len(fc.ChargeOwners))
-		for k, v := range fc.ChargeOwners {
-			owners[k] = v
-		}
-	}
-	return FrameContextSnapshot{
-		senderApproved: fc.SenderApproved,
-		payer:          fc.Payer,
-		receipts:       receipts,
-		chargeOwners:   owners,
-	}
+	return FrameContextSnapshot{journal: len(fc.journal), receipts: len(fc.Receipts)}
 }
 
-// RestoreSnapshot restores a previously captured frame context.
+// RestoreSnapshot restores a previously captured frame context: the changes
+// journaled since are undone, newest first, and the receipts appended since
+// are dropped.
 func (fc *FrameContext) RestoreSnapshot(s FrameContextSnapshot) {
 	if fc == nil {
 		return
 	}
-	fc.SenderApproved = s.senderApproved
-	fc.Payer = s.payer
-	fc.Receipts = s.receipts
-	fc.ChargeOwners = s.chargeOwners
-	if fc.ChargeOwners == nil {
-		fc.ChargeOwners = make(map[FrameChargeKey]int)
+	for i := len(fc.journal) - 1; i >= s.journal; i-- {
+		e := &fc.journal[i]
+		switch e.kind {
+		case frameJournalApproval:
+			fc.SenderApproved = e.approved
+			fc.Payer = e.payer
+		case frameJournalRefund:
+			fc.Receipts[e.owner].StateGasUsed += e.amount
+		case frameJournalOwner:
+			if e.owner < 0 {
+				delete(fc.ChargeOwners, e.key)
+			} else {
+				fc.ChargeOwners[e.key] = e.owner
+			}
+		}
 	}
+	fc.journal = fc.journal[:s.journal]
+	fc.Receipts = fc.Receipts[:s.receipts]
+}
+
+// SetChargeOwner records the executing frame as the owner of the outstanding
+// creation charge of the slot.
+func (fc *FrameContext) SetChargeOwner(key FrameChargeKey) {
+	prev, ok := fc.ChargeOwners[key]
+	if !ok {
+		prev = -1
+	}
+	fc.journal = append(fc.journal, frameJournalEntry{kind: frameJournalOwner, key: key, owner: prev})
+	fc.ChargeOwners[key] = fc.CurrentFrame
+}
+
+// setApproval records the approval state, journaling the previous one.
+func (fc *FrameContext) setApproval(approved bool, payer *common.Address) {
+	fc.journal = append(fc.journal, frameJournalEntry{kind: frameJournalApproval, approved: fc.SenderApproved, payer: fc.Payer})
+	fc.SenderApproved = approved
+	fc.Payer = payer
 }
 
 // CreditStateRefund attributes a state-gas refill of a slot creation charge
@@ -164,11 +211,14 @@ func (fc *FrameContext) CreditStateRefund(key FrameChargeKey, amount uint64) uin
 		// Unreachable: every frame-transaction creation charge records its
 		// owner. Default to the executing frame.
 		owner = fc.CurrentFrame
+	} else {
+		fc.journal = append(fc.journal, frameJournalEntry{kind: frameJournalOwner, key: key, owner: owner})
+		delete(fc.ChargeOwners, key)
 	}
-	delete(fc.ChargeOwners, key)
 	if owner == fc.CurrentFrame {
 		return amount
 	}
+	fc.journal = append(fc.journal, frameJournalEntry{kind: frameJournalRefund, owner: owner, amount: amount})
 	fc.Receipts[owner].StateGasUsed -= amount
 	return 0
 }
@@ -202,8 +252,9 @@ func FrameApprove(statedb StateDB, fc *FrameContext, budget *GasBudget, scope ui
 			return ErrExecutionReverted
 		}
 	}
+	approved, payer := fc.SenderApproved, fc.Payer
 	if scope&types.ApproveExecution != 0 {
-		fc.SenderApproved = true
+		approved = true
 	}
 	if scope&types.ApprovePayment != 0 {
 		nonce := statedb.GetNonce(fc.Sender)
@@ -217,9 +268,9 @@ func FrameApprove(statedb StateDB, fc *FrameContext, budget *GasBudget, scope ui
 		}
 		statedb.SetNonce(fc.Sender, nonce+1, tracing.NonceChangeEoACall)
 		statedb.SubBalance(target, fc.MaxCost, tracing.BalanceDecreaseGasBuy)
-		payer := target
-		fc.Payer = &payer
+		payer = &target
 	}
+	fc.setApproval(approved, payer)
 	return nil
 }
 
