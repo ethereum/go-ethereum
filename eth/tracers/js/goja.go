@@ -349,7 +349,7 @@ func (t *jsTracer) OnOpcode(pc uint64, op byte, gas tracing.Gas, cost tracing.Op
 	log.cost = cost.Execution
 	log.stateCost = cost.State
 	log.stateReservoir = gas.State
-	log.refund = t.env.StateDB.GetRefund()
+	log.refund = scope.RefundBeforeOpcode()
 	log.depth = depth
 	log.err = err
 	if _, err := t.step(t.obj, t.logValue, t.dbValue); err != nil {
