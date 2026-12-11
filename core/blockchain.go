@@ -836,10 +836,21 @@ func (bc *BlockChain) initializeHistoryPruning(latest uint64) error {
 			bc.updateHistoryPrunePoint(freezerTail)
 			return nil
 		}
-		// Need to prune (freezerTail < target). Large-scale pruning is not
-		// performed at startup to avoid blocking the node for hours (tx index
+		// The tail lags behind the target by the blocks processed since the last
+		// rolling prune (or since the snap sync cutoff was chosen). Accept it and
+		// let the rolling pruner catch up in the background.
+		if target-freezerTail <= policy.Window {
+			log.Info("Chain history is behind the rolling window, pruner will catch up", "tail", freezerTail, "target", target)
+			bc.updateHistoryPrunePoint(freezerTail)
+			return nil
+		}
+		// The database holds substantially more history than the window, e.g. it
+		// was previously running with a different history mode. Large-scale pruning
+		// is not performed by the node to avoid stalling it for hours (tx index
 		// pruning is particularly slow).
-		return fmt.Errorf("history not pruned to target block %d (current tail %d), run 'geth prune-history' first", target, freezerTail)
+		log.Error(fmt.Sprintf("Chain history mode is configured as %q, but database is not pruned to the rolling window.", policy.Mode.String()))
+		log.Error(fmt.Sprintf("Run 'geth prune-history --history.chain %s --history.blocks %d' to prune history.", policy.Mode.String(), policy.Window))
+		return fmt.Errorf("history not pruned to target block %d (current tail %d)", target, freezerTail)
 
 	default:
 		return fmt.Errorf("invalid history mode: %d", policy.Mode)

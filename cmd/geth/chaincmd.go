@@ -734,12 +734,12 @@ func pruneHistory(ctx *cli.Context) error {
 	if currentHeader == nil {
 		return errors.New("current header not found")
 	}
-	// Determine the prune point based on the history mode.
-	if mode == history.KeepRecent {
+	// Determine the prune point based on the history mode. A window given with
+	// any other mode is rejected by Resolve.
+	if ctx.IsSet(utils.HistoryBlocksFlag.Name) {
+		retention.Window = ctx.Uint64(utils.HistoryBlocksFlag.Name)
+	} else if mode == history.KeepRecent {
 		retention.Window = utils.HistoryBlocksFlag.Value
-		if ctx.IsSet(utils.HistoryBlocksFlag.Name) {
-			retention.Window = ctx.Uint64(utils.HistoryBlocksFlag.Name)
-		}
 	}
 	policy, err := retention.Resolve(chain.Genesis().Hash())
 	if err != nil {

@@ -269,7 +269,11 @@ func (p *HistoryPolicy) UnmarshalText(text []byte) error {
 //
 // A prune point is only accepted for KeepCustom, or for a fork-based mode when it
 // equals the built-in one, so that resolving an already resolved policy works.
+// A rolling window is only accepted for KeepRecent.
 func (p HistoryPolicy) Resolve(genesisHash common.Hash) (HistoryPolicy, error) {
+	if p.Window != 0 && p.Mode != KeepRecent {
+		return HistoryPolicy{}, fmt.Errorf("history mode %q does not take a rolling window (history.blocks), only %q does", p.Mode, KeepRecent)
+	}
 	switch p.Mode {
 	case KeepAll:
 		if p.Target != nil {

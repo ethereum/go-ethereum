@@ -627,14 +627,22 @@ func (d *Downloader) syncToHead(beaconPing chan struct{}) (err error) {
 		}
 	}
 	// For KeepRecent mode, compute the cutoff now that we know the sync target.
-	if mode == ethconfig.SnapSync && d.histPolicy.Mode == history.KeepRecent && d.histPolicy.Window != 0 {
-		if height > d.histPolicy.Window {
-			d.chainCutoffNumber = height - d.histPolicy.Window
-			if h := d.skeleton.Header(d.chainCutoffNumber); h != nil {
-				d.chainCutoffHash = h.Hash()
-			}
-			log.Info("Computed rolling history cutoff for sync", "cutoff", d.chainCutoffNumber, "window", d.histPolicy.Window, "head", height)
+	if mode == ethconfig.SnapSync && d.histPolicy.Mode == history.KeepRecent && d.histPolicy.Window != 0 && height > d.histPolicy.Window {
+		cutoff := height - d.histPolicy.Window
+
+		// The cutoff header is normally in the skeleton, but it may already be
+		// in the local chain if a previous sync cycle got past it.
+		var hash common.Hash
+		if h := d.skeleton.Header(cutoff); h != nil {
+			hash = h.Hash()
+		} else {
+			hash = rawdb.ReadCanonicalHash(d.stateDB, cutoff)
 		}
+		if hash == (common.Hash{}) {
+			return fmt.Errorf("header at rolling history cutoff %d is not available (head %d, window %d)", cutoff, height, d.histPolicy.Window)
+		}
+		d.chainCutoffNumber, d.chainCutoffHash = cutoff, hash
+		log.Info("Computed rolling history cutoff for sync", "cutoff", cutoff, "hash", hash, "window", d.histPolicy.Window, "head", height)
 	}
 	// Skip ancient chain segments if Geth is running with a configured chain cutoff.
 	// These segments are not guaranteed to be available in the network.

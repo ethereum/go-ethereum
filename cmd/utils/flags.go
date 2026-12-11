@@ -1878,9 +1878,14 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
 		if cfg.HistoryBlocks < params.FullImmutabilityThreshold+10000 {
 			Fatalf("--%s: value %d is too small, minimum is %d", HistoryBlocksFlag.Name, cfg.HistoryBlocks, params.FullImmutabilityThreshold+10000)
 		}
-		if cfg.HistoryMode.Mode != history.KeepRecent {
+		switch {
+		case cfg.HistoryMode.Mode == history.KeepRecent:
+		case cfg.HistoryMode.Mode == history.KeepAll && !ctx.IsSet(ChainHistoryFlag.Name):
+			// The default retention can be overridden by the window alone.
 			log.Info("Setting history mode to recent due to --history.blocks flag")
 			cfg.HistoryMode = history.HistoryPolicy{Mode: history.KeepRecent}
+		default:
+			Fatalf("--%s requires --%s=%s, have %q", HistoryBlocksFlag.Name, ChainHistoryFlag.Name, history.KeepRecent, cfg.HistoryMode)
 		}
 	}
 	if cfg.HistoryMode.Mode == history.KeepRecent && cfg.HistoryBlocks == 0 {

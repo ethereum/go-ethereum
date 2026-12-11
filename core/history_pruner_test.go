@@ -182,6 +182,41 @@ func TestInitHistoryPruningStaticModeRequiresPruneHistory(t *testing.T) {
 	}
 }
 
+func TestInitHistoryPruningKeepRecentBehindWindow(t *testing.T) {
+	db, gspec, blocks := newTestChain(t, 200)
+	defer db.Close()
+
+	// The rolling pruner last ran at head 150 (tail 100), then the chain advanced
+	// to 200 before a restart.
+	if _, err := db.TruncateTail(rawdb.ChainFreezerBlockDataGroup, 100); err != nil {
+		t.Fatalf("failed to truncate tail: %v", err)
+	}
+	// The generated blocks have no state to reopen the chain at, so open it at
+	// genesis without a rolling pruner, then move the head and re-run the init.
+	chain, err := reopenChain(db, gspec, history.HistoryPolicy{Mode: history.KeepAll})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer chain.Stop()
+	defer chain.currentBlock.Store(chain.CurrentBlock()) // Stop persists the head
+	chain.currentBlock.Store(blocks[len(blocks)-1].Header())
+
+	// The target (200-50=150) is ahead of the tail, but within a window of it.
+	// Startup should accept the actual tail and leave it to the pruner.
+	chain.cfg.HistoryPolicy = history.HistoryPolicy{Mode: history.KeepRecent, Window: 50}
+	if err := chain.initializeHistoryPruning(200); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cutoff, _ := chain.HistoryPruningCutoff(); cutoff != 100 {
+		t.Errorf("should accept existing tail: got cutoff=%d, want 100", cutoff)
+	}
+	// The target (200-40=160) is more than a window ahead of the tail.
+	chain.cfg.HistoryPolicy = history.HistoryPolicy{Mode: history.KeepRecent, Window: 40}
+	if err := chain.initializeHistoryPruning(200); err == nil {
+		t.Fatal("expected error when history is more than a window behind, got nil")
+	}
+}
+
 func TestInitHistoryPruningKeepRecentRequiresPruneHistory(t *testing.T) {
 	db, gspec, blocks := newTestChain(t, 200)
 	defer db.Close()

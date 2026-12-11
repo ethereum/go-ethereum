@@ -69,6 +69,16 @@ func TestResolve(t *testing.T) {
 		t.Errorf("KeepRecent: window got %d, want 200000", p.Window)
 	}
 
+	// A rolling window on any other mode: error.
+	for _, mode := range []HistoryMode{KeepAll, KeepPostMerge, KeepPostPrague, KeepPostOsaka} {
+		if _, err := (HistoryPolicy{Mode: mode, Window: 200000}).Resolve(params.MainnetGenesisHash); err == nil {
+			t.Errorf("%s with a rolling window: expected error", mode)
+		}
+	}
+	if _, err := (HistoryPolicy{Mode: KeepCustom, Target: customPoint, Window: 200000}).Resolve(params.MainnetGenesisHash); err == nil {
+		t.Error("custom with a rolling window: expected error")
+	}
+
 	// KeepRecent below minimum: error.
 	if _, err = (HistoryPolicy{Mode: KeepRecent, Window: 50000}).Resolve(params.MainnetGenesisHash); err == nil {
 		t.Fatal("KeepRecent below minimum: expected error")
