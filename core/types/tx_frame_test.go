@@ -17,6 +17,9 @@
 package types
 
 import (
+	"errors"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -24,6 +27,52 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/uint256"
 )
+
+func testFrameTx(nonceKeys FrameNonceKeys) *FrameTx {
+	return &FrameTx{
+		ChainID:   uint256.NewInt(1),
+		NonceKeys: nonceKeys,
+		Frames:    []Frame{{Mode: ModeSender, Value: new(uint256.Int), GasLimits: Limits{Execution: 21000}}},
+		Fees:      Fees{MaxFee: uint256.NewInt(1), MaxPriorityFeePerGas: uint256.NewInt(1)},
+	}
+}
+
+// TestFrameTxNonceKeysDecode checks that a frame transaction with nonce keys is
+// rejected while decoding, before the list is decoded: a 10 MiB payload that
+// is nothing but nonce keys must not allocate in proportion to it.
+func TestFrameTxNonceKeysDecode(t *testing.T) {
+	// 33 bytes per key, 320k keys: a payload past 10 MiB.
+	keys := make(FrameNonceKeys, 320_000)
+	for i := range keys {
+		keys[i] = new(uint256.Int).Lsh(uint256.NewInt(1), 255)
+	}
+	payload, err := NewTx(testFrameTx(keys)).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(payload) < 10<<20 {
+		t.Fatalf("payload is %d bytes, want over 10 MiB", len(payload))
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	err = new(Transaction).UnmarshalBinary(payload)
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, ErrFrameTxInvalidFormat) || !strings.Contains(err.Error(), errNonceKeysNotEmpty.Error()) {
+		t.Fatalf("error %v, want %v: %v", err, ErrFrameTxInvalidFormat, errNonceKeysNotEmpty)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 64<<10 {
+		t.Fatalf("decoding allocated %d bytes, want well under the %d byte payload", allocated, len(payload))
+	}
+	// The empty list still decodes.
+	payload, _ = NewTx(testFrameTx(nil)).MarshalBinary()
+	if err := new(Transaction).UnmarshalBinary(payload); err != nil {
+		t.Fatalf("empty nonce keys: %v", err)
+	}
+	// A list that is not a list is a format error of its own.
+	if err := rlp.DecodeBytes([]byte{0x01}, new(FrameNonceKeys)); err == nil {
+		t.Fatal("non-list nonce keys decoded")
+	}
+}
 
 // TestFrameTxFloorGas checks the calldata floor against frames encoded
 // independently: the base cost and every byte of every frame as encoded in
