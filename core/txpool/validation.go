@@ -270,16 +270,17 @@ func ValidateTransactionWithState(tx *types.Transaction, signer types.Signer, op
 	if next > tx.Nonce() {
 		return fmt.Errorf("%w: next nonce %v, tx nonce %v", core.ErrNonceTooLow, next, tx.Nonce())
 	}
+	// Check sender eligibility before the nonce gap check, since the blob pool
+	// can buffer transactions that return ErrNonceTooHigh.
+	if !IsEOA(opts.State, from) {
+		return fmt.Errorf("%w: address %v", core.ErrSenderNoEOA, from)
+	}
 	// Ensure the transaction doesn't produce a nonce gap in pools that do not
 	// support arbitrary orderings
 	if opts.FirstNonceGap != nil {
 		if gap := opts.FirstNonceGap(from); gap < tx.Nonce() {
 			return fmt.Errorf("%w: tx nonce %v, gapped nonce %v", core.ErrNonceTooHigh, tx.Nonce(), gap)
 		}
-	}
-	// Ensure the sender holds no code, other than an EIP-7702 delegation
-	if !IsEOA(opts.State, from) {
-		return fmt.Errorf("%w: address %v", core.ErrSenderNoEOA, from)
 	}
 	// Ensure the transactor has enough funds to cover the transaction costs
 	var (

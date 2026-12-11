@@ -1317,7 +1317,7 @@ func (p *BlobPool) Reset(oldHead, newHead *types.Header) {
 	}
 	p.evict.reinit(basefee, blobfee, false)
 
-	// The new head may have filled nonce gaps, promote what became executable
+	// Recheck buffered senders and promote transactions whose gaps are filled.
 	for from := range p.gapped {
 		promoted := p.promoteGapped(from)
 
@@ -2321,9 +2321,19 @@ func (p *BlobPool) addLocked(ptx *BlobTxForPool, checkGapped bool) (announcable 
 }
 
 // promoteGapped moves gapped transactions of an account into the pool once their
-// nonce gap is filled.
+// nonce gap is filled. It evicts the buffer if the sender can no longer send.
 func (p *BlobPool) promoteGapped(from common.Address) (announcable []*types.Transaction) {
 	if gtxs, ok := p.gapped[from]; ok && len(gtxs) > 0 {
+		if !txpool.IsEOA(p.state, from) {
+			for _, gtx := range gtxs {
+				delete(p.gappedSource, gtx.Tx.Hash())
+			}
+			delete(p.gapped, from)
+			gappedEvictedMeter.Mark(int64(len(gtxs)))
+			gappedGauge.Update(int64(len(p.gappedSource)))
+			log.Trace("Evicting gapped blob transactions from a sender with code", "count", len(gtxs), "from", from)
+			return nil
+		}
 		// We have to add in nonce order, but we want to stable sort to cater for situations
 		// where transactions are replaced, keeping the original receive order for same nonce
 		sort.SliceStable(gtxs, func(i, j int) bool {

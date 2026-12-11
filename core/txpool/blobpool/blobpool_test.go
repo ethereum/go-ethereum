@@ -2010,21 +2010,27 @@ func TestAdd(t *testing.T) {
 	}
 }
 
-// TestSenderWithDisabledKey checks that the transactions of a sender that got an
-// EIP-7851 delegation are dropped, with its included one offloaded to the limbo.
+// TestSenderWithDisabledKey checks that an EIP-7851 delegation evicts pending
+// and gapped transactions, offloads included blobs to limbo, and prevents new
+// transactions from the disabled sender.
 func TestSenderWithDisabledKey(t *testing.T) {
+	const gappedNonce = 100
 	storage := t.TempDir()
 
 	var (
 		key, _   = crypto.GenerateKey() // delegates without transacting
 		keyI, _  = crypto.GenerateKey() // delegates in the block that includes its first transaction
+		keyG, _  = crypto.GenerateKey() // delegates while only a future transaction is buffered
 		sender   = crypto.PubkeyToAddress(key.PublicKey)
 		included = crypto.PubkeyToAddress(keyI.PublicKey)
+		gapped   = crypto.PubkeyToAddress(keyG.PublicKey)
 	)
 	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
-	for _, addr := range []common.Address{sender, included} {
+	for _, addr := range []common.Address{sender, included, gapped} {
 		statedb.AddBalance(addr, uint256.NewInt(params.Ether), tracing.BalanceChangeUnspecified)
 	}
+	// Allow space for both future transactions so the buffer limit cannot reject them.
+	statedb.SetNonce(gapped, gappedNonce, tracing.NonceChangeUnspecified)
 	chain := &testBlockChain{config: params.MainnetChainConfig, basefee: uint256.NewInt(1), blobfee: uint256.NewInt(1), statedb: statedb}
 
 	pool := New(Config{Datadir: storage}, chain, nil)
@@ -2042,16 +2048,25 @@ func TestSenderWithDisabledKey(t *testing.T) {
 			t.Fatalf("tx %d: %v", i, err)
 		}
 	}
-	// The next block includes the first transaction of one sender, and both
-	// senders get an EIP-7851 delegation.
+	buffered := makeTx(gappedNonce+1, 1, 1, 1, keyG)
+	if err := pool.Add([]*types.Transaction{buffered}, true)[0]; err != nil {
+		t.Fatalf("buffering future transaction: %v", err)
+	}
+	if pool.Status(buffered.Hash()) != txpool.TxStatusQueued || len(pool.gapped[gapped]) != 1 {
+		t.Fatal("future transaction missing from the gapped buffer")
+	}
+	// The next block includes the first transaction of one sender and gives all
+	// three senders an EIP-7851 delegation.
 	code := types.AddressToEIP7851Delegation(common.Address{0xaa})
 	statedb.SetCode(sender, code, tracing.CodeChangeUnspecified)
 	statedb.SetCode(included, code, tracing.CodeChangeUnspecified)
+	statedb.SetCode(gapped, code, tracing.CodeChangeUnspecified)
 	statedb.SetNonce(included, 1, tracing.NonceChangeUnspecified)
 
 	changes := bal.NewConstructionBlockAccessList()
 	changes.CodeChange(sender, 1, code)
 	changes.CodeChange(included, 1, code)
+	changes.CodeChange(gapped, 1, code)
 	head := chain.CurrentBlock()
 	header := &types.Header{Number: new(big.Int).Add(head.Number, common.Big1), Difficulty: common.Big0, Time: head.Time, GasLimit: head.GasLimit, BaseFee: head.BaseFee}
 	body := types.Body{Transactions: []*types.Transaction{txs[2].WithoutBlobTxSidecar()}}
@@ -2071,6 +2086,19 @@ func TestSenderWithDisabledKey(t *testing.T) {
 	}
 	if err := pool.Add([]*types.Transaction{makeTx(0, 1, 1, 1, key)}, true)[0]; !errors.Is(err, core.ErrSenderNoEOA) {
 		t.Errorf("adding a transaction of the sender: error %v, want %v", err, core.ErrSenderNoEOA)
+	}
+	if _, ok := pool.gapped[gapped]; ok || pool.Has(buffered.Hash()) {
+		t.Error("future transaction still buffered after disabling the sender")
+	}
+	if pool.gappedAllowance(gapped) < 1 {
+		t.Fatal("expected room in the gapped buffer")
+	}
+	future := makeTx(gappedNonce+2, 1, 1, 1, keyG)
+	if err := pool.Add([]*types.Transaction{future}, true)[0]; !errors.Is(err, core.ErrSenderNoEOA) {
+		t.Errorf("adding a future transaction: error %v, want %v", err, core.ErrSenderNoEOA)
+	}
+	if _, ok := pool.gapped[gapped]; ok || pool.Has(future.Hash()) {
+		t.Error("future transaction buffered for a disabled sender")
 	}
 }
 
