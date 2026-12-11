@@ -31,11 +31,12 @@ const (
 	MaxTxGas      uint64 = 1 << 24   // Maximum transaction gas limit after eip-7825 (16,777,216).
 	MaxTxTotalGas uint64 = 1<<32 - 1 // Maximum total transaction gas limit after eip-8037 (4,294,967,295).
 
-	FrameTxIntrinsicGas  uint64 = 12000 // Base intrinsic cost of an EIP-8141 frame transaction (EIP-2780 TX_BASE_COST).
-	FrameTxPerFrameGas   uint64 = 475   // Fixed cost per frame in an EIP-8141 frame transaction.
-	FrameTxMaxFrames            = 64    // Maximum number of frames in an EIP-8141 frame transaction.
-	FrameTxExpiryDataLen        = 8     // Required calldata length of an expiry verifier frame (EIP-8141).
-	FrameTxClaimLength          = 64    // Length of the claim, key || msg, leading a PROOF frame's data (EIP-8141).
+	FrameTxIntrinsicGas    uint64 = 12000 // Base intrinsic cost of an EIP-8141 frame transaction (EIP-2780 TX_BASE_COST).
+	FrameTxPerFrameGas     uint64 = 475   // Fixed cost per frame in an EIP-8141 frame transaction.
+	FrameTxFloorGasPerByte uint64 = 64    // Calldata floor cost per encoded frame byte of an EIP-8141 frame transaction (FLOOR_GAS_PER_BYTE).
+	FrameTxMaxFrames              = 64    // Maximum number of frames in an EIP-8141 frame transaction.
+	FrameTxExpiryDataLen          = 8     // Required calldata length of an expiry verifier frame (EIP-8141).
+	FrameTxClaimLength            = 64    // Length of the claim, key || msg, leading a PROOF frame's data (EIP-8141).
 
 	// Gas the protocol verifiers of EIP-8141 charge a PROOF frame on every
 	// input, after the frame's entry access charge.
