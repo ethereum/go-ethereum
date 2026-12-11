@@ -132,7 +132,7 @@ func TestEIP7851DelegationFork(t *testing.T) {
 			})
 			// The raw 0xef byte halts exceptionally. A delegation executes STOP
 			// after paying for both the recipient and cold target accesses.
-			wantStatus, wantGas := uint64(types.ReceiptStatusFailed), uint64(gasLimit)
+			wantStatus, wantGas := types.ReceiptStatusFailed, uint64(gasLimit)
 			if tc.delegated {
 				wantStatus = types.ReceiptStatusSuccessful
 				wantGas = params.TxBaseCost2780 + 2*params.ColdAccountAccessAmsterdam
