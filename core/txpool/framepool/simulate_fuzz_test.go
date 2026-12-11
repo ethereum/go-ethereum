@@ -420,7 +420,7 @@ func (g *fuzzCodeGen) expr(p *program.Program, depth int) {
 			p.Push(g.in.intn(2))
 		}
 		g.address(p)
-		p.Push(fuzzPick(g.in, params.Secp256k1VerifierAddress, fuzzVerifier, params.P256VerifierAddress, common.Address{}).Bytes()).Op(vm.HASCLAIM)
+		p.Push(fuzzPick(g.in, params.Secp256k1VerifierAddress, fuzzVerifier, params.LeanSphincsVerifierAddress, common.Address{}).Bytes()).Op(vm.HASCLAIM)
 	case 15:
 		p.Op(fuzzPick(g.in, fuzzEnvOps...))
 	case 16:
