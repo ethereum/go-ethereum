@@ -2527,6 +2527,63 @@ func TestTransactionFetcherValidationDebt(t *testing.T) {
 	}
 }
 
+// Tests that validation debt is also bounded node-wide: peers each below their
+// own ceiling together push the node's debt over it, after which every peer's
+// frame transactions are withheld until the node's debt decays. The sleeps
+// leave the clock alone, as peers delivering at once would.
+func TestTransactionFetcherValidationDebtNodeWide(t *testing.T) {
+	t.Parallel()
+
+	var passed int // Frame transactions handed to the pool
+	f, clock, sleeps := newThrottleTestFetcher(t, func(txs []*types.Transaction) []error {
+		errs := make([]error, len(txs))
+		for i, tx := range txs {
+			if tx.Type() == types.FrameTxType {
+				passed++
+				errs[i] = errValidationExecuted
+			}
+		}
+		return errs
+	}, func(string, []common.Hash) error { return nil }, nil)
+	f.sleep = func(d time.Duration) { *sleeps = append(*sleeps, d) }
+
+	var nonce uint64
+	frames := func(n int) []*types.Transaction {
+		txs := make([]*types.Transaction, n)
+		for i := range txs {
+			txs[i] = testFrameTx(nonce)
+			nonce++
+		}
+		return txs
+	}
+	deliver := func(peer string, txs []*types.Transaction, wantPassed int, wantSleep time.Duration) {
+		t.Helper()
+		passed, *sleeps = 0, nil
+		if err := f.Enqueue(peer, eth.ETH70, txs, false); err != nil {
+			t.Fatal(err)
+		}
+		if passed != wantPassed {
+			t.Errorf("peer %s: %d frame transactions reached the pool, want %d", peer, passed, wantPassed)
+		}
+		if !slices.Equal(*sleeps, []time.Duration{wantSleep}) {
+			t.Errorf("peer %s: slept %v, want %v", peer, *sleeps, wantSleep)
+		}
+	}
+	ms := time.Millisecond
+	// A batch of 128 rejections owes a peer 5.12s, under its 10s ceiling,
+	// and the node 0.64s. Each peer sleeps the generic 200ms and a 2s chunk
+	// of its own debt.
+	for i := 1; i <= 16; i++ {
+		deliver(fmt.Sprintf("peer-%d", i), frames(128), 128, 2200*ms)
+	}
+	// The node owes 10.24s: a fresh peer, owing nothing itself, is withheld
+	// from and sleeps a chunk of the node's debt.
+	deliver("peer-17", frames(128), 0, 2000*ms)
+	// Once the node's debt decays below the ceiling, deliveries resume.
+	clock.Run(1000 * ms)
+	deliver("peer-17", frames(1), 1, 2000*ms)
+}
+
 // Tests that a throttled direct response is accounted for before the stall, so
 // a stall beyond the fetch timeout does not reschedule delivered transactions.
 func TestTransactionFetcherThrottleAfterDelivery(t *testing.T) {
