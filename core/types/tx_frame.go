@@ -194,7 +194,7 @@ func (tx *FrameTx) ValidateStatic() error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrFrameTxInvalidFormat, err)
 	}
-	floorGas, err := FrameTxFloorGas(tx.Frames, tx.Sender)
+	floorGas, err := FrameTxFloorGas(tx.Frames)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrFrameTxInvalidFormat, err)
 	}
@@ -670,22 +670,38 @@ func FrameTxIntrinsicGas(frames []Frame, sender common.Address) (uint64, error) 
 	return gas, nil
 }
 
+// frameTxContentBytes returns the summed length of the frames as encoded in
+// the transaction payload, Σ len(rlp(frame)). The frames are encoded into a
+// pooled buffer that is never materialized.
+func frameTxContentBytes(frames []Frame) uint64 {
+	var (
+		size uint64
+		w    = rlp.NewEncoderBuffer(nil)
+	)
+	for i := range frames {
+		w.Reset(nil)
+		// Encoding a frame cannot fail: every field is a plain RLP type.
+		rlp.Encode(&w, &frames[i])
+		size += uint64(w.Size())
+	}
+	w.Flush()
+	return size
+}
+
 // FrameTxFloorGas computes the calldata floor of a frame transaction per
-// EIP-7623 and EIP-7976: every charged byte counts as a standard token
-// priced at the floor token cost, uniformly and independently of its value.
-// The floor is anchored on the mandatory costs, so it never undercuts the
-// transaction's own intrinsic base.
-func FrameTxFloorGas(frames []Frame, sender common.Address) (uint64, error) {
-	dataLen, _ := frameTxChargedData(frames)
-	if gomath.MaxUint64/(params.TxTokenPerNonZeroByte*params.TxCostFloorPerToken7976) < dataLen {
+// EIP-8141: the base cost plus every byte of every frame, as encoded in the
+// transaction payload, at the floor cost per byte. The per-frame and value
+// transfer costs price work, not bytes, and stay out of it.
+func FrameTxFloorGas(frames []Frame) (uint64, error) {
+	contentBytes := frameTxContentBytes(frames)
+	if gomath.MaxUint64/params.FrameTxFloorGasPerByte < contentBytes {
 		return 0, errors.New("gas uint64 overflow")
 	}
-	floorGas := frameTxMandatoryGas(frames, sender)
-	dataGas := dataLen * params.TxTokenPerNonZeroByte * params.TxCostFloorPerToken7976
-	if gomath.MaxUint64-floorGas < dataGas {
+	dataGas := contentBytes * params.FrameTxFloorGasPerByte
+	if gomath.MaxUint64-params.FrameTxIntrinsicGas < dataGas {
 		return 0, errors.New("gas uint64 overflow")
 	}
-	return floorGas + dataGas, nil
+	return params.FrameTxIntrinsicGas + dataGas, nil
 }
 
 // FrameTxStandardGasLimit computes the settlement anchor of a frame
@@ -716,7 +732,7 @@ func FrameTxMaxGas(frames []Frame, sender common.Address) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	floorGas, err := FrameTxFloorGas(frames, sender)
+	floorGas, err := FrameTxFloorGas(frames)
 	if err != nil {
 		return 0, err
 	}
@@ -736,7 +752,7 @@ func FrameTxGasReservation(frames []Frame, sender common.Address) (execution, st
 	if err != nil {
 		return 0, 0, err
 	}
-	floorGas, err := FrameTxFloorGas(frames, sender)
+	floorGas, err := FrameTxFloorGas(frames)
 	if err != nil {
 		return 0, 0, err
 	}

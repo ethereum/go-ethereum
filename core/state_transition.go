@@ -1029,7 +1029,7 @@ func CheckFrameTxIntrinsicGas(frames []types.Frame, from common.Address, gasLimi
 	}
 	var floorDataGas uint64
 	if rules.IsPrague {
-		floorDataGas, err = types.FrameTxFloorGas(frames, from)
+		floorDataGas, err = types.FrameTxFloorGas(frames)
 		if err != nil {
 			return 0, 0, err
 		}
