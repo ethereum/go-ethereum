@@ -112,10 +112,18 @@ func p256Verifier(input []byte) bool {
 }
 
 // leanSphincsVerifier implements the LEANSPHINCS_VERIFIER protocol verifier: it
-// reports whether proof is a valid leanSPHINCS signature of msg under key.
+// reports whether proof, pk || signature, is a leanSPHINCS signature of msg,
+// extended with zero bytes to the scheme's message size, by the public key pk
+// whose hash, keccak256(pk), is key.
 func leanSphincsVerifier(input []byte) bool {
-	if len(input) != leansphincs.PublicKeySize+leansphincs.MessageSize+leansphincs.SignatureSize {
+	if len(input) != params.FrameTxClaimLength+leansphincs.PublicKeySize+leansphincs.SignatureSize {
 		return false
 	}
-	return leansphincs.Verify(input[:32], input[32:64], input[64:])
+	pub := input[64 : 64+leansphincs.PublicKeySize]
+	if !bytes.Equal(input[:32], crypto.Keccak256(pub)) {
+		return false
+	}
+	msg := make([]byte, leansphincs.MessageSize)
+	copy(msg, input[32:64])
+	return leansphincs.Verify(pub, msg, input[64+leansphincs.PublicKeySize:])
 }

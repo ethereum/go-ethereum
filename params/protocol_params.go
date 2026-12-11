@@ -41,7 +41,7 @@ const (
 	// input, after the frame's entry access charge.
 	Secp256k1VerifierGas   uint64 = 3000
 	P256VerifierGas        uint64 = 6900
-	LeanSphincsVerifierGas uint64 = 13200
+	LeanSphincsVerifierGas uint64 = 21200
 
 	MaximumExtraDataSize  uint64 = 32    // Maximum size extra data may be after Genesis.
 	CallValueTransferGas  uint64 = 9000  // Paid for CALL when the value transfer is non-zero.
