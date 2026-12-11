@@ -23,6 +23,7 @@ import (
 	"io"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -128,6 +129,7 @@ type Database struct {
 	trienodeFreezer ethdb.ResettableAncientStore // Freezer for storing trienode histories, nil possible in tests
 	trienodeIndexer *historyIndexer              // History indexer for historical trienode data
 	writer          *asyncWriter                 // Background writer off the commit path
+	syncedStateID   atomic.Uint64                // Persistent state id known to be synced, reset before the id is lowered
 
 	lock sync.RWMutex // Lock to prevent mutations from happening at the same time
 }
@@ -210,6 +212,23 @@ func newDatabase(diskdb ethdb.Database, config *Config, isPBT bool) *Database {
 // waitWrites blocks until the writes scheduled so far are done.
 func (db *Database) waitWrites() error {
 	return db.writer.wait()
+}
+
+// syncPersistentState makes sure that the persistent state id on disk is at
+// least id, syncing the key-value store unless an earlier sync covered it. The
+// caller makes sure that the persistent state id written has reached id.
+func (db *Database) syncPersistentState(id uint64) error {
+	if db.syncedStateID.Load() >= id {
+		return nil
+	}
+	// Read the id before the sync: a buffer flush in the background can raise
+	// it meanwhile, and only the id read is known to be synced.
+	persistentID := rawdb.ReadPersistentStateID(db.diskdb)
+	if err := db.diskdb.SyncKeyValue(); err != nil {
+		return err
+	}
+	db.syncedStateID.Store(persistentID)
+	return nil
 }
 
 // persistHistory blocks until the writes scheduled so far are done and syncs
@@ -421,6 +440,7 @@ func (db *Database) resetForReactivation(root common.Hash) error {
 		db.trienodeIndexer.close()
 	}
 	// Reset the persistent state id back to zero.
+	db.syncedStateID.Store(0)
 	batch := db.diskdb.NewBatch()
 	rawdb.DeleteSnapshotRoot(batch)
 	rawdb.WritePersistentStateID(batch, 0)
