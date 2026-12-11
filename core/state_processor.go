@@ -406,7 +406,7 @@ func ProcessBeaconBlockRoot(beaconRoot common.Hash, evm *vm.EVM, blockAccessList
 	evm.StateDB.AddAddressToAccessList(params.BeaconRootsAddress)
 
 	// Apply pending delegations only on success. In theory, the system
-	// contracts are not expected to run SETSELFGELEGATE at all.
+	// contracts are not expected to run SETSELFDELEGATE at all.
 	_, _, err := evm.Call(msg.From, *msg.To, msg.Data, gasBudget, common.U2560)
 	if err == nil {
 		evm.StateDB.ApplyPendingDelegations()
