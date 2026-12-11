@@ -719,7 +719,7 @@ func gasSStore8037And8038(evm *EVM, contract *Contract, stack *Stack, mem *Memor
 			// attributed back to it. A failed charge rolls the record back
 			// with the halting call frame's context snapshot.
 			if fc := evm.TxContext.FrameContext; fc != nil {
-				fc.ChargeOwners[FrameChargeKey{Address: contract.Address(), Slot: slot}] = fc.CurrentFrame
+				fc.SetChargeOwner(FrameChargeKey{Address: contract.Address(), Slot: slot})
 			}
 			return GasCosts{
 				ExecutionGas: access + params.StorageWriteAmsterdam,
