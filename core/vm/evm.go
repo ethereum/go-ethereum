@@ -733,6 +733,17 @@ func (evm *EVM) Create2(caller common.Address, code []byte, gas GasBudget, endow
 	return evm.create(caller, code, gas, endowment, contractAddr, CREATE2)
 }
 
+// ParseDelegation parses a delegation indicator under the active rules: the
+// ECDSA-disabled indicator of EIP-7851 is one from Bogota only. Before, it is
+// code whose first byte is invalid.
+func (evm *EVM) ParseDelegation(code []byte) (common.Address, bool) {
+	target, ok := types.ParseDelegation(code)
+	if ok && !evm.chainRules.IsBogota && !types.IsEIP7702Delegation(code) {
+		return common.Address{}, false
+	}
+	return target, ok
+}
+
 // resolveCode returns the code associated with the provided account. After
 // Prague, it can also resolve code pointed to by a delegation designator.
 func (evm *EVM) resolveCode(addr common.Address) []byte {
@@ -740,7 +751,7 @@ func (evm *EVM) resolveCode(addr common.Address) []byte {
 	if !evm.chainRules.IsPrague {
 		return code
 	}
-	if target, ok := types.ParseDelegation(code); ok {
+	if target, ok := evm.ParseDelegation(code); ok {
 		// A delegation to a protocol verifier resolves to empty code, as one
 		// to a precompile does (EIP-8141).
 		if evm.IsProtocolVerifier(target) {
@@ -759,7 +770,7 @@ func (evm *EVM) resolveCode(addr common.Address) []byte {
 func (evm *EVM) resolveCodeHash(addr common.Address) common.Hash {
 	if evm.chainRules.IsPrague {
 		code := evm.StateDB.GetCode(addr)
-		if target, ok := types.ParseDelegation(code); ok {
+		if target, ok := evm.ParseDelegation(code); ok {
 			if evm.IsProtocolVerifier(target) {
 				return types.EmptyCodeHash
 			}

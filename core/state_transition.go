@@ -1121,7 +1121,7 @@ func (st *stateTransition) executeCall(rules params.Rules, value *uint256.Int) (
 		// the account was deployed during this transaction. To handle correctly,
 		// simply wait until the final state of delegations is determined before
 		// performing the resolution and warming.
-		if addr, ok := types.ParseDelegation(st.state.GetCode(*msg.To)); ok {
+		if addr, ok := st.evm.ParseDelegation(st.state.GetCode(*msg.To)); ok {
 			st.state.AddAddressToAccessList(addr)
 		}
 	}
@@ -1231,7 +1231,7 @@ func (st *stateTransition) chargeCallRecipientEIP2780(value *uint256.Int) bool {
 		}
 	}
 	// A delegation at a protocol verifier's address is not followed (EIP-8141).
-	if target, delegated := types.ParseDelegation(st.state.GetCode(to)); delegated && !st.evm.IsProtocolVerifier(to) {
+	if target, delegated := st.evm.ParseDelegation(st.state.GetCode(to)); delegated && !st.evm.IsProtocolVerifier(to) {
 		// Pay the delegation-target access before the target is warmed and
 		// its code resolved (loaded).
 		cost := vm.GasCosts{ExecutionGas: params.ColdAccountAccessAmsterdam}
