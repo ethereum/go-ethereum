@@ -406,6 +406,13 @@ func executableDataToBlock(data ExecutableData, txs []*types.Transaction, versio
 	if data.BaseFeePerGas != nil && (data.BaseFeePerGas.Sign() == -1 || data.BaseFeePerGas.BitLen() > 256) {
 		return nil, fmt.Errorf("invalid baseFeePerGas: %v", data.BaseFeePerGas)
 	}
+	// Reject null withdrawal entries. JSON decoding accepts them as nil pointers,
+	// which block execution would dereference.
+	for i, w := range data.Withdrawals {
+		if w == nil {
+			return nil, fmt.Errorf("nil withdrawal at index %d", i)
+		}
+	}
 	var blobHashes = make([]common.Hash, 0, len(versionedHashes))
 	for _, tx := range txs {
 		blobHashes = append(blobHashes, tx.BlobHashes()...)

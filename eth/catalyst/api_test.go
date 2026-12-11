@@ -28,6 +28,7 @@ import (
 	"math/big"
 	"math/rand"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -833,6 +834,73 @@ func TestNewPayloadOnInvalidChain(t *testing.T) {
 			t.Fatalf("Chain head should be updated")
 		}
 		parent = ethservice.BlockChain().CurrentBlock()
+	}
+}
+
+// TestNewPayloadNilWithdrawal checks that a payload whose withdrawals list has a
+// null entry is rejected with INVALID instead of panicking in block execution.
+func TestNewPayloadNilWithdrawal(t *testing.T) {
+	genesis, blocks := generateMergeChain(10, true)
+	shanghai := blocks[len(blocks)-1].Time() + 5
+	genesis.Config.ShanghaiTime = &shanghai
+	genesis.Config.CancunTime = &shanghai
+	genesis.Config.BlobScheduleConfig = params.DefaultBlobSchedule
+
+	n, ethservice := startEthService(t, genesis, blocks)
+	defer n.Close()
+	api := newConsensusAPIWithoutHeartbeat(ethservice)
+
+	var (
+		parent = ethservice.BlockChain().CurrentHeader()
+		attrs  = &engine.PayloadAttributes{
+			Timestamp:   parent.Time + 5,
+			Withdrawals: make([]*types.Withdrawal, 0),
+			BeaconRoot:  &common.Hash{42},
+		}
+		fcState = engine.ForkchoiceStateV1{HeadBlockHash: parent.Hash()}
+	)
+	if _, err := api.ForkchoiceUpdatedV3(context.Background(), fcState, attrs); err != nil {
+		t.Fatalf("failed to prepare payload: %v", err)
+	}
+	payloadID := (&miner.BuildPayloadArgs{
+		Parent:       fcState.HeadBlockHash,
+		Timestamp:    attrs.Timestamp,
+		FeeRecipient: attrs.SuggestedFeeRecipient,
+		Random:       attrs.Random,
+		Withdrawals:  attrs.Withdrawals,
+		BeaconRoot:   attrs.BeaconRoot,
+		Version:      engine.PayloadV3,
+	}).Id()
+	envelope, err := api.GetPayloadV3(payloadID)
+	if err != nil {
+		t.Fatalf("failed to get payload: %v", err)
+	}
+	block, err := engine.ExecutableDataToBlock(*envelope.ExecutionPayload, []common.Hash{}, attrs.BeaconRoot, nil)
+	if err != nil {
+		t.Fatalf("failed to convert payload: %v", err)
+	}
+	// Rebuild the block with a null withdrawal entry and update the payload's
+	// block hash, so the hash matches what executing the tampered block would
+	// produce and only the withdrawal entry itself is invalid.
+	withdrawals := []*types.Withdrawal{nil}
+	tampered := types.NewBlockFromBody(block.Header(), types.Body{
+		Transactions: block.Transactions(),
+		Withdrawals:  withdrawals,
+	}, trie.NewStackTrie(nil))
+
+	data := *envelope.ExecutionPayload
+	data.Withdrawals = withdrawals
+	data.BlockHash = tampered.Hash()
+
+	status, err := api.NewPayloadV3(context.Background(), data, []common.Hash{}, attrs.BeaconRoot)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if status.Status != engine.INVALID {
+		t.Fatalf("unexpected status %q, want %q", status.Status, engine.INVALID)
+	}
+	if status.ValidationError == nil || !strings.Contains(*status.ValidationError, "nil withdrawal") {
+		t.Fatalf("unexpected validation error: %v", status.ValidationError)
 	}
 }
 
