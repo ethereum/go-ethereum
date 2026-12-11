@@ -105,8 +105,12 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 			return err
 		}
 	}
-	if err := core.CheckGasLimitCap(tx.Gas(), rules); err != nil {
-		return err
+	if tx.Type() != types.FrameTxType {
+		// A frame transaction's execution dimension is capped by its
+		// static constraints above; its max_gas is not.
+		if err := core.CheckGasLimitCap(tx.Gas(), rules); err != nil {
+			return err
+		}
 	}
 	// Transactions can't be negative. This may never happen using RLP decoded
 	// transactions but may occur for transactions created using the RPC.

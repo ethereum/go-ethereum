@@ -686,8 +686,12 @@ func (st *stateTransition) preCheck(rules params.Rules) error {
 				msg.From.Hex(), stNonce)
 		}
 	}
-	if !msg.skipGasLimitCapCheck {
-		// Verify tx gas limit does not exceed the EIP-8037 total cap, or the EIP-7825 cap before it.
+	if !msg.skipGasLimitCapCheck && msg.Frames == nil {
+		// Verify tx gas limit does not exceed the EIP-8037 total cap, or the
+		// EIP-7825 cap before it. A frame transaction's max_gas is not
+		// capped: EIP-7825 bounds its execution dimension alone, which
+		// FrameTxValidateStatic checks, and its state budget is bounded by
+		// the encoding limit and the block's state gas capacity.
 		if err := CheckGasLimitCap(msg.GasLimit, rules); err != nil {
 			return err
 		}

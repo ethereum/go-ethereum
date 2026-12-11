@@ -200,8 +200,10 @@ func Transaction(ctx *cli.Context) error {
 		// Check the gas limit cap and the set code transaction structure. These
 		// are stateless checks that block execution and the txpool perform on
 		// every transaction, so they are shared instead of duplicated here.
-		if err := core.CheckGasLimitCap(tx.Gas(), rules); err != nil {
-			r.Error = err
+		if tx.Type() != types.FrameTxType {
+			if err := core.CheckGasLimitCap(tx.Gas(), rules); err != nil {
+				r.Error = err
+			}
 		}
 		if tx.Type() == types.SetCodeTxType {
 			if err := core.CheckSetCodeTx(tx.To(), tx.SetCodeAuthorizations()); err != nil {
