@@ -3179,6 +3179,59 @@ func TestSimulateV1NonceLimit(t *testing.T) {
 	}
 }
 
+// TestSimulateV1BlobFeeWithoutValidation checks that a blob call with a zero blob fee
+// cap from an empty account is charged no blob fee when validation is off, with the
+// default blob base fee and with an overridden one.
+func TestSimulateV1BlobFeeWithoutValidation(t *testing.T) {
+	t.Parallel()
+
+	var (
+		accounts  = newAccounts(2)
+		sender    = accounts[0].addr
+		recipient = accounts[1].addr
+	)
+	gspec := &core.Genesis{
+		Config: params.MergedTestChainConfig,
+		Alloc:  types.GenesisAlloc{},
+	}
+	for _, blobBaseFee := range []*big.Int{nil, big.NewInt(2)} {
+		t.Run(fmt.Sprintf("blobBaseFee=%v", blobBaseFee), func(t *testing.T) {
+			backend := newTestBackend(t, 1, gspec, beacon.New(ethash.NewFaker()), func(i int, b *core.BlockGen) {})
+			stateDB, baseHeader, err := backend.StateAndHeaderByNumberOrHash(context.Background(), rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+			if err != nil {
+				t.Fatalf("failed to get state and header: %v", err)
+			}
+			sim := &simulator{
+				b:           backend,
+				state:       stateDB,
+				base:        baseHeader,
+				chainConfig: backend.ChainConfig(),
+				budget:      newGasBudget(0),
+			}
+			results, err := sim.execute(context.Background(), []simBlock{{
+				BlockOverrides: &override.BlockOverrides{BlobBaseFee: (*hexutil.Big)(blobBaseFee)},
+				Calls: []TransactionArgs{{
+					From:       &sender,
+					To:         &recipient,
+					BlobHashes: []common.Hash{{0x01}},
+					BlobFeeCap: (*hexutil.Big)(big.NewInt(0)),
+				}},
+			}})
+			if err != nil {
+				t.Fatalf("simulation execution failed: %v", err)
+			}
+			require.Len(t, results, 1)
+			require.Len(t, results[0].Calls, 1)
+			if call := results[0].Calls[0]; call.Error != nil {
+				t.Fatalf("call failed: %v", call.Error.Message)
+			}
+			if have := sim.state.GetBalance(sender); !have.IsZero() {
+				t.Errorf("sender balance %v, want 0", have)
+			}
+		})
+	}
+}
+
 func TestSignTransaction(t *testing.T) {
 	t.Parallel()
 	// Initialize test accounts
