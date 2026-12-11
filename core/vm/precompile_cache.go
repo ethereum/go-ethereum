@@ -50,6 +50,10 @@ const (
 	// very different memory depending on the mix.
 	maxCacheablePrecompileBytes = 1024 * 1024
 
+	// minCacheablePrecompileGas specifies how much gas a precompile call has
+	// to cost to be considered worth caching.
+	minCacheablePrecompileGas = 25000
+
 	// perEntryOverhead approximates what an entry costs to exist, beyond the key
 	// and value bytes already counted. TestPerEntryOverhead measures it at 115
 	// to 150 bytes on 64-bit and about half that on 32-bit, moving with how full

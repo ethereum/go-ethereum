@@ -289,7 +289,7 @@ func RunPrecompiledContract(stateDB StateDB, p PrecompiledContract, address comm
 				return output, gas, nil
 			}
 			output, err := p.Run(input)
-			if err == nil && len(output) <= maxCacheablePrecompileOutput {
+			if err == nil && len(output) <= maxCacheablePrecompileOutput && gasCost >= minCacheablePrecompileGas {
 				cache.store(scope, key, output)
 			}
 			return output, gas, err
