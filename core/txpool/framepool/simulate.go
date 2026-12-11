@@ -63,6 +63,20 @@ func (d *dependencies) add(address common.Address, fields accountFields) {
 	d.accounts[address] |= fields
 }
 
+// codeReads records every account whose code the EVM resolves while the
+// prefix executes as a code dependency: the targets it calls, the delegates
+// it follows, and the accounts a state-reading precompile inspects — with
+// EIP-8151, the owner ECRECOVER recovers, whose code decides the result.
+type codeReads struct {
+	vm.StateDB
+	deps *dependencies
+}
+
+func (s codeReads) GetCode(addr common.Address) []byte {
+	s.deps.add(addr, dependencyCode)
+	return s.StateDB.GetCode(addr)
+}
+
 type simResult struct {
 	payer          common.Address
 	payerBalance   *uint256.Int // Head balance, before APPROVE's maximum-cost debit.
@@ -274,7 +288,7 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 			}
 		},
 	}
-	evm = vm.NewEVM(ctx, statedb, config, vm.Config{Tracer: hooks})
+	evm = vm.NewEVM(ctx, codeReads{statedb, deps}, config, vm.Config{Tracer: hooks})
 	approval, err := core.ApplyFramePrefix(evm, msg, nil, prefix.End)
 	if violation != nil {
 		return nil, violation

@@ -32,6 +32,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/core/vm/program"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 )
@@ -341,6 +342,55 @@ func TestSelectiveResetFallback(t *testing.T) {
 			assertFramePoolConsistent(t, pool)
 		})
 	}
+}
+
+// TestSelectiveResetOwnerCode checks that a transaction whose verifier
+// ECRECOVERs an owner depends on the owner's code: with EIP-8151 the precompile
+// answers from it, so an owner that gets an ECDSA-disabled delegation fails the
+// verifier, and the block writing it re-simulates and drops the transaction.
+func TestSelectiveResetOwnerCode(t *testing.T) {
+	owner, ownerKey := poolAddress(t, 3), poolKey(t, 3)
+	hash := crypto.Keccak256Hash([]byte("owner approves"))
+	sig, err := crypto.Sign(hash[:], ownerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// ECRECOVER input: hash || v || r || s.
+	input := make([]byte, 128)
+	copy(input, hash[:])
+	input[63] = sig[64] + 27
+	copy(input[64:], sig[:64])
+	pool, chain, other := setupFramePool(t, 10, func(s *state.StateDB) {
+		// The verifier approves when the recovered address is the owner.
+		recover := program.New().Mstore(input, 0).StaticCall(nil, common.BytesToAddress([]byte{1}), 0, 128, 0, 32).Op(vm.POP).Push(0).Op(vm.MLOAD).Push(owner).Op(vm.EQ)
+		s.SetCode(poolAddress(t, 1), approveCode(continueIf(recover), types.ApproveExecutionAndPayment), tracing.CodeChangeUnspecified)
+	})
+	tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
+	addPoolTx(t, pool, tx, nil)
+	assertSimulations(t, pool, 1)
+
+	// A block changing an unrelated account's code leaves it alone.
+	old := chain.CurrentBlock()
+	accesses := bal.NewConstructionBlockAccessList()
+	accesses.CodeChange(poolAddress(t, 4), 1, types.AddressToEIP7851Delegation(poolAddress(t, 2)))
+	next := chain.extend(old, 101, nil, accesses, func(s *state.StateDB) {
+		s.SetCode(poolAddress(t, 4), types.AddressToEIP7851Delegation(poolAddress(t, 2)), tracing.CodeChangeUnspecified)
+	})
+	pool.Reset(old, next)
+	assertSimulations(t, pool, 0)
+	assertLive(t, pool, tx, true)
+
+	// The owner disabling its key fails the verifier.
+	accesses = bal.NewConstructionBlockAccessList()
+	accesses.CodeChange(owner, 1, types.AddressToEIP7851Delegation(poolAddress(t, 2)))
+	last := chain.extend(next, 102, nil, accesses, func(s *state.StateDB) {
+		s.SetCode(owner, types.AddressToEIP7851Delegation(poolAddress(t, 2)), tracing.CodeChangeUnspecified)
+	})
+	pool.Reset(next, last)
+	assertSimulations(t, pool, 1)
+	assertLive(t, pool, tx, false)
+	assertReleased(t, other, poolAddress(t, 1))
+	assertFramePoolConsistent(t, pool)
 }
 
 func TestSelectiveResetExpiry(t *testing.T) {
