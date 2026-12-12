@@ -75,6 +75,11 @@ type prestateTracer struct {
 	reason      atomic.Pointer[error] // Reason for the interruption, populated by Stop
 	created     map[common.Address]bool
 	deleted     map[common.Address]bool
+
+	// frameDeleted holds, for each open call frame, the accounts that
+	// self-destructed in it. A frame's entries are dropped if it reverts,
+	// otherwise they move to the parent frame, or to deleted at the top.
+	frameDeleted [][]common.Address
 }
 
 type PrestateTracerConfig struct {
@@ -106,6 +111,8 @@ func newPrestateTracer(ctx *tracers.Context, cfg json.RawMessage, chainConfig *p
 		Hooks: &tracing.Hooks{
 			OnTxStart:  t.OnTxStart,
 			OnTxEnd:    t.OnTxEnd,
+			OnEnterV2:  t.OnEnter,
+			OnExitV2:   t.OnExit,
 			OnOpcodeV2: t.OnOpcode,
 		},
 		GetResult: t.GetResult,
@@ -137,11 +144,11 @@ func (t *prestateTracer) OnOpcode(pc uint64, opcode byte, gas tracing.Gas, cost 
 			if t.chainConfig.IsCancun(t.env.BlockNumber, t.env.Time) {
 				// EIP-6780: only delete if created in same transaction
 				if t.created[caller] {
-					t.deleted[caller] = true
+					t.markDeleted(caller)
 				}
 			} else {
 				// Pre-EIP-6780: always delete
-				t.deleted[caller] = true
+				t.markDeleted(caller)
 			}
 		}
 	case stackLen >= 5 && (op == vm.DELEGATECALL || op == vm.CALL || op == vm.STATICCALL || op == vm.CALLCODE):
@@ -173,6 +180,43 @@ func (t *prestateTracer) OnOpcode(pc uint64, opcode byte, gas tracing.Gas, cost 
 		t.lookupAccount(addr)
 		t.created[addr] = true
 	}
+}
+
+// OnEnter is called when EVM enters a new scope (via call, create or selfdestruct).
+func (t *prestateTracer) OnEnter(depth int, typ byte, from common.Address, to common.Address, input []byte, gas tracing.Gas, value *big.Int) {
+	t.frameDeleted = append(t.frameDeleted, nil)
+}
+
+// OnExit is called when EVM exits a scope, even if the scope didn't
+// execute any code.
+func (t *prestateTracer) OnExit(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+	size := len(t.frameDeleted)
+	if size == 0 {
+		return
+	}
+	marked := t.frameDeleted[size-1]
+	t.frameDeleted = t.frameDeleted[:size-1]
+	// The self-destructs of a reverted frame are undone.
+	if reverted {
+		return
+	}
+	if size > 1 {
+		t.frameDeleted[size-2] = append(t.frameDeleted[size-2], marked...)
+		return
+	}
+	for _, addr := range marked {
+		t.deleted[addr] = true
+	}
+}
+
+// markDeleted records that addr self-destructed in the current call frame.
+func (t *prestateTracer) markDeleted(addr common.Address) {
+	size := len(t.frameDeleted)
+	if size == 0 {
+		t.deleted[addr] = true
+		return
+	}
+	t.frameDeleted[size-1] = append(t.frameDeleted[size-1], addr)
 }
 
 func (t *prestateTracer) OnTxStart(env *tracing.VMContext, tx *types.Transaction, from common.Address) {
