@@ -415,6 +415,13 @@ func (dl *diskLayer) historyTask(typ historyType, diff *diffLayer) (func() error
 		if newFirst == 0 {
 			return nil
 		}
+		// The buffer flush doesn't sync the persistent state id that allows
+		// the truncation. If a crash kept the truncation and lost the id, the
+		// persistent state would be left below the history tail, and the
+		// database couldn't be opened.
+		if err := dl.db.syncPersistentState(newFirst); err != nil {
+			return err
+		}
 		pruned, err := truncateFromTail(freezer, typ, newFirst-1)
 		if err != nil {
 			return err
@@ -638,6 +645,7 @@ func (dl *diskLayer) revert(h *stateHistory) (*diskLayer, error) {
 	writeStates(batch, progress, accounts, storages, dl.states)
 	rawdb.WritePersistentStateID(batch, dl.id-1)
 	rawdb.WriteSnapshotRoot(batch, h.meta.parent)
+	dl.db.syncedStateID.Store(0)
 	if err := batch.Write(); err != nil {
 		log.Crit("Failed to write states", "err", err)
 	}

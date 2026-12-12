@@ -909,18 +909,22 @@ func (s *syncTracker) crash() ethdb.KeyValueStore {
 	return db
 }
 
-// crashOnReset takes the crash state of the key-value store when the freezer is
-// reset. The reset can survive a crash that loses the unsynced key-value writes:
-// a crash right after it keeps the reset, and of the key-value writes only those
-// synced before it.
-type crashOnReset struct {
+// crashOnTruncate takes the content of the key-value store that a crash right
+// after a reset or a tail truncation of the freezer leaves: the writes synced
+// before it. The freezer keeps the reset or the truncation.
+type crashOnTruncate struct {
 	ethdb.ResettableAncientStore
 	crash func()
 }
 
-func (f *crashOnReset) Reset() error {
+func (f *crashOnTruncate) Reset() error {
 	f.crash()
 	return f.ResettableAncientStore.Reset()
+}
+
+func (f *crashOnTruncate) TruncateTail(group string, n uint64) (uint64, error) {
+	f.crash()
+	return f.ResettableAncientStore.TruncateTail(group, n)
 }
 
 // TestReactivationCrash checks that the database can be opened after a crash
@@ -969,7 +973,7 @@ func TestReactivationCrash(t *testing.T) {
 	// after the freezer reset: only the key-value writes synced before it
 	// survive, the freezers keep their files.
 	var crashed ethdb.KeyValueStore
-	tester.db.stateFreezer = &crashOnReset{
+	tester.db.stateFreezer = &crashOnTruncate{
 		tester.db.stateFreezer,
 		func() { crashed = kvdb.crash() },
 	}
@@ -1000,6 +1004,100 @@ func TestReactivationCrash(t *testing.T) {
 		t.Error("Index entries of the purged state histories survived the crash")
 	}
 	// The history repair at startup must accept the persisted state id.
+	states, _, err := repairHistory(disk, false, rawdb.ReadPersistentStateID(disk), false)
+	if err != nil {
+		t.Fatalf("Database can't be opened after the crash: %v", err)
+	}
+	states.Close()
+}
+
+// TestTailTruncationCrash checks that the database can be opened after a crash
+// that keeps a truncation of the state history's tail but loses the unsynced
+// key-value writes, after a buffer flush and after a rollback.
+func TestTailTruncationCrash(t *testing.T) {
+	maxDiffLayers = 4
+	defer func() {
+		maxDiffLayers = 128
+	}()
+
+	t.Run("flush", func(t *testing.T) { testTailTruncationCrash(t, false) })
+	t.Run("rollback", func(t *testing.T) { testTailTruncationCrash(t, true) })
+}
+
+func testTailTruncationCrash(t *testing.T, rollback bool) {
+	var (
+		kvdb    = newSyncTracker()
+		ancient = t.TempDir()
+		tester  = newTester(t, &testerConfig{layers: 12, stateHistory: 4, kvdb: kvdb, ancient: ancient})
+
+		released bool
+		layers   = 4
+	)
+	defer func() {
+		if !released {
+			tester.release()
+		}
+	}()
+	// Sync a persistent state, with the histories it needs.
+	if err := kvdb.SyncKeyValue(); err != nil {
+		t.Fatalf("Failed to sync, err: %v", err)
+	}
+	synced := rawdb.ReadPersistentStateID(kvdb)
+
+	// Sync a persistent state well above the history tail, then roll back to
+	// the tail, which lowers the persistent state id below the one synced.
+	if rollback {
+		if err := tester.db.Commit(tester.lastHash(), false); err != nil {
+			t.Fatalf("Failed to commit, err: %v", err)
+		}
+		tester.extend(5)
+		if err := tester.db.waitWrites(); err != nil {
+			t.Fatalf("Failed to write histories, err: %v", err)
+		}
+		tail, err := tester.db.stateFreezer.Tail(rawdb.DefaultHistoryGroup)
+		if err != nil {
+			t.Fatalf("Failed to read the history tail, err: %v", err)
+		}
+		root := tester.roots[tail-1]
+		if err := tester.db.Recover(root); err != nil {
+			t.Fatalf("Failed to roll back, err: %v", err)
+		}
+		tester.roots, tester.nodes, tester.states = tester.roots[:tail], tester.nodes[:tail], tester.states[:tail]
+		tester.accounts, tester.storages = copyAccounts(tester.snapAccounts[root]), copyStorages(tester.snapStorages[root])
+		synced, layers = tail, 10
+	}
+	// Add layers until the history tail passes the persistent state id synced,
+	// and crash right after the last truncation of the tail.
+	var crashed ethdb.KeyValueStore
+	tester.db.stateFreezer = &crashOnTruncate{
+		tester.db.stateFreezer,
+		func() { crashed = kvdb.crash() },
+	}
+	tester.extend(layers)
+	if err := tester.db.waitWrites(); err != nil {
+		t.Fatalf("Failed to write histories, err: %v", err)
+	}
+	tail, err := tester.db.stateFreezer.Tail(rawdb.DefaultHistoryGroup)
+	if err != nil {
+		t.Fatalf("Failed to read the history tail, err: %v", err)
+	}
+	if tail <= synced {
+		t.Fatalf("History tail %d didn't pass the synced persistent state id %d", tail, synced)
+	}
+	tester.release()
+	released = true
+
+	// The history repair at startup truncates the histories down to the
+	// persistent state, which it can't do below their tail.
+	if id := rawdb.ReadPersistentStateID(crashed); id < tail {
+		t.Fatalf("Persistent state id %d after the crash is below the history tail %d", id, tail)
+	}
+	disk, err := rawdb.Open(crashed, rawdb.OpenOptions{Ancient: ancient})
+	if err != nil {
+		t.Fatalf("Failed to reopen database: %v", err)
+	}
+	defer disk.Close()
+
 	states, _, err := repairHistory(disk, false, rawdb.ReadPersistentStateID(disk), false)
 	if err != nil {
 		t.Fatalf("Database can't be opened after the crash: %v", err)
