@@ -278,6 +278,11 @@ func applyShanghaiChecks(env *stEnv, chainConfig *params.ChainConfig) error {
 	if env.Withdrawals == nil {
 		return NewError(ErrorConfig, errors.New("Shanghai config but missing 'withdrawals' in env section"))
 	}
+	for i, w := range env.Withdrawals {
+		if w == nil {
+			return NewError(ErrorConfig, fmt.Errorf("Shanghai config but null withdrawal at index %d in env section", i))
+		}
+	}
 	return nil
 }
 
