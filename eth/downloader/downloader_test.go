@@ -765,8 +765,6 @@ func testBALSync(t *testing.T, mode SyncMode, protocol uint) {
 	if protocol >= eth.ETH71 {
 		gate = newBALGate(eligible)
 	}
-	tester.newPeerWithChain("peer", protocol, peerChain, gate)
-
 	// Track which imported blocks had an access list attached
 	var (
 		attachLock sync.Mutex
@@ -781,22 +779,32 @@ func testBALSync(t *testing.T, mode SyncMode, protocol uint) {
 			}
 		}
 	}
-	// Synchronise with the peer and make sure all relevant data was retrieved.
-	// In snap mode, announce a finalized block too, directing the chain segment
-	// below it straight into the ancient store: downloaded access lists must
-	// end up retrievable through that path as well.
+	head := blocks[len(blocks)-1].Header()
+	if err := tester.downloader.BeaconSync(head, nil); err != nil {
+		t.Fatalf("failed to start beacon sync: %v", err)
+	}
+	// Announce finality after the skeleton has received its initial head and
+	// before the peer can fill it. A finalized block below the pivot makes
+	// snap sync write access lists to both the freezer and the live database.
 	var final *types.Header
 	if mode == SnapSync {
-		final = blocks[len(blocks)/3].Header()
+		pivot := len(blocks) - fsMinFullBlocks
+		final = blocks[pivot/2-1].Header()
+		if err := tester.downloader.BeaconSync(head, final); err != nil {
+			t.Fatalf("failed to announce finalized block: %v", err)
+		}
 	}
-	if err := tester.downloader.BeaconSync(blocks[len(blocks)-1].Header(), final); err != nil {
-		t.Fatalf("failed to beacon-sync chain: %v", err)
-	}
+	tester.newPeerWithChain("peer", protocol, peerChain, gate)
 	select {
 	case <-success:
 		assertOwnChain(t, tester, len(blocks)+1)
 	case <-time.NewTimer(15 * time.Second).C:
 		t.Fatalf("failed to sync chain in fifteen seconds")
+	}
+	if final != nil {
+		if frozen, err := tester.db.Ancients(); err != nil || frozen != final.Number.Uint64() {
+			t.Fatalf("ancients after sync: count %d, want %d, error %v", frozen, final.Number.Uint64(), err)
+		}
 	}
 	attachLock.Lock()
 	defer attachLock.Unlock()

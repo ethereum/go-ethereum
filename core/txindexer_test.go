@@ -115,9 +115,15 @@ func TestTxIndexer(t *testing.T) {
 			tails:  []uint64{0, 128, 65, 0},
 		},
 	}
+	ancientBlocks := encodeReceiptChain(t,
+		append([]*types.Block{gspec.ToBlock()}, blocks...),
+		append([]types.Receipts{{}}, receipts...),
+	)
 	for _, c := range cases {
 		db, _ := rawdb.Open(rawdb.NewMemoryDatabase(), rawdb.OpenOptions{})
-		rawdb.WriteAncientBlocks(db, append([]*types.Block{gspec.ToBlock()}, blocks...), types.EncodeBlockReceiptLists(append([]types.Receipts{{}}, receipts...)))
+		if _, err := rawdb.WriteAncientBlocksRLP(db, ancientBlocks); err != nil {
+			t.Fatal(err)
+		}
 
 		// Index the initial blocks from ancient store
 		indexer := &txIndexer{
@@ -234,10 +240,15 @@ func TestTxIndexerRepair(t *testing.T) {
 			expTail: tailPointer(65),
 		},
 	}
+	ancientBlocks := encodeReceiptChain(t,
+		append([]*types.Block{gspec.ToBlock()}, blocks...),
+		append([]types.Receipts{{}}, receipts...),
+	)
 	for _, c := range cases {
 		db, _ := rawdb.Open(rawdb.NewMemoryDatabase(), rawdb.OpenOptions{})
-		encReceipts := types.EncodeBlockReceiptLists(append([]types.Receipts{{}}, receipts...))
-		rawdb.WriteAncientBlocks(db, append([]*types.Block{gspec.ToBlock()}, blocks...), encReceipts)
+		if _, err := rawdb.WriteAncientBlocksRLP(db, ancientBlocks); err != nil {
+			t.Fatal(err)
+		}
 
 		// Index the initial blocks from ancient store
 		indexer := &txIndexer{
@@ -425,10 +436,15 @@ func TestTxIndexerReport(t *testing.T) {
 			expRemaining: 0,
 		},
 	}
+	ancientBlocks := encodeReceiptChain(t,
+		append([]*types.Block{gspec.ToBlock()}, blocks...),
+		append([]types.Receipts{{}}, receipts...),
+	)
 	for _, c := range cases {
 		db, _ := rawdb.Open(rawdb.NewMemoryDatabase(), rawdb.OpenOptions{})
-		encReceipts := types.EncodeBlockReceiptLists(append([]types.Receipts{{}}, receipts...))
-		rawdb.WriteAncientBlocks(db, append([]*types.Block{gspec.ToBlock()}, blocks...), encReceipts)
+		if _, err := rawdb.WriteAncientBlocksRLP(db, ancientBlocks); err != nil {
+			t.Fatal(err)
+		}
 
 		// Index the initial blocks from ancient store
 		indexer := &txIndexer{
