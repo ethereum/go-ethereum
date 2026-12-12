@@ -17,8 +17,11 @@
 package legacypool
 
 import (
+	"container/heap"
+	"fmt"
 	"math/big"
 	"math/rand"
+	"slices"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -105,6 +108,69 @@ func TestPriceHeapCmp(t *testing.T) {
 	}
 }
 
+// rebuildByComparing is rebuild without heapsByTip: heap.Init and heap.Pop on
+// the urgent priceHeap, which computes the effective tips at every comparison.
+func rebuildByComparing(l *pricedList, txs []*types.Transaction) {
+	floatingCount := len(txs) * floatingRatio / (urgentRatio + floatingRatio)
+	l.urgent.list = txs
+	heap.Init(&l.urgent)
+	l.floating.list = make([]*types.Transaction, floatingCount)
+	for i := range l.floating.list {
+		l.floating.list[i] = heap.Pop(&l.urgent).(*types.Transaction)
+	}
+	heap.Init(&l.floating)
+}
+
+// randomPricedTxs makes n transactions of the types the pool holds, with small
+// fee caps and tips, so that prices and nonces tie often. One in nine has a fee
+// cap at the uint256 limit, and one in nine a gas price just above 2^64.
+func randomPricedTxs(rng *rand.Rand, n int) []*types.Transaction {
+	txs := make([]*types.Transaction, n)
+	for i := range txs {
+		var (
+			nonce  = uint64(rng.Intn(4))
+			feeCap = uint64(1 + rng.Intn(12))
+			tip    = rng.Uint64() % (feeCap + 1)
+		)
+		switch rng.Intn(9) {
+		case 0:
+			txs[i] = types.NewTx(&types.SetCodeTx{Nonce: nonce, GasFeeCap: new(uint256.Int).SetAllOne(), GasTipCap: uint256.NewInt(tip), Gas: 21000})
+		case 1:
+			txs[i] = types.NewTx(&types.SetCodeTx{Nonce: nonce, GasFeeCap: uint256.NewInt(feeCap), GasTipCap: uint256.NewInt(tip), Gas: 21000})
+		case 2:
+			txs[i] = types.NewTx(&types.LegacyTx{Nonce: nonce, GasPrice: new(big.Int).SetUint64(feeCap), Gas: 21000})
+		case 3:
+			txs[i] = types.NewTx(&types.AccessListTx{Nonce: nonce, GasPrice: new(big.Int).SetUint64(feeCap), Gas: 21000})
+		case 4:
+			price := new(big.Int).Lsh(big.NewInt(1), 64)
+			txs[i] = types.NewTx(&types.LegacyTx{Nonce: nonce, GasPrice: price.Add(price, new(big.Int).SetUint64(feeCap)), Gas: 21000})
+		default:
+			txs[i] = types.NewTx(&types.DynamicFeeTx{Nonce: nonce, GasFeeCap: new(big.Int).SetUint64(feeCap), GasTipCap: new(big.Int).SetUint64(tip), Gas: 21000})
+		}
+	}
+	return txs
+}
+
+// TestReheapByTip checks that rebuild, which computes each transaction's
+// effective tip once, makes the heaps that comparing the transactions makes,
+// entry for entry from the same input order. It runs without a base fee, at
+// zero, and at base fees among and above the fee caps.
+func TestReheapByTip(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	for _, baseFee := range []*uint256.Int{nil, uint256.NewInt(0), uint256.NewInt(3), uint256.NewInt(7), uint256.NewInt(20), new(uint256.Int).Lsh(uint256.NewInt(1), 64)} {
+		for _, n := range []int{0, 1, 5, 64, 500} {
+			txs := randomPricedTxs(rng, n)
+			comparing, byTip := newPricedList(newLookup()), newPricedList(newLookup())
+			comparing.urgent.baseFee, byTip.urgent.baseFee = baseFee, baseFee
+			rebuildByComparing(comparing, slices.Clone(txs))
+			byTip.rebuild(slices.Clone(txs))
+			if !slices.Equal(comparing.urgent.list, byTip.urgent.list) || !slices.Equal(comparing.floating.list, byTip.floating.list) {
+				t.Fatalf("base fee %v, %d transactions: the heaps differ", baseFee, n)
+			}
+		}
+	}
+}
+
 func BenchmarkListAdd(b *testing.B) {
 	// Generate a list of transactions to insert
 	key, _ := crypto.GenerateKey()
@@ -144,5 +210,48 @@ func BenchmarkListCapOneTx(b *testing.B) {
 		b.StartTimer()
 		list.Cap(list.Len() - 1)
 		b.StopTimer()
+	}
+}
+
+// BenchmarkReheap rebuilds the price heaps of a full pool of the default size
+// and of one ten times as large: dynamic-fee transactions with every fee cap
+// above the base fee and with about a fifth below it, and set-code transactions
+// with about a fifth below it.
+func BenchmarkReheap(b *testing.B) {
+	const baseFee = 20_000_000_000
+	full := int(DefaultConfig.GlobalSlots + DefaultConfig.GlobalQueue)
+	cases := []struct {
+		name           string
+		below, setCode bool
+	}{
+		{"above", false, false},
+		{"fifth-below", true, false},
+		{"setcode-fifth-below", true, true},
+	}
+	for _, n := range []int{full, 10 * full} {
+		for _, c := range cases {
+			rng := rand.New(rand.NewSource(1))
+			all := newLookup()
+			for range n {
+				feeCap := baseFee + rng.Int63n(100_000_000_000)
+				if c.below {
+					feeCap = 1_000_000_000 + rng.Int63n(100_000_000_000)
+				}
+				nonce, tip := uint64(rng.Intn(16)), rng.Int63n(feeCap/4)
+				if c.setCode {
+					all.Add(types.NewTx(&types.SetCodeTx{Nonce: nonce, GasFeeCap: uint256.NewInt(uint64(feeCap)), GasTipCap: uint256.NewInt(uint64(tip)), Gas: 21000}))
+				} else {
+					all.Add(types.NewTx(&types.DynamicFeeTx{Nonce: nonce, GasFeeCap: big.NewInt(feeCap), GasTipCap: big.NewInt(tip), Gas: 21000}))
+				}
+			}
+			b.Run(fmt.Sprintf("%d/%s", n, c.name), func(b *testing.B) {
+				l := newPricedList(all)
+				l.urgent.baseFee = uint256.NewInt(baseFee)
+				b.ReportAllocs()
+				for b.Loop() {
+					l.Reheap()
+				}
+			})
+		}
 	}
 }
