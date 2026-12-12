@@ -382,7 +382,7 @@ func TestStateProcessorErrors(t *testing.T) {
 					common.HexToAddress("0x71562b71999873DB5b286dF957af199Ec94617F7"): types.Account{
 						Balance: big.NewInt(1000000000000000000), // 1 ether
 						Nonce:   0,
-						Code:    types.AddressToDelegation(common.HexToAddress("0xaaaa")),
+						Code:    types.AddressToEIP7702Delegation(common.HexToAddress("0xaaaa")),
 					},
 				}),
 			}

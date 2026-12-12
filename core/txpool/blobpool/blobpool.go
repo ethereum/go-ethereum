@@ -970,23 +970,28 @@ func (p *BlobPool) trackTransaction(meta *blobTxMeta, sender common.Address) err
 // recheck verifies the pool's content for a specific account and drops anything
 // that does not fit anymore (dangling or filled nonce, overdraft).
 func (p *BlobPool) recheck(addr common.Address, inclusions map[common.Hash]uint64) {
-	// Sort the transactions belonging to the account so reinjects can be simpler
-	txs := p.index[addr]
-	if inclusions != nil && txs == nil { // during reorgs, we might find new accounts
+	// Reset supplies inclusion data and runs with the heap and limbo initialized.
+	var (
+		resetting = inclusions != nil
+		txs       = p.index[addr]
+	)
+	if resetting && txs == nil { // Reset can encounter accounts with no pooled transactions.
 		return
 	}
+	// Sort the transactions belonging to the account so reinjects can be simpler
 	sort.Slice(txs, func(i, j int) bool {
 		return txs[i].nonce < txs[j].nonce
 	})
 	// If there is a gap between the chain state and the blob pool, drop
 	// all the transactions as they are non-executable. Similarly, if the
-	// entire tx range was included, drop all.
+	// entire tx range was included, or the sender can no longer send
+	// transactions, drop all.
 	var (
 		next   = p.state.GetNonce(addr)
 		gapped = txs[0].nonce > next
 		filled = txs[len(txs)-1].nonce < next
 	)
-	if gapped || filled {
+	if gapped || filled || !txpool.IsEOA(p.state, addr) {
 		var (
 			ids    []uint64
 			nonces []uint64
@@ -998,15 +1003,15 @@ func (p *BlobPool) recheck(addr common.Address, inclusions map[common.Hash]uint6
 			p.stored -= uint64(txs[i].storageSize)
 			p.lookup.untrack(txs[i])
 
-			// Included transactions blobs need to be moved to the limbo
-			if filled && inclusions != nil {
+			// Preserve blobs for included transactions in limbo.
+			if txs[i].nonce < next && resetting {
 				p.offload(addr, txs[i].nonce, txs[i].id, inclusions)
 			}
 		}
 		delete(p.index, addr)
 		delete(p.spent, addr)
 		p.updateBlocked(addr)
-		if inclusions != nil { // only during reorgs will the heap be initialized
+		if resetting {
 			heap.Remove(p.evict, p.evict.index[addr])
 		}
 		p.reserver.Release(addr)
@@ -1014,9 +1019,12 @@ func (p *BlobPool) recheck(addr common.Address, inclusions map[common.Hash]uint6
 		if gapped {
 			log.Warn("Dropping dangling blob transactions", "from", addr, "missing", next, "drop", nonces, "ids", ids)
 			dropDanglingMeter.Mark(int64(len(ids)))
-		} else {
+		} else if filled {
 			log.Trace("Dropping filled blob transactions", "from", addr, "filled", nonces, "ids", ids)
 			dropFilledMeter.Mark(int64(len(ids)))
+		} else {
+			log.Trace("Dropping blob transactions of a sender with code", "from", addr, "drop", nonces, "ids", ids)
+			dropSenderCodeMeter.Mark(int64(len(ids)))
 		}
 		for _, id := range ids {
 			if err := p.store.Delete(id); err != nil {
@@ -1040,8 +1048,7 @@ func (p *BlobPool) recheck(addr common.Address, inclusions map[common.Hash]uint6
 			p.stored -= uint64(txs[0].storageSize)
 			p.lookup.untrack(txs[0])
 
-			// Included transactions blobs need to be moved to the limbo
-			if inclusions != nil {
+			if resetting {
 				p.offload(addr, txs[0].nonce, txs[0].id, inclusions)
 			}
 			txs = txs[1:]
@@ -1159,7 +1166,7 @@ func (p *BlobPool) recheck(addr common.Address, inclusions map[common.Hash]uint6
 		if len(txs) == 0 {
 			delete(p.index, addr)
 			delete(p.spent, addr)
-			if inclusions != nil { // only during reorgs will the heap be initialized
+			if resetting {
 				heap.Remove(p.evict, p.evict.index[addr])
 			}
 			p.reserver.Release(addr)
@@ -1210,7 +1217,7 @@ func (p *BlobPool) recheck(addr common.Address, inclusions map[common.Hash]uint6
 	p.updateBlocked(addr)
 	// Included cheap transactions might have left the remaining ones better from
 	// an eviction point, fix any potential issues in the heap.
-	if _, ok := p.index[addr]; ok && inclusions != nil {
+	if _, ok := p.index[addr]; ok && resetting {
 		heap.Fix(p.evict, p.evict.index[addr])
 	}
 }
@@ -1284,18 +1291,17 @@ func (p *BlobPool) Reset(oldHead, newHead *types.Header) {
 
 	// Run the reorg between the old and new head and figure out which accounts
 	// need to be rechecked and which transactions need to be readded
-	if reinject, inclusions := p.reorg(oldHead, newHead); reinject != nil {
-		for addr, txs := range reinject {
-			// Blindly push all the lost transactions back into the pool
-			for _, tx := range txs {
-				if err := p.reinject(addr, tx.Hash()); err == nil {
-					adds = append(adds, tx.WithoutBlobTxSidecar())
-				}
+	rechecks, reinject, inclusions := p.reorg(oldHead, newHead)
+	for addr := range rechecks {
+		// Blindly push all the lost transactions back into the pool
+		for _, tx := range reinject[addr] {
+			if err := p.reinject(addr, tx.Hash()); err == nil {
+				adds = append(adds, tx.WithoutBlobTxSidecar())
 			}
-			// Recheck the account's pooled transactions to drop included and
-			// invalidated ones
-			p.recheck(addr, inclusions)
 		}
+		// Recheck the account's pooled transactions to drop included and
+		// invalidated ones
+		p.recheck(addr, inclusions)
 	}
 	// Flush out any blobs from limbo that are older than the latest finality
 	if p.chain.Config().IsCancun(newHead.Number, newHead.Time) {
@@ -1311,7 +1317,7 @@ func (p *BlobPool) Reset(oldHead, newHead *types.Header) {
 	}
 	p.evict.reinit(basefee, blobfee, false)
 
-	// The new head may have filled nonce gaps, promote what became executable
+	// Recheck buffered senders and promote transactions whose gaps are filled.
 	for from := range p.gapped {
 		promoted := p.promoteGapped(from)
 
@@ -1388,30 +1394,27 @@ func (p *BlobPool) getByVhash(vhash common.Hash) *BlobTxForPool {
 	return &ptx
 }
 
-// reorg assembles all the transactors and missing transactions between an old
-// and new head to figure out which account's tx set needs to be rechecked and
-// which transactions need to be requeued.
-//
-// The transactionblock inclusion infos are also returned to allow tracking any
-// just-included blocks by block number in the limbo.
-func (p *BlobPool) reorg(oldHead, newHead *types.Header) (map[common.Address][]*types.Transaction, map[common.Hash]uint64) {
+// reorg finds the accounts to recheck and the blob transactions to requeue when
+// switching heads. It also returns the block numbers of included transactions
+// for tracking their blobs in limbo.
+func (p *BlobPool) reorg(oldHead, newHead *types.Header) (map[common.Address]struct{}, map[common.Address][]*types.Transaction, map[common.Hash]uint64) {
 	// If the pool was not yet initialized, don't do anything
 	if oldHead == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	// If the reorg is too deep, avoid doing it (will happen during snap sync)
 	oldNum := oldHead.Number.Uint64()
 	newNum := newHead.Number.Uint64()
 
 	if depth := uint64(math.Abs(float64(oldNum) - float64(newNum))); depth > 64 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	// Reorg seems shallow enough to pull in all transactions into memory
 	var (
-		transactors = make(map[common.Address]struct{})
-		discarded   = make(map[common.Address][]*types.Transaction)
-		included    = make(map[common.Address][]*types.Transaction)
-		inclusions  = make(map[common.Hash]uint64)
+		rechecks   = make(map[common.Address]struct{})
+		discarded  = make(map[common.Address][]*types.Transaction)
+		included   = make(map[common.Address][]*types.Transaction)
+		inclusions = make(map[common.Hash]uint64)
 
 		rem = p.chain.GetBlock(oldHead.Hash(), oldHead.Number.Uint64())
 		add = p.chain.GetBlock(newHead.Hash(), newHead.Number.Uint64())
@@ -1422,7 +1425,7 @@ func (p *BlobPool) reorg(oldHead, newHead *types.Header) (map[common.Address][]*
 		// reorg caused by sync-reversion or explicit sethead back to an
 		// earlier block.
 		log.Warn("Blobpool reset with missing new head", "number", newHead.Number, "hash", newHead.Hash())
-		return nil, nil
+		return nil, nil, nil
 	}
 	if rem == nil {
 		// This can happen if a setHead is performed, where we simply discard
@@ -1433,26 +1436,28 @@ func (p *BlobPool) reorg(oldHead, newHead *types.Header) (map[common.Address][]*
 			// of setHead
 			log.Warn("Blobpool reset with missing old head",
 				"old", oldHead.Hash(), "oldnum", oldNum, "new", newHead.Hash(), "newnum", newNum)
-			return nil, nil
+			return nil, nil, nil
 		}
 		// If the reorg ended up on a lower number, it's indicative of setHead
 		// being the cause
 		log.Debug("Skipping blobpool reset caused by setHead",
 			"old", oldHead.Hash(), "oldnum", oldNum, "new", newHead.Hash(), "newnum", newNum)
-		return nil, nil
+		return nil, nil, nil
 	}
-	// Both old and new blocks exist, traverse through the progression chain
-	// and accumulate the transactors and transactions
+	// Walk both branches to collect transactions and code changes on the new branch.
+	var (
+		config            = p.chain.Config()
+		missingAccessList bool
+	)
 	for rem.NumberU64() > add.NumberU64() {
 		for _, tx := range rem.Transactions() {
 			from, _ := types.Sender(p.signer, tx)
 
 			discarded[from] = append(discarded[from], tx)
-			transactors[from] = struct{}{}
 		}
 		if rem = p.chain.GetBlock(rem.ParentHash(), rem.NumberU64()-1); rem == nil {
 			log.Error("Unrooted old chain seen by blobpool", "block", oldHead.Number, "hash", oldHead.Hash())
-			return nil, nil
+			return nil, nil, nil
 		}
 	}
 	for add.NumberU64() > rem.NumberU64() {
@@ -1461,11 +1466,13 @@ func (p *BlobPool) reorg(oldHead, newHead *types.Header) (map[common.Address][]*
 
 			included[from] = append(included[from], tx)
 			inclusions[tx.Hash()] = add.NumberU64()
-			transactors[from] = struct{}{}
+		}
+		if !markCodeChanges(add, rechecks) && config.IsBogota(add.Number(), add.Time()) {
+			missingAccessList = true
 		}
 		if add = p.chain.GetBlock(add.ParentHash(), add.NumberU64()-1); add == nil {
 			log.Error("Unrooted new chain seen by blobpool", "block", newHead.Number, "hash", newHead.Hash())
-			return nil, nil
+			return nil, nil, nil
 		}
 	}
 	for rem.Hash() != add.Hash() {
@@ -1473,45 +1480,69 @@ func (p *BlobPool) reorg(oldHead, newHead *types.Header) (map[common.Address][]*
 			from, _ := types.Sender(p.signer, tx)
 
 			discarded[from] = append(discarded[from], tx)
-			transactors[from] = struct{}{}
 		}
 		if rem = p.chain.GetBlock(rem.ParentHash(), rem.NumberU64()-1); rem == nil {
 			log.Error("Unrooted old chain seen by blobpool", "block", oldHead.Number, "hash", oldHead.Hash())
-			return nil, nil
+			return nil, nil, nil
 		}
 		for _, tx := range add.Transactions() {
 			from, _ := types.Sender(p.signer, tx)
 
 			included[from] = append(included[from], tx)
 			inclusions[tx.Hash()] = add.NumberU64()
-			transactors[from] = struct{}{}
+		}
+		if !markCodeChanges(add, rechecks) && config.IsBogota(add.Number(), add.Time()) {
+			missingAccessList = true
 		}
 		if add = p.chain.GetBlock(add.ParentHash(), add.NumberU64()-1); add == nil {
 			log.Error("Unrooted new chain seen by blobpool", "block", newHead.Number, "hash", newHead.Hash())
-			return nil, nil
+			return nil, nil, nil
 		}
 	}
-	// Generate the set of transactions per address to pull back into the pool,
-	// also updating the rest along the way
-	reinject := make(map[common.Address][]*types.Transaction, len(transactors))
-	for addr := range transactors {
-		// Generate the set that was lost to reinject into the pool
-		lost := make([]*types.Transaction, 0, len(discarded[addr]))
-		for _, tx := range types.TxDifference(discarded[addr], included[addr]) {
+	// Requeue blob transactions from the old branch that were left out of the new one.
+	reinject := make(map[common.Address][]*types.Transaction)
+	for addr, txs := range discarded {
+		rechecks[addr] = struct{}{}
+		for _, tx := range types.TxDifference(txs, included[addr]) {
 			if p.Filter(tx) {
-				lost = append(lost, tx)
+				reinject[addr] = append(reinject[addr], tx)
 			}
 		}
-		reinject[addr] = lost
-
-		// Update the set that was already reincluded to track the blocks in limbo
-		for _, tx := range types.TxDifference(included[addr], discarded[addr]) {
+	}
+	// Update limbo with the block numbers of newly included blob transactions.
+	for addr, txs := range included {
+		rechecks[addr] = struct{}{}
+		for _, tx := range types.TxDifference(txs, discarded[addr]) {
 			if p.Filter(tx) {
 				p.limbo.update(tx.Hash(), inclusions[tx.Hash()])
 			}
 		}
 	}
-	return reinject, inclusions
+	// A block without an access list can still disable an account that did
+	// not send a transaction. Check pending senders against the new head state.
+	if missingAccessList {
+		for addr := range p.index {
+			if _, scheduled := rechecks[addr]; !scheduled && !txpool.IsEOA(p.state, addr) {
+				rechecks[addr] = struct{}{}
+			}
+		}
+	}
+	return rechecks, reinject, inclusions
+}
+
+// markCodeChanges adds the accounts whose code the block changed to the ones to
+// recheck. It returns whether the block access list was available.
+func markCodeChanges(block *types.Block, accounts map[common.Address]struct{}) bool {
+	al := block.AccessList()
+	if al == nil {
+		return false
+	}
+	for _, account := range *al {
+		if len(account.CodeChanges) > 0 {
+			accounts[account.Address] = struct{}{}
+		}
+	}
+	return true
 }
 
 // reinject blindly pushes a transaction previously included in the chain - and
@@ -2309,9 +2340,19 @@ func (p *BlobPool) addLocked(ptx *BlobTxForPool, checkGapped bool) (announcable 
 }
 
 // promoteGapped moves gapped transactions of an account into the pool once their
-// nonce gap is filled.
+// nonce gap is filled. It evicts the buffer if the sender can no longer send.
 func (p *BlobPool) promoteGapped(from common.Address) (announcable []*types.Transaction) {
 	if gtxs, ok := p.gapped[from]; ok && len(gtxs) > 0 {
+		if !txpool.IsEOA(p.state, from) {
+			for _, gtx := range gtxs {
+				delete(p.gappedSource, gtx.Tx.Hash())
+			}
+			delete(p.gapped, from)
+			gappedEvictedMeter.Mark(int64(len(gtxs)))
+			gappedGauge.Update(int64(len(p.gappedSource)))
+			log.Trace("Evicting gapped blob transactions from a sender with code", "count", len(gtxs), "from", from)
+			return nil
+		}
 		// We have to add in nonce order, but we want to stable sort to cater for situations
 		// where transactions are replaced, keeping the original receive order for same nonce
 		sort.SliceStable(gtxs, func(i, j int) bool {

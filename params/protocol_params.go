@@ -123,6 +123,9 @@ const (
 	TxAccessListAddressGasAmsterdam    uint64 = 2900  // ACCESS_LIST_ADDRESS_COST
 	TxAccessListStorageKeyGasAmsterdam uint64 = 2000  // ACCESS_LIST_STORAGE_KEY_COST
 
+	// SetSelfDelegateWriteGas is the EIP-7851 charge for changing the delegation indicator.
+	SetSelfDelegateWriteGas uint64 = AccountWriteAmsterdam
+
 	// These have been changed during the course of the chain
 	CallGasFrontier              uint64 = 40  // Once per CALL operation & message call transaction.
 	CallGasEIP150                uint64 = 700 // Static portion of gas for CALL-derivates after EIP 150 (Tangerine)
