@@ -49,6 +49,7 @@ type Profile int
 const (
 	// Standard keys keep 2^10 top leaves and may sign 340,000 messages.
 	Standard Profile = 10
+
 	// Automated keys keep all 2^18 top leaves and may sign 32,610,000
 	// messages; key generation takes about 145 million permutations.
 	Automated Profile = 18
@@ -77,63 +78,109 @@ var (
 	errGrind       = errors.New("leansphincs: search exhausted")
 )
 
-// position returns the tree and leaf of the hypertree index at a layer.
-func position(index uint32, layer int) (tree uint64, leaf uint32) {
-	e := index
-	for l := range layer {
-		e >>= layerHeights[l]
+// position splits a 28-bit hypertree slotIdx into the (tree, leaf) coordinates
+// at the given layer (0 = bottom, 1 = middle, 2 = top):
+//
+//	28-bit hypertree slotIdx (MSB to LSB):
+//	+--------------------+-------------------+-------------------+
+//	| layer 2 leaf (18b) | layer 1 leaf (5b) | layer 0 leaf (5b) |
+//	+--------------------+-------------------+-------------------+
+//	  bits [27..10]        bits [9..5]         bits [4..0]
+//
+//	- layer 0: tree = bits [27..5] (0..2^23-1), leaf = bits [4..0]  (0..31)
+//	- layer 1: tree = bits [27..10](0..2^18-1), leaf = bits [9..5]  (0..31)
+//	- layer 2: tree = 0,                        leaf = bits [27..10](0..2^18-1)
+func position(slotIdx uint32, layer int) (tree uint64, leaf uint32) {
+	shifted := slotIdx
+	for lowerLayer := range layer {
+		shifted >>= layerHeights[lowerLayer]
 	}
-	return uint64(e >> layerHeights[layer]), e & (1<<layerHeights[layer] - 1)
+	height := layerHeights[layer]
+	leafMask := uint32(1<<height - 1)
+	return uint64(shifted >> height), shifted & leafMask
 }
 
-// digest is FIPS 205's H_msg, Keccak-256(R || P || root || frame || m): its
-// first 160 bits are the FORS indices, 10 bits each, and the next 28 bits the
-// hypertree index, bottom layer lowest.
-func (h *hasher) digest(r, pub, msg []byte) (index uint32, indices [forsTrees]uint32) {
+// digest implements FIPS 205's H_msg = Keccak-256(randomizer || P || root || frame || msg),
+// slicing the 32-byte hash output into the target coordinates for a signature:
+//
+//	+------------------------+-------------------------+-------------------------+------------+
+//	|   hashOut[0..19] (20B) |   hashOut[20..22] (3B)  |     hashOut[23] (1B)    | [24..31]   |
+//	| 16 x 10-bit FORS leaves| low 23b = bottomTreeIdx | low 5b = bottomLeafIdx  | (unused)   |
+//	+------------------------+-------------------------+-------------------------+------------+
+func (h *hasher) digest(randomizer, pubKey, msg []byte) (slotIdx uint32, forsLeafIndices [forsTrees]uint32) {
 	h.kh.Reset()
-	h.kh.Write(r)
-	h.kh.Write(pub)
+	h.kh.Write(randomizer)
+	h.kh.Write(pubKey)
 	h.kh.Write(frame)
 	h.kh.Write(msg)
 	h.kh.Read(h.out[:]) //nolint:errcheck
-	d := &h.out
-	for c := range indices {
-		bit := c * forsHeight
-		w := uint32(d[bit/8])<<16 | uint32(d[bit/8+1])<<8 | uint32(d[bit/8+2])
-		indices[c] = w >> (24 - forsHeight - bit%8) & (1<<forsHeight - 1)
+
+	hashOut := &h.out
+
+	// 1. Unpack 16 contiguous 10-bit integers (MSB-first) from hashOut[0..19] (160 bits).
+	//    Because 10 bits is not byte-aligned, each index can straddle byte boundaries.
+	//    We load a 3-byte (24-bit) big-endian sliding window starting at byteOffset:
+	//
+	//      |<───────────────── 24-bit window (3 bytes) ─────────────────>|
+	//      +----------------+--------------------+-----------------------+
+	//      | bitInByte      | target index (10b) | trailing bits         |
+	//      | (already used) |                    | (24 - 10 - bitInByte) |
+	//      +----------------+--------------------+-----------------------+
+	//
+	//    Shifting right drops the trailing bits; masking with 0x3ff drops bitInByte.
+	const forsLeafMask = 1<<forsHeight - 1 // 0x3ff (10 bits)
+	for forsTreeIdx := range forsLeafIndices {
+		bitOffset := forsTreeIdx * forsHeight
+		byteOffset := bitOffset / 8
+		bitInByte := bitOffset % 8
+		window := uint32(hashOut[byteOffset])<<16 | uint32(hashOut[byteOffset+1])<<8 | uint32(hashOut[byteOffset+2])
+		rightShift := 24 - forsHeight - bitInByte
+		forsLeafIndices[forsTreeIdx] = (window >> rightShift) & forsLeafMask
 	}
-	index = (uint32(d[20])<<16|uint32(d[21])<<8|uint32(d[22]))&(1<<23-1)<<5 | uint32(d[23])&(1<<5-1)
-	return index, indices
+
+	// 2. Per FIPS 205 §10.1, extract the bottom-layer tree index (5+18 = 23 bits)
+	//    and bottom-layer leaf index (5 bits) from separate ceil-byte chunks
+	//    (3 bytes mod 2^23, and 1 byte mod 2^5), then pack them into one 28-bit slotIdx.
+	bottomTreeIdx := (uint32(hashOut[20])<<16 | uint32(hashOut[21])<<8 | uint32(hashOut[22])) & (1<<23 - 1)
+	bottomLeafIdx := uint32(hashOut[23]) & (1<<5 - 1)
+	slotIdx = bottomTreeIdx<<5 | bottomLeafIdx
+	return slotIdx, forsLeafIndices
 }
 
 // Verify reports whether sig is a valid leanSPHINCS signature of msg under
-// the public key pub. It returns false for any malformed input.
-func Verify(pub, msg, sig []byte) bool {
-	if len(pub) != PublicKeySize || len(msg) != MessageSize || len(sig) != SignatureSize {
+// the public key pubKey. It returns false for any malformed input.
+func Verify(pubKey, msg, sig []byte) bool {
+	if len(pubKey) != PublicKeySize || len(msg) != MessageSize || len(sig) != SignatureSize {
 		return false
 	}
-	return verify(newHasher(pub[:n]), pub, msg, sig)
+	return verify(newHasher(pubKey[:n]), pubKey, msg, sig)
 }
 
-func verify(h *hasher, pub, msg, sig []byte) bool {
-	index, indices := h.digest(sig[:n], pub, msg)
-	tree, leaf := position(index, 0)
-	m := h.forsPkFromSig(tree, leaf, &indices, sig[n:n+forsSigSize])
-	at := n + forsSigSize
+func verify(h *hasher, pubKey, msg, sig []byte) bool {
+	randomizer := sig[:n]
+	slotIdx, forsLeafIndices := h.digest(randomizer, pubKey, msg)
+
+	htTree, htLeaf := position(slotIdx, 0)
+	currRoot := h.forsPkFromSig(htTree, htLeaf, &forsLeafIndices, sig[n:n+forsSigSize])
+
+	sigOffset := n + forsSigSize
 	for layer := range layers {
-		tree, leaf := position(index, layer)
-		var ok bool
-		if m, ok = h.wotsPkFromSig(byte(layer), tree, leaf, &m, sig[at:at+wotsSigSize]); !ok {
+		tree, leaf := position(slotIdx, layer)
+		wotsLeaf, ok := h.wotsPkFromSig(byte(layer), tree, leaf, &currRoot, sig[sigOffset:sigOffset+wotsSigSize])
+		if !ok {
 			return false
 		}
-		at += wotsSigSize
-		height := int(layerHeights[layer]) * n
-		m = h.climb(m, leaf, sig[at:at+height], func(z, i uint32) {
-			h.setAdrs(byte(layer), tree, adrsTree, 0, z, i)
+		sigOffset += wotsSigSize
+
+		authPathSize := int(layerHeights[layer]) * n
+		authPath := sig[sigOffset : sigOffset+authPathSize]
+		currRoot = h.climb(wotsLeaf, leaf, authPath, func(height, nodeIdx uint32) {
+			h.setAddress(byte(layer), tree, addressTree, 0, height, nodeIdx)
 		})
-		at += height
+		sigOffset += authPathSize
 	}
-	return bytes.Equal(m[:], pub[n:])
+	expectedRoot := pubKey[n:]
+	return bytes.Equal(currRoot[:], expectedRoot)
 }
 
 // PrivateKey is a leanSPHINCS signing key: its seed and the nodes of the kept
@@ -147,8 +194,12 @@ type PrivateKey struct {
 	surrogates []node   // the top tree's nodes above the kept subtree, by height
 }
 
-// GenerateKey derives the key of the profile from a 32-byte secret seed. The
-// profile changes the public key.
+// GenerateKey deterministically derives the key pair for profile from a 32-byte
+// master secret seed. Different profiles produce different public keys.
+//
+// Key derivation only materializes the top hypertree layer (layer 2); lower
+// hypertree layers (layers 0 and 1) and FORS trees are virtual and derived on
+// demand during Sign.
 func GenerateKey(seed []byte, profile Profile) (*PrivateKey, error) {
 	if len(seed) != SeedSize {
 		return nil, errSeedSize
@@ -156,39 +207,64 @@ func GenerateKey(seed []byte, profile Profile) (*PrivateKey, error) {
 	if profile != Standard && profile != Automated {
 		return nil, errProfile
 	}
-	k := &PrivateKey{profile: profile}
+	k := &PrivateKey{
+		profile: profile,
+	}
 	copy(k.seed[:], seed)
 
-	// P and the message PRF key: SHAKE256(tag || 0^6 || b || ADRSc(type 9) || seed),
-	// the profile in P's place.
+	// Step 1: Derive account-level parameters from seed via SHAKE256 (addressKeys):
+	//
+	//   - pubSeed P (18B): public seed placed at the front of every tweakable hash call.
+	//   - prf (32B): secret key used in Sign to derive per-message randomizer R.
+	//
+	// Since P does not exist yet, the 18-byte P slot temporarily holds
+	// "leanSPHINCS" (11B) || 0x00*6 (6B) || byte(profile) (1B).
 	h := newHasher(nil)
 	copy(h.buf[:n], tag)
 	h.buf[n-1] = byte(profile)
-	h.setAdrs(0, 0, adrsKeys, 0, 0, 0)
-	var o [n + 32]byte
-	h.secrets(seed, o[:])
-	copy(h.buf[:n], o[:n])
-	copy(k.prf[:], o[n:])
+	h.setAddress(0, 0, addressKeys, 0, 0, 0)
 
+	var derivedKeys [n + 32]byte
+	h.secrets(seed, derivedKeys[:])
+	pubSeed := derivedKeys[:n]
+
+	copy(h.buf[:n], pubSeed) // install P into hasher buffer for all subsequent hashes
+	copy(k.prf[:], derivedKeys[n:])
+
+	// Step 2: Derive the first 2^profile WOTS+C leaf public keys of the top tree
+	// (layer 2, tree 0) and build the kept Merkle subtree of height `profile`.
+	// Lower layers (0 and 1) are NOT computed here because layer-2 leaves are
+	// layer-2 WOTS+C public keys (which sign layer-1 roots later at Sign time).
 	leaves := make([]node, 1<<profile)
-	for j := range leaves {
-		leaves[j] = h.wotsPk(seed, topLayer, 0, uint32(j))
+	for leafIdx := range leaves {
+		leaves[leafIdx] = h.wotsPk(seed, topLayer, 0, uint32(leafIdx))
 	}
-	topAdrs := func(z, i uint32) { h.setAdrs(topLayer, 0, adrsTree, 0, z, i) }
-	k.kept = h.merkle(leaves, topAdrs)
+	setTopAddress := func(height, nodeIdx uint32) {
+		h.setAddress(topLayer, 0, addressTree, 0, height, nodeIdx)
+	}
+	k.kept = h.merkleize(leaves, setTopAddress)
 	root := k.kept[profile][0]
-	if top := Profile(layerHeights[topLayer]); profile < top {
-		h.setAdrs(topLayer, 0, adrsSurrogate, 0, 0, 0)
-		buf := make([]byte, int(top-profile)*n)
-		h.secrets(seed, buf)
-		for z := profile + 1; z <= top; z++ {
-			s := node(buf[int(z-profile-1)*n:])
-			k.surrogates = append(k.surrogates, s)
-			topAdrs(uint32(z), 0)
-			root = h.thPair(root[:], s[:])
+
+	// Step 3: For reduced profiles (Standard: profile=10 < topHeight=18), avoid
+	// computing the remaining 2^18 - 2^10 top leaves by deriving 8 pseudorandom
+	// 18-byte "surrogate" right-sibling nodes from seed (addressSurrogate) to
+	// climb from height 10 up to the height-18 master root.
+	if topHeight := Profile(layerHeights[topLayer]); profile < topHeight {
+		h.setAddress(topLayer, 0, addressSurrogate, 0, 0, 0)
+		surrogateBytes := make([]byte, int(topHeight-profile)*n)
+		h.secrets(seed, surrogateBytes)
+
+		for height := profile + 1; height <= topHeight; height++ {
+			surrogateIdx := int(height - profile - 1)
+			surrogate := node(surrogateBytes[surrogateIdx*n : (surrogateIdx+1)*n])
+			k.surrogates = append(k.surrogates, surrogate)
+			setTopAddress(uint32(height), 0)
+			root = h.thPair(root[:], surrogate[:])
 		}
 	}
-	copy(k.pub[:n], o[:n])
+
+	// Step 4: Assemble the 36-byte public key = P (18B) || PK.root (18B).
+	copy(k.pub[:n], pubSeed)
 	copy(k.pub[n:], root[:])
 	return k, nil
 }
@@ -198,68 +274,86 @@ func (k *PrivateKey) PublicKey() []byte {
 	return bytes.Clone(k.pub[:])
 }
 
-// Sign returns the signature of a 36-byte message. Signing is deterministic.
+// Sign deterministically signs a 36-byte message, returning a 5,646-byte
+// signature: R (18B) || FORS sig (3,168B) || 3 * (WOTS+C sig (652B) + Merkle path).
 func (k *PrivateKey) Sign(msg []byte) ([]byte, error) {
 	if len(msg) != MessageSize {
 		return nil, errMessageSize
 	}
-	h := newHasher(k.pub[:n])
+	pubSeed := k.pub[:n]
+	h := newHasher(pubSeed)
 	seed := k.seed[:]
 
-	// The randomizer: the first of R0, R0+1, R0+2, ... (mod 2^144) whose
-	// index lands in the kept subtree, R0 from Keccak-256(prf || P || frame || m).
-	var o [32]byte
+	// Step 1: Derive the per-message 18-byte randomizer R deterministically.
+	// Start at R0 = Keccak-256(prf || P || frame || msg)[:18], and increment R
+	// (mod 2^144) until H_msg(R, pub, msg) selects a hypertree slot whose
+	// top-layer leaf falls inside the kept subtree [0, 2^profile).
+	var r0Hash [32]byte
 	h.kh.Reset()
 	h.kh.Write(k.prf[:])
-	h.kh.Write(k.pub[:n])
+	h.kh.Write(pubSeed)
 	h.kh.Write(frame)
 	h.kh.Write(msg)
-	h.kh.Read(o[:]) //nolint:errcheck
+	h.kh.Read(r0Hash[:]) //nolint:errcheck
+
 	var (
-		r       = node(o[:n])
-		index   uint32
-		indices [forsTrees]uint32
+		randomizer      = node(r0Hash[:n])
+		slotIdx         uint32
+		forsLeafIndices [forsTrees]uint32
 	)
-	for i := uint64(0); ; i++ {
-		if i > maxTries {
+	for tries := uint64(0); ; tries++ {
+		if tries > maxTries {
 			return nil, errGrind
 		}
-		index, indices = h.digest(r[:], k.pub[:], msg)
-		if _, leaf := position(index, topLayer); leaf < 1<<k.profile {
+		slotIdx, forsLeafIndices = h.digest(randomizer[:], k.pub[:], msg)
+		if _, topLeaf := position(slotIdx, topLayer); topLeaf < 1<<k.profile {
 			break
 		}
-		// r++ as a big-endian integer, wrapping at 2^144.
-		for j := n - 1; j >= 0; j-- {
-			if r[j]++; r[j] != 0 {
+		// randomizer++ as a 144-bit big-endian integer.
+		for byteIdx := n - 1; byteIdx >= 0; byteIdx-- {
+			if randomizer[byteIdx]++; randomizer[byteIdx] != 0 {
 				break
 			}
 		}
 	}
+
+	// Step 2: Derive the chosen FORS instance at bottom-layer slot (htTree, htLeaf)
+	// from seed, emit the 16 secret openings, and obtain its 18B FORS public key.
 	sig := make([]byte, 0, SignatureSize)
-	sig = append(sig, r[:]...)
-	tree, leaf := position(index, 0)
-	sig, m := h.forsSign(sig, seed, tree, leaf, &indices)
+	sig = append(sig, randomizer[:]...)
+	htTree, htLeaf := position(slotIdx, 0)
+	sig, nodeToSign := h.forsSign(sig, seed, htTree, htLeaf, &forsLeafIndices)
+
+	// Step 3: Climb hypertree layers 0 -> 1 -> 2. At each layer:
+	//   - Derive the WOTS+C private key at (layer, tree, leaf) from seed and
+	//     sign nodeToSign (FORS PK at layer 0; child Merkle root at layers 1 and 2).
+	//   - Emit the Merkle authentication path for `leaf` and update nodeToSign
+	//     to this tree's root for the parent layer to sign.
 	var err error
 	for layer := range layers {
-		tree, leaf := position(index, layer)
-		if sig, err = h.wotsSign(sig, seed, byte(layer), tree, leaf, &m); err != nil {
+		tree, leaf := position(slotIdx, layer)
+		if sig, err = h.wotsSign(sig, seed, byte(layer), tree, leaf, &nodeToSign); err != nil {
 			return nil, err
 		}
 		if layer == topLayer {
+			// Top tree is already cached in k.kept + k.surrogates from GenerateKey.
 			sig = path(sig, k.kept, leaf)
-			for _, s := range k.surrogates {
-				sig = append(sig, s[:]...)
+			for _, surrogate := range k.surrogates {
+				sig = append(sig, surrogate[:]...)
 			}
 			break
 		}
-		// A lower tree is rebuilt at every signature.
+		// Lower subtrees (height 5 = 32 WOTS+C leaves each) are derived from
+		// seed on the fly at signing time.
 		leaves := make([]node, 1<<layerHeights[layer])
-		for j := range leaves {
-			leaves[j] = h.wotsPk(seed, byte(layer), tree, uint32(j))
+		for leafIdx := range leaves {
+			leaves[leafIdx] = h.wotsPk(seed, byte(layer), tree, uint32(leafIdx))
 		}
-		levels := h.merkle(leaves, func(z, i uint32) { h.setAdrs(byte(layer), tree, adrsTree, 0, z, i) })
+		levels := h.merkleize(leaves, func(height, nodeIdx uint32) {
+			h.setAddress(byte(layer), tree, addressTree, 0, height, nodeIdx)
+		})
 		sig = path(sig, levels, leaf)
-		m = levels[layerHeights[layer]][0]
+		nodeToSign = levels[layerHeights[layer]][0]
 	}
 	return sig, nil
 }
