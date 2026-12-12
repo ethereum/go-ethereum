@@ -52,7 +52,7 @@ type accountRevert struct {
 	addrHash common.Hash
 	prev     *types.StateAccount // nil if the account is absent in prev-state
 
-	root  common.Hash       // storage root after the revert, set by the worker
+	root  common.Hash       // storage root after the revert
 	nodes *trienode.NodeSet // modified storage trie nodes, set by the worker
 }
 
