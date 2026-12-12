@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/params/forks"
 	"github.com/stretchr/testify/require"
 )
 
@@ -177,17 +178,48 @@ func TestTimestampCompatError(t *testing.T) {
 }
 
 func TestCheckConfigForkOrderBPO(t *testing.T) {
+	type forkCheck struct {
+		time uint64
+		fork forks.Fork
+		blob *BlobConfig
+	}
 	tests := []struct {
 		name                     string
 		osaka, amsterdam, bogota *uint64
 		bpo1, bpo2, bpo3, bpo4   *uint64
 		wantErr                  bool
+		want                     []forkCheck
 	}{
 		{name: "bpo3 before amsterdam", osaka: newUint64(0), bpo1: newUint64(0), bpo2: newUint64(0), bpo3: newUint64(10), amsterdam: newUint64(20), wantErr: true},
-		{name: "bpo2 before amsterdam", osaka: newUint64(0), bpo1: newUint64(0), bpo2: newUint64(10), amsterdam: newUint64(20)},
-		{name: "bpo after amsterdam", osaka: newUint64(0), bpo1: newUint64(0), bpo2: newUint64(0), amsterdam: newUint64(0), bpo3: newUint64(15000)},
-		{name: "bpo transition after amsterdam", osaka: newUint64(0), amsterdam: newUint64(0), bpo3: newUint64(0), bpo4: newUint64(15000)},
-		{name: "bpo with bogota", osaka: newUint64(0), bpo1: newUint64(0), bpo2: newUint64(0), amsterdam: newUint64(0), bogota: newUint64(100), bpo3: newUint64(100)},
+		{
+			name: "bpo2 before amsterdam", osaka: newUint64(0), bpo1: newUint64(0), bpo2: newUint64(10), amsterdam: newUint64(20),
+			want: []forkCheck{
+				{0, forks.BPO1, DefaultBPO1BlobConfig},
+				{10, forks.BPO2, DefaultBPO2BlobConfig},
+				{20, forks.Amsterdam, DefaultBPO2BlobConfig},
+			},
+		},
+		{
+			name: "bpo after amsterdam", osaka: newUint64(0), bpo1: newUint64(0), bpo2: newUint64(0), amsterdam: newUint64(0), bpo3: newUint64(15000),
+			want: []forkCheck{
+				{0, forks.Amsterdam, DefaultBPO2BlobConfig},
+				{15000, forks.BPO3, DefaultBPO3BlobConfig},
+			},
+		},
+		{
+			name: "bpo transition after amsterdam", osaka: newUint64(0), amsterdam: newUint64(0), bpo3: newUint64(0), bpo4: newUint64(15000),
+			want: []forkCheck{
+				{0, forks.BPO3, DefaultBPO3BlobConfig},
+				{15000, forks.BPO4, DefaultBPO4BlobConfig},
+			},
+		},
+		{
+			name: "bpo with bogota", osaka: newUint64(0), bpo1: newUint64(0), bpo2: newUint64(0), amsterdam: newUint64(0), bogota: newUint64(100), bpo3: newUint64(100),
+			want: []forkCheck{
+				{0, forks.Amsterdam, DefaultBPO2BlobConfig},
+				{100, forks.BPO3, DefaultBPO3BlobConfig},
+			},
+		},
 		{name: "bpo before osaka", osaka: newUint64(10), bpo1: newUint64(5), wantErr: true},
 		{name: "bpo out of order", osaka: newUint64(0), bpo3: newUint64(20), bpo4: newUint64(10), wantErr: true},
 		{name: "amsterdam before osaka", osaka: newUint64(10), amsterdam: newUint64(5), wantErr: true},
@@ -210,8 +242,13 @@ func TestCheckConfigForkOrderBPO(t *testing.T) {
 			err := config.CheckConfigForkOrder()
 			if tt.wantErr {
 				require.Error(t, err)
-			} else {
-				require.NoError(t, err)
+				return
+			}
+			require.NoError(t, err)
+			for _, w := range tt.want {
+				fork := config.LatestFork(w.time)
+				require.Equal(t, w.fork, fork, "time %d", w.time)
+				require.Equal(t, w.blob, config.BlobConfig(fork), "time %d", w.time)
 			}
 		})
 	}
