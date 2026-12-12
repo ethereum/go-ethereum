@@ -88,6 +88,9 @@ func (t *txWithKey) UnmarshalJSON(input []byte) error {
 func signUnsignedTransactions(txs []*txWithKey, signer types.Signer) (types.Transactions, error) {
 	var signedTxs []*types.Transaction
 	for i, tx := range txs {
+		if tx == nil {
+			return nil, NewError(ErrorJson, fmt.Errorf("tx %d: null transaction", i))
+		}
 		var (
 			v, r, s = tx.tx.RawSignatureValues()
 			signed  *types.Transaction
