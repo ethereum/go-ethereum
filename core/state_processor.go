@@ -236,6 +236,16 @@ func PostExecution(ctx context.Context, config *params.ChainConfig, number *big.
 			return nil, nil, fmt.Errorf("failed to process builder exit queue: %w", err)
 		}
 	}
+
+	if rules.IsBogota {
+		// EIP-8483
+		if err := ProcessValidatorPQRegistrationQueue(&requests, rules, evm, blockAccessIndex, blockAccessList); err != nil {
+			return nil, nil, fmt.Errorf("failed to process validator PQ registration queue: %w", err)
+		}
+		if err := ProcessBuilderPQRegistrationQueue(&requests, rules, evm, blockAccessIndex, blockAccessList); err != nil {
+			return nil, nil, fmt.Errorf("failed to process builder PQ registration queue: %w", err)
+		}
+	}
 	return requests, blockAccessList, nil
 }
 
@@ -330,12 +340,19 @@ func makeReceipt(evm *vm.EVM, result *ExecutionResult, statedb *state.StateDB, b
 	}
 	receipt.TxHash = tx.Hash()
 
+	// EIP-8141 frame transaction fields.
+	if tx.Type() == types.FrameTxType {
+		receipt.Status = types.FrameTxStatus(result.FrameReceipts)
+		receipt.Payer = result.FramePayer
+		receipt.FrameReceipts = result.FrameReceipts
+	}
+
 	// GasUsed = max(tx_gas_used - gas_refund, calldata_floor_gas_cost), unchanged
 	// in the Amsterdam fork.
 	receipt.GasUsed = result.UsedGas
 	receipt.EffectiveGasPrice = evm.TxContext.GasPrice.ToBig()
 
-	if tx.Type() == types.BlobTxType {
+	if tx.Type() == types.BlobTxType || (tx.Type() == types.FrameTxType && len(tx.BlobHashes()) > 0) {
 		receipt.BlobGasUsed = uint64(len(tx.BlobHashes()) * params.BlobTxBlobGasPerBlob)
 		receipt.BlobGasPrice = evm.Context.BlobBaseFee
 	}
@@ -406,7 +423,11 @@ func ProcessBeaconBlockRoot(beaconRoot common.Hash, evm *vm.EVM, blockAccessList
 	evm.StateDB.AddAddressToAccessList(params.BeaconRootsAddress)
 
 	// Unchecked system call (EIP-4788), failures are ignored as spec
-	_, _, _ = evm.Call(msg.From, *msg.To, msg.Data, gasBudget, common.U2560)
+	if _, _, err := evm.Call(msg.From, *msg.To, msg.Data, gasBudget, common.U2560); err == nil {
+		// A system call is a top-level frame: write the delegations it
+		// recorded (EIP-7851).
+		evm.StateDB.ApplyPendingDelegations()
+	}
 	accessList := evm.StateDB.Finalise(evm.GetRules())
 	if evm.GetRules().IsAmsterdam {
 		blockAccessList.Merge(accessList)
@@ -438,7 +459,9 @@ func ProcessParentBlockHash(prevHash common.Hash, evm *vm.EVM, blockAccessList *
 	evm.StateDB.AddAddressToAccessList(params.HistoryStorageAddress)
 
 	// Unchecked system call (EIP-2935), failures are ignored as spec
-	_, _, _ = evm.Call(msg.From, *msg.To, msg.Data, gasBudget, common.U2560)
+	if _, _, err := evm.Call(msg.From, *msg.To, msg.Data, gasBudget, common.U2560); err == nil {
+		evm.StateDB.ApplyPendingDelegations()
+	}
 	accessList := evm.StateDB.Finalise(evm.GetRules())
 	if evm.GetRules().IsAmsterdam {
 		blockAccessList.Merge(accessList)
@@ -469,6 +492,19 @@ func ProcessBuilderExitQueue(requests *[][]byte, rules params.Rules, evm *vm.EVM
 	return processRequestsSystemCall(requests, rules, evm, 0x04, params.BuilderExitAddress, blockAccessIndex, blockAccessList)
 }
 
+// ProcessValidatorPQRegistrationQueue calls the EIP-8483 validator PQ
+// registration contract. It returns the opaque request data returned by the
+// contract.
+func ProcessValidatorPQRegistrationQueue(requests *[][]byte, rules params.Rules, evm *vm.EVM, blockAccessIndex uint32, blockAccessList *bal.ConstructionBlockAccessList) error {
+	return processRequestsSystemCall(requests, rules, evm, 0x05, params.ValidatorPQRegistrationAddress, blockAccessIndex, blockAccessList)
+}
+
+// ProcessBuilderPQRegistrationQueue calls the EIP-8483 builder PQ registration
+// contract. It returns the opaque request data returned by the contract.
+func ProcessBuilderPQRegistrationQueue(requests *[][]byte, rules params.Rules, evm *vm.EVM, blockAccessIndex uint32, blockAccessList *bal.ConstructionBlockAccessList) error {
+	return processRequestsSystemCall(requests, rules, evm, 0x06, params.BuilderPQRegistrationAddress, blockAccessIndex, blockAccessList)
+}
+
 func processRequestsSystemCall(requests *[][]byte, rules params.Rules, evm *vm.EVM, requestType byte, addr common.Address, blockAccessIndex uint32, blockAccessList *bal.ConstructionBlockAccessList) error {
 	if evm.StateDB.GetCodeSize(addr) == 0 {
 		return fmt.Errorf("empty system contract: no code at %v", addr)
@@ -493,6 +529,9 @@ func processRequestsSystemCall(requests *[][]byte, rules params.Rules, evm *vm.E
 	evm.StateDB.SetTxContext(common.Hash{}, 0, blockAccessIndex)
 	evm.StateDB.AddAddressToAccessList(addr)
 	ret, _, err := evm.Call(msg.From, *msg.To, msg.Data, gasBudget, common.U2560)
+	if err == nil {
+		evm.StateDB.ApplyPendingDelegations()
+	}
 	bal := evm.StateDB.Finalise(evm.GetRules())
 	if err != nil {
 		return fmt.Errorf("system call failed to execute: %v", err)

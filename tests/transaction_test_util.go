@@ -95,7 +95,17 @@ func (tt *TransactionTest) Run() error {
 		if overflow {
 			return sender, hash, 0, errors.New("value exceeds 256 bits")
 		}
-		cost, err := core.IntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations(), sender, tx.To(), value, rules)
+		var cost uint64
+		if tx.Type() == types.FrameTxType {
+			// The EIP-8141 static constraints are part of a frame
+			// transaction's validity; its claims are checked at execution.
+			if err = tx.FrameTxValidateStatic(); err != nil {
+				return
+			}
+			cost, err = core.FrameTxIntrinsicGas(tx.Frames(), sender)
+		} else {
+			cost, err = core.IntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations(), sender, tx.To(), value, rules)
+		}
 		if err != nil {
 			return
 		}
@@ -104,7 +114,8 @@ func (tt *TransactionTest) Run() error {
 			return sender, hash, 0, fmt.Errorf("insufficient gas ( %d < %d )", tx.Gas(), requiredGas)
 		}
 
-		if rules.IsPrague {
+		// A frame transaction derives its gas limit from the calldata floor.
+		if rules.IsPrague && tx.Type() != types.FrameTxType {
 			var floorDataGas uint64
 			floorDataGas, err = core.FloorDataGas(rules, sender, tx.To(), value, tx.Data(), tx.AccessList())
 			if err != nil {
@@ -136,6 +147,7 @@ func (tt *TransactionTest) Run() error {
 		{"Prague", true},
 		{"Osaka", true},
 		{"Amsterdam", true},
+		{"Bogota", true},
 	} {
 		expected := tt.Result[testcase.name]
 		if expected == nil {

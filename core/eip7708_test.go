@@ -126,7 +126,7 @@ func TestEIP7708Transactions(t *testing.T) {
 
 	delegated := common.HexToAddress("0x7708000000000000000000000000000000000002")
 	sdb := mkState(senderAlloc(types.GenesisAlloc{
-		delegated:    {Code: types.AddressToDelegation(delegate8037)},
+		delegated:    {Code: types.AddressToEIP7702Delegation(delegate8037)},
 		delegate8037: {Code: []byte{0x00}},
 	}))
 	res, _, err := applyMsg(t, sdb, callTx(0, delegated, 1, 100_000, nil))

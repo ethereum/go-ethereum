@@ -17,10 +17,12 @@
 package vm
 
 import (
+	"bytes"
 	"fmt"
 	"sort"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -41,6 +43,7 @@ var activators = map[int]func(*JumpTable){
 	8024: enable8024,
 	7843: enable7843,
 	8037: enable8037And8038,
+	8141: enable8141,
 	8038: enable8037And8038,
 }
 
@@ -405,4 +408,107 @@ func enable8037And8038(jt *JumpTable) {
 
 	// SELFDESTRUCT
 	jt[SELFDESTRUCT].dynamicGas = gasSelfdestruct8037And8038
+}
+
+// enable8141 enables the EIP-8141 frame transaction instructions.
+func enable8141(jt *JumpTable) {
+	jt[APPROVE] = &operation{
+		execute:     opApprove,
+		constantGas: 0,
+		dynamicGas:  gasReturn,
+		minStack:    minStack(3, 0),
+		maxStack:    maxStack(3, 0),
+		memorySize:  memoryApprove,
+	}
+	jt[TXPARAM] = &operation{
+		execute:     opTxParam,
+		constantGas: GasQuickStep,
+		minStack:    minStack(1, 1),
+		maxStack:    maxStack(1, 1),
+	}
+	jt[FRAMEDATALOAD] = &operation{
+		execute:     opFrameDataLoad,
+		constantGas: GasFastestStep,
+		minStack:    minStack(2, 1),
+		maxStack:    maxStack(2, 1),
+	}
+	jt[FRAMEDATACOPY] = &operation{
+		execute:     opFrameDataCopy,
+		constantGas: GasFastestStep,
+		dynamicGas:  gasFrameDataCopy,
+		minStack:    minStack(4, 0),
+		maxStack:    maxStack(4, 0),
+		memorySize:  memoryFrameDataCopy,
+	}
+	jt[FRAMEPARAM] = &operation{
+		execute:     opFrameParam,
+		constantGas: GasQuickStep,
+		minStack:    minStack(2, 1),
+		maxStack:    maxStack(2, 1),
+	}
+	jt[HASCLAIM] = &operation{
+		execute:     opHasClaim,
+		constantGas: GasFastestStep,
+		minStack:    minStack(3, 1),
+		maxStack:    maxStack(3, 1),
+	}
+}
+
+// opSetSelfDelegate records an EIP-7851 delegation of the current account as
+// pending, written once the top-level frame ends, and ends the frame as
+// RETURN with an empty region would. It pops the delegate and pushes
+// nothing; every failure halts.
+func opSetSelfDelegate(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+	if evm.readOnly {
+		return nil, ErrWriteProtection
+	}
+	delegateWord := scope.Stack.pop()
+	delegate := common.Address(delegateWord.Bytes20())
+
+	// The account's stored code must be a delegation. Under DELEGATECALL the
+	// running code belongs to someone else, so don't look at that.
+	addr := scope.Contract.Address()
+	if _, ok := types.ParseDelegation(evm.StateDB.GetCode(addr)); !ok {
+		return nil, ErrSelfDelegateNoDelegation
+	}
+	// The zero address is the only delegate the instruction refuses: any
+	// other check is the wallet's.
+	if delegate == (common.Address{}) {
+		return nil, ErrSelfDelegateZeroAddress
+	}
+	evm.StateDB.SetPendingDelegation(addr, delegate)
+	return nil, errStopToken
+}
+
+// gasSetSelfDelegate prices the write of SETSELFDELEGATE: the write cost is
+// charged when the new indicator differs from the account's pending one, or
+// from its code if none is pending. The delegate is never accessed. The
+// access cost is the constant part; a halting execution consumes all gas, so
+// the checks it makes need not be repeated here.
+func gasSetSelfDelegate(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
+	var (
+		addr     = contract.Address()
+		delegate = common.Address(stack.peek().Bytes20())
+		current  common.Address
+	)
+	if pending, ok := evm.StateDB.PendingDelegation(addr); ok {
+		current = pending
+	} else if code := evm.StateDB.GetCode(addr); len(code) == types.DelegationPrefixLength+common.AddressLength && bytes.HasPrefix(code, types.EIP7851DelegationPrefix) {
+		current = common.BytesToAddress(code[types.DelegationPrefixLength:])
+	}
+	if delegate == current {
+		return GasCosts{}, nil
+	}
+	return GasCosts{ExecutionGas: params.SetSelfDelegateWriteGas}, nil
+}
+
+// enable7851 enables the SETSELFDELEGATE opcode as specified in EIP-7851.
+func enable7851(jt *JumpTable) {
+	jt[SETSELFDELEGATE] = &operation{
+		execute:     opSetSelfDelegate,
+		constantGas: params.SetSelfDelegateAccessGas,
+		dynamicGas:  gasSetSelfDelegate,
+		minStack:    minStack(1, 0),
+		maxStack:    maxStack(1, 0),
+	}
 }

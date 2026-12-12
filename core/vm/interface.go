@@ -55,6 +55,19 @@ type StateDB interface {
 
 	GetTransientState(addr common.Address, key common.Hash) common.Hash
 	SetTransientState(addr common.Address, key, value common.Hash)
+	ClearTransientStorage()
+
+	// SetPendingDelegation records an EIP-7851 delegation of addr to target,
+	// written once the top-level frame ends.
+	SetPendingDelegation(addr, target common.Address)
+
+	// PendingDelegation returns the delegate of the EIP-7851 delegation
+	// pending for addr, if one is.
+	PendingDelegation(addr common.Address) (common.Address, bool)
+
+	// ApplyPendingDelegations writes the pending EIP-7851 delegations as code
+	// and clears them.
+	ApplyPendingDelegations()
 
 	SelfDestruct(common.Address)
 	HasSelfDestructed(common.Address) bool
@@ -91,6 +104,7 @@ type StateDB interface {
 	Snapshot() int
 
 	AddLog(*types.Log)
+	GetLogs(hash common.Hash, blockNumber uint64, blockHash common.Hash, blockTime uint64) []*types.Log
 	AddPreimage(common.Hash, []byte)
 
 	Witness() *stateless.Witness

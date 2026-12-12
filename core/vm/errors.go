@@ -38,6 +38,8 @@ var (
 	ErrGasUintOverflow          = errors.New("gas uint64 overflow")
 	ErrInvalidCode              = errors.New("invalid code: must not begin with 0xef")
 	ErrNonceUintOverflow        = errors.New("nonce uint64 overflow")
+	ErrSelfDelegateNoDelegation = errors.New("self-delegate without delegation")
+	ErrSelfDelegateZeroAddress  = errors.New("self-delegate to the zero address")
 
 	// errStopToken is an internal token indicating interpreter loop termination,
 	// never returned to outside callers.
@@ -153,6 +155,8 @@ const (
 	VMErrorCodeStackUnderflow
 	VMErrorCodeStackOverflow
 	VMErrorCodeInvalidOpCode
+	VMErrorCodeSelfDelegateNoDelegation
+	VMErrorCodeSelfDelegateZeroAddress
 
 	// VMErrorCodeUnknown explicitly marks an error as unknown, this is useful when error is converted
 	// from an actual `error` in which case if the mapping is not known, we can use this value to indicate that.
@@ -187,6 +191,10 @@ func vmErrorCodeFromErr(err error) int {
 		return VMErrorCodeInvalidCode
 	case errors.Is(err, ErrNonceUintOverflow):
 		return VMErrorCodeNonceUintOverflow
+	case errors.Is(err, ErrSelfDelegateNoDelegation):
+		return VMErrorCodeSelfDelegateNoDelegation
+	case errors.Is(err, ErrSelfDelegateZeroAddress):
+		return VMErrorCodeSelfDelegateZeroAddress
 
 	default:
 		// Dynamic errors

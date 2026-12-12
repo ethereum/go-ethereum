@@ -292,7 +292,7 @@ func TestEIP8038Calls(t *testing.T) {
 	implementation := common.BytesToAddress([]byte("delegated-target"))
 	setup := func(db *state.StateDB, _ common.Address) {
 		db.CreateAccount(authority)
-		db.SetCode(authority, types.AddressToDelegation(implementation), tracing.CodeChangeUnspecified)
+		db.SetCode(authority, types.AddressToEIP7702Delegation(implementation), tracing.CodeChangeUnspecified)
 		db.CreateAccount(implementation)
 		db.SetCode(implementation, []byte{0x00}, tracing.CodeChangeUnspecified)
 	}

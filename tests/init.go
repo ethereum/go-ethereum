@@ -772,6 +772,70 @@ var Forks = map[string]*params.ChainConfig{
 			BPO2:   params.DefaultBPO2BlobConfig,
 		},
 	},
+	"AmsterdamToBogotaAtTime15k": {
+		ChainID:                 big.NewInt(1),
+		HomesteadBlock:          big.NewInt(0),
+		EIP150Block:             big.NewInt(0),
+		EIP155Block:             big.NewInt(0),
+		EIP158Block:             big.NewInt(0),
+		ByzantiumBlock:          big.NewInt(0),
+		ConstantinopleBlock:     big.NewInt(0),
+		PetersburgBlock:         big.NewInt(0),
+		IstanbulBlock:           big.NewInt(0),
+		MuirGlacierBlock:        big.NewInt(0),
+		BerlinBlock:             big.NewInt(0),
+		LondonBlock:             big.NewInt(0),
+		ArrowGlacierBlock:       big.NewInt(0),
+		MergeNetsplitBlock:      big.NewInt(0),
+		TerminalTotalDifficulty: big.NewInt(0),
+		ShanghaiTime:            u64(0),
+		CancunTime:              u64(0),
+		PragueTime:              u64(0),
+		OsakaTime:               u64(0),
+		BPO1Time:                u64(0),
+		BPO2Time:                u64(0),
+		AmsterdamTime:           u64(0),
+		BogotaTime:              u64(15_000),
+		DepositContractAddress:  params.MainnetChainConfig.DepositContractAddress,
+		BlobScheduleConfig: &params.BlobScheduleConfig{
+			Cancun: params.DefaultCancunBlobConfig,
+			Prague: params.DefaultPragueBlobConfig,
+			BPO1:   params.DefaultBPO1BlobConfig,
+			BPO2:   params.DefaultBPO2BlobConfig,
+		},
+	},
+	"Bogota": {
+		ChainID:                 big.NewInt(1),
+		HomesteadBlock:          big.NewInt(0),
+		EIP150Block:             big.NewInt(0),
+		EIP155Block:             big.NewInt(0),
+		EIP158Block:             big.NewInt(0),
+		ByzantiumBlock:          big.NewInt(0),
+		ConstantinopleBlock:     big.NewInt(0),
+		PetersburgBlock:         big.NewInt(0),
+		IstanbulBlock:           big.NewInt(0),
+		MuirGlacierBlock:        big.NewInt(0),
+		BerlinBlock:             big.NewInt(0),
+		LondonBlock:             big.NewInt(0),
+		ArrowGlacierBlock:       big.NewInt(0),
+		MergeNetsplitBlock:      big.NewInt(0),
+		TerminalTotalDifficulty: big.NewInt(0),
+		ShanghaiTime:            u64(0),
+		CancunTime:              u64(0),
+		PragueTime:              u64(0),
+		OsakaTime:               u64(0),
+		BPO1Time:                u64(0),
+		BPO2Time:                u64(0),
+		AmsterdamTime:           u64(0),
+		BogotaTime:              u64(0),
+		DepositContractAddress:  params.MainnetChainConfig.DepositContractAddress,
+		BlobScheduleConfig: &params.BlobScheduleConfig{
+			Cancun: params.DefaultCancunBlobConfig,
+			Prague: params.DefaultPragueBlobConfig,
+			BPO1:   params.DefaultBPO1BlobConfig,
+			BPO2:   params.DefaultBPO2BlobConfig,
+		},
+	},
 }
 
 func init() {
@@ -784,6 +848,32 @@ func init() {
 	binaryTree := *Forks["Amsterdam"]
 	binaryTree.PBTTime = u64(0)
 	Forks["BinaryTree"] = &binaryTree
+
+	for _, fork := range []string{"Amsterdam", "Bogota"} {
+		addBPOScenario(fork, "Increase", 3, 2)
+		addBPOScenario(fork, "Decrease", 2, 3)
+	}
+}
+
+// addBPOScenario registers the EEST blob schedule both from genesis and as a
+// transition. Amsterdam and Bogota inherit BPO2, so BPO3 is the next free slot.
+func addBPOScenario(fork, direction string, numerator, denominator int) {
+	config := *Forks[fork]
+	schedule := *config.BlobScheduleConfig
+	prev := schedule.BPO2
+	target := prev.Target * numerator / denominator
+	schedule.BPO3 = &params.BlobConfig{
+		Target:         target,
+		Max:            (prev.Max*target + prev.Target - 1) / prev.Target,
+		UpdateFraction: prev.UpdateFraction * uint64(target) / uint64(prev.Target),
+	}
+	config.BlobScheduleConfig = &schedule
+	config.BPO3Time = u64(0)
+	Forks[fork+"BPO"+direction] = &config
+
+	transition := config
+	transition.BPO3Time = u64(15_000)
+	Forks[fork+"ToBPO"+direction+"AtTime15k"] = &transition
 }
 
 // AvailableForks returns the set of defined fork names

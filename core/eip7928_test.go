@@ -67,13 +67,15 @@ func newBALTestEnv(extra types.GenesisAlloc) *balTestEnv {
 	from := crypto.PubkeyToAddress(key.PublicKey)
 
 	alloc := types.GenesisAlloc{
-		from:                             {Balance: newGwei(1_000_000_000)},
-		params.BeaconRootsAddress:        {Nonce: 1, Code: params.BeaconRootsCode, Balance: common.Big0},
-		params.HistoryStorageAddress:     {Nonce: 1, Code: params.HistoryStorageCode, Balance: common.Big0},
-		params.WithdrawalQueueAddress:    {Nonce: 1, Code: params.WithdrawalQueueCode, Balance: common.Big0},
-		params.ConsolidationQueueAddress: {Nonce: 1, Code: params.ConsolidationQueueCode, Balance: common.Big0},
-		params.BuilderDepositAddress:     {Nonce: 1, Code: params.BuilderDepositCode, Balance: common.Big0},
-		params.BuilderExitAddress:        {Nonce: 1, Code: params.BuilderExitCode, Balance: common.Big0},
+		from:                                  {Balance: newGwei(1_000_000_000)},
+		params.BeaconRootsAddress:             {Nonce: 1, Code: params.BeaconRootsCode, Balance: common.Big0},
+		params.HistoryStorageAddress:          {Nonce: 1, Code: params.HistoryStorageCode, Balance: common.Big0},
+		params.WithdrawalQueueAddress:         {Nonce: 1, Code: params.WithdrawalQueueCode, Balance: common.Big0},
+		params.ConsolidationQueueAddress:      {Nonce: 1, Code: params.ConsolidationQueueCode, Balance: common.Big0},
+		params.BuilderDepositAddress:          {Nonce: 1, Code: params.BuilderDepositCode, Balance: common.Big0},
+		params.BuilderExitAddress:             {Nonce: 1, Code: params.BuilderExitCode, Balance: common.Big0},
+		params.ValidatorPQRegistrationAddress: {Nonce: 1, Code: params.ValidatorPQRegistrationCode, Balance: common.Big0},
+		params.BuilderPQRegistrationAddress:   {Nonce: 1, Code: params.BuilderPQRegistrationCode, Balance: common.Big0},
 	}
 	maps.Copy(alloc, extra)
 	return &balTestEnv{
@@ -709,7 +711,7 @@ func TestBALCallToDelegatedTargetBalanceFail(t *testing.T) {
 
 	env := newBALTestEnv(types.GenesisAlloc{
 		caller:    {Code: makeValueCaller(0xf1 /* CALL */, delegated), Balance: common.Big0},
-		delegated: {Code: types.AddressToDelegation(impl), Balance: common.Big0},
+		delegated: {Code: types.AddressToEIP7702Delegation(impl), Balance: common.Big0},
 		impl:      {Code: []byte{0x00}, Balance: common.Big0}, // STOP
 	})
 
@@ -734,7 +736,7 @@ func TestBALCallCodeToDelegatedTargetBalanceFail(t *testing.T) {
 
 	env := newBALTestEnv(types.GenesisAlloc{
 		caller:    {Code: makeValueCaller(0xf2 /* CALLCODE */, delegated), Balance: common.Big0},
-		delegated: {Code: types.AddressToDelegation(impl), Balance: common.Big0},
+		delegated: {Code: types.AddressToEIP7702Delegation(impl), Balance: common.Big0},
 		impl:      {Code: []byte{0x00}, Balance: common.Big0}, // STOP
 	})
 
@@ -792,7 +794,7 @@ func TestBALDelegationTargetOOG(t *testing.T) {
 	authority := common.HexToAddress("0xa7702")
 	implementation := common.HexToAddress("0x1a11")
 	env := newBALTestEnv(types.GenesisAlloc{
-		authority:      {Code: types.AddressToDelegation(implementation), Balance: common.Big0},
+		authority:      {Code: types.AddressToEIP7702Delegation(implementation), Balance: common.Big0},
 		implementation: {Code: []byte{0x00}, Balance: common.Big0},
 	})
 
@@ -1306,7 +1308,7 @@ func TestBALSelfDestructDelegatedBeneficiary(t *testing.T) {
 	victimCode = append(victimCode, 0xff) // SELFDESTRUCT
 	env := newBALTestEnv(types.GenesisAlloc{
 		victim:         {Code: victimCode, Balance: common.Big0},
-		authority:      {Code: types.AddressToDelegation(implementation), Balance: common.Big0},
+		authority:      {Code: types.AddressToEIP7702Delegation(implementation), Balance: common.Big0},
 		implementation: {Code: []byte{0x00}, Balance: common.Big0},
 	})
 
@@ -1873,7 +1875,7 @@ func TestBALAuthCodeOverwrittenFinalRecorded(t *testing.T) {
 	if len(aa.CodeChanges) != 1 {
 		t.Fatalf("expected exactly 1 code change (final), got %+v", aa.CodeChanges)
 	}
-	want := types.AddressToDelegation(delegateB)
+	want := types.AddressToEIP7702Delegation(delegateB)
 	if !bytes.Equal(aa.CodeChanges[0].NewCode, want) {
 		t.Fatalf("final code mismatch: want %x, got %x", want, aa.CodeChanges[0].NewCode)
 	}
@@ -1890,7 +1892,7 @@ func TestBALReapplyDelegation(t *testing.T) {
 	authority := crypto.PubkeyToAddress(authKey.PublicKey)
 	implementation := common.HexToAddress("0x1a11")
 	env := newBALTestEnv(types.GenesisAlloc{
-		authority:      {Nonce: 1, Code: types.AddressToDelegation(implementation), Balance: common.Big0},
+		authority:      {Nonce: 1, Code: types.AddressToEIP7702Delegation(implementation), Balance: common.Big0},
 		implementation: {Code: []byte{0x00}, Balance: common.Big0},
 	})
 	auth, err := types.SignSetCode(authKey, types.SetCodeAuthorization{
@@ -1945,7 +1947,7 @@ func TestBALSetCodeTxDelegatedRecipient(t *testing.T) {
 	if len(authorityAccess.NonceChanges) != 1 || authorityAccess.NonceChanges[0].PostNonce != 1 {
 		t.Fatalf("authority nonce after installation: %+v", authorityAccess.NonceChanges)
 	}
-	if len(authorityAccess.CodeChanges) != 1 || !bytes.Equal(authorityAccess.CodeChanges[0].NewCode, types.AddressToDelegation(implementation)) {
+	if len(authorityAccess.CodeChanges) != 1 || !bytes.Equal(authorityAccess.CodeChanges[0].NewCode, types.AddressToEIP7702Delegation(implementation)) {
 		t.Fatalf("authority delegation code after installation: %+v", authorityAccess.CodeChanges)
 	}
 	if !hasSlotIn(authorityAccess.StorageReads, slot) {
@@ -2162,7 +2164,7 @@ func TestBALDelegationInspection(t *testing.T) {
 			caller := common.HexToAddress("0xca11")
 			env := newBALTestEnv(types.GenesisAlloc{
 				caller:         {Code: makeDelegationProbe(tc.op, authority), Balance: common.Big0},
-				authority:      {Code: types.AddressToDelegation(implementation), Balance: common.Big0},
+				authority:      {Code: types.AddressToEIP7702Delegation(implementation), Balance: common.Big0},
 				implementation: {Code: []byte{0x00}, Balance: common.Big0},
 			})
 			b, _ := env.run(t, func(g *BlockGen) {
@@ -2183,7 +2185,7 @@ func TestBALDelegatedCallStorage(t *testing.T) {
 	slot := common.BigToHash(big.NewInt(0x07))
 	implCode := []byte{0x60, 0x07, 0x54, 0x50, 0x00} // SLOAD(7), POP, STOP
 	env := newBALTestEnv(types.GenesisAlloc{
-		authority:      {Code: types.AddressToDelegation(implementation), Balance: common.Big0},
+		authority:      {Code: types.AddressToEIP7702Delegation(implementation), Balance: common.Big0},
 		implementation: {Code: implCode, Balance: common.Big0},
 	})
 
@@ -2222,7 +2224,7 @@ func TestBALDelegatedCallFamilyStorage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newBALTestEnv(types.GenesisAlloc{
 				caller:         {Code: makeStubCaller(tc.op, authority), Balance: common.Big0},
-				authority:      {Code: types.AddressToDelegation(implementation), Balance: common.Big0},
+				authority:      {Code: types.AddressToEIP7702Delegation(implementation), Balance: common.Big0},
 				implementation: {Code: implCode, Balance: common.Big0},
 			})
 
@@ -2253,8 +2255,8 @@ func TestBALDelegationOneHop(t *testing.T) {
 	secondHop := common.HexToAddress("0xc7702")
 	env := newBALTestEnv(types.GenesisAlloc{
 		caller:    {Code: makeStubCaller(0xf1 /* CALL */, authority), Balance: common.Big0},
-		authority: {Code: types.AddressToDelegation(delegated), Balance: common.Big0},
-		delegated: {Code: types.AddressToDelegation(secondHop), Balance: common.Big0},
+		authority: {Code: types.AddressToEIP7702Delegation(delegated), Balance: common.Big0},
+		delegated: {Code: types.AddressToEIP7702Delegation(secondHop), Balance: common.Big0},
 		secondHop: {Code: []byte{0x00}, Balance: common.Big0},
 	})
 
@@ -2277,7 +2279,7 @@ func TestBALDelegatedSender(t *testing.T) {
 		implementation: {Code: []byte{0x00}, Balance: common.Big0},
 	})
 	sender := env.gspec.Alloc[env.from]
-	sender.Code = types.AddressToDelegation(implementation)
+	sender.Code = types.AddressToEIP7702Delegation(implementation)
 	env.gspec.Alloc[env.from] = sender
 
 	b, _ := env.run(t, func(g *BlockGen) {

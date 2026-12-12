@@ -27,6 +27,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/uint256"
 )
@@ -52,6 +53,7 @@ const (
 	DynamicFeeTxType = 0x02
 	BlobTxType       = 0x03
 	SetCodeTxType    = 0x04
+	FrameTxType      = 0x06
 )
 
 // Transaction is an Ethereum transaction.
@@ -219,6 +221,8 @@ func (tx *Transaction) decodeTyped(b []byte) (TxData, error) {
 		inner = new(BlobTx)
 	case SetCodeTxType:
 		inner = new(SetCodeTx)
+	case FrameTxType:
+		inner = new(FrameTx)
 	default:
 		return nil, ErrTxTypeNotSupported
 	}
@@ -232,6 +236,11 @@ func (tx *Transaction) decodeTyped(b []byte) (TxData, error) {
 }
 
 func validateDecoded(inner TxData) error {
+	if inner.txType() == FrameTxType {
+		// Frame transactions carry no ECDSA signature values, and their
+		// chain ID is a uint256 by construction.
+		return nil
+	}
 	v, r, s := inner.rawSignatureValues()
 	if v.BitLen() > 256 || r.BitLen() > 256 || s.BitLen() > 256 {
 		return errOversizedSigValue
@@ -354,6 +363,12 @@ func (tx *Transaction) To() *common.Address {
 
 // Cost returns (gas * gasPrice) + (blobGas * blobGasPrice) + value.
 func (tx *Transaction) Cost() *big.Int {
+	// A frame transaction's fee is capped by its max_fee budget, which
+	// covers all of its gas, blob gas included. It transfers no top-level
+	// value.
+	if frametx, ok := tx.inner.(*FrameTx); ok {
+		return frametx.Fees.MaxFee.ToBig()
+	}
 	// Avoid allocating copies via tx.GasPrice()/tx.Value(); use inner values directly.
 	total := new(big.Int).SetUint64(tx.inner.gas())
 	total.Mul(total, tx.inner.gasPrice())
@@ -491,6 +506,9 @@ func (tx *Transaction) BlobGas() uint64 {
 	if blobtx, ok := tx.inner.(*BlobTx); ok {
 		return blobtx.blobGas()
 	}
+	if frametx, ok := tx.inner.(*FrameTx); ok {
+		return uint64(len(frametx.BlobVersionedHashes)) * params.BlobTxBlobGasPerBlob
+	}
 	return 0
 }
 
@@ -506,6 +524,9 @@ func (tx *Transaction) BlobGasFeeCap() *big.Int {
 func (tx *Transaction) BlobHashes() []common.Hash {
 	if blobtx, ok := tx.inner.(*BlobTx); ok {
 		return blobtx.BlobHashes
+	}
+	if frametx, ok := tx.inner.(*FrameTx); ok {
+		return frametx.BlobVersionedHashes
 	}
 	return nil
 }
@@ -581,6 +602,36 @@ func (tx *Transaction) SetCodeAuthorizations() []SetCodeAuthorization {
 	return setcodetx.AuthList
 }
 
+// Frames returns the frames of a frame transaction, nil otherwise.
+func (tx *Transaction) Frames() []Frame {
+	frametx, ok := tx.inner.(*FrameTx)
+	if !ok {
+		return nil
+	}
+	return frametx.Frames
+}
+
+// FrameSender returns the explicit sender of a frame transaction, nil
+// otherwise.
+func (tx *Transaction) FrameSender() *common.Address {
+	frametx, ok := tx.inner.(*FrameTx)
+	if !ok {
+		return nil
+	}
+	sender := frametx.Sender
+	return &sender
+}
+
+// FrameMaxFee returns the max_fee budget of a frame transaction, nil
+// otherwise.
+func (tx *Transaction) FrameMaxFee() *uint256.Int {
+	frametx, ok := tx.inner.(*FrameTx)
+	if !ok {
+		return nil
+	}
+	return new(uint256.Int).Set(frametx.Fees.MaxFee)
+}
+
 // SetCodeAuthorities returns a list of unique authorities from the
 // authorization list.
 func (tx *Transaction) SetCodeAuthorities() []common.Address {
@@ -624,10 +675,16 @@ func (tx *Transaction) Hash() common.Hash {
 	}
 
 	var h common.Hash
-	if tx.Type() == LegacyTxType {
-		h = rlpHash(tx.inner)
-	} else {
-		h = prefixedRlpHash(tx.Type(), tx.inner)
+	switch inner := tx.inner.(type) {
+	case *LegacyTx:
+		h = rlpHash(inner)
+	case *FrameTx:
+		// The identifying hash of a frame transaction binds its canonical
+		// signature hash to the digests of its proofs (EIP-8141); the
+		// transaction trie still stores the typed encoding.
+		h = inner.hash()
+	default:
+		h = prefixedRlpHash(tx.Type(), inner)
 	}
 	tx.hash.Store(&h)
 	return h
