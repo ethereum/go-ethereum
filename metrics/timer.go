@@ -10,6 +10,9 @@ import (
 // Be sure to unregister the meter from the registry once it is of no use to
 // allow for garbage collection.
 func GetOrRegisterTimer(name string, r Registry) *Timer {
+	if guest {
+		return guestTimer
+	}
 	if r == nil {
 		r = DefaultRegistry
 	}
@@ -29,6 +32,9 @@ func NewCustomTimer(h Histogram, m *Meter) *Timer {
 // Be sure to unregister the meter from the registry once it is of no use to
 // allow for garbage collection.
 func NewRegisteredTimer(name string, r Registry) *Timer {
+	if guest {
+		return guestTimer
+	}
 	c := NewTimer()
 	if nil == r {
 		r = DefaultRegistry

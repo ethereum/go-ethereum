@@ -7,6 +7,9 @@ import (
 // GetOrRegisterCounter returns an existing Counter or constructs and registers
 // a new Counter.
 func GetOrRegisterCounter(name string, r Registry) *Counter {
+	if guest {
+		return guestCounter
+	}
 	if r == nil {
 		r = DefaultRegistry
 	}
@@ -20,6 +23,9 @@ func NewCounter() *Counter {
 
 // NewRegisteredCounter constructs and registers a new Counter.
 func NewRegisteredCounter(name string, r Registry) *Counter {
+	if guest {
+		return guestCounter
+	}
 	c := NewCounter()
 	if r == nil {
 		r = DefaultRegistry
