@@ -702,6 +702,9 @@ func TestEffectiveGasTipInto(t *testing.T) {
 		if origErr == nil && orig.Cmp(dst.ToBig()) != 0 {
 			t.Fatalf("case %d: result mismatch: orig %v, new %v", i, orig, dst)
 		}
+		if origErr != nil && (newErr != ErrGasFeeCapTooLow || dst.ToBig().Cmp(tx.GasFeeCap()) != 0) {
+			t.Fatalf("case %d: %v and dst %v, want ErrGasFeeCapTooLow and the fee cap %v", i, newErr, dst, tx.GasFeeCap())
+		}
 	}
 }
 
@@ -744,28 +747,26 @@ func BenchmarkEffectiveGasTipIntCmp(b *testing.B) {
 }
 
 func BenchmarkEffectiveGasTipCmp(b *testing.B) {
-	signer := LatestSigner(params.TestChainConfig)
-	key, _ := crypto.GenerateKey()
-	txdata := &DynamicFeeTx{
-		ChainID:   big.NewInt(1),
-		Nonce:     0,
-		GasTipCap: big.NewInt(2000000000),
-		GasFeeCap: big.NewInt(3000000000),
-		Gas:       21000,
-		To:        &common.Address{},
-		Value:     big.NewInt(0),
-		Data:      nil,
+	newTx := func(feeCap, tipCap int64) *Transaction {
+		return NewTx(&DynamicFeeTx{GasFeeCap: big.NewInt(feeCap), GasTipCap: big.NewInt(tipCap)})
 	}
-	tx, _ := SignNewTx(key, signer, txdata)
-	other, _ := SignNewTx(key, signer, txdata)
 	baseFee := uint256.NewInt(1000000000) // 1 gwei
 
-	b.Run("Original", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			tx.EffectiveGasTipCmp(other, baseFee)
-		}
-	})
+	for _, tc := range []struct {
+		name      string
+		tx, other *Transaction
+	}{
+		{"FeeCapsAboveBaseFee", newTx(3000000000, 2000000000), newTx(3000000000, 2000000000)},
+		{"FeeCapBelowBaseFee", newTx(500000000, 100000000), newTx(3000000000, 2000000000)},
+		{"FeeCapsBelowBaseFee", newTx(500000000, 100000000), newTx(400000000, 100000000)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				tc.tx.EffectiveGasTipCmp(tc.other, baseFee)
+			}
+		})
+	}
 }
 
 // TestEffectiveGasTipIntCmp checks the comparison of a transaction's effective
@@ -803,6 +804,31 @@ func TestEffectiveGasTipIntCmp(t *testing.T) {
 		}
 		if have := tx.EffectiveGasTipIntCmp(uint256.NewInt(tc.other), baseFee); have != tc.want {
 			t.Errorf("case %d: have %d, want %d", i, have, tc.want)
+		}
+	}
+}
+
+// TestEffectiveGasTipCmp checks EffectiveGasTipCmp against the effective tips as
+// big integers, negative below the base fee.
+func TestEffectiveGasTipCmp(t *testing.T) {
+	limit := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
+	fees := []*big.Int{big.NewInt(0), big.NewInt(1), big.NewInt(49), big.NewInt(50), big.NewInt(51), big.NewInt(100), limit, new(big.Int).Add(limit, big.NewInt(1))}
+	var txs []*Transaction
+	for _, feeCap := range fees {
+		for _, tipCap := range fees {
+			txs = append(txs, NewTx(&DynamicFeeTx{GasFeeCap: feeCap, GasTipCap: tipCap}))
+		}
+	}
+	for _, baseFee := range []*uint256.Int{nil, uint256.NewInt(0), uint256.NewInt(50), new(uint256.Int).SetAllOne()} {
+		base := baseFee.ToBig()
+		for _, a := range txs {
+			for _, b := range txs {
+				want := a.EffectiveGasTipValue(base).Cmp(b.EffectiveGasTipValue(base))
+				if have := a.EffectiveGasTipCmp(b, baseFee); have != want {
+					t.Fatalf("base fee %v, fee caps %v and %v, tip caps %v and %v: have %d, want %d",
+						baseFee, a.GasFeeCap(), b.GasFeeCap(), a.GasTipCap(), b.GasTipCap(), have, want)
+				}
+			}
 		}
 	}
 }
