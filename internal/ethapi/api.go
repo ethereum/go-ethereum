@@ -727,10 +727,11 @@ func (context *ChainContext) Engine() consensus.Engine {
 }
 
 func (context *ChainContext) GetHeader(hash common.Hash, number uint64) *types.Header {
-	// This method is called to get the hash for a block number when executing the BLOCKHASH
-	// opcode. Hence no need to search for non-canonical blocks.
-	header, err := context.b.HeaderByNumber(context.ctx, rpc.BlockNumber(number))
-	if err != nil || header.Hash() != hash {
+	// This method is called to get the ancestors of a block when executing the BLOCKHASH
+	// opcode. The block may be off the canonical chain, so are its ancestors: look them up
+	// by hash rather than by canonical number.
+	header, err := context.b.HeaderByHash(context.ctx, hash)
+	if err != nil || header == nil || header.Number.Uint64() != number {
 		return nil
 	}
 	return header
