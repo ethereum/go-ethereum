@@ -40,6 +40,10 @@ const (
 	freezerBatchLimit = 30000
 )
 
+// errCanonicalHashMissing is returned if the canonical hash mapping of a block
+// within the freezing range is absent from the key-value store.
+var errCanonicalHashMissing = errors.New("canonical hash missing")
+
 // chainFreezer is a wrapper of chain ancient store with additional chain freezing
 // feature. The background thread will keep moving ancient chain segments from
 // key-value database to flat files for saving space on live database.
@@ -211,6 +215,16 @@ func (f *chainFreezer) freeze(db ethdb.KeyValueStore) {
 		}
 		ancients, err := f.freezeRange(nfdb, first, last)
 		if err != nil {
+			// The canonical mappings of a chain segment below the freezing threshold
+			// might be lost while the block data itself is still retained. Try to
+			// restore them from the canonical chain above and retry the freezing.
+			if errors.Is(err, errCanonicalHashMissing) {
+				if repaired, rerr := f.repairCanonicalHashes(nfdb, first, last); rerr != nil {
+					log.Error("Failed to repair missing canonical hashes", "err", rerr)
+				} else if repaired > 0 {
+					continue
+				}
+			}
 			log.Error("Error in block freeze operation", "err", err)
 			backoff = true
 			continue
@@ -315,7 +329,7 @@ func (f *chainFreezer) freezeRange(nfdb *nofreezedb, number, limit uint64) (hash
 				// A missing canonical mapping at the freeze frontier is almost
 				// always an orphaned block left by an unclean stop (header/body
 				// present by hash, but no number->hash mapping).
-				return fmt.Errorf("canonical hash missing, can't freeze block %d (block data present at height: %v)", number, ReadAllHashes(nfdb, number))
+				return fmt.Errorf("%w, can't freeze block %d (block data present at height: %v)", errCanonicalHashMissing, number, ReadAllHashes(nfdb, number))
 			}
 			header := ReadHeaderRLP(nfdb, hash, number)
 			if len(header) == 0 {
@@ -360,6 +374,83 @@ func (f *chainFreezer) freezeRange(nfdb *nofreezedb, number, limit uint64) (hash
 		return nil
 	})
 	return hashes, err
+}
+
+// repairCanonicalHashes restores the missing canonical hash mappings of the
+// lowest gap within the range [first, last], provided that the gap can be
+// unambiguously bridged. The canonical block right above the gap is used as the
+// anchor and its ancestors are resolved by following the parent hashes, which
+// must link back to the canonical block right below the gap. Only the mappings
+// within [first, last] are written. The number of the restored mappings is
+// returned.
+func (f *chainFreezer) repairCanonicalHashes(nfdb *nofreezedb, first, last uint64) (int, error) {
+	// Locate the lowest block without canonical mapping
+	start := first
+	for ; start <= last; start++ {
+		if ReadCanonicalHash(nfdb, start) == (common.Hash{}) {
+			break
+		}
+	}
+	if start > last {
+		return 0, nil
+	}
+	if start == 0 {
+		return 0, errors.New("genesis canonical hash missing")
+	}
+	// Locate the closest canonical block above the gap as the anchor. Search
+	// up to the chain head, below which the canonical mappings must form a
+	// single contiguous chain.
+	head := f.readHeadNumber(nfdb)
+	anchor := start + 1
+	for ; anchor <= head; anchor++ {
+		if ReadCanonicalHash(nfdb, anchor) != (common.Hash{}) {
+			break
+		}
+	}
+	if anchor > head {
+		return 0, fmt.Errorf("no canonical block above gap, start: %d, head: %d", start, head)
+	}
+	header := ReadHeader(nfdb, ReadCanonicalHash(nfdb, anchor), anchor)
+	if header == nil {
+		return 0, fmt.Errorf("canonical header missing, number: %d", anchor)
+	}
+	// Resolve the missing canonical hashes by following the parent hashes
+	hashes := make([]common.Hash, 0, anchor-start)
+	for number := anchor - 1; number >= start; number-- {
+		hash := header.ParentHash
+		if header = ReadHeader(nfdb, hash, number); header == nil {
+			return 0, fmt.Errorf("block header missing, number: %d, hash: %x", number, hash)
+		}
+		hashes = append(hashes, hash)
+	}
+	// Ensure the resolved chain segment links to the canonical chain below
+	var parent common.Hash
+	if frozen, _ := f.Ancients(); start-1 < frozen {
+		blob, err := f.Ancient(ChainFreezerHashTable, start-1)
+		if err != nil {
+			return 0, err
+		}
+		parent = common.BytesToHash(blob)
+	} else {
+		parent = ReadCanonicalHash(nfdb, start-1)
+	}
+	if header.ParentHash != parent {
+		return 0, fmt.Errorf("chain segment not linked, number: %d, parent: %x, canonical: %x", start-1, header.ParentHash, parent)
+	}
+	// Only restore the mappings within the requested range. The gap might extend
+	// beyond the freezing threshold, where the mappings are not finalized yet and
+	// can be rewritten by a concurrent reorg.
+	end := min(anchor-1, last)
+	batch := nfdb.NewBatch()
+	defer batch.Close()
+	for number := start; number <= end; number++ {
+		WriteCanonicalHash(batch, hashes[anchor-1-number], number)
+	}
+	if err := batch.Write(); err != nil {
+		return 0, err
+	}
+	log.Warn("Repaired missing canonical hashes", "from", start, "to", end, "anchor", anchor)
+	return int(end - start + 1), nil
 }
 
 // Ancient retrieves an ancient binary blob from the append-only immutable files.
