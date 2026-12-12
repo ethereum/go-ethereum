@@ -165,24 +165,18 @@ func ruleAllowsOrigin(allowedOrigin string, browserOrigin string) bool {
 }
 
 func parseOriginURL(origin string) (string, string, string, error) {
-	parsedURL, err := url.Parse(strings.ToLower(origin))
+	origin = strings.ToLower(origin)
+	if !strings.Contains(origin, "://") {
+		// No scheme, so the value is a host with an optional port, such as
+		// "localhost:8540" or "127.0.0.1:8540". Parse it as the authority
+		// part of a URL.
+		origin = "//" + origin
+	}
+	parsedURL, err := url.Parse(origin)
 	if err != nil {
 		return "", "", "", err
 	}
-	var scheme, hostname, port string
-	if strings.Contains(origin, "://") {
-		scheme = parsedURL.Scheme
-		hostname = parsedURL.Hostname()
-		port = parsedURL.Port()
-	} else {
-		scheme = ""
-		hostname = parsedURL.Scheme
-		port = parsedURL.Opaque
-		if hostname == "" {
-			hostname = origin
-		}
-	}
-	return scheme, hostname, port, nil
+	return parsedURL.Scheme, parsedURL.Hostname(), parsedURL.Port(), nil
 }
 
 // DialWebsocketWithDialer creates a new RPC client using WebSocket.
