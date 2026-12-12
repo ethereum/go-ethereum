@@ -232,6 +232,33 @@ func TestFaultCost(t *testing.T) {
 	}
 }
 
+// TestJsTracerRefundBeforeOpcode checks that step sees the refund captured
+// before the opcode. dummyStatedb.GetRefund reports 1337, while testOpContext
+// reports the pre-opcode counter as 0.
+func TestJsTracerRefundBeforeOpcode(t *testing.T) {
+	tracer, err := newJsTracer(`{
+		step: function(log) { this.refund = log.getRefund(); },
+		fault: function() {},
+		result: function() { return this.refund; }
+	}`, nil, nil, params.TestChainConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := testOpContext{&vm.ScopeContext{
+		Contract: vm.NewContract(common.Address{}, common.Address{}, new(uint256.Int), vm.GasBudget{}, nil),
+	}}
+	evm := vm.NewEVM(vm.BlockContext{BlockNumber: big.NewInt(1)}, &dummyStatedb{}, params.TestChainConfig, vm.Config{Tracer: tracer.Hooks})
+	tracer.OnTxStart(evm.GetVMContext(), types.NewTx(&types.LegacyTx{}), common.Address{})
+	tracer.OnOpcodeV2(0, byte(vm.SSTORE), tracing.Gas{}, tracing.OpCost{}, scope, nil, 0, nil)
+	result, err := tracer.GetResult()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if have, want := string(result), "0"; have != want {
+		t.Errorf("refund %s, want %s", have, want)
+	}
+}
+
 // TestNoStepExec tests a regular value transfer (no exec), and accessing the statedb
 // in 'result'
 func TestNoStepExec(t *testing.T) {
