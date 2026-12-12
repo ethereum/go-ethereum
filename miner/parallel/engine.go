@@ -105,6 +105,7 @@ type Stats struct {
 	Skipped    int           // candidates left out before their commit
 	Executions int           // executions ahead
 	Wait       time.Duration // the committer's wait for executions
+	Fallbacks  int           // runs that switched to sequential execution
 }
 
 // Engine fills one block in runs of candidates. It is not safe for concurrent
@@ -194,14 +195,18 @@ func (e *Engine) Stats() Stats {
 // error of Admit that ended it.
 func (e *Engine) Run(tasks []*Task, block Block) (stopped bool, err error) {
 	var (
-		start  = time.Now()
-		before = e.stats
-		r      = newRun(e, tasks)
-		i      int
+		start      = time.Now()
+		before     = e.stats
+		r          = newRun(e, tasks)
+		i          int
+		misses     int  // results the committer executed again, less those it applied
+		sequential bool // the workers stopped, the committer executes the rest
 	)
 	r.start()
 	defer func() {
-		r.stop(i)
+		if !sequential {
+			r.stop(i)
+		}
 		e.stats.Tasks += len(tasks)
 		e.stats.Executions += r.executions
 		e.stats.Wait += r.wait
@@ -214,7 +219,7 @@ func (e *Engine) Run(tasks []*Task, block Block) (stopped bool, err error) {
 		log.Debug("Committed transactions executed ahead", "number", e.cfg.Header.Number, "tasks", len(tasks),
 			"processed", i, "applied", s.Applied-before.Applied, "stale", s.Stale-before.Stale,
 			"failed", s.Failed-before.Failed, "skipped", s.Skipped-before.Skipped,
-			"executions", r.executions, "wait", common.PrettyDuration(r.wait),
+			"executions", r.executions, "wait", common.PrettyDuration(r.wait), "fallback", sequential,
 			"elapsed", common.PrettyDuration(time.Since(start)), "stopped", stopped, "err", err)
 	}()
 	for ; i < len(tasks); i++ {
@@ -237,6 +242,12 @@ func (e *Engine) Run(tasks []*Task, block Block) (stopped bool, err error) {
 			e.stats.Skipped++
 			continue
 		}
+		if sequential {
+			if !block.Execute(t) {
+				e.dropped[t.sender] = true
+			}
+			continue
+		}
 		res := r.result(t)
 		switch {
 		case res == nil:
@@ -246,6 +257,9 @@ func (e *Engine) Run(tasks []*Task, block Block) (stopped bool, err error) {
 		default:
 			if block.Apply(t, res) == nil {
 				e.stats.Applied++
+				// An applied result takes back one miss, so the count grows
+				// only while most results are executed again.
+				misses = max(misses-1, 0)
 				continue
 			}
 			e.stats.Failed++
@@ -254,6 +268,15 @@ func (e *Engine) Run(tasks []*Task, block Block) (stopped bool, err error) {
 		if !block.Execute(t) {
 			e.dropped[t.sender] = true
 			r.drop(t)
+		}
+		// Once the results executed again outnumber the applied ones by a
+		// window, the candidates likely depend on each other in order, and
+		// executing ahead costs more than it saves: fill the rest of the run
+		// sequentially.
+		if misses++; misses == r.window && i+1 < len(tasks) {
+			r.stop(i + 1)
+			sequential = true
+			e.stats.Fallbacks++
 		}
 	}
 	return false, nil

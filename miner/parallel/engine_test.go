@@ -658,6 +658,93 @@ func TestEngineLookahead(t *testing.T) {
 	}
 }
 
+// TestEngineFallback changes the counter behind the engine's back, so that
+// every execution ahead that calls it is stale. When all candidates call it,
+// the committer must stop the workers after a window of stale results,
+// withdraw their writes and execute the rest sequentially; when every other
+// one pays, or the run ends with the window, it must not.
+func TestEngineFallback(t *testing.T) {
+	for _, workers := range []int{2, 16} { // the least window, and 16 per worker
+		testEngineFallback(t, workers)
+	}
+}
+
+func testEngineFallback(t *testing.T, workers int) {
+	window := windowSize(workers)
+	for _, tc := range []struct {
+		name  string
+		tasks int
+		pays  func(pos int) bool // whether the candidate pays, else it calls the counter
+		last  int                // the position of the last result taken before the fallback, -1: none
+	}{
+		{"contended", 3 * window, func(int) bool { return false }, window - 1},
+		// An applied result takes back one miss: the misses reach a window in
+		// the second one.
+		{"near threshold", 3 * window, func(pos int) bool { return pos%window == window-1 }, window + 1},
+		// Applied results before the misses don't delay the fallback, and one
+		// after a miss takes back that miss.
+		{"after payments", 3 * window, func(pos int) bool { return pos < window || pos == window+1 }, 2*window + 1},
+		{"mixed", 3 * window, func(pos int) bool { return pos%2 == 1 }, -1},
+		{"one window", window, func(int) bool { return false }, -1},
+	} {
+		t.Run(fmt.Sprintf("workers=%d/%s", workers, tc.name), func(t *testing.T) {
+			env := newTestEnv(t, tc.tasks)
+			state, e := env.engine(workers)
+			wait := watchPublished(t, e)
+			var tasks []*Task
+			calls := 0
+			for i := range env.addrs {
+				to := env.payee
+				if !tc.pays(i) {
+					to = env.counter
+					calls++
+				}
+				lazy := env.tx(i, to, 0)
+				sender, _ := types.Sender(types.LatestSigner(env.config), lazy.Tx)
+				tasks = append(tasks, e.NewTask(lazy, sender, nil))
+			}
+			withdrawn := false
+			block := &testBlock{env: env, state: state}
+			block.admit = func(task *Task) (Verdict, error) {
+				switch {
+				case task.pos == 0:
+					block.state.SetState(env.counter, common.Hash{}, common.BigToHash(big.NewInt(100)))
+					block.state.Finalise(block.rules())
+				case tc.last >= 0 && task.pos == tc.last:
+					wait(tc.last + 1) // a write past the fallback's position
+				case tc.last >= 0 && task.pos == tc.last+1:
+					withdrawn = !versioned(e, tc.last+1)
+				}
+				return Include, nil
+			}
+			if stopped, err := e.Run(tasks, block); stopped || err != nil {
+				t.Fatalf("run: stopped %v, err %v", stopped, err)
+			}
+			s := e.Stats()
+			if want := min(tc.last+1, 1); s.Fallbacks != want {
+				t.Errorf("fallbacks %d, want %d", s.Fallbacks, want)
+			}
+			if tc.last >= 0 {
+				if !withdrawn {
+					t.Error("writes past the fallback not withdrawn")
+				}
+				// Up to the fallback, the committer took every result, and the
+				// workers executed less than a window past the last one.
+				if s.Applied+s.Stale != tc.last+1 || s.Executions >= tc.last+1+window {
+					t.Errorf("applied %d, stale %d, executions %d; want %d results, fewer than %d executions",
+						s.Applied, s.Stale, s.Executions, tc.last+1, tc.last+1+window)
+				}
+			}
+			if len(block.included) != len(tasks) {
+				t.Errorf("included %d, want %d", len(block.included), len(tasks))
+			}
+			if v := state.GetState(env.counter, common.Hash{}); v != common.BigToHash(big.NewInt(int64(100+calls))) {
+				t.Errorf("counter: have %x, want %d", v, 100+calls)
+			}
+		})
+	}
+}
+
 func TestEngineStop(t *testing.T) {
 	errInterrupted := errors.New("interrupted")
 	for _, tc := range []struct {
