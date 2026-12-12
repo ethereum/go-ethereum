@@ -199,6 +199,13 @@ func (buf *encBuffer) listEnd(index int) {
 
 func (buf *encBuffer) encode(val interface{}) error {
 	rval := reflect.ValueOf(val)
+	if enc, ok := val.(Encoder); ok && (rval.Kind() != reflect.Pointer || !rval.IsNil()) && rval.Type() != u256IntPtr {
+		// A value with an EncodeRLP of its own needs no type cache lookup: the
+		// cached writer of its type would call that method. A nil pointer is
+		// left to the cached writer, which encodes it as the empty value; so is
+		// a uint256, which rlp encodes directly.
+		return enc.EncodeRLP(buf)
+	}
 	writer, err := cachedWriter(rval.Type())
 	if err != nil {
 		return err

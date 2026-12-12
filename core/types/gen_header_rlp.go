@@ -2,6 +2,7 @@
 
 package types
 
+import "github.com/ethereum/go-ethereum/common"
 import "github.com/ethereum/go-ethereum/rlp"
 import "io"
 
@@ -106,4 +107,172 @@ func (obj *Header) EncodeRLP(_w io.Writer) error {
 	}
 	w.ListEnd(_tmp0)
 	return w.Flush()
+}
+
+func (obj *Header) DecodeRLP(dec *rlp.Stream) error {
+	var _tmp0 Header
+	{
+		if _, err := dec.List(); err != nil {
+			return rlp.WrapStreamError(err, "types.Header")
+		}
+		// ParentHash:
+		var _tmp1 common.Hash
+		if err := dec.ReadBytes(_tmp1[:]); err != nil {
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "common.Hash"), "types.Header", "ParentHash")
+		}
+		_tmp0.ParentHash = _tmp1
+		// UncleHash:
+		var _tmp2 common.Hash
+		if err := dec.ReadBytes(_tmp2[:]); err != nil {
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "common.Hash"), "types.Header", "UncleHash")
+		}
+		_tmp0.UncleHash = _tmp2
+		// Coinbase:
+		var _tmp3 common.Address
+		if err := dec.ReadBytes(_tmp3[:]); err != nil {
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "common.Address"), "types.Header", "Coinbase")
+		}
+		_tmp0.Coinbase = _tmp3
+		// Root:
+		var _tmp4 common.Hash
+		if err := dec.ReadBytes(_tmp4[:]); err != nil {
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "common.Hash"), "types.Header", "Root")
+		}
+		_tmp0.Root = _tmp4
+		// TxHash:
+		var _tmp5 common.Hash
+		if err := dec.ReadBytes(_tmp5[:]); err != nil {
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "common.Hash"), "types.Header", "TxHash")
+		}
+		_tmp0.TxHash = _tmp5
+		// ReceiptHash:
+		var _tmp6 common.Hash
+		if err := dec.ReadBytes(_tmp6[:]); err != nil {
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "common.Hash"), "types.Header", "ReceiptHash")
+		}
+		_tmp0.ReceiptHash = _tmp6
+		// Bloom:
+		var _tmp7 Bloom
+		if err := dec.ReadBytes(_tmp7[:]); err != nil {
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "types.Bloom"), "types.Header", "Bloom")
+		}
+		_tmp0.Bloom = _tmp7
+		// Difficulty:
+		_tmp8, err := dec.BigInt()
+		if err != nil {
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "*big.Int"), "types.Header", "Difficulty")
+		}
+		_tmp0.Difficulty = _tmp8
+		// Number:
+		_tmp9, err := dec.BigInt()
+		if err != nil {
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "*big.Int"), "types.Header", "Number")
+		}
+		_tmp0.Number = _tmp9
+		// GasLimit:
+		_tmp10, err := dec.Uint64()
+		if err != nil {
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "uint64"), "types.Header", "GasLimit")
+		}
+		_tmp0.GasLimit = _tmp10
+		// GasUsed:
+		_tmp11, err := dec.Uint64()
+		if err != nil {
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "uint64"), "types.Header", "GasUsed")
+		}
+		_tmp0.GasUsed = _tmp11
+		// Time:
+		_tmp12, err := dec.Uint64()
+		if err != nil {
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "uint64"), "types.Header", "Time")
+		}
+		_tmp0.Time = _tmp12
+		// Extra:
+		_tmp13, err := dec.Bytes()
+		if err != nil {
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "[]uint8"), "types.Header", "Extra")
+		}
+		_tmp0.Extra = _tmp13
+		// MixDigest:
+		var _tmp14 common.Hash
+		if err := dec.ReadBytes(_tmp14[:]); err != nil {
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "common.Hash"), "types.Header", "MixDigest")
+		}
+		_tmp0.MixDigest = _tmp14
+		// Nonce:
+		var _tmp15 BlockNonce
+		if err := dec.ReadBytes(_tmp15[:]); err != nil {
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "types.BlockNonce"), "types.Header", "Nonce")
+		}
+		_tmp0.Nonce = _tmp15
+		// BaseFee:
+		if dec.MoreDataInList() {
+			_tmp16, err := dec.BigInt()
+			if err != nil {
+				return rlp.WrapFieldError(rlp.WrapStreamError(err, "*big.Int"), "types.Header", "BaseFee")
+			}
+			_tmp0.BaseFee = _tmp16
+			// WithdrawalsHash:
+			if dec.MoreDataInList() {
+				var _tmp17 common.Hash
+				if err := dec.ReadBytes(_tmp17[:]); err != nil {
+					return rlp.WrapFieldError(rlp.WrapStreamError(err, "common.Hash"), "types.Header", "WithdrawalsHash")
+				}
+				_tmp0.WithdrawalsHash = &_tmp17
+				// BlobGasUsed:
+				if dec.MoreDataInList() {
+					_tmp18, err := dec.Uint64()
+					if err != nil {
+						return rlp.WrapFieldError(rlp.WrapStreamError(err, "uint64"), "types.Header", "BlobGasUsed")
+					}
+					_tmp0.BlobGasUsed = &_tmp18
+					// ExcessBlobGas:
+					if dec.MoreDataInList() {
+						_tmp19, err := dec.Uint64()
+						if err != nil {
+							return rlp.WrapFieldError(rlp.WrapStreamError(err, "uint64"), "types.Header", "ExcessBlobGas")
+						}
+						_tmp0.ExcessBlobGas = &_tmp19
+						// ParentBeaconRoot:
+						if dec.MoreDataInList() {
+							var _tmp20 common.Hash
+							if err := dec.ReadBytes(_tmp20[:]); err != nil {
+								return rlp.WrapFieldError(rlp.WrapStreamError(err, "common.Hash"), "types.Header", "ParentBeaconRoot")
+							}
+							_tmp0.ParentBeaconRoot = &_tmp20
+							// RequestsHash:
+							if dec.MoreDataInList() {
+								var _tmp21 common.Hash
+								if err := dec.ReadBytes(_tmp21[:]); err != nil {
+									return rlp.WrapFieldError(rlp.WrapStreamError(err, "common.Hash"), "types.Header", "RequestsHash")
+								}
+								_tmp0.RequestsHash = &_tmp21
+								// BlockAccessListHash:
+								if dec.MoreDataInList() {
+									var _tmp22 common.Hash
+									if err := dec.ReadBytes(_tmp22[:]); err != nil {
+										return rlp.WrapFieldError(rlp.WrapStreamError(err, "common.Hash"), "types.Header", "BlockAccessListHash")
+									}
+									_tmp0.BlockAccessListHash = &_tmp22
+									// SlotNumber:
+									if dec.MoreDataInList() {
+										_tmp23, err := dec.Uint64()
+										if err != nil {
+											return rlp.WrapFieldError(rlp.WrapStreamError(err, "uint64"), "types.Header", "SlotNumber")
+										}
+										_tmp0.SlotNumber = &_tmp23
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if err := dec.ListEnd(); err != nil {
+			return rlp.WrapStreamError(err, "types.Header")
+		}
+	}
+	*obj = _tmp0
+	return nil
 }

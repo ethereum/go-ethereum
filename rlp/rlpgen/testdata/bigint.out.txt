@@ -26,22 +26,22 @@ func (obj *Test) DecodeRLP(dec *rlp.Stream) error {
 	var _tmp0 Test
 	{
 		if _, err := dec.List(); err != nil {
-			return err
+			return rlp.WrapStreamError(err, "test.Test")
 		}
 		// Int:
 		_tmp1, err := dec.BigInt()
 		if err != nil {
-			return err
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "*big.Int"), "test.Test", "Int")
 		}
 		_tmp0.Int = _tmp1
 		// IntNoPtr:
 		_tmp2, err := dec.BigInt()
 		if err != nil {
-			return err
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "*big.Int"), "test.Test", "IntNoPtr")
 		}
 		_tmp0.IntNoPtr = (*_tmp2)
 		if err := dec.ListEnd(); err != nil {
-			return err
+			return rlp.WrapStreamError(err, "test.Test")
 		}
 	}
 	*obj = _tmp0
