@@ -83,6 +83,8 @@ type environment struct {
 	revertedIdx []uint32
 
 	witness *stateless.Witness
+
+	parallel *parallelFill // nil for a sequential fill
 }
 
 // txFitsSize reports whether the transaction fits into the block size limit.
@@ -371,6 +373,15 @@ func (miner *Miner) makeEnv(parent *types.Header, header *types.Header, coinbase
 	if err != nil {
 		return nil, err
 	}
+	// One worker adds only the checks to a sequential fill. Witness builds
+	// collect what the block state reads, and receipts before Byzantium hold
+	// the state root after each transaction: those fill sequentially.
+	var fill *parallelFill
+	if miner.config.ParallelWorkers >= 2 && !witness && miner.chainConfig.IsByzantium(header.Number) {
+		if state, fill, err = newParallelFill(state, parent, miner.config.ParallelWorkers); err != nil {
+			return nil, err
+		}
+	}
 	var bundle *stateless.Witness
 	if witness {
 		bundle, err = stateless.NewWitness(header, miner.chain, false)
@@ -394,6 +405,7 @@ func (miner *Miner) makeEnv(parent *types.Header, header *types.Header, coinbase
 		bal:      bal.NewConstructionBlockAccessList(),
 		witness:  state.Witness(),
 		evm:      evm,
+		parallel: fill,
 	}, nil
 }
 
@@ -484,6 +496,11 @@ func (miner *Miner) commitTransactions(ctx context.Context, env *environment, pl
 	// the intrinsic floor after Amsterdam.
 	if rules.isAmsterdam {
 		rules.minTxGas = params.TxBaseCost2780
+	}
+	if env.parallel != nil {
+		if engine := miner.parallelEngine(ctx, env); engine != nil {
+			return miner.commitTransactionsParallel(ctx, engine, env, rules, plainTxs, blobTxs, interrupt)
+		}
 	}
 	for {
 		if stop, err := env.fillStop(rules, interrupt); stop {
@@ -678,6 +695,12 @@ func (miner *Miner) fillTransactions(ctx context.Context, interrupt *atomic.Int3
 		telemetry.IntAttribute("pending.plain.count", plainTxCount),
 		telemetry.IntAttribute("pending.blob.count", blobTxCount),
 	)
+	// The parallel fill takes a sender's transactions in both lists as one
+	// sequence, the sequential fill as two.
+	if env.parallel != nil && sharesSender(pendingPlainTxs, pendingBlobTxs) {
+		log.Debug("Filling block sequentially", "number", env.header.Number, "reason", "a sender in both pools")
+		env.parallel = nil
+	}
 
 	// Split the pending transactions into locals and remotes.
 	prioPlainTxs, normalPlainTxs := make(map[common.Address][]*txpool.LazyTransaction), pendingPlainTxs
