@@ -18,7 +18,6 @@
 package kzg4844
 
 import (
-	"embed"
 	"encoding/binary"
 	"errors"
 	"hash"
@@ -28,8 +27,12 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 )
 
-//go:embed trusted_setup.json
-var content embed.FS
+// ErrKZGUnavailable is returned by every KZG cryptographic operation when
+// the package was built with the nokzg tag, which excludes both KZG backends
+// (see kzg4844_nokzg.go). In default builds a KZG backend is always present,
+// so this error is never returned there; it exists unconditionally so that
+// consumers can check for it with errors.Is in any build.
+var ErrKZGUnavailable = errors.New("kzg4844: KZG unavailable (built with nokzg)")
 
 var (
 	blobT       = reflect.TypeFor[Blob]()
