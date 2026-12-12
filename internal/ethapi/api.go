@@ -754,6 +754,20 @@ func (context *ChainContext) GetHeaderByHash(hash common.Hash) *types.Header {
 	return header
 }
 
+// makeHeader applies the block overrides to a copy of header. Overriding the
+// block number to n+1 is a common way to simulate the next block, so in that
+// case the copy is also linked to header as its parent. Without this, a contract
+// can detect that it is being simulated by checking if blockhash(n) == 0x0.
+// See #32175 for more info.
+func makeHeader(header *types.Header, o *override.BlockOverrides) (h *types.Header, isChild bool) {
+	h = o.MakeHeader(header)
+	if o.Number != nil && o.Number.ToInt().Cmp(new(big.Int).Add(header.Number, common.Big1)) == 0 {
+		h.ParentHash = header.Hash()
+		isChild = true
+	}
+	return h, isChild
+}
+
 func doCall(ctx context.Context, b Backend, args TransactionArgs, state *state.StateDB, header *types.Header, overrides *override.StateOverride, blockOverrides *override.BlockOverrides, timeout time.Duration, globalGasCap uint64) (*core.ExecutionResult, error) {
 	blockCtx := core.NewEVMBlockContext(header, NewChainContext(ctx, b), nil)
 	if blockOverrides != nil {
@@ -763,7 +777,11 @@ func doCall(ctx context.Context, b Backend, args TransactionArgs, state *state.S
 		// Override the header so callers that compute gas price from 1559 fee
 		// fields see the overridden basefee. Otherwise GASPRICE/effectiveTip
 		// would be derived from the pre-override basefee.
-		header = blockOverrides.MakeHeader(header)
+		var isChild bool
+		header, isChild = makeHeader(header, blockOverrides)
+		if isChild {
+			blockCtx.GetHash = core.GetHashFn(header, NewChainContext(ctx, b))
+		}
 	}
 	rules := b.ChainConfig().Rules(blockCtx.BlockNumber, blockCtx.Random != nil, blockCtx.Time)
 	precompiles := vm.ActivePrecompiledContracts(rules)
@@ -934,7 +952,7 @@ func DoEstimateGas(ctx context.Context, b Backend, args TransactionArgs, blockNr
 		if err := blockOverrides.Apply(&blockCtx); err != nil {
 			return 0, err
 		}
-		header = blockOverrides.MakeHeader(header)
+		header, _ = makeHeader(header, blockOverrides)
 	}
 	rules := b.ChainConfig().Rules(blockCtx.BlockNumber, blockCtx.Random != nil, blockCtx.Time)
 	precompiles := vm.ActivePrecompiledContracts(rules)
