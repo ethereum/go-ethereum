@@ -76,15 +76,21 @@ func (e *gfP2) Sub(a, b *gfP2) *gfP2 {
 // See "Multiplication and Squaring in Pairing-Friendly Fields",
 // http://eprint.iacr.org/2006/471.pdf
 func (e *gfP2) Mul(a, b *gfP2) *gfP2 {
+	// Karatsuba multiplication:
+	// (xi+y)(x'i+y') = ((x+y)(x'+y') - xx' - yy')i + (yy' - xx')
+	vx, vy := &gfP{}, &gfP{}
+	gfpMul(vx, &a.x, &b.x)
+	gfpMul(vy, &a.y, &b.y)
+
 	tx, t := &gfP{}, &gfP{}
-	gfpMul(tx, &a.x, &b.y)
-	gfpMul(t, &b.x, &a.y)
-	gfpAdd(tx, tx, t)
+	gfpAdd(tx, &a.x, &a.y)
+	gfpAdd(t, &b.x, &b.y)
+	gfpMul(tx, tx, t)
+	gfpSub(tx, tx, vx)
+	gfpSub(tx, tx, vy)
 
 	ty := &gfP{}
-	gfpMul(ty, &a.y, &b.y)
-	gfpMul(t, &a.x, &b.x)
-	gfpSub(ty, ty, t)
+	gfpSub(ty, vy, vx)
 
 	e.x.Set(tx)
 	e.y.Set(ty)
