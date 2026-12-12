@@ -103,6 +103,9 @@ func (q *quicTransport) close(err error) {
 }
 
 func (q *quicTransport) doEncHandshake(prv *ecdsa.PrivateKey) (*enode.Node, error) {
+	if err := q.conn.WaitSession(); err != nil {
+		return nil, err
+	}
 	q.conn.SetDeadline(time.Now().Add(handshakeTimeout))
 	if err := q.conn.Handshake(q.chosenCaps()); err != nil {
 		return nil, err
