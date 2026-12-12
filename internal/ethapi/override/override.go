@@ -24,6 +24,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -145,7 +146,10 @@ type BlockOverrides struct {
 }
 
 // Apply overrides the given header fields into the given block context.
-func (o *BlockOverrides) Apply(blockCtx *vm.BlockContext) error {
+// The header and chain config are used to recompute the blob base fee when the
+// timestamp is overridden, since the fee is derived from the fork active at
+// that time.
+func (o *BlockOverrides) Apply(blockCtx *vm.BlockContext, header *types.Header, config *params.ChainConfig) error {
 	if o == nil {
 		return nil
 	}
@@ -178,8 +182,32 @@ func (o *BlockOverrides) Apply(blockCtx *vm.BlockContext) error {
 	}
 	if o.BlobBaseFee != nil {
 		blockCtx.BlobBaseFee = o.BlobBaseFee.ToInt()
+	} else if o.Time != nil && header != nil && config != nil {
+		// The blob base fee was derived from the base header's timestamp. If
+		// the timestamp is overridden, recompute it under the fork selected by
+		// the new timestamp.
+		applyBlobBaseFee(blockCtx, header, config)
 	}
 	return nil
+}
+
+// applyBlobBaseFee recomputes the blob base fee for the overridden timestamp.
+// The excess blob gas is taken from the base header; a header without it (i.e.
+// one created before Cancun) has zero excess, which yields the minimum fee.
+func applyBlobBaseFee(blockCtx *vm.BlockContext, header *types.Header, config *params.ChainConfig) {
+	if !config.IsCancun(blockCtx.BlockNumber, blockCtx.Time) {
+		blockCtx.BlobBaseFee = nil
+		return
+	}
+	excess := new(uint64)
+	if header.ExcessBlobGas != nil {
+		excess = header.ExcessBlobGas
+	}
+	blockCtx.BlobBaseFee = eip4844.CalcBlobFee(config, &types.Header{
+		Number:        blockCtx.BlockNumber,
+		Time:          blockCtx.Time,
+		ExcessBlobGas: excess,
+	})
 }
 
 // MakeHeader returns a new header object with the overridden
