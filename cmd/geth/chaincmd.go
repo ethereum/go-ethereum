@@ -800,15 +800,8 @@ func downloadEra(ctx *cli.Context) error {
 		}
 	}
 
-	// Resolve the destination directory.
-	stack, _ := makeConfigNode(ctx)
+	stack, cfg := makeConfigNode(ctx)
 	defer stack.Close()
-
-	ancients := stack.ResolveAncient("chaindata", "")
-	dir := filepath.Join(ancients, rawdb.ChainFreezerName, "era")
-	if ctx.IsSet(utils.EraFlag.Name) {
-		dir = filepath.Join(ancients, ctx.String(utils.EraFlag.Name))
-	}
 
 	baseURL := ctx.String(eraServerFlag.Name)
 	if baseURL == "" {
@@ -819,9 +812,10 @@ func downloadEra(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
+	var download func(string) error
 	switch {
 	case ctx.Bool(eraAllFlag.Name):
-		return l.DownloadAll(dir)
+		download = l.DownloadAll
 
 	case ctx.IsSet(eraBlockFlag.Name):
 		s := ctx.String(eraBlockFlag.Name)
@@ -829,7 +823,7 @@ func downloadEra(ctx *cli.Context) error {
 		if !ok {
 			return fmt.Errorf("invalid block range: %q", s)
 		}
-		return l.DownloadBlockRange(start, end, dir)
+		download = func(dir string) error { return l.DownloadBlockRange(start, end, dir) }
 
 	case ctx.IsSet(eraEpochFlag.Name):
 		s := ctx.String(eraEpochFlag.Name)
@@ -837,11 +831,23 @@ func downloadEra(ctx *cli.Context) error {
 		if !ok {
 			return fmt.Errorf("invalid epoch range: %q", s)
 		}
-		return l.DownloadEpochRange(start, end, dir)
+		download = func(dir string) error { return l.DownloadEpochRange(start, end, dir) }
 
 	default:
 		return fmt.Errorf("specify one of --%s, --%s, or --%s to download", eraAllFlag.Name, eraBlockFlag.Name, eraEpochFlag.Name)
 	}
+
+	ancients := stack.ResolveAncient("chaindata", cfg.Eth.DatabaseFreezer)
+	freezer, dir := rawdb.ResolveChainDirs(ancients, cfg.Eth.DatabaseEra)
+	fromAncients, _ := filepath.Rel(ancients, dir)
+	fromFreezer, _ := filepath.Rel(freezer, dir)
+	if filepath.IsLocal(fromAncients) && !filepath.IsLocal(fromFreezer) {
+		// Keep the reader from mistaking a new archive directory for a legacy freezer.
+		if err := os.MkdirAll(freezer, 0755); err != nil {
+			return err
+		}
+	}
+	return download(dir)
 }
 
 func parseRange(s string) (start uint64, end uint64, ok bool) {
