@@ -857,6 +857,55 @@ func TestRequestNullMembersAreOmitted(t *testing.T) {
 	}
 }
 
+// Tests that call members are matched case-insensitively, as eth_call does.
+func TestCallMembersCaseInsensitive(t *testing.T) {
+	input := []byte(`{"From":"0x000000000000000000000000000000000000dead","TO":"0x000000000000000000000000000000000000beef","Value":"0x1","Type":"0x2"}`)
+	var have CallArgs
+	if err := json.Unmarshal(input, &have); err != nil {
+		t.Fatal(err)
+	}
+	var want ethapi.TransactionArgs
+	if err := json.Unmarshal(input, &want); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(have.TransactionArgs, want) {
+		t.Fatalf("call members: have %+v, want %+v", have.TransactionArgs, want)
+	}
+	if have.Type == nil || *have.Type != 2 {
+		t.Fatalf("type: have %v, want 2", have.Type)
+	}
+}
+
+// Tests that the last of case-variant duplicate members wins, as in eth_call.
+func TestCallMembersCaseVariantOrder(t *testing.T) {
+	for _, input := range []string{
+		`{"gasprice":"0x1","gasPrice":"0x2"}`,
+		`{"gasPrice":"0x1","gasprice":"0x2"}`,
+		`{"to":"0x000000000000000000000000000000000000beef","TO":null}`,
+		`{"TO":null,"to":"0x000000000000000000000000000000000000beef"}`,
+		`{"gasPrice":"0x1","GASPRICE":null}`,
+	} {
+		var have CallArgs
+		if err := json.Unmarshal([]byte(input), &have); err != nil {
+			t.Fatalf("%s: %v", input, err)
+		}
+		var want ethapi.TransactionArgs
+		if err := json.Unmarshal([]byte(input), &want); err != nil {
+			t.Fatalf("%s: %v", input, err)
+		}
+		if !reflect.DeepEqual(have.TransactionArgs, want) {
+			t.Fatalf("%s: have %+v, want %+v", input, have.TransactionArgs, want)
+		}
+	}
+	var have CallArgs
+	if err := json.Unmarshal([]byte(`{"type":"0x1","Type":"0x2"}`), &have); err != nil {
+		t.Fatal(err)
+	}
+	if have.Type == nil || *have.Type != 2 {
+		t.Fatalf("type: have %v, want 2", have.Type)
+	}
+}
+
 func TestStateErrorUnavailableHistory(t *testing.T) {
 	for _, err := range []error{
 		fmt.Errorf("%w: missing block %v %d", database.ErrStateUnavailable, common.Hash{1}, 7),

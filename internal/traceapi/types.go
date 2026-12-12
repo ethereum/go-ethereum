@@ -68,6 +68,10 @@ func (t Outputs) has(name string) bool {
 	return false
 }
 
+// callMembers are the CallArgs member names, which encoding/json matches
+// case-insensitively, as it does for eth_call.
+var callMembers = []string{"from", "to", "gas", "gasPrice", "maxFeePerGas", "maxPriorityFeePerGas", "value", "data", "input", "nonce", "type", "accessList", "chainId", "maxFeePerBlobGas", "blobVersionedHashes", "authorizationList"}
+
 // CallArgs validates known unsigned-call fields and ignores extensions.
 type CallArgs struct {
 	ethapi.TransactionArgs
@@ -83,18 +87,35 @@ func (a *CallArgs) UnmarshalJSON(input []byte) error {
 		return fmt.Errorf("call must be an object")
 	}
 	*a = CallArgs{}
-	for key, value := range fields {
-		switch key {
-		case "from", "to", "gas", "gasPrice", "maxFeePerGas", "maxPriorityFeePerGas", "value", "data", "input", "nonce", "type", "accessList", "chainId", "maxFeePerBlobGas", "blobVersionedHashes", "authorizationList":
-		default:
-			delete(fields, key)
+	// Collect the members in request order under their canonical names, so the
+	// last of any case variants wins, as it does when eth_call decodes the call.
+	fields = make(map[string]json.RawMessage)
+	dec := json.NewDecoder(bytes.NewReader(input))
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	for dec.More() {
+		token, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return err
+		}
+		key := token.(string)
+		i := slices.IndexFunc(callMembers, func(name string) bool { return strings.EqualFold(name, key) })
+		if i < 0 {
 			continue
 		}
+		name := callMembers[i]
 		// An explicit null is an omitted member; only a null to has a meaning
 		// of its own, contract creation.
-		if key != "to" && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
-			delete(fields, key)
+		if name != "to" && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			delete(fields, name)
+			continue
 		}
+		fields[name] = value
 	}
 	if raw, ok := fields["type"]; ok {
 		var encoded string
