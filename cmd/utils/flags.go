@@ -326,6 +326,12 @@ var (
 		Value:    ethconfig.Defaults.HistoryMode.String(),
 		Category: flags.StateCategory,
 	}
+	HistoryBlocksFlag = &cli.Uint64Flag{
+		Name:     "history.blocks",
+		Usage:    "Number of recent blocks to keep bodies/receipts for in rolling pruning mode (default = ~1 month, minimum 100000)",
+		Value:    216000,
+		Category: flags.StateCategory,
+	}
 	LogHistoryFlag = &cli.Uint64Flag{
 		Name:     "history.logs",
 		Usage:    "Number of recent blocks to maintain log search index for (default = about one year, 0 = entire chain)",
@@ -1866,6 +1872,25 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
 		if err := cfg.HistoryMode.UnmarshalText([]byte(ctx.String(ChainHistoryFlag.Name))); err != nil {
 			Fatalf("--%s: %v", ChainHistoryFlag.Name, err)
 		}
+	}
+	if ctx.IsSet(HistoryBlocksFlag.Name) {
+		cfg.HistoryBlocks = ctx.Uint64(HistoryBlocksFlag.Name)
+		if cfg.HistoryBlocks < params.FullImmutabilityThreshold+10000 {
+			Fatalf("--%s: value %d is too small, minimum is %d", HistoryBlocksFlag.Name, cfg.HistoryBlocks, params.FullImmutabilityThreshold+10000)
+		}
+		switch {
+		case cfg.HistoryMode.Mode == history.KeepRecent:
+		case cfg.HistoryMode.Mode == history.KeepAll && !ctx.IsSet(ChainHistoryFlag.Name):
+			// The default retention can be overridden by the window alone.
+			log.Info("Setting history mode to recent due to --history.blocks flag")
+			cfg.HistoryMode = history.HistoryPolicy{Mode: history.KeepRecent}
+		default:
+			Fatalf("--%s requires --%s=%s, have %q", HistoryBlocksFlag.Name, ChainHistoryFlag.Name, history.KeepRecent, cfg.HistoryMode)
+		}
+	}
+	if cfg.HistoryMode.Mode == history.KeepRecent && cfg.HistoryBlocks == 0 {
+		// use default (~1 month)
+		cfg.HistoryBlocks = HistoryBlocksFlag.Value
 	}
 
 	if ctx.IsSet(CacheFlag.Name) || ctx.IsSet(CacheDatabaseFlag.Name) {

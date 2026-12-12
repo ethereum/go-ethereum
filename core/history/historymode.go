@@ -45,10 +45,14 @@ const (
 	// KeepCustom sets the history pruning point to a block number and hash supplied
 	// by the operator, in place of one of the built-in points.
 	KeepCustom
+
+	// KeepRecent configures a rolling history window, keeping the last N blocks
+	// and continuously pruning older block bodies and receipts.
+	KeepRecent
 )
 
 func (m HistoryMode) IsValid() bool {
-	return m <= KeepCustom
+	return m <= KeepRecent
 }
 
 func (m HistoryMode) String() string {
@@ -63,6 +67,8 @@ func (m HistoryMode) String() string {
 		return "postosaka"
 	case KeepCustom:
 		return "custom"
+	case KeepRecent:
+		return "recent"
 	default:
 		return fmt.Sprintf("invalid HistoryMode(%d)", m)
 	}
@@ -89,8 +95,10 @@ func (m *HistoryMode) UnmarshalText(text []byte) error {
 		*m = KeepPostOsaka
 	case "custom":
 		*m = KeepCustom
+	case "recent":
+		*m = KeepRecent
 	default:
-		return fmt.Errorf(`unknown history mode %q, want "all", "postmerge", "postprague", "postosaka", or "custom"`, text)
+		return fmt.Errorf(`unknown history mode %q, want "all", "postmerge", "postprague", "postosaka", "custom", or "recent"`, text)
 	}
 	return nil
 }
@@ -98,7 +106,7 @@ func (m *HistoryMode) UnmarshalText(text []byte) error {
 // HistoryModeNames returns the accepted values for a history mode, for use in
 // flag usage strings and error messages.
 func HistoryModeNames() []string {
-	return []string{"all", "postmerge", "postprague", "postosaka", "custom"}
+	return []string{"all", "postmerge", "postprague", "postosaka", "custom", "recent"}
 }
 
 // PrunePoint identifies a specific block for history pruning.
@@ -206,6 +214,8 @@ var staticPrunePoints = map[HistoryMode]map[common.Hash]*PrunePoint{
 type HistoryPolicy struct {
 	Mode   HistoryMode
 	Target *PrunePoint
+	// Rolling window size for KeepRecent, 0 otherwise.
+	Window uint64
 }
 
 // String implements fmt.Stringer.
@@ -259,7 +269,11 @@ func (p *HistoryPolicy) UnmarshalText(text []byte) error {
 //
 // A prune point is only accepted for KeepCustom, or for a fork-based mode when it
 // equals the built-in one, so that resolving an already resolved policy works.
+// A rolling window is only accepted for KeepRecent.
 func (p HistoryPolicy) Resolve(genesisHash common.Hash) (HistoryPolicy, error) {
+	if p.Window != 0 && p.Mode != KeepRecent {
+		return HistoryPolicy{}, fmt.Errorf("history mode %q does not take a rolling window (history.blocks), only %q does", p.Mode, KeepRecent)
+	}
 	switch p.Mode {
 	case KeepAll:
 		if p.Target != nil {
@@ -288,6 +302,16 @@ func (p HistoryPolicy) Resolve(genesisHash common.Hash) (HistoryPolicy, error) {
 			return HistoryPolicy{}, fmt.Errorf("history mode %q: prune point block hash must not be zero", p.Mode)
 		}
 		return p, nil
+
+	case KeepRecent:
+		const minHistoryBlocks = params.FullImmutabilityThreshold + 10000
+		if p.Target != nil {
+			return HistoryPolicy{}, fmt.Errorf("history mode %q does not take a prune point", p.Mode)
+		}
+		if p.Window < minHistoryBlocks {
+			return HistoryPolicy{}, fmt.Errorf("history.blocks must be at least %d, got %d", minHistoryBlocks, p.Window)
+		}
+		return HistoryPolicy{Mode: KeepRecent, Window: p.Window}, nil
 
 	default:
 		return HistoryPolicy{}, fmt.Errorf("invalid history mode: %d", p.Mode)

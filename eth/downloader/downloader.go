@@ -27,6 +27,7 @@ import (
 
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/history"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state/snapshot"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -134,7 +135,9 @@ type Downloader struct {
 
 	// The cutoff block number and hash before which chain segments (bodies
 	// and receipts) are skipped during synchronization. 0 means the entire
-	// chain segment is aimed for synchronization.
+	// chain segment is aimed for synchronization. They are derived from the
+	// chain's history policy, which for KeepRecent is deferred until the sync
+	// target is known.
 	chainCutoffNumber uint64
 	chainCutoffHash   common.Hash
 
@@ -240,14 +243,19 @@ type BlockChain interface {
 	// with trie nodes.
 	TrieDB() *triedb.Database
 
-	// HistoryPruningCutoff returns the configured history pruning point.
-	// Block bodies along with the receipts will be skipped for synchronization.
-	HistoryPruningCutoff() (uint64, common.Hash)
+	// HistoryPolicy returns the configured history pruning policy (intent).
+	HistoryPolicy() history.HistoryPolicy
 }
 
 // New creates a new downloader to fetch hashes and blocks from remote peers.
 func New(stateDb ethdb.Database, mode ethconfig.SyncMode, chain BlockChain, dropPeer peerDropFn, success func(), snapV2 bool) *Downloader {
-	cutoffNumber, cutoffHash := chain.HistoryPruningCutoff()
+	policy := chain.HistoryPolicy()
+	var cutoffNumber uint64
+	var cutoffHash common.Hash
+	if policy.Target != nil {
+		cutoffNumber = policy.Target.BlockNumber
+		cutoffHash = policy.Target.BlockHash
+	}
 	dl := &Downloader{
 		stateDB:           stateDb,
 		moder:             newSyncModer(mode, chain, stateDb),
@@ -617,6 +625,24 @@ func (d *Downloader) syncToHead(beaconPing chan struct{}) (err error) {
 			}
 			log.Info("Truncated excess ancient chain segment", "oldhead", frozen-1, "newhead", origin)
 		}
+	}
+	// For KeepRecent mode, compute the cutoff now that we know the sync target.
+	if policy := d.blockchain.HistoryPolicy(); mode == ethconfig.SnapSync && policy.Mode == history.KeepRecent && policy.Window != 0 && height > policy.Window {
+		cutoff := height - policy.Window
+
+		// The cutoff header is normally in the skeleton, but it may already be
+		// in the local chain if a previous sync cycle got past it.
+		var hash common.Hash
+		if h := d.skeleton.Header(cutoff); h != nil {
+			hash = h.Hash()
+		} else {
+			hash = rawdb.ReadCanonicalHash(d.stateDB, cutoff)
+		}
+		if hash == (common.Hash{}) {
+			return fmt.Errorf("header at rolling history cutoff %d is not available (head %d, window %d)", cutoff, height, policy.Window)
+		}
+		d.chainCutoffNumber, d.chainCutoffHash = cutoff, hash
+		log.Info("Computed rolling history cutoff for sync", "cutoff", cutoff, "hash", hash, "window", policy.Window, "head", height)
 	}
 	// Skip ancient chain segments if Geth is running with a configured chain cutoff.
 	// These segments are not guaranteed to be available in the network.
