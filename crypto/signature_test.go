@@ -19,6 +19,8 @@ package crypto
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"reflect"
 	"testing"
 
@@ -147,6 +149,20 @@ func TestPubkeyRandom(t *testing.T) {
 		if !reflect.DeepEqual(key.PublicKey, *pubkey2) {
 			t.Fatalf("iteration %d: keys not equal", i)
 		}
+	}
+}
+
+// TestSignForeignCurveKey checks that Sign rejects a private key that does not
+// belong to secp256k1. Both backends derive the secret from prv.D alone, so a
+// P-256 key of the same bit size would otherwise be signed as if it were a
+// secp256k1 key, yielding a signature that recovers to an unrelated address.
+func TestSignForeignCurveKey(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Sign(testmsg, key); err == nil {
+		t.Error("Sign: no error for a P-256 private key")
 	}
 }
 
