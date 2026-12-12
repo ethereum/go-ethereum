@@ -69,6 +69,10 @@ var allPrecompiles = map[common.Address]PrecompiledContract{
 	common.BytesToAddress([]byte{0x0f, 0x10}): &bls12381MapG2{},
 
 	common.BytesToAddress([]byte{0x0b}): &p256Verify{},
+
+	common.BytesToAddress([]byte{0x12}): &mldsaVerify{parameterSet: 44},
+	common.BytesToAddress([]byte{0x13}): &mldsaVerify{parameterSet: 65},
+	common.BytesToAddress([]byte{0x14}): &mldsaVerify{parameterSet: 87},
 }
 
 // EIP-152 test vectors
