@@ -848,6 +848,32 @@ func init() {
 	binaryTree := *Forks["Amsterdam"]
 	binaryTree.PBTTime = u64(0)
 	Forks["BinaryTree"] = &binaryTree
+
+	for _, fork := range []string{"Amsterdam", "Bogota"} {
+		addBPOScenario(fork, "Increase", 3, 2)
+		addBPOScenario(fork, "Decrease", 2, 3)
+	}
+}
+
+// addBPOScenario registers the EEST blob schedule both from genesis and as a
+// transition. Amsterdam and Bogota inherit BPO2, so BPO3 is the next free slot.
+func addBPOScenario(fork, direction string, numerator, denominator int) {
+	config := *Forks[fork]
+	schedule := *config.BlobScheduleConfig
+	prev := schedule.BPO2
+	target := prev.Target * numerator / denominator
+	schedule.BPO3 = &params.BlobConfig{
+		Target:         target,
+		Max:            (prev.Max*target + prev.Target - 1) / prev.Target,
+		UpdateFraction: prev.UpdateFraction * uint64(target) / uint64(prev.Target),
+	}
+	config.BlobScheduleConfig = &schedule
+	config.BPO3Time = u64(0)
+	Forks[fork+"BPO"+direction] = &config
+
+	transition := config
+	transition.BPO3Time = u64(15_000)
+	Forks[fork+"ToBPO"+direction+"AtTime15k"] = &transition
 }
 
 // AvailableForks returns the set of defined fork names
