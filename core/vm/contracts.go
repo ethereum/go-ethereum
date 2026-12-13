@@ -311,7 +311,7 @@ func RunPrecompiledContract(stateDB StateDB, p PrecompiledContract, precompileAd
 	if rules.IsAmsterdam {
 		stateDB.Touch(precompileAddr)
 	}
-	output, err := runPrecompile(p, precompileAddr, input, rules, cache)
+	output, err := runPrecompile(p, precompileAddr, input, gasCost, rules, cache)
 	if p, ok := p.(statefulPrecompile); ok && err == nil {
 		return p.runWithState(stateDB, input, output, gas, logger)
 	}
@@ -319,7 +319,7 @@ func RunPrecompiledContract(stateDB StateDB, p PrecompiledContract, precompileAd
 }
 
 // runPrecompile runs the input-dependent computation, using the cache when available.
-func runPrecompile(p PrecompiledContract, address common.Address, input []byte, rules params.Rules, cache *PrecompileCache) ([]byte, error) {
+func runPrecompile(p PrecompiledContract, address common.Address, input []byte, gasCost uint64, rules params.Rules, cache *PrecompileCache) ([]byte, error) {
 	if cache != nil {
 		if key, ok := precompileCacheKey(p, input); ok {
 			scope := precompileCacheScope{activePrecompiledContracts(rules), address}
