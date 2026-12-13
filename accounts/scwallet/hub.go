@@ -119,6 +119,10 @@ func (hub *Hub) writePairings() error {
 	}
 	defer pairingFile.Close()
 
+	if err := pairingFile.Chmod(0600); err != nil {
+		return err
+	}
+
 	pairings := make([]smartcardPairing, 0, len(hub.pairings))
 	for _, pairing := range hub.pairings {
 		pairings = append(pairings, pairing)
