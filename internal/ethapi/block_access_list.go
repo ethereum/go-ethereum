@@ -19,6 +19,7 @@ package ethapi
 import (
 	"context"
 
+	"github.com/ethereum/go-ethereum/core/history"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/rpc"
@@ -32,9 +33,10 @@ import (
 // block execution.
 //
 // A null result means the block does not exist or the pending tag was
-// requested. Blocks predating the fork carrying the block access list (or
-// otherwise lacking one) return an empty list. Note the access list remains
-// retrievable even when the block's body and receipts have been pruned.
+// requested. Blocks predating the fork carrying the block access list return
+// -32001, and blocks whose access list has been pruned return 4444. Note the
+// access list remains retrievable even when the block's body and receipts have
+// been pruned.
 func (api *BlockChainAPI) GetBlockAccessList(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (*bal.BlockAccessList, error) {
 	if number, ok := blockNrOrHash.Number(); ok && number == rpc.PendingBlockNumber {
 		return nil, nil // the pending block's access list is not durable
@@ -51,9 +53,12 @@ func (api *BlockChainAPI) GetBlockAccessList(ctx context.Context, blockNrOrHash 
 	if header == nil {
 		return nil, nil
 	}
+	if header.BlockAccessListHash == nil {
+		return nil, &resourceNotFoundError{"block access list not found"}
+	}
 	accessList := rawdb.ReadAccessList(api.b.ChainDb(), header.Hash(), header.Number.Uint64())
-	if accessList == nil || len(*accessList) == 0 {
-		return &bal.BlockAccessList{}, nil
+	if accessList == nil {
+		return nil, &history.PrunedHistoryError{}
 	}
 	accessList.NormalizeJSON()
 	return accessList, nil

@@ -28,6 +28,8 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/beacon"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/history"
+	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
@@ -173,6 +175,29 @@ func TestGetBlockAccessList(t *testing.T) {
 	}
 	if _, err := errAPI.GetBlockAccessList(context.Background(), rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(1))); err == nil {
 		t.Fatal("expected number-path error to propagate")
+	}
+
+	// A pruned access list must return 4444.
+	rawdb.DeleteAccessList(api.b.ChainDb(), block.Hash(), block.NumberU64())
+	if _, err := api.GetBlockAccessList(context.Background(), latest); !errors.As(err, new(*history.PrunedHistoryError)) {
+		t.Fatalf("expected pruned history error, got %v", err)
+	}
+}
+
+// TestGetBlockAccessListPreFork checks that blocks before Amsterdam return
+// -32001.
+func TestGetBlockAccessListPreFork(t *testing.T) {
+	t.Parallel()
+
+	api := NewBlockChainAPI(newTestBackend(t, 1, &core.Genesis{
+		Config: params.MergedTestChainConfig,
+	}, beacon.New(ethash.NewFaker()), func(i int, b *core.BlockGen) {
+		b.SetPoS()
+	}))
+	_, err := api.GetBlockAccessList(context.Background(), rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	var rpcErr rpc.Error
+	if !errors.As(err, &rpcErr) || rpcErr.ErrorCode() != ErrCodeResourceNotFound {
+		t.Fatalf("expected error %d, got %v", ErrCodeResourceNotFound, err)
 	}
 }
 
