@@ -60,21 +60,14 @@ type balTestEnv struct {
 }
 
 // newBALTestEnv builds an Amsterdam chain config, funds a sender and pre-deploys
-// the EIP-7928 system contracts. Extra accounts can be merged into Alloc.
+// the system contracts. Extra accounts can override the default allocation.
 func newBALTestEnv(extra types.GenesisAlloc) *balTestEnv {
 	cfg := balChainConfig()
 	key, _ := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	from := crypto.PubkeyToAddress(key.PublicKey)
 
-	alloc := types.GenesisAlloc{
-		from:                             {Balance: newGwei(1_000_000_000)},
-		params.BeaconRootsAddress:        {Nonce: 1, Code: params.BeaconRootsCode, Balance: common.Big0},
-		params.HistoryStorageAddress:     {Nonce: 1, Code: params.HistoryStorageCode, Balance: common.Big0},
-		params.WithdrawalQueueAddress:    {Nonce: 1, Code: params.WithdrawalQueueCode, Balance: common.Big0},
-		params.ConsolidationQueueAddress: {Nonce: 1, Code: params.ConsolidationQueueCode, Balance: common.Big0},
-		params.BuilderDepositAddress:     {Nonce: 1, Code: params.BuilderDepositCode, Balance: common.Big0},
-		params.BuilderExitAddress:        {Nonce: 1, Code: params.BuilderExitCode, Balance: common.Big0},
-	}
+	alloc := SystemContractAllocs()
+	alloc[from] = types.Account{Balance: newGwei(1_000_000_000)}
 	maps.Copy(alloc, extra)
 	return &balTestEnv{
 		cfg:    cfg,
