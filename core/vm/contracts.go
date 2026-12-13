@@ -373,11 +373,8 @@ func (c *ecrecover8151) runWithState(stateDB StateDB, input, recovered []byte, g
 	// an enclosing revert. Only the access-list addition is reverted.
 	stateDB.AddAddressToAccessList(addr)
 
-	var (
-		code         = stateDB.GetCode(addr)
-		_, delegated = types.ParseDelegation(code)
-	)
-	if len(code) != 0 && !delegated {
+	code := stateDB.GetCode(addr)
+	if len(code) != 0 && !types.IsEIP7702Delegation(code) {
 		// Hash the same four words used for recovery, including right padding.
 		var words [ecRecoverInputLength]byte
 		copy(words[:], input)
