@@ -405,8 +405,12 @@ func ProcessBeaconBlockRoot(beaconRoot common.Hash, evm *vm.EVM, blockAccessList
 	evm.StateDB.SetTxContext(common.Hash{}, 0, 0)
 	evm.StateDB.AddAddressToAccessList(params.BeaconRootsAddress)
 
-	// Unchecked system call (EIP-4788), failures are ignored as spec
-	_, _, _ = evm.Call(msg.From, *msg.To, msg.Data, gasBudget, common.U2560)
+	// Apply pending delegations only on success. In theory, the system
+	// contracts are not expected to run SETSELFDELEGATE at all.
+	_, _, err := evm.Call(msg.From, *msg.To, msg.Data, gasBudget, common.U2560)
+	if err == nil {
+		evm.StateDB.ApplyPendingDelegations()
+	}
 	accessList := evm.StateDB.Finalise(evm.GetRules())
 	if evm.GetRules().IsAmsterdam {
 		blockAccessList.Merge(accessList)
@@ -437,8 +441,12 @@ func ProcessParentBlockHash(prevHash common.Hash, evm *vm.EVM, blockAccessList *
 	evm.StateDB.SetTxContext(common.Hash{}, 0, 0)
 	evm.StateDB.AddAddressToAccessList(params.HistoryStorageAddress)
 
-	// Unchecked system call (EIP-2935), failures are ignored as spec
-	_, _, _ = evm.Call(msg.From, *msg.To, msg.Data, gasBudget, common.U2560)
+	// Apply pending delegations only on success. In theory, the system
+	// contracts are not expected to run SETSELFGELEGATE at all.
+	_, _, err := evm.Call(msg.From, *msg.To, msg.Data, gasBudget, common.U2560)
+	if err == nil {
+		evm.StateDB.ApplyPendingDelegations()
+	}
 	accessList := evm.StateDB.Finalise(evm.GetRules())
 	if evm.GetRules().IsAmsterdam {
 		blockAccessList.Merge(accessList)
@@ -493,6 +501,12 @@ func processRequestsSystemCall(requests *[][]byte, rules params.Rules, evm *vm.E
 	evm.StateDB.SetTxContext(common.Hash{}, 0, blockAccessIndex)
 	evm.StateDB.AddAddressToAccessList(addr)
 	ret, _, err := evm.Call(msg.From, *msg.To, msg.Data, gasBudget, common.U2560)
+
+	// Apply pending delegations only on success. In theory, the system
+	// contracts are not expected to run SETSELFGELEGATE at all.
+	if err == nil {
+		evm.StateDB.ApplyPendingDelegations()
+	}
 	bal := evm.StateDB.Finalise(evm.GetRules())
 	if err != nil {
 		return fmt.Errorf("system call failed to execute: %v", err)

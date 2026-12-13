@@ -599,9 +599,10 @@ func (st *stateTransition) preCheck(rules params.Rules) error {
 	if !msg.skipEOACheck {
 		// Make sure the sender is an EOA
 		code := st.state.GetCode(msg.From)
+
 		// EIP-7702 exempts the delegation designator from EIP-3607, from Prague on.
-		_, delegated := types.ParseDelegation(code)
-		if len(code) > 0 && !(delegated && rules.IsPrague) {
+		// An EIP-7851 delegation is not exempt, since its ECDSA key is disabled.
+		if len(code) > 0 && !(types.IsEIP7702Delegation(code) && rules.IsPrague) {
 			return fmt.Errorf("%w: address %v, len(code): %d", ErrSenderNoEOA, msg.From.Hex(), len(code))
 		}
 	}
@@ -776,6 +777,11 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 	} else {
 		ret, vmerr = st.executeCall(rules, value)
 	}
+	// Write the delegations recorded by SETSELFDELEGATE now that the top-level
+	// frame is over (EIP-7851). A failed frame has already reverted them.
+	if vmerr == nil {
+		st.state.ApplyPendingDelegations()
+	}
 
 	// Settle down the gas usage and refund the ETH back if any remaining
 	gasUsed, peakUsed, gasUsage, err := st.settleGas(rules, floorDataGas)
@@ -919,12 +925,9 @@ func (st *stateTransition) executeCall(rules params.Rules, value *uint256.Int) (
 		// Apply EIP-7702 authorizations.
 		st.applyAuthorizations(rules, msg.SetCodeAuthorizations)
 
-		// Perform convenience warming of sender's delegation target. Although the
-		// sender is already warmed in Prepare(..), it's possible a delegation to
-		// the account was deployed during this transaction. To handle correctly,
-		// simply wait until the final state of delegations is determined before
-		// performing the resolution and warming.
-		if addr, ok := types.ParseDelegation(st.state.GetCode(*msg.To)); ok {
+		// Warm the recipient's delegation target after processing authorizations,
+		// which may have changed the recipient's delegation.
+		if addr, ok := types.ParseDelegationForFork(st.state.GetCode(*msg.To), rules.IsBogota); ok {
 			st.state.AddAddressToAccessList(addr)
 		}
 	}
@@ -1015,7 +1018,7 @@ func (st *stateTransition) chargeRuntimeGas(cost vm.GasCosts) bool {
 //   - if the recipient is EIP-161 empty and the transaction carries value,
 //     the durable state growth of the new account;
 //
-//   - if the recipient is an EIP-7702 delegated account, resolving the
+//   - if the recipient is a delegated account, resolving the
 //     delegation loads the target's code: a cold account access, or a warm
 //     access if the target is already warm.
 //
@@ -1033,7 +1036,7 @@ func (st *stateTransition) chargeCallRecipientEIP2780(value *uint256.Int) bool {
 			return false
 		}
 	}
-	if target, delegated := types.ParseDelegation(st.state.GetCode(to)); delegated {
+	if target, delegated := types.ParseDelegationForFork(st.state.GetCode(to), st.evm.GetRules().IsBogota); delegated {
 		// Pay the delegation-target access before the target is warmed and
 		// its code resolved (loaded).
 		cost := vm.GasCosts{ExecutionGas: params.ColdAccountAccessAmsterdam}
@@ -1152,7 +1155,9 @@ func (st *stateTransition) validateAuthorization(auth *types.SetCodeAuthorizatio
 	// Note it is added to the access list even if the authorization is invalid.
 	st.state.AddAddressToAccessList(authority)
 	code := st.state.GetCode(authority)
-	if _, ok := types.ParseDelegation(code); len(code) != 0 && !ok {
+
+	// An EIP-7851 delegation fails this check, so its ECDSA key can't authorize.
+	if len(code) != 0 && !types.IsEIP7702Delegation(code) {
 		return authority, ErrAuthorizationDestinationHasCode
 	}
 	if have := st.state.GetNonce(authority); have != auth.Nonce {
@@ -1238,7 +1243,7 @@ func (st *stateTransition) applyAuthorization(rules params.Rules, auth *types.Se
 	}
 	// Install delegation to auth.Address if the delegation changed
 	if !curDelegated || auth.Address != oldDelegation {
-		st.state.SetCode(authority, types.AddressToDelegation(auth.Address), tracing.CodeChangeAuthorization)
+		st.state.SetCode(authority, types.AddressToEIP7702Delegation(auth.Address), tracing.CodeChangeAuthorization)
 	}
 	return nil
 }
