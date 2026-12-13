@@ -309,6 +309,29 @@ func TestLifecycleStartupError(t *testing.T) {
 	}
 }
 
+func TestLifecycleStartupCleanupError(t *testing.T) {
+	stack, err := New(testNodeConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stack.Close()
+
+	startErr := errors.New("startup failed")
+	stopErr := errors.New("cleanup failed")
+	online := &InstrumentedService{stop: stopErr}
+	stack.RegisterLifecycle(online)
+	stack.RegisterLifecycle(&InstrumentedService{start: startErr})
+
+	err = stack.Start()
+	if !errors.Is(err, startErr) {
+		t.Fatalf("missing startup error: %v", err)
+	}
+	var cleanupErr *StopError
+	if !errors.As(err, &cleanupErr) || cleanupErr.Services[reflect.TypeOf(online)] != stopErr {
+		t.Fatalf("missing cleanup error: %v", err)
+	}
+}
+
 // Tests that even if a registered Lifecycle fails to shut down cleanly, it does
 // not influence the rest of the shutdown invocations.
 func TestLifecycleTerminationGuarantee(t *testing.T) {

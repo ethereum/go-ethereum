@@ -182,7 +182,9 @@ func (n *Node) Start() error {
 
 	// Check if endpoint startup failed.
 	if err != nil {
-		n.doClose(nil)
+		if closeErr := n.doClose(nil); closeErr != nil {
+			return errors.Join(err, closeErr)
+		}
 		return err
 	}
 	// Start all registered lifecycles.
@@ -195,8 +197,13 @@ func (n *Node) Start() error {
 	}
 	// Check if any lifecycle failed to start.
 	if err != nil {
-		n.stopServices(started)
-		n.doClose(nil)
+		var cleanupErrs []error
+		if stopErr := n.stopServices(started); stopErr != nil {
+			cleanupErrs = append(cleanupErrs, stopErr)
+		}
+		if closeErr := n.doClose(cleanupErrs); closeErr != nil {
+			return errors.Join(err, closeErr)
+		}
 	}
 	return err
 }
