@@ -117,7 +117,6 @@ func TestEIP8151Gas(t *testing.T) {
 func TestEIP8151Vouch(t *testing.T) {
 	db, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
 	evm := newEIP8151EVM(db, true)
-	evm.SetPrecompileCache(NewPrecompileCache())
 
 	precompile := common.Address{19: 1}
 	db.Prepare(evm.chainRules, common.Address{}, evm.Context.Coinbase, &precompile, ActivePrecompiles(evm.chainRules), nil)
