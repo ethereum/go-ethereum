@@ -498,7 +498,8 @@ func exportChain(chain *core.BlockChain, writer io.Writer, first, last uint64) e
 }
 
 // ExportHistory exports blockchain history into the specified directory,
-// following the Era format.
+// following the Era format. The directory must not contain Era archives or
+// checksums.txt from a previous export.
 func ExportHistory(bc *core.BlockChain, dir string, first, last uint64, newBuilder func(io.Writer) era.Builder, filename func(network string, epoch int, lastBlockHash common.Hash) string) error {
 	log.Info("Exporting blockchain history", "dir", dir)
 	if head := bc.CurrentBlock().Number.Uint64(); head < last {
@@ -511,6 +512,18 @@ func ExportHistory(bc *core.BlockChain, dir string, first, last uint64, newBuild
 	}
 	if err := os.MkdirAll(dir, os.ModePerm); err != nil {
 		return fmt.Errorf("error creating output directory: %w", err)
+	}
+	// A new export replaces the checksum list rather than merging it. Refuse
+	// existing export files before writing anything, even for disjoint ranges.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("error reading output directory: %w", err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == "checksums.txt" || strings.HasSuffix(name, ".era1") || strings.HasSuffix(name, ".ere") {
+			return fmt.Errorf("output directory contains %s, use a different directory for history export", name)
+		}
 	}
 
 	var (
