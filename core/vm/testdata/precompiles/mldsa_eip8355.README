@@ -1,0 +1,21 @@
+EIP-8355 ML-DSA verification vectors
+
+The adjacent mldsa_eip8355.json is copied byte-for-byte from:
+https://raw.githubusercontent.com/ethereum/EIPs/542e62eb129517130b7facc52bbb9a1f333c711e/assets/eip-8355/test-vectors.json
+
+Specification:
+https://github.com/ethereum/EIPs/blob/542e62eb129517130b7facc52bbb9a1f333c711e/EIPS/eip-8355.md
+
+SHA256: ca3bdf2cf5e576e1787d881162c88e3192c19e352eb487644a1453148fcdff5b
+
+The asset contains 60 Geth-style vectors with their expected outputs and gas:
+19 Wycheproof cases for ML-DSA-44, 19 for ML-DSA-65, 21 for ML-DSA-87,
+and one short-input case for ML-DSA-44. Source case IDs are preserved in Name.
+The tests include malformed hints, norm bounds, empty/nonempty contexts, and
+the ML-DSA-87 NTT-reduction regression cases. TestPrecompiledMLDSAVectors
+runs every case at the specified gas and one gas below it.
+
+Additional Go tests exercise valid empty messages, word-boundary gas pricing,
+other short inputs, and real contract STATICCALL dispatch before and at the
+experimental activation timestamp. These tests use deterministic CIRCL keys
+and signatures; the imported fixture supplies independent expected results.
