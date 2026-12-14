@@ -390,12 +390,12 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 	// Push all the transactions into the pool, tracking underpriced ones to avoid
 	// re-requesting them and dropping the peer in case of malicious transfers.
 	var (
-		added       = make([]common.Hash, 0, len(txs))
-		metas       = make([]txDeliveryMeta, 0, len(txs))
-		acceptedAll map[common.Hash]struct{} // Only kept for direct replies
+		added        = make([]common.Hash, 0, len(txs))
+		metas        = make([]txDeliveryMeta, 0, len(txs))
+		poolAccepted map[common.Hash]struct{} // Only kept for direct replies
 	)
 	if direct {
-		acceptedAll = make(map[common.Hash]struct{})
+		poolAccepted = make(map[common.Hash]struct{})
 	}
 	// proceed in batches
 	for i := 0; i < len(txs); i += addTxsBatchSize {
@@ -432,8 +432,10 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 		for j, err := range errs {
 			if err == nil {
 				accepted = append(accepted, batch[j].Hash())
-				if direct {
-					acceptedAll[batch[j].Hash()] = struct{}{}
+				// An eth/72 blob tx has only entered the blob buffer here, the
+				// pool may still refuse it, so it doesn't count for latency.
+				if direct && j < len(poolTxs) {
+					poolAccepted[hashes[j]] = struct{}{}
 				}
 			}
 			if errors.Is(err, txpool.ErrKZGVerificationError) || errors.Is(err, txpool.ErrSidecarFormatError) {
@@ -487,7 +489,7 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 		}
 	}
 	select {
-	case f.cleanup <- &txDelivery{origin: peer, hashes: added, metas: metas, direct: direct, accepted: acceptedAll, arrival: arrival, violation: violation}:
+	case f.cleanup <- &txDelivery{origin: peer, hashes: added, metas: metas, direct: direct, accepted: poolAccepted, arrival: arrival, violation: violation}:
 		return nil
 	case <-f.quit:
 		return errTerminated

@@ -2464,9 +2464,11 @@ func TestTransactionFetcherRequestResultOnTimeout(t *testing.T) {
 
 // TestTransactionFetcherRequestResultRequiresAcceptedRequest checks that a
 // reply counts only if the pool accepts a tx we requested: here the requested
-// tx is a duplicate and an unrequested one is accepted.
+// tx is a duplicate and an unrequested one is accepted, and an eth/72 blob tx
+// only enters the blob buffer.
 func TestTransactionFetcherRequestResultRequiresAcceptedRequest(t *testing.T) {
 	rec := &resultRecorder{}
+	blobTx := makeBlobTx(true)
 	testTransactionFetcherParallel(t, txFetcherTest{
 		init: func() *TxFetcher {
 			return NewTxFetcher(
@@ -2490,14 +2492,16 @@ func TestTransactionFetcherRequestResultRequiresAcceptedRequest(t *testing.T) {
 		steps: []interface{}{
 			// Request goes out for tx[0]...
 			doTxNotify{peer: "A", hashes: []common.Hash{testTxsHashes[0]}, types: []byte{testTxs[0].Type()}, sizes: []uint32{uint32(testTxs[0].Size())}},
+			doTxNotify{peer: "B", version: eth.ETH72, hashes: []common.Hash{blobTx.Hash()}, types: []byte{types.BlobTxType}, sizes: []uint32{uint32(blobTx.Size())}},
 			doWait{time: txArriveTimeout, step: true},
 			doWait{time: 200 * time.Millisecond, step: false},
 			// ...peer replies with requested tx[0] (rejected as duplicate) plus
 			// an unrequested tx[1] (accepted). No requested hash was accepted.
 			doTxEnqueue{peer: "A", txs: []*types.Transaction{testTxs[0], testTxs[1]}, direct: true},
+			doTxEnqueue{peer: "B", version: eth.ETH72, txs: []*types.Transaction{blobTx}, direct: true},
 			doFunc(func() {
 				if samples := rec.snapshot(); len(samples) != 0 {
-					t.Fatalf("expected no sample when only an unrequested tx was accepted, got %d (%v)", len(samples), samples)
+					t.Fatalf("expected no samples, got %d (%v)", len(samples), samples)
 				}
 			}),
 		},
