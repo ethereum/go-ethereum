@@ -1980,6 +1980,141 @@ func TestUnderpricingDynamicFee(t *testing.T) {
 	}
 }
 
+// Tests that a full pool checks a replacement's price bump before it makes room,
+// so that a replacement it refuses evicts nothing, its own incumbent included.
+func TestReplacementInFullPool(t *testing.T) {
+	t.Parallel()
+
+	type txSpec struct {
+		key         int    // sender
+		nonce       uint64 // nonce
+		feeCap, tip int64  // fee cap and tip, in wei
+		data        uint64 // bytes of data, for a transaction of several slots
+	}
+	var (
+		// four pending transactions of four senders, the first one the cheapest
+		pending4 = []txSpec{{0, 0, 100, 10, 0}, {1, 0, 200, 20, 0}, {2, 0, 300, 30, 0}, {3, 0, 400, 40, 0}}
+		// three pending transactions, and a gapped one of the fourth sender
+		queued1 = []txSpec{{0, 0, 100, 10, 0}, {1, 0, 200, 20, 0}, {2, 0, 300, 30, 0}, {3, 1, 400, 40, 0}}
+		// the cheapest transaction gapped too
+		queued2 = []txSpec{{0, 1, 100, 10, 0}, {1, 0, 200, 20, 0}, {2, 0, 300, 30, 0}, {3, 1, 400, 40, 0}}
+	)
+	tests := []struct {
+		name    string
+		slots   uint64   // GlobalSlots, GlobalQueue being the same
+		changes int      // changesSinceReorg before the new transaction
+		pool    []txSpec // the transactions the pool holds, filling it
+		tx      txSpec   // the new transaction
+		err     error    // the error it gets
+		gone    []int    // the pool's transactions it replaces or evicts, if it is accepted
+	}{
+		{name: "fails the tip bump, own incumbent cheapest", slots: 2, pool: pending4,
+			tx: txSpec{0, 0, 200, 10, 0}, err: txpool.ErrReplaceUnderpriced},
+		{name: "fails the tip bump, another sender's transaction cheapest", slots: 2, pool: pending4,
+			tx: txSpec{1, 0, 300, 21, 0}, err: txpool.ErrReplaceUnderpriced},
+		{name: "fails the fee cap bump", slots: 2, pool: pending4,
+			tx: txSpec{1, 0, 210, 30, 0}, err: txpool.ErrReplaceUnderpriced},
+		{name: "fails the bump, queued incumbent, room only by evicting pending", slots: 2, pool: queued1,
+			tx: txSpec{3, 1, 500, 40, 0}, err: ErrFutureReplacePending},
+		{name: "fails the bump, queued incumbent, room by evicting queued", slots: 2, pool: queued2,
+			tx: txSpec{3, 1, 500, 40, 0}, err: txpool.ErrReplaceUnderpriced},
+		{name: "fails the bump, no room can be made", slots: 1, pool: pending4[:2],
+			tx: txSpec{1, 0, 205, 205, 100 * 1024}, err: ErrTxPoolOverflow},
+		{name: "fails the bump, replacements above the throttle", slots: 2, changes: 1, pool: pending4,
+			tx: txSpec{1, 0, 300, 20, 0}, err: ErrTxPoolOverflow},
+		{name: "below the floor", slots: 2, pool: pending4,
+			tx: txSpec{1, 0, 90, 9, 0}, err: txpool.ErrUnderpriced},
+		{name: "meets the bump", slots: 2, pool: pending4,
+			tx: txSpec{1, 0, 220, 22, 0}, gone: []int{0, 1}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+			blockchain := newTestBlockChain(eip1559Config, 10000000, statedb, new(event.Feed))
+			config := testTxPoolConfig
+			config.GlobalSlots, config.GlobalQueue = tt.slots, tt.slots
+			pool := New(config, blockchain)
+			pool.Init(config.PriceLimit, blockchain.CurrentBlock(), newReserver())
+			defer pool.Close()
+
+			keys := make([]*ecdsa.PrivateKey, 4)
+			for i := range keys {
+				keys[i], _ = crypto.GenerateKey()
+				testAddBalance(pool, crypto.PubkeyToAddress(keys[i].PublicKey), big.NewInt(params.Ether))
+			}
+			build := func(s txSpec) *types.Transaction {
+				if s.data > 0 {
+					return pricedDataTransaction(s.nonce, 5000000, big.NewInt(s.feeCap), keys[s.key], s.data)
+				}
+				return dynamicFeeTx(s.nonce, 100000, big.NewInt(s.feeCap), big.NewInt(s.tip), keys[s.key])
+			}
+			var held types.Transactions
+			for _, s := range tt.pool {
+				held = append(held, build(s))
+			}
+			for i, err := range pool.addRemotesSync(held) {
+				if err != nil {
+					t.Fatalf("failed to fill the pool, transaction %d: %v", i, err)
+				}
+			}
+			if slots := uint64(pool.all.Slots()); slots != 2*tt.slots {
+				t.Fatalf("pool not full: %d slots, want %d", slots, 2*tt.slots)
+			}
+			pending, queued := pool.Stats()
+
+			events := make(chan core.NewTxsEvent, 32)
+			sub := pool.txFeed.Subscribe(events)
+			defer sub.Unsubscribe()
+
+			pool.mu.Lock()
+			pool.changesSinceReorg = tt.changes
+			pool.mu.Unlock()
+
+			tx := build(tt.tx)
+			if err := pool.addRemoteSync(tx); !errors.Is(err, tt.err) {
+				t.Fatalf("error mismatch: have %v, want %v", err, tt.err)
+			}
+			if in := pool.Get(tx.Hash()) != nil; in != (tt.err == nil) {
+				t.Errorf("new transaction in the pool: %v, want %v", in, !in)
+			}
+			for i, h := range held {
+				if gone := pool.Get(h.Hash()) == nil; gone != slices.Contains(tt.gone, i) {
+					t.Errorf("transaction %d gone: %v, want %v", i, gone, !gone)
+				}
+			}
+			// addRemoteSync returns after the reorg has sent its events.
+			var announced, want []common.Hash
+			for len(events) > 0 {
+				for _, ev := range (<-events).Txs {
+					announced = append(announced, ev.Hash())
+				}
+			}
+			if tt.err == nil {
+				want = []common.Hash{tx.Hash()}
+			} else if p, q := pool.Stats(); p != pending || q != queued {
+				t.Errorf("pool changed: %d pending and %d queued, want %d and %d", p, q, pending, queued)
+			}
+			if !slices.Equal(announced, want) {
+				t.Errorf("announced %v, want %v", announced, want)
+			}
+			// Count the price heap before validatePoolInternals rebuilds it: every
+			// transaction in the pool must still be on it.
+			pool.mu.RLock()
+			heaped := pool.priced.urgent.Len() + pool.priced.floating.Len() - int(pool.priced.stales.Load())
+			count := pool.all.Count()
+			pool.mu.RUnlock()
+			if heaped != count {
+				t.Errorf("price heap holds %d transactions, want %d", heaped, count)
+			}
+			if err := validatePoolInternals(pool); err != nil {
+				t.Errorf("pool internal state corrupted: %v", err)
+			}
+		})
+	}
+}
+
 // Tests whether highest fee cap transaction is retained after a batch of high effective
 // tip transactions are added and vice versa
 func TestDualHeapEviction(t *testing.T) {
