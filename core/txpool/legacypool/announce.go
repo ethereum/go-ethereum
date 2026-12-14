@@ -41,18 +41,16 @@ var (
 	waitStaleTimer    = metrics.NewRegisteredTimer("txpool/announce/wait/stale", nil)
 )
 
-// announceThreshold is how many fee jumps, factors of 1.125, a transaction's
-// fee cap can be below the next block's base fee for the transaction to be
-// announced, counted negative as in the blob pool's threshold of the same name.
-// At -1, a fee cap of 8/9 of the next block's base fee or more is announced:
-// after a head with a base fee, the next block pays at least about that, whether
-// it is built on the head or on the head's parent, which pays the head's own
-// base fee, as a block raises the base fee by about an eighth at most.
-// At 0, only a fee cap the next block on the head can include is announced.
-const announceThreshold = -1
+// announceHeadstart is the number of blocks after the next one whose lowest
+// base fee a transaction's fee cap must reach for it to be announced, the next
+// block being built on the head or on the head's parent. At 0, a fee cap the
+// next block can include is announced, and nothing less. At 1, a transaction
+// held back for its fee cap at one head and released at the head's child is
+// announced at least a block before a block can include it.
+const announceHeadstart = 0
 
-// withinReach reports whether a transaction's fee cap is within
-// announceThreshold fee jumps of the next block's base fee.
+// withinReach reports whether a transaction's fee cap reaches the lowest base
+// fee a block can have announceHeadstart blocks after the next one.
 func (pool *LegacyPool) withinReach(tx *types.Transaction) bool {
 	if pool.reachBaseFee == nil {
 		return true

@@ -26,25 +26,6 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 )
 
-// ReachBaseFee returns the lowest fee cap at most the given number of fee jumps
-// below a base fee, a jump being a factor of 1.125: the smallest integer at or
-// above baseFee / 1.125^jumps. A jump is about the most the base fee can rise in
-// one block, an eighth, so after a head with a base fee, the next block pays at
-// least about one jump below the base fee it has on the head, whether it is
-// built on the head or on the head's parent. A nil base fee, as before EIP-1559,
-// gives nil.
-func ReachBaseFee(baseFee *big.Int, jumps uint8) *big.Int {
-	if baseFee == nil {
-		return nil
-	}
-	// baseFee * 8^jumps / 9^jumps, rounded up
-	den := new(big.Int).Exp(big.NewInt(9), big.NewInt(int64(jumps)), nil)
-	num := new(big.Int).Lsh(baseFee, 3*uint(jumps))
-	num.Add(num, den)
-	num.Sub(num, big.NewInt(1))
-	return num.Quo(num, den)
-}
-
 // Fees are the base fee and the blob fee of a block, nil where it has none.
 type Fees struct {
 	BaseFee *big.Int

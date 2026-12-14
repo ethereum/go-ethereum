@@ -84,11 +84,18 @@ type announceTest struct {
 }
 
 func newAnnounceTest(t *testing.T, config *params.ChainConfig, poolConfig Config) *announceTest {
+	return newAnnounceTestOn(t, config, poolConfig, nil)
+}
+
+// newAnnounceTestOn starts the pool on the given head, or on the chain's if nil.
+func newAnnounceTestOn(t *testing.T, config *params.ChainConfig, poolConfig Config, head *types.Header) *announceTest {
 	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
 	blockchain := newTestBlockChain(config, 10000000, statedb, new(event.Feed))
-
+	if head == nil {
+		head = blockchain.CurrentBlock()
+	}
 	pool := New(poolConfig, blockchain)
-	if err := pool.Init(poolConfig.PriceLimit, blockchain.CurrentBlock(), newReserver()); err != nil {
+	if err := pool.Init(poolConfig.PriceLimit, head, newReserver()); err != nil {
 		t.Fatalf("failed to init the pool: %v", err)
 	}
 	<-pool.initDoneCh
@@ -249,20 +256,21 @@ func TestDelayedAnnouncement(t *testing.T) {
 		steps []announceStep
 	}{
 		{
-			// With a base fee of 900 a fee cap of 800 is exactly one jump below
+			// At a base fee of 900 that the next block keeps, on the head or on
+			// its parent, a fee cap under 900 can't be included
 			name: "fee threshold",
 			steps: []announceStep{
 				{basefee: 900},
 				{
-					add:      []announceTx{{0, 0, 2000}, {1, 0, 900}, {2, 0, 800}, {3, 0, 799}, {4, 0, 1}},
-					announce: []announceTx{{0, 0, 2000}, {1, 0, 900}, {2, 0, 800}},
-					withheld: []announceTx{{3, 0, 799}, {4, 0, 1}},
+					add:      []announceTx{{0, 0, 2000}, {1, 0, 900}, {2, 0, 899}, {3, 0, 800}, {4, 0, 1}},
+					announce: []announceTx{{0, 0, 2000}, {1, 0, 900}},
+					withheld: []announceTx{{2, 0, 899}, {3, 0, 800}, {4, 0, 1}},
 				},
 			},
 		},
 		{
-			// After a full head at 800 the next block pays 900, and the
-			// threshold is 800
+			// After a full head at 800 the next block pays 900, but 800 if its
+			// proposer reorgs the head out and builds on its parent
 			name: "full head",
 			steps: []announceStep{
 				{basefee: 800, gas: full},
@@ -274,15 +282,15 @@ func TestDelayedAnnouncement(t *testing.T) {
 			},
 		},
 		{
-			// After an empty head at 1000 the next block pays 875, and the
-			// threshold is 778, rounded up from 777.8
+			// After an empty head at 1000 the next block pays 875 on it, and
+			// 1000 on its parent
 			name: "empty head",
 			steps: []announceStep{
 				{basefee: 1000, gas: empty},
 				{
-					add:      []announceTx{{0, 0, 778}, {1, 0, 777}},
-					announce: []announceTx{{0, 0, 778}},
-					withheld: []announceTx{{1, 0, 777}},
+					add:      []announceTx{{0, 0, 875}, {1, 0, 874}},
+					announce: []announceTx{{0, 0, 875}},
+					withheld: []announceTx{{1, 0, 874}},
 				},
 			},
 		},
@@ -314,16 +322,16 @@ func TestDelayedAnnouncement(t *testing.T) {
 					withheld: []announceTx{{0, 1, 700}, {0, 2, 900}, {0, 3, 100}, {0, 4, 900}, {1, 0, 100}},
 				},
 				{
-					basefee:  788, // 700 is still more than a jump below
+					basefee:  701, // 700 is still under the next block's base fee
 					withheld: []announceTx{{0, 1, 700}, {0, 2, 900}, {0, 3, 100}, {0, 4, 900}, {1, 0, 100}},
 				},
 				{
-					basefee:  787,
+					basefee:  700,
 					announce: []announceTx{{0, 1, 700}, {0, 2, 900}},
 					withheld: []announceTx{{0, 3, 100}, {0, 4, 900}, {1, 0, 100}},
 				},
 				{
-					basefee:  112,
+					basefee:  100,
 					announce: []announceTx{{0, 3, 100}, {0, 4, 900}, {1, 0, 100}},
 					withheld: nil,
 				},
@@ -400,7 +408,7 @@ func TestDelayedAnnouncement(t *testing.T) {
 					withheld: []announceTx{{0, 0, 1000}, {0, 1, 900}, {0, 2, 2000}},
 				},
 				{
-					basefee:  1125,
+					basefee:  1000,
 					announce: []announceTx{{0, 0, 1000}},
 					withheld: []announceTx{{0, 1, 900}, {0, 2, 2000}},
 				},
@@ -743,10 +751,11 @@ func TestDelayedAnnouncementRandom(t *testing.T) {
 	}
 }
 
-// Tests the base fee the rule goes by around the London fork: the next block's
-// is the initial base fee from the last head before the fork, also for a pool
-// started there, it follows a London head, and there is none again after a
-// reset back to a head before the fork.
+// Tests the base fee the rule goes by around the London fork: there is none at
+// the last head before the fork, as a block replacing that head would have no
+// base fee, also for a pool started there; it follows a London head, also for a
+// pool started on one; and there is none again after a reset back to a head
+// before the fork.
 func TestDelayedAnnouncementLondonFork(t *testing.T) {
 	t.Parallel()
 
@@ -762,7 +771,13 @@ func TestDelayedAnnouncementLondonFork(t *testing.T) {
 	early.LondonBlock = big.NewInt(1)
 	test := newAnnounceTest(t, &early, config)
 	test.add([]announceTx{{0, 0, 1}})
-	check(test, "started before the fork", []announceTx{{0, 0, 1}})
+	check(test, "started before the fork", nil)
+
+	// A pool started on a London head withholds at once
+	test = newAnnounceTestOn(t, &early, config, &types.Header{Number: big.NewInt(1), Difficulty: common.Big0,
+		GasLimit: 10000000, GasUsed: 10000000 / params.DefaultElasticityMultiplier, BaseFee: big.NewInt(params.InitialBaseFee)})
+	test.add([]announceTx{{0, 0, 1}})
+	check(test, "started on a London head", []announceTx{{0, 0, 1}})
 
 	// A pool that crosses the fork, and is reset back over it
 	late := *params.TestChainConfig
@@ -770,12 +785,13 @@ func TestDelayedAnnouncementLondonFork(t *testing.T) {
 	test = newAnnounceTest(t, &late, config)
 	test.head(0, nil, nil)
 	test.add([]announceTx{{1, 0, 1}})
-	check(test, "on the last head before the fork", []announceTx{{1, 0, 1}})
+	check(test, "on the last head before the fork", nil)
 
 	gasLimit := test.pool.currentHead.Load().GasLimit
 	<-test.pool.requestReset(nil, &types.Header{Number: big.NewInt(2), Difficulty: common.Big0, GasLimit: gasLimit,
 		GasUsed: gasLimit / params.DefaultElasticityMultiplier, BaseFee: big.NewInt(params.InitialBaseFee)})
-	check(test, "on the first London head", []announceTx{{1, 0, 1}})
+	test.add([]announceTx{{2, 0, 1}})
+	check(test, "on the first London head", []announceTx{{1, 0, 1}, {2, 0, 1}})
 
 	<-test.pool.requestReset(nil, &types.Header{Number: big.NewInt(0), Difficulty: common.Big0, GasLimit: gasLimit})
 	check(test, "reset back before the fork", nil)
