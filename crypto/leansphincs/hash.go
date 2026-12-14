@@ -51,25 +51,23 @@ const (
 	addressKeys      byte = 9 // PRF: derives public seed P and message PRF key from seed
 )
 
-// Layout of hasher.buf — a single reusable scratch buffer shared by all
-// tweakable Keccak-256 calls (to avoid heap allocations):
-//
-//   - Bytes [0..40) are the fixed 40-byte header: P (18B) || address (22B)
-//     (called ADRSc in FIPS 205 Section 11.2).
-//   - Bytes [40..) (starting at offPayload) are the variable payload slot,
-//     whose contents depend on address.type:
-//       * addressChain (0):     1 chain node (18B)
-//       * addressWotsPk (1):    36 WOTS+C chain ends (648B, max payload)
-//       * addressTree (2):      left (18B) || right (18B) Merkle children (36B)
-//       * addressForsTree (3):  1 FORS secret (18B) or left || right (36B)
-//       * addressForsRoots (4): 16 FORS tree roots (288B)
-//       * addressEncoding (7):  msgNode (18B) || counter (4B) (22B)
+// hasher.buf is the reusable input buffer for tweakable Keccak-256 hashes.
+// Its 40-byte header holds P (18B) and ADRSc (22B, FIPS 205 Section 11.2).
 //
 //	+---------+--------------------------------------------------------------+---------------+
 //	| P (18B) |                   address (22B, big-endian)                  | payload (var) |
 //	| [0..18) | layer(1) | tree(8) | type(1) | keyPair(4) | word2(4)|word3(4)| [40..40+len)  |
 //	+---------+----------+---------+---------+------------+---------+--------+---------------+
 //	0         18         19        27        28           32        36       40
+//
+// The payload starts at offPayload and depends on the address type.
+//
+//	addressChain     (0)  1 chain node (18B)
+//	addressWotsPk    (1)  36 WOTS+C chain ends (648B, max payload)
+//	addressTree      (2)  left and right Merkle child hashes (36B)
+//	addressForsTree  (3)  FORS leaf secret (18B) or left and right child hashes (36B)
+//	addressForsRoots (4)  16 FORS tree roots (288B)
+//	addressEncoding  (7)  msgNode (18B) followed by counter (4B)
 const (
 	offLayer   = n
 	offTree    = n + 1
