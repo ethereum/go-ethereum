@@ -48,10 +48,10 @@ const (
 	// least 16 active blocks, and the peer loses it when the deliveries stop.
 	MinLatencyActivity = 0.2
 	// latencyResetThreshold is the activity below which a peer's latency
-	// average restarts from its next sample. A new peer starts below it, and
-	// a silent one falls below it ~75 minutes after losing eligibility, so a
-	// fast average from an earlier active period can't be re-armed by
-	// rebuilding activity alone.
+	// average starts over: its next reply seeds it again. A new peer starts
+	// below it, and a silent one falls below it ~75 minutes after losing
+	// eligibility, so a fast average from an earlier active period can't be
+	// re-armed by rebuilding activity alone.
 	latencyResetThreshold = 0.001
 )
 
@@ -127,9 +127,9 @@ func (s *Stats) NotifyRequestResult(peer string, latency time.Duration, timeout 
 	if ps == nil {
 		return
 	}
-	if ps.latencyActivity < latencyResetThreshold {
-		// A peer without recent activity, new or back from a long silence,
-		// restarts its average from this sample.
+	if ps.latencyActivity < latencyResetThreshold && !ps.deliveredThisBlock {
+		// A peer without recent replies, new or back from a long silence,
+		// restarts its average from each sample until its next reply.
 		ps.requestLatencyEMA = latency
 	} else {
 		ps.requestLatencyEMA = time.Duration(

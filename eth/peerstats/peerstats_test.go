@@ -150,8 +150,8 @@ func TestLatencyActivity(t *testing.T) {
 
 // TestLatencyRestartsAfterSilence verifies that a peer whose activity has
 // decayed below latencyResetThreshold restarts its latency average from its
-// next sample, instead of blending it into the fast average of its earlier
-// active period.
+// next reply, instead of blending it into the fast average of its earlier
+// active period, and that later samples blend in again.
 func TestLatencyRestartsAfterSilence(t *testing.T) {
 	s := newStats("peerA")
 	s.NotifyRequestResult("peerA", 50*time.Millisecond, false)
@@ -165,5 +165,10 @@ func TestLatencyRestartsAfterSilence(t *testing.T) {
 	s.NotifyRequestResult("peerA", 300*time.Millisecond, false)
 	if got := s.GetAllPeerStats()["peerA"].RequestLatencyEMA; got != 300*time.Millisecond {
 		t.Fatalf("EMA after silence: got %v, want 300ms", got)
+	}
+	// A timeout before the next block blends in: 0.99*300ms + 0.01*5s = 347ms.
+	s.NotifyRequestResult("peerA", 5*time.Second, true)
+	if got := s.GetAllPeerStats()["peerA"].RequestLatencyEMA; got < 346*time.Millisecond || got > 348*time.Millisecond {
+		t.Fatalf("EMA after a timeout: got %v, want 347ms", got)
 	}
 }
