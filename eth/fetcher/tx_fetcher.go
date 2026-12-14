@@ -152,7 +152,7 @@ type txDelivery struct {
 	metas     []txDeliveryMeta         // Batch of metadata associated with the delivered hashes
 	direct    bool                     // Whether this is a direct reply or a broadcast
 	accepted  map[common.Hash]struct{} // Delivered tx hashes newly accepted by the pool
-	arrival   mclock.AbsTime           // When the batch reached Enqueue, before local processing
+	arrival   mclock.AbsTime           // When the batch reached Enqueue
 	violation error                    // Whether we encountered a protocol violation
 }
 
@@ -214,7 +214,7 @@ type TxFetcher struct {
 	fetchTxs        func(string, []common.Hash) error                      // Retrieves a set of txs from a remote peer
 	dropPeer        func(string)                                           // Drops a peer in case of announcement violation
 	onAccepted      func(peer string, hashes []common.Hash)                // Optional: notified with accepted tx hashes per peer
-	onRequestResult func(peer string, latency time.Duration, timeout bool) // Optional: notified per timed-out request and per delivery with pool-accepted txs
+	onRequestResult func(peer string, latency time.Duration, timeout bool) // Optional: notified of request latencies and timeouts
 
 	buffer *blobpool.BlobBuffer
 
@@ -362,8 +362,8 @@ type deliveryMetrics struct {
 // direct request replies. The differentiation is important so the fetcher can
 // re-schedule missing transactions as soon as possible.
 func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction, direct bool) error {
-	// Note the arrival before validating and inserting the transactions, so
-	// a request's latency sample does not include our own processing time.
+	// Note the arrival before processing, so a request's latency doesn't
+	// include our own processing time.
 	arrival := f.clock.Now()
 
 	var violation error
@@ -769,11 +769,8 @@ func (f *TxFetcher) loop() {
 			// could also penalize (Drop), but there's nothing to gain, and if could
 			// possibly further increase the load on it.
 			for peer, req := range f.requests {
-				// Skip requests that already timed out and are kept dangling
-				// (hashes == nil). Their timeout was accounted for once when
-				// they first expired; re-processing them on every later tick
-				// would re-fire the timeout sample and re-increment the
-				// slow-peer gauge for a single unanswered request.
+				// Skip the requests that have already timed out and are kept
+				// dangling, so that they are counted only once.
 				if req.hashes == nil {
 					continue
 				}
@@ -809,11 +806,6 @@ func (f *TxFetcher) loop() {
 					// Keep track of the request as dangling, but never expire
 					f.requests[peer].hashes = nil
 					txFetcherSlowPeers.Inc(1)
-					// Record the request as a timeout-latency sample. The slow
-					// EMA in the consumer counts timeouts as the timeout value
-					// itself, so a peer that times out repeatedly drags its
-					// score down without us having to wait for an eventual
-					// (possibly never-arriving) reply.
 					if f.onRequestResult != nil {
 						f.onRequestResult(peer, txFetchTimeout, true)
 					}
@@ -914,13 +906,8 @@ func (f *TxFetcher) loop() {
 					log.Warn("Unexpected transaction delivery", "peer", delivery.origin)
 					break
 				}
-				// A reply earns a latency sample only if the pool accepted at
-				// least one of the hashes we actually requested. Checking the
-				// accepted set against req.hashes (not merely "delivered a
-				// requested hash" or "accepted some tx") closes the farming
-				// vector: a peer cannot earn protection by answering fetches
-				// with unrelated accepted txs, nor with requested-but-rejected
-				// (duplicate/underpriced) ones.
+				// A reply counts for latency only if the pool accepted a tx we
+				// asked this peer for. Unrequested or rejected txs earn nothing.
 				acceptedRequested := false
 				for _, hash := range req.hashes {
 					if _, ok := delivery.accepted[hash]; ok {
@@ -931,15 +918,10 @@ func (f *TxFetcher) loop() {
 				if req.hashes == nil {
 					txFetcherSlowPeers.Dec(1)
 					txFetcherSlowWait.Update(time.Duration(f.clock.Now() - req.time).Nanoseconds())
-					// Already counted as a timeout sample at the timeout site;
-					// don't double-record on eventual delivery.
 				} else if f.onRequestResult != nil && acceptedRequested && delivery.arrival > req.time {
-					// In-time delivery that answered our request with at least
-					// one pool-accepted requested tx. Measure the round trip to
-					// the reply's arrival in Enqueue, so the time spent
-					// validating and inserting it is not charged to the peer.
-					// A reply cannot arrive before its request, and peerstats
-					// expects positive samples, so anything else is skipped.
+					// Measure the latency until the reply reached Enqueue,
+					// skipping replies older than the request. A request that
+					// timed out was reported at its timeout.
 					f.onRequestResult(delivery.origin, time.Duration(delivery.arrival-req.time), false)
 				}
 				delete(f.requests, delivery.origin)

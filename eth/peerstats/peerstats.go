@@ -35,27 +35,17 @@ const (
 	// sustained contribution over long windows, not recent bursts.
 	// Half-life ≈ 6930 chain heads (~23 hours on 12s blocks).
 	finalizedEMAAlpha = 0.0001
-	// EMA smoothing factor for per-request latency average. Slow on purpose:
-	// short bursts shouldn't shift the score, sustained behavior should.
-	// Half-life ≈ ln(0.5)/ln(0.99) ≈ 69 samples.
+	// EMA smoothing factor for the request latency. Slow on purpose, so a
+	// short burst doesn't move the score (half-life ~69 samples).
 	latencyEMAAlpha = 0.01
-	// EMA smoothing factor for the per-block delivery-presence rate.
-	// Half-life ≈ 50 chain heads (~10 minutes on 12s blocks): eligibility
-	// for latency protection must be continuously maintained at roughly
-	// this cadence, it cannot be front-loaded in a burst and then held.
+	// EMA smoothing factor for the latency activity, the fraction of recent
+	// blocks in which a peer made an accepted delivery (half-life ~50 blocks,
+	// ~10 minutes).
 	latencyActivityAlpha = 0.014
-	// MinLatencyActivity is the minimum sustained delivery-presence rate a
-	// peer must maintain for its RequestLatencyEMA to be considered for
-	// protection. LatencyActivity is an EMA of a per-block 0/1 signal
-	// (did the peer make ≥1 accepted delivery this block), so it is a
-	// fraction of recent blocks in which the peer was useful; 0.2 ≈ active
-	// in one block in five. Capping the per-block contribution at 1 is what
-	// makes eligibility unforgeable by a burst: a single block of activity
-	// contributes at most latencyActivityAlpha, so clearing the gate takes
-	// ~15 active blocks regardless of how many deliveries land in any one.
-	// This replaces both an absolute sample count (front-loadable) and a
-	// last-sample staleness check (maintainable with one sample per window):
-	// a decaying rate expires on its own and demands sustained useful work.
+	// MinLatencyActivity is the activity a peer needs for its latency to count
+	// for protection: an accepted delivery in about one block in five. A block
+	// counts once however many deliveries it has, so reaching it takes at
+	// least 16 active blocks, and the peer loses it when the deliveries stop.
 	MinLatencyActivity = 0.2
 	// latencyResetThreshold is the activity below which a peer's latency
 	// average restarts from its next sample. A new peer starts below it, and
@@ -69,8 +59,8 @@ const (
 type PeerStats struct {
 	RecentFinalized   float64       // EMA of per-block finalization credits (slow)
 	RecentIncluded    float64       // EMA of per-block inclusions (fast)
-	RequestLatencyEMA time.Duration // Slow EMA of tx-request response latency (timeouts count as the timeout value)
-	LatencyActivity   float64       // EMA of per-block delivery presence (eligibility gate for latency protection)
+	RequestLatencyEMA time.Duration // EMA of tx request latency (slow), a timeout counts as the timeout
+	LatencyActivity   float64       // EMA of blocks with an accepted delivery, gates latency protection
 }
 
 // peerStats is the internal mutable state per peer.
@@ -79,7 +69,7 @@ type peerStats struct {
 	recentIncluded     float64
 	requestLatencyEMA  time.Duration
 	latencyActivity    float64
-	deliveredThisBlock bool // saw ≥1 accepted delivery since the last NotifyBlock
+	deliveredThisBlock bool // accepted delivery since the last NotifyBlock
 }
 
 // Stats tracks the scores of the connected peers.
@@ -115,11 +105,7 @@ func (s *Stats) NotifyBlock(inclusions, finalized map[string]int) {
 		ps.recentIncluded = (1-emaAlpha)*ps.recentIncluded + emaAlpha*float64(inclusions[peer])
 		ps.recentFinalized = (1-finalizedEMAAlpha)*ps.recentFinalized + finalizedEMAAlpha*float64(finalized[peer])
 
-		// Fold this block's delivery-presence bit (0 or 1) into the activity
-		// rate, then let it decay like the other per-block EMAs. Capping at a
-		// single bit per block — rather than the raw delivery count — is what
-		// prevents a burst (or a backlog accumulated across a chain-head
-		// stall) from buying eligibility that then coasts on decay.
+		// Count a block with deliveries once, so a burst can't buy eligibility.
 		sample := 0.0
 		if ps.deliveredThisBlock {
 			sample = 1.0
@@ -129,16 +115,10 @@ func (s *Stats) NotifyBlock(inclusions, finalized map[string]int) {
 	}
 }
 
-// NotifyRequestResult records a tx-request outcome for the given peer.
-// latency is the round-trip time (for timeouts, pass the timeout value).
-// timeout indicates whether the request timed out rather than receiving an
-// accepted delivery (the fetcher only reports non-timeout results for
-// deliveries with ≥1 pool-accepted tx). Both cases update the latency EMA —
-// timeouts blend in the timeout value, which is the peer's standing penalty —
-// but only accepted deliveries feed the activity rate that gates protection,
-// so a peer cannot become protection-eligible by timing out. Ignored for
-// peers not currently registered (e.g. a result that races in after the peer
-// disconnected).
+// NotifyRequestResult records the outcome of a tx request: the latency of a
+// reply with accepted txs, or the timeout if the request timed out. Both update
+// the latency EMA, but only replies count as activity, so a peer can't become
+// eligible for protection by timing out.
 func (s *Stats) NotifyRequestResult(peer string, latency time.Duration, timeout bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

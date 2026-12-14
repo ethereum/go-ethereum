@@ -75,13 +75,8 @@ var protectionCategories = []protectionCategory{
 	{func(s peerstats.PeerStats) float64 { return s.RecentFinalized }, inclusionProtectionFrac}, // Recent finalized
 	{func(s peerstats.PeerStats) float64 { return s.RecentIncluded }, inclusionProtectionFrac},  // Recent included
 	{func(s peerstats.PeerStats) float64 { // Request latency
-		// Low-latency peers rank higher. Eligibility requires a sustained
-		// rate of accepted-delivery samples (block-decayed EMA): scoring 0
-		// here lets the `score > 0` filter exclude peers whose EMA rests on
-		// too little, too old, or front-loaded evidence — eligibility
-		// expires on its own when the useful work stops. Peers whose EMA
-		// approaches the fetch timeout score tiny-but-positive via the
-		// reciprocal; per-pool top-N pushes faster peers ahead of them.
+		// Lower latency scores higher. Peers that don't deliver regularly
+		// score zero, which excludes them from this category.
 		if s.LatencyActivity < peerstats.MinLatencyActivity {
 			return 0
 		}
