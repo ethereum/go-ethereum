@@ -95,9 +95,17 @@ func newHasher(pubSeed []byte) *hasher {
 	return h
 }
 
-// setAddress writes the 22-byte tree address into h.buf[18:40].
-// For WOTS+C chain hashes, word2 is chainIdx and word3 is chainPos.
-// For Merkle / FORS tree hashes, word2 is height and word3 is nodeIdx.
+// setAddress writes the 22-byte compressed address into h.buf[18:40] as specified by
+// adrs layer tree typ keypair word2 word3 in Scheme/Spec.lean. The fields are
+// big-endian and occupy 1, 8, 1, 4, 4 and 4 bytes respectively. Lean defaults
+// omitted keypair, word2 and word3 arguments to zero.
+//
+// layer is the hypertree layer (0 = bottom, 1 = middle, 2 = top).
+// tree is the tree index within that layer. The top layer has only tree 0.
+// leaf is the leaf index within that tree. For leaf-specific addresses, callers
+// pass leaf as keyPair.
+//
+// https://github.com/ethereum/lean-sphincs/blob/a6d1db60a25539857124079b45ddc0c08d9fca65/formal/Scheme/Spec.lean#L102-L105
 func (h *hasher) setAddress(layer byte, tree uint64, typ byte, keyPair, word2, word3 uint32) {
 	h.buf[offLayer] = layer
 	binary.BigEndian.PutUint64(h.buf[offTree:], tree)

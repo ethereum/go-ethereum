@@ -52,6 +52,8 @@ const (
 // into 36 4-bit chain positions (most-significant nibble first), returning the
 // digits and their sum.
 func (h *hasher) digits(layer byte, tree uint64, leaf uint32, msgNode *node, counter []byte) (chainDigits [chains]byte, sum int) {
+	// layer=layer, tree=tree, typ=ENCODING,
+	// keypair=leaf, word2=0, word3=0.
 	h.setAddress(layer, tree, addressEncoding, leaf, 0, 0)
 	copy(h.buf[offPayload:], msgNode[:])
 	copy(h.buf[offPayload+n:], counter)
@@ -72,6 +74,8 @@ func (h *hasher) digits(layer byte, tree uint64, leaf uint32, msgNode *node, cou
 // under addressChain with word2 = chainIdx and word3 = pos.
 func (h *hasher) chain(layer byte, tree uint64, leaf, chainIdx uint32, currNode node, fromPos, toPos byte) node {
 	for pos := fromPos; pos < toPos; pos++ {
+		// layer=layer, tree=tree, typ=CHAIN,
+		// keypair=leaf, word2=chainIdx, word3=pos.
 		h.setAddress(layer, tree, addressChain, leaf, chainIdx, uint32(pos))
 		currNode = h.thNode(&currNode)
 	}
@@ -81,6 +85,8 @@ func (h *hasher) chain(layer byte, tree uint64, leaf, chainIdx uint32, currNode 
 // wotsStarts derives all 36 secret chain start nodes (position 0, 18 bytes each)
 // for the one-time key at (layer, tree, leaf) via SHAKE256(P || address || seed).
 func (h *hasher) wotsStarts(seed []byte, layer byte, tree uint64, leaf uint32) (starts [chains * n]byte) {
+	// layer=layer, tree=tree, typ=WOTS_PRF,
+	// keypair=leaf, word2=0, word3=0.
 	h.setAddress(layer, tree, addressWotsPrf, leaf, 0, 0)
 	h.secrets(seed, starts[:])
 	return starts
@@ -89,6 +95,8 @@ func (h *hasher) wotsStarts(seed []byte, layer byte, tree uint64, leaf uint32) (
 // wotsPkFromEnds compresses the 36 chain end nodes (position 15, 648 bytes total)
 // of a one-time key into a single 18-byte Merkle leaf public key.
 func (h *hasher) wotsPkFromEnds(layer byte, tree uint64, leaf uint32, ends *[chains * n]byte) node {
+	// layer=layer, tree=tree, typ=WOTS_PK,
+	// keypair=leaf, word2=0, word3=0.
 	h.setAddress(layer, tree, addressWotsPk, leaf, 0, 0)
 	copy(h.buf[offPayload:], ends[:])
 	return h.th(chains * n)

@@ -51,12 +51,17 @@ const (
 //	height 10 (   1 root/tree ): tree 0 -> [0],       tree 1 -> [1], ..., tree 15 -> [15]
 func (h *hasher) setForsAddress(htTree uint64, htLeaf, forsTreeIdx, height, nodeIdx uint32) {
 	flatNodeIdx := forsTreeIdx<<(forsHeight-height) + nodeIdx
+
+	// layer=0, tree=htTree, typ=FORS_TREE, keypair=htLeaf,
+	// word2=height, word3=flatNodeIdx (c * 2^(A - z) + i in the spec).
 	h.setAddress(0, htTree, addressForsTree, htLeaf, height, flatNodeIdx)
 }
 
 // forsPkFromRoots compresses the 16 FORS Merkle tree roots (288 bytes) into
 // the single 18-byte FORS public key signed by layer-0 WOTS+C.
 func (h *hasher) forsPkFromRoots(htTree uint64, htLeaf uint32, roots *[forsTrees * n]byte) node {
+	// layer=0, tree=htTree, typ=FORS_ROOTS,
+	// keypair=htLeaf, word2=0, word3=0.
 	h.setAddress(0, htTree, addressForsRoots, htLeaf, 0, 0)
 	copy(h.buf[offPayload:], roots[:])
 	return h.th(forsTrees * n)
@@ -100,6 +105,9 @@ func (h *hasher) forsSign(dst, seed []byte, htTree uint64, htLeaf uint32, leafIn
 		//    SHAKE256 stream, keyed by the flat index of this tree's 0th leaf
 		//    (forsTreeIdx * 2^10 = 0, 1024, 2048, ...).
 		firstLeafFlatIdx := forsTreeIdx << forsHeight
+
+		// layer=0, tree=htTree, typ=FORS_PRF, keypair=htLeaf,
+		// word2=0, word3=firstLeafFlatIdx (c * 2^A in the spec).
 		h.setAddress(0, htTree, addressForsPrf, htLeaf, 0, firstLeafFlatIdx)
 		h.secrets(seed, treeSecrets[:])
 

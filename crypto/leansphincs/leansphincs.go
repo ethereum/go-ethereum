@@ -175,6 +175,8 @@ func verify(h *hasher, pubKey, msg, sig []byte) bool {
 		authPathSize := int(layerHeights[layer]) * n
 		authPath := sig[sigOffset : sigOffset+authPathSize]
 		currRoot = h.climb(wotsLeaf, leaf, authPath, func(height, nodeIdx uint32) {
+			// layer=layer, tree=tree, typ=TREE, keypair=0,
+			// word2=height, word3=nodeIdx.
 			h.setAddress(byte(layer), tree, addressTree, 0, height, nodeIdx)
 		})
 		sigOffset += authPathSize
@@ -222,6 +224,8 @@ func GenerateKey(seed []byte, profile Profile) (*PrivateKey, error) {
 	h := newHasher(nil)
 	copy(h.buf[:n], tag)
 	h.buf[n-1] = byte(profile)
+
+	// layer=0, tree=0, typ=KEYS, keypair=0, word2=0, word3=0.
 	h.setAddress(0, 0, addressKeys, 0, 0, 0)
 
 	var derivedKeys [n + 32]byte
@@ -240,6 +244,8 @@ func GenerateKey(seed []byte, profile Profile) (*PrivateKey, error) {
 		leaves[leafIdx] = h.wotsPk(seed, topLayer, 0, uint32(leafIdx))
 	}
 	setTopAddress := func(height, nodeIdx uint32) {
+		// layer=topLayer (2), tree=0, typ=TREE, keypair=0,
+		// word2=height, word3=nodeIdx.
 		h.setAddress(topLayer, 0, addressTree, 0, height, nodeIdx)
 	}
 	k.kept = h.merkleize(leaves, setTopAddress)
@@ -250,6 +256,7 @@ func GenerateKey(seed []byte, profile Profile) (*PrivateKey, error) {
 	// 18-byte "surrogate" right-sibling nodes from seed (addressSurrogate) to
 	// climb from height 10 up to the height-18 master root.
 	if topHeight := Profile(layerHeights[topLayer]); profile < topHeight {
+		// layer=topLayer (2), tree=0, typ=SURROGATE, keypair=0, word2=0, word3=0.
 		h.setAddress(topLayer, 0, addressSurrogate, 0, 0, 0)
 		surrogateBytes := make([]byte, int(topHeight-profile)*n)
 		h.secrets(seed, surrogateBytes)
@@ -350,6 +357,8 @@ func (k *PrivateKey) Sign(msg []byte) ([]byte, error) {
 			leaves[leafIdx] = h.wotsPk(seed, byte(layer), tree, uint32(leafIdx))
 		}
 		levels := h.merkleize(leaves, func(height, nodeIdx uint32) {
+			// layer=layer, tree=tree, typ=TREE, keypair=0,
+			// word2=height, word3=nodeIdx.
 			h.setAddress(byte(layer), tree, addressTree, 0, height, nodeIdx)
 		})
 		sig = path(sig, levels, leaf)
