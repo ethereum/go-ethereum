@@ -147,13 +147,13 @@ type txRequest struct {
 // txDelivery is the notification that a batch of transactions have been added
 // to the pool and should be untracked.
 type txDelivery struct {
-	origin    string           // Identifier of the peer originating the notification
-	hashes    []common.Hash    // Batch of transaction hashes having been delivered
-	metas     []txDeliveryMeta // Batch of metadata associated with the delivered hashes
-	direct    bool             // Whether this is a direct reply or a broadcast
-	accepted  []common.Hash    // Delivered tx hashes newly accepted by the pool
-	arrival   mclock.AbsTime   // When the batch reached Enqueue, before local processing
-	violation error            // Whether we encountered a protocol violation
+	origin    string                   // Identifier of the peer originating the notification
+	hashes    []common.Hash            // Batch of transaction hashes having been delivered
+	metas     []txDeliveryMeta         // Batch of metadata associated with the delivered hashes
+	direct    bool                     // Whether this is a direct reply or a broadcast
+	accepted  map[common.Hash]struct{} // Delivered tx hashes newly accepted by the pool
+	arrival   mclock.AbsTime           // When the batch reached Enqueue, before local processing
+	violation error                    // Whether we encountered a protocol violation
 }
 
 // txDrop is the notification that a peer has disconnected.
@@ -392,8 +392,11 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 	var (
 		added       = make([]common.Hash, 0, len(txs))
 		metas       = make([]txDeliveryMeta, 0, len(txs))
-		acceptedAll []common.Hash
+		acceptedAll map[common.Hash]struct{} // Only kept for direct replies
 	)
+	if direct {
+		acceptedAll = make(map[common.Hash]struct{})
+	}
 	// proceed in batches
 	for i := 0; i < len(txs); i += addTxsBatchSize {
 		end := i + addTxsBatchSize
@@ -429,6 +432,9 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 		for j, err := range errs {
 			if err == nil {
 				accepted = append(accepted, batch[j].Hash())
+				if direct {
+					acceptedAll[batch[j].Hash()] = struct{}{}
+				}
 			}
 			if errors.Is(err, txpool.ErrKZGVerificationError) || errors.Is(err, txpool.ErrSidecarFormatError) {
 				// KZG verification failed, terminate transaction processing immediately.
@@ -461,11 +467,8 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 		otherreject, nocapacity := f.handleAddErrors(hashes, errs, metrics)
 
 		// Notify the tracker which txs from this peer were accepted.
-		if len(accepted) > 0 {
-			acceptedAll = append(acceptedAll, accepted...)
-			if f.onAccepted != nil {
-				f.onAccepted(peer, accepted)
-			}
+		if f.onAccepted != nil && len(accepted) > 0 {
+			f.onAccepted(peer, accepted)
 		}
 		// If more than 25% of the batch was refused, sleep a bit to throttle
 		// the peer. Capacity refusals count towards this (the backpressure is
@@ -919,16 +922,10 @@ func (f *TxFetcher) loop() {
 				// with unrelated accepted txs, nor with requested-but-rejected
 				// (duplicate/underpriced) ones.
 				acceptedRequested := false
-				if len(delivery.accepted) > 0 {
-					accepted := make(map[common.Hash]struct{}, len(delivery.accepted))
-					for _, hash := range delivery.accepted {
-						accepted[hash] = struct{}{}
-					}
-					for _, hash := range req.hashes {
-						if _, ok := accepted[hash]; ok {
-							acceptedRequested = true
-							break
-						}
+				for _, hash := range req.hashes {
+					if _, ok := delivery.accepted[hash]; ok {
+						acceptedRequested = true
+						break
 					}
 				}
 				if req.hashes == nil {
