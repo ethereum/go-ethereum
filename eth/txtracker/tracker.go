@@ -14,14 +14,12 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with the go-ethereum library. If not, see <http://www.gnu.org/licenses/>.
 
-// Package txtracker maps accepted transactions to their delivering peer
-// and observes chain-head and finalization events to emit per-block
-// per-peer signals to a StatsConsumer (typically eth/peerstats).
+// Package txtracker provides minimal per-peer transaction inclusion tracking.
 //
-// The tracker owns the tx-hash → deliverer mapping with FIFO eviction,
-// a chain-head subscription goroutine, and the computation of per-block
-// inclusion counts and finalization credits. It does NOT maintain
-// per-peer aggregates — that is peerstats' job.
+// It records which peer delivered each accepted transaction (via NotifyAccepted)
+// and monitors the chain for inclusion and finalization events. On every chain
+// head it reports how many of each peer's transactions were included, and how
+// many were finalized, to a StatsConsumer (eth/peerstats).
 package txtracker
 
 import (
@@ -49,16 +47,10 @@ type Chain interface {
 	CurrentFinalBlock() *types.Header
 }
 
-// StatsConsumer receives per-block signals about peer inclusion and
-// finalization. The tracker invokes NotifyBlock exactly once per handled chain
-// head, AFTER releasing its own lock, with:
-//
-//   - inclusions: per-peer count of transactions in the head block
-//   - finalized:  per-peer count of transactions in blocks that became
-//     finalized since the previous call (possibly zero-range)
-//
-// Either map may be empty but the map itself is never nil when called.
-// NotifyBlock must not call back into the tracker.
+// StatsConsumer receives the tracker's per-peer counts once per chain head:
+// inclusions counts each peer's transactions in the head block, finalized its
+// transactions in blocks finalized since the previous call. The maps are never
+// nil. The tracker doesn't hold its lock during the call.
 type StatsConsumer interface {
 	NotifyBlock(inclusions, finalized map[string]int)
 }
@@ -81,8 +73,8 @@ type TxInfo struct {
 	BlockHash common.Hash
 }
 
-// Tracker records which peer delivered each transaction and emits
-// per-block inclusion and finalization signals to a StatsConsumer.
+// Tracker records which peer delivered each transaction and reports their
+// inclusion and finalization to a StatsConsumer.
 type Tracker struct {
 	mu  sync.Mutex
 	txs lru.BasicLRU[common.Hash, *TxInfo] // tx hash -> tx info with lru eviction
@@ -110,8 +102,7 @@ func New() *Tracker {
 	}
 }
 
-// Start begins listening for chain head events. `consumer` receives
-// per-block signals.
+// Start begins listening for chain head events, reporting to consumer.
 func (t *Tracker) Start(chain Chain, consumer StatsConsumer) {
 	t.chain = chain
 	t.consumer = consumer
@@ -172,10 +163,8 @@ func (t *Tracker) loop() {
 	}
 }
 
-// handleChainHead computes per-peer deltas for the new head block and any
-// newly-finalized blocks, then hands them to the StatsConsumer AFTER
-// releasing t.mu. The lock-release-before-consumer pattern avoids any
-// cross-package lock ordering.
+// handleChainHead counts each peer's transactions in the new head block and in
+// the newly finalized blocks, and reports the counts to the consumer.
 func (t *Tracker) handleChainHead(ev core.ChainHeadEvent) {
 	// Fetch the head block by hash (not just number) to avoid using a
 	// reorged block if the tracker goroutine lags behind the chain.
@@ -185,12 +174,12 @@ func (t *Tracker) handleChainHead(ev core.ChainHeadEvent) {
 	}
 	t.mu.Lock()
 
-	// Count per-peer inclusions in this block, and record (BlockNum,
-	// BlockHash) on first inclusion so the iterate-t.txs finalization
-	// scan can find the entry later without re-reading the block. Skip
-	// txs whose delivery arrived at or after this block's slot — those
-	// are likely post-slot re-broadcasts of an already-mined tx, not
-	// genuine relay work.
+	// Count per-peer inclusions in this block for the inclusion EMA, and
+	// record (BlockNum, BlockHash) on first inclusion so the iterate-t.txs
+	// finalization scan can find the entry later without re-reading the
+	// block. Skip txs whose delivery arrived at or after this block's slot
+	// — those are likely post-slot re-broadcasts of an already-mined tx,
+	// not genuine relay work.
 	blockTime := block.Time()
 	blockNum := block.Number().Uint64()
 	blockHash := block.Hash()

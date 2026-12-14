@@ -29,9 +29,8 @@ func makePeers(n int) []*p2p.Peer {
 	return makePeersOffset(n, 0)
 }
 
-// makePeersOffset is like makePeers but shifts the node-ID byte and name index
-// by offset, so a second pool of peers in the same test gets distinct IDs that
-// don't collide with a makePeers(0-based) set.
+// makePeersOffset is like makePeers, but numbers the peers from offset, so two
+// pools in one test get distinct IDs.
 func makePeersOffset(n, offset int) []*p2p.Peer {
 	peers := make([]*p2p.Peer, n)
 	for i := range peers {

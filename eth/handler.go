@@ -521,9 +521,7 @@ func (h *handler) Start(maxPeers int) {
 	h.txFetcher.Start()
 	h.blobFetcher.Start()
 
-	// Start the transaction tracker; it emits per-block inclusion and
-	// finalization signals to peerStats, which the dropper queries for
-	// protection decisions.
+	// Start the transaction tracker (records tx deliveries, reports inclusions to peerStats).
 	h.txTracker.Start(h.chain, h.peerStats)
 
 	// start peer handler tracker

@@ -17,7 +17,6 @@
 package txtracker
 
 import (
-	"maps"
 	"math/big"
 	"sync"
 	"testing"
@@ -139,8 +138,7 @@ func makeTx(nonce uint64) *types.Transaction {
 	return types.NewTx(&types.LegacyTx{Nonce: nonce, GasPrice: big.NewInt(1), Gas: 21000})
 }
 
-// mockConsumer captures NotifyBlock invocations so tests can assert on the
-// signals the tracker emits.
+// mockConsumer records the counts the tracker reports.
 type mockConsumer struct {
 	mu      sync.Mutex
 	signals []signal
@@ -153,15 +151,10 @@ type signal struct {
 func (c *mockConsumer) NotifyBlock(inclusions, finalized map[string]int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// Clone so tests inspecting older signals aren't tripped up by later
-	// iterations mutating the same map (they don't today, but this keeps
-	// the assertion model simple).
-	c.signals = append(c.signals, signal{maps.Clone(inclusions), maps.Clone(finalized)})
+	c.signals = append(c.signals, signal{inclusions, finalized})
 }
 
-// last returns the most recent signal. It fails the test if the tracker has
-// emitted none, so an "expect zero" assertion cannot pass just because no
-// signal was sent.
+// last returns the most recent signal, and fails the test if there is none.
 func (c *mockConsumer) last(t *testing.T) signal {
 	t.Helper()
 	c.mu.Lock()

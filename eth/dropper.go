@@ -42,9 +42,9 @@ const (
 	// dropping when no more peers can be added. Larger numbers result in more
 	// aggressive drop behavior.
 	peerDropThreshold = 0
-	// Fraction of inbound/dialed peers to protect per inclusion-based
-	// scoring category. The top inclusionProtectionFrac of each category
-	// (by score) are shielded from random dropping. 0.1 = top 10%.
+	// Fraction of inbound/dialed peers to protect based on inclusion stats.
+	// The top inclusionProtectionFrac of each category (by score) are
+	// shielded from random dropping. 0.1 = top 10%.
 	inclusionProtectionFrac = 0.1
 )
 
@@ -59,7 +59,7 @@ var (
 	dropSkipped = metrics.NewRegisteredMeter("eth/dropper/skipped", nil)
 )
 
-// Callback type to get per-peer quality statistics (inclusion and latency).
+// Callback type to get per-peer quality statistics.
 type getPeerStatsFunc func() map[string]peerstats.PeerStats
 
 // protectionCategory defines a peer scoring function and the fraction of peers
@@ -88,10 +88,10 @@ var protectionCategories = []protectionCategory{
 //   - Trusted and static peers are never dropped.
 //   - Recently connected peers are also protected from dropping to give them time
 //     to prove their value before being at risk of disconnection.
-//   - Some peers are protected from dropping based on their usefulness as
-//     tx-pool sources. Each pool (inbound/dialed) independently selects its
-//     top fraction of peers per scoring category — a slow EMA of finalized
-//     inclusions (~1-day half-life, rewards sustained long-term
+//   - Some peers are protected from dropping based on their contribution
+//     to the tx pool. Each pool (inbound/dialed) independently selects its
+//     top fraction of peers by a per-peer EMA score — a slow EMA of
+//     finalized inclusions (~1-day half-life, rewards sustained long-term
 //     contribution) and a fast EMA of recent block inclusions (rewards
 //     current activity). The union of all protected sets is shielded from
 //     random dropping, and the drop target is chosen randomly from the

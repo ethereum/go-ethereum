@@ -14,26 +14,12 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with the go-ethereum library. If not, see <http://www.gnu.org/licenses/>.
 
-// Package peerstats maintains per-peer quality metrics used by the peer
-// dropper to protect high-value peers from random disconnection.
+// Package peerstats keeps per-peer quality scores, which the peer dropper uses
+// to protect useful peers from random disconnection.
 //
-// The package is a passive accumulator: it exposes entry points for its
-// signal producers (txtracker for inclusion/finalization, the handler for
-// peer lifecycle) and a read-only snapshot for its consumer (the
-// dropper). It has no goroutine of its own — all mutation is serialized
-// by a single mutex.
-//
-// Peer lifecycle is explicit: an entry exists only between NotifyPeerConnect
-// and NotifyPeerDrop. Every other signal updates an existing entry and is
-// ignored for unknown peers, so a signal that races in after a disconnect (or
-// that names a peer which delivered txs before disconnecting) cannot create or
-// resurrect an entry. This bounds the map to currently-connected peers with no
-// separate sweep.
-//
-// Signal sources:
-//   - NotifyPeerConnect(peer) / NotifyPeerDrop(peer) — lifecycle, from the handler
-//   - NotifyBlock(inclusions, finalized) — per-block deltas from txtracker
-//     (computed under txtracker's own lock, then passed in after release)
+// A peer has an entry only between NotifyPeerConnect and NotifyPeerDrop. Other
+// signals update existing entries and are ignored for unknown peers, so a late
+// signal can't recreate the entry of a peer that has disconnected.
 package peerstats
 
 import (
@@ -50,8 +36,7 @@ const (
 	finalizedEMAAlpha = 0.0001
 )
 
-// PeerStats is the exported per-peer snapshot returned by GetAllPeerStats.
-// It carries exactly the fields the dropper scores on.
+// PeerStats holds the scores of a peer.
 type PeerStats struct {
 	RecentFinalized float64 // EMA of per-block finalization credits (slow)
 	RecentIncluded  float64 // EMA of per-block inclusions (fast)
@@ -63,7 +48,7 @@ type peerStats struct {
 	recentIncluded  float64
 }
 
-// Stats is the per-peer quality aggregator.
+// Stats tracks the scores of the connected peers.
 type Stats struct {
 	mu    sync.Mutex
 	peers map[string]*peerStats
@@ -74,9 +59,8 @@ func New() *Stats {
 	return &Stats{peers: make(map[string]*peerStats)}
 }
 
-// NotifyPeerConnect registers a peer so its subsequent signals are tracked.
-// It is the only path that creates an entry; every other signal updates an
-// existing one. Idempotent — re-registering a tracked peer keeps its stats.
+// NotifyPeerConnect starts tracking a peer. A peer that is already tracked
+// keeps its stats.
 func (s *Stats) NotifyPeerConnect(peer string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -85,42 +69,28 @@ func (s *Stats) NotifyPeerConnect(peer string) {
 	}
 }
 
-// NotifyBlock ingests a per-block update. `inclusions` is the count of the head
-// block's transactions attributed to each peer, `finalized` the per-peer
-// credits accumulated since the last call. Both only ever update entries for
-// currently-registered (connected) peers; a delta naming an unknown peer is
-// ignored, so a tx delivered before a peer disconnected cannot resurrect its
-// entry once dropped. Registered peers absent from a delta map decay with a
-// zero sample.
-//
-// NotifyBlock must NOT be called while the caller holds any other lock that
-// could be acquired by peerstats callers in reverse order. Current callers
-// (txtracker.handleChainHead) release their lock before invoking NotifyBlock.
+// NotifyBlock updates the per-block scores of the tracked peers: inclusions
+// counts each peer's transactions in the head block, finalized its transactions
+// finalized since the last call. A peer missing from a map scores zero for the
+// block.
 func (s *Stats) NotifyBlock(inclusions, finalized map[string]int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Update inclusion and finalization EMAs for every registered peer. A
-	// peer not present in the respective delta map gets a 0 contribution
-	// — pure decay. Deltas for unregistered peers are ignored entirely.
 	for peer, ps := range s.peers {
 		ps.recentIncluded = (1-emaAlpha)*ps.recentIncluded + emaAlpha*float64(inclusions[peer])
 		ps.recentFinalized = (1-finalizedEMAAlpha)*ps.recentFinalized + finalizedEMAAlpha*float64(finalized[peer])
 	}
 }
 
-// NotifyPeerDrop removes a peer's stats on disconnect. Since every other
-// signal only updates existing entries, a stray signal racing in after this
-// deletion is ignored rather than recreating an orphan, so the map stays
-// bounded to currently-connected peers with no separate sweep.
+// NotifyPeerDrop stops tracking a peer and forgets its stats.
 func (s *Stats) NotifyPeerDrop(peer string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.peers, peer)
 }
 
-// GetAllPeerStats returns a snapshot of per-peer stats. Called by the
-// dropper every few minutes; allocation cost is negligible at that rate.
+// GetAllPeerStats returns a snapshot of the stats of all tracked peers.
 func (s *Stats) GetAllPeerStats() map[string]PeerStats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
