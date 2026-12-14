@@ -911,12 +911,6 @@ func (f *TxFetcher) loop() {
 					log.Warn("Unexpected transaction delivery", "peer", delivery.origin)
 					break
 				}
-				// Index the delivered hashes up front; used to reschedule
-				// anything still missing below.
-				delivered := make(map[common.Hash]struct{}, len(delivery.hashes))
-				for _, hash := range delivery.hashes {
-					delivered[hash] = struct{}{}
-				}
 				// A reply earns a latency sample only if the pool accepted at
 				// least one of the hashes we actually requested. Checking the
 				// accepted set against req.hashes (not merely "delivered a
@@ -955,6 +949,10 @@ func (f *TxFetcher) loop() {
 
 				// Anything not delivered should be re-scheduled (with or without
 				// this peer, depending on the response cutoff)
+				delivered := make(map[common.Hash]struct{})
+				for _, hash := range delivery.hashes {
+					delivered[hash] = struct{}{}
+				}
 				cutoff := len(req.hashes) // If nothing is delivered, assume everything is missing, don't retry!!!
 				for i, hash := range req.hashes {
 					if _, ok := delivered[hash]; ok {
