@@ -58,6 +58,9 @@ type newWithdrawalsEvent struct{ Withdrawals types.Withdrawals }
 
 // add queues a withdrawal for future inclusion.
 func (w *withdrawalQueue) add(withdrawal *types.Withdrawal) error {
+	if withdrawal == nil {
+		return errors.New("withdrawal is null")
+	}
 	w.mu.Lock()
 	w.pending = append(w.pending, withdrawal)
 	w.mu.Unlock()

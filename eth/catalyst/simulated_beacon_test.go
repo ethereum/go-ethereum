@@ -208,3 +208,16 @@ func TestOnDemandSpam(t *testing.T) {
 		}
 	}
 }
+
+// TestSimulatedBeaconNullWithdrawal checks that a null withdrawal, which
+// dev_addWithdrawal receives when its argument is missing or null, is rejected
+// instead of being queued for the next block.
+func TestSimulatedBeaconNullWithdrawal(t *testing.T) {
+	var queue withdrawalQueue
+	if err := queue.add(nil); err == nil {
+		t.Fatal("expected an error for a null withdrawal")
+	}
+	if pending := queue.pop(10); len(pending) != 0 {
+		t.Fatalf("null withdrawal was queued: %v", pending)
+	}
+}
