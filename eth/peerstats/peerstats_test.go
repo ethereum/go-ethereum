@@ -31,11 +31,8 @@ func newStats(ids ...string) *Stats {
 	return s
 }
 
-// TestPeerLifecycle verifies that an entry exists only between
-// NotifyPeerConnect and NotifyPeerDrop: connecting creates it, reconnecting
-// keeps its stats, dropping removes it, and signals for a peer without an
-// entry never create one, so a peer that has disconnected cannot be
-// resurrected by a late signal.
+// TestPeerLifecycle verifies that a peer has an entry only between
+// NotifyPeerConnect and NotifyPeerDrop, and that late signals don't recreate it.
 func TestPeerLifecycle(t *testing.T) {
 	s := New()
 
@@ -45,7 +42,7 @@ func TestPeerLifecycle(t *testing.T) {
 		t.Fatalf("signals for unregistered peer must not create entries, got %d", n)
 	}
 
-	// Connecting creates an entry; reconnecting keeps its stats.
+	// Connecting creates an entry; registering again keeps its stats.
 	s.NotifyPeerConnect("peerA")
 	if _, ok := s.GetAllPeerStats()["peerA"]; !ok {
 		t.Fatal("expected peerA entry after connect")
@@ -54,7 +51,7 @@ func TestPeerLifecycle(t *testing.T) {
 	before := s.GetAllPeerStats()["peerA"].RecentIncluded
 	s.NotifyPeerConnect("peerA")
 	if got := s.GetAllPeerStats()["peerA"].RecentIncluded; got != before {
-		t.Fatalf("re-connect wiped stats: got RecentIncluded %f, want %f", got, before)
+		t.Fatalf("second registration wiped stats: got RecentIncluded %f, want %f", got, before)
 	}
 
 	// Dropping removes the entry, and a late signal does not recreate it.
@@ -68,51 +65,26 @@ func TestPeerLifecycle(t *testing.T) {
 	}
 }
 
-// TestNotifyBlockDecaysFinalized verifies that the finalization EMA decays
-// for a peer that earned credits in the past but has no new finalization
-// activity. The decay is slow (α=0.0001), so assert monotonic decrease,
-// not convergence to zero.
-func TestNotifyBlockDecaysFinalized(t *testing.T) {
+// TestNotifyBlockEMAUpdate verifies both per-block EMAs, (1-α)·old + α·count,
+// including the decay of a peer absent from a block.
+func TestNotifyBlockEMAUpdate(t *testing.T) {
 	s := newStats("peerA")
-	s.NotifyBlock(nil, map[string]int{"peerA": 5})
-	peak := s.GetAllPeerStats()["peerA"].RecentFinalized
-	if peak <= 0 {
-		t.Fatalf("expected RecentFinalized>0 after credits, got %f", peak)
+	check := func(step string, wantIncluded, wantFinalized float64) {
+		t.Helper()
+		ps := s.GetAllPeerStats()["peerA"]
+		if d := ps.RecentIncluded - wantIncluded; d < -1e-12 || d > 1e-12 {
+			t.Fatalf("%s: RecentIncluded %v, want %v", step, ps.RecentIncluded, wantIncluded)
+		}
+		if d := ps.RecentFinalized - wantFinalized; d < -1e-12 || d > 1e-12 {
+			t.Fatalf("%s: RecentFinalized %v, want %v", step, ps.RecentFinalized, wantFinalized)
+		}
 	}
+	s.NotifyBlock(map[string]int{"peerA": 3}, map[string]int{"peerA": 5})
+	check("first block", 0.05*3, 0.0001*5)
 
-	// Credit-free blocks — the EMA must decay monotonically.
-	for i := 0; i < 50; i++ {
-		s.NotifyBlock(nil, nil)
-	}
-	after := s.GetAllPeerStats()["peerA"].RecentFinalized
-	if after >= peak {
-		t.Fatalf("expected RecentFinalized to decay, got %f >= peak %f", after, peak)
-	}
-}
-
-// TestNotifyBlockInclusionEMAUpdate verifies the EMA formula (1-α)·old + α·count,
-// including the pure decay of a peer absent from a block.
-func TestNotifyBlockInclusionEMAUpdate(t *testing.T) {
-	s := newStats("peerA")
-	// Three inclusions: EMA = 0.05 * 3 = 0.15
-	s.NotifyBlock(map[string]int{"peerA": 3}, nil)
-	got := s.GetAllPeerStats()["peerA"].RecentIncluded
-	want := 0.15
-	if diff := got - want; diff < -1e-9 || diff > 1e-9 {
-		t.Fatalf("EMA after one sample: got %f, want %f", got, want)
-	}
-	// Next block with 10 inclusions: EMA = 0.95*0.15 + 0.05*10 = 0.6425
 	s.NotifyBlock(map[string]int{"peerA": 10}, nil)
-	got = s.GetAllPeerStats()["peerA"].RecentIncluded
-	want = 0.6425
-	if diff := got - want; diff < -1e-9 || diff > 1e-9 {
-		t.Fatalf("EMA after two samples: got %f, want %f", got, want)
-	}
-	// Block without peerA: pure decay, EMA = 0.95*0.6425 = 0.610375
+	check("second block", 0.95*0.15+0.05*10, 0.9999*0.0005)
+
 	s.NotifyBlock(nil, nil)
-	got = s.GetAllPeerStats()["peerA"].RecentIncluded
-	want = 0.610375
-	if diff := got - want; diff < -1e-9 || diff > 1e-9 {
-		t.Fatalf("EMA after a block without peerA: got %f, want %f", got, want)
-	}
+	check("block without peerA", 0.95*0.6425, 0.9999*0.9999*0.0005)
 }

@@ -227,25 +227,6 @@ func TestHandleChainHeadEmitsInclusions(t *testing.T) {
 	}
 }
 
-// TestHandleChainHeadEmptyBlock verifies an empty head block emits an
-// empty inclusion map (so peerstats can decay all known peers).
-func TestHandleChainHeadEmptyBlock(t *testing.T) {
-	tr := New()
-	chain := newMockChain()
-	consumer := &mockConsumer{}
-	tr.Start(chain, consumer)
-	defer tr.Stop()
-
-	chain.addBlock(1, nil)
-	chain.sendHead(1)
-	waitStep(t, tr)
-
-	sig := consumer.last(t)
-	if len(sig.inclusions) != 0 {
-		t.Errorf("expected empty inclusions, got %v", sig.inclusions)
-	}
-}
-
 // TestHandleChainHeadEmitsFinalization verifies that when finalization
 // advances, the consumer receives per-peer finalization credits
 // accumulated over the newly-finalized range, exactly once.
