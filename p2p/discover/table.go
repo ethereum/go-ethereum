@@ -87,6 +87,7 @@ type Table struct {
 	closed          chan struct{}
 
 	nodeFeed        event.FeedOf[*enode.Node]
+	removedFeed     event.FeedOf[enode.ID]
 	nodeAddedHook   func(*bucket, *tableNode)
 	nodeRemovedHook func(*bucket, *tableNode)
 }
@@ -630,6 +631,7 @@ func (tab *Table) nodeAdded(b *bucket, n *tableNode) {
 
 func (tab *Table) nodeRemoved(b *bucket, n *tableNode) {
 	tab.revalidation.nodeRemoved(n)
+	tab.removedFeed.Send(n.ID())
 	if tab.nodeRemovedHook != nil {
 		tab.nodeRemovedHook(b, n)
 	}
@@ -746,6 +748,76 @@ func pushNode(list []*tableNode, n *tableNode, max int) ([]*tableNode, *tableNod
 	copy(list[1:], list)
 	list[0] = n
 	return list, removed
+}
+
+// subscribeNodes subscribes to node addition events.
+// New nodes are sent on the given channel.
+func (tab *Table) subscribeNodes(ch chan *enode.Node) event.Subscription {
+	return tab.nodeFeed.Subscribe(ch)
+}
+
+// subscribeRemovedNodes subscribes to node removal events. The ID of each node
+// removed from the table (e.g. on failed revalidation) is sent on the channel.
+func (tab *Table) subscribeRemovedNodes(ch chan enode.ID) event.Subscription {
+	return tab.removedFeed.Subscribe(ch)
+}
+
+// allNodes returns all live nodes in the table.
+func (tab *Table) allNodes() []*enode.Node {
+	tab.mutex.Lock()
+	defer tab.mutex.Unlock()
+
+	var nodes []*enode.Node
+	for _, b := range &tab.buckets {
+		for _, n := range b.entries {
+			nodes = append(nodes, n.Node)
+		}
+	}
+	return nodes
+}
+
+// collectOnePerDist collects one node per requested distance for the target node id from the table.
+func (tab *Table) collectOnePerDist(target enode.ID, distances []uint, check func(*enode.Node) bool) []*enode.Node {
+	tab.mutex.Lock()
+	defer tab.mutex.Unlock()
+
+	// Build the set of wanted distances.
+	want := make(map[uint]struct{}, len(distances))
+	for _, dist := range distances {
+		if dist == 0 || dist > 256 {
+			continue
+		}
+		want[dist] = struct{}{}
+	}
+
+	// Gather the candidates per distance, then pick at random among them so
+	// repeated queries walk different nodes: check decodes the record, so it
+	// runs on the picks until one passes, not on the whole table.
+	cands := make(map[uint][]*enode.Node, len(want))
+	for bi := 0; bi < len(tab.buckets); bi++ {
+		for _, n := range tab.buckets[bi].entries {
+			d := uint(enode.LogDist(target, n.ID()))
+			if _, ok := want[d]; ok {
+				cands[d] = append(cands[d], n.Node)
+			}
+		}
+	}
+	nodes := make([]*enode.Node, 0, len(want))
+	for _, dist := range distances {
+		c, ok := cands[dist]
+		if !ok {
+			continue
+		}
+		delete(cands, dist)
+		tab.rand.Shuffle(len(c), func(i, j int) { c[i], c[j] = c[j], c[i] })
+		for _, n := range c {
+			if check(n) {
+				nodes = append(nodes, n)
+				break
+			}
+		}
+	}
+	return nodes
 }
 
 // deleteNode removes a node from the table.
