@@ -4910,3 +4910,123 @@ func TestRestartWithRaisedCutoff(t *testing.T) {
 	// Restart with cutoff #32.
 	requirePruning(t, db, gspec, blocks[31])
 }
+
+func TestInsertBlockWithoutSetHeadPrunedAncestor(t *testing.T) {
+	for _, scheme := range []string{rawdb.HashScheme, rawdb.PathScheme} {
+		t.Run(scheme, func(t *testing.T) {
+			testInsertBlockWithoutSetHeadPrunedAncestor(t, scheme)
+		})
+	}
+}
+
+func testInsertBlockWithoutSetHeadPrunedAncestor(t *testing.T, scheme string) {
+	var (
+		key, _  = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		address = crypto.PubkeyToAddress(key.PublicKey)
+		funds   = big.NewInt(1_000_000_000_000_000_000)
+		cfg     = *params.MergedTestChainConfig
+	)
+	cfg.CancunTime = nil
+	cfg.PragueTime = nil
+	cfg.OsakaTime = nil
+	cfg.BlobScheduleConfig = nil
+
+	var (
+		gspec = &Genesis{
+			Config:  &cfg,
+			Alloc:   types.GenesisAlloc{address: {Balance: funds}},
+			BaseFee: big.NewInt(params.InitialBaseFee),
+		}
+		signer = types.LatestSigner(gspec.Config)
+		engine = beacon.New(ethash.NewFaker())
+	)
+	makeTx := func(val int64) func(int, *BlockGen) {
+		return func(i int, gen *BlockGen) {
+			tx, err := types.SignTx(types.NewTransaction(gen.TxNonce(address), common.Address{0xaa}, big.NewInt(val), params.TxGas, gen.header.BaseFee, nil), signer, key)
+			if err != nil {
+				panic(err)
+			}
+			gen.AddTx(tx)
+		}
+	}
+	// Build a canonical chain long enough to prune block #10's state.
+	genDb, prefix, _ := GenerateChainWithGenesis(gspec, engine, 10, makeTx(1))
+	parent := prefix[len(prefix)-1]
+
+	// Build two valid fork children on top of the soon-to-be-pruned parent:
+	// one with a tx (new state root) and one empty (same state root as parent).
+	forkBlocks, _ := GenerateChain(gspec.Config, parent, engine, genDb, 1, makeTx(2))
+	forkChild := forkBlocks[0]
+
+	emptyForkBlocks, _ := GenerateChain(gspec.Config, parent, engine, genDb, 1, func(i int, gen *BlockGen) {
+		gen.SetExtra([]byte("empty-fork"))
+	})
+	emptyChild := emptyForkBlocks[0]
+	if emptyChild.Root() != parent.Root() {
+		t.Fatalf("expected empty child to preserve parent root, got %x != %x", emptyChild.Root(), parent.Root())
+	}
+
+	tail, _ := GenerateChain(gspec.Config, parent, engine, genDb, state.TriesInMemory+10, makeTx(1))
+	canon := append(append([]*types.Block(nil), prefix...), tail...)
+	canonHead := canon[len(canon)-1]
+
+	// Build an invalid fork child whose state root points to an already-known
+	// live state (canonHead.Root()) while carrying forkChild's transactions.
+	badHeader := types.CopyHeader(forkChild.Header())
+	badHeader.Root = canonHead.Root()
+	badChild := forkChild.WithSeal(badHeader)
+
+	newChain := func(t *testing.T) *BlockChain {
+		t.Helper()
+		db, _ := rawdb.Open(rawdb.NewMemoryDatabase(), rawdb.OpenOptions{})
+		t.Cleanup(func() { db.Close() })
+
+		chain, err := NewBlockChain(db, gspec, engine, DefaultConfig().WithStateScheme(scheme))
+		if err != nil {
+			t.Fatalf("failed to create chain: %v", err)
+		}
+		t.Cleanup(chain.Stop)
+
+		if n, err := chain.InsertChain(canon); err != nil {
+			t.Fatalf("failed to insert canonical block %d: %v", n, err)
+		}
+		if chain.HasState(parent.Root()) {
+			t.Fatalf("expected parent block %d state to be pruned", parent.NumberU64())
+		}
+		return chain
+	}
+
+	// Both valid fork children must be executed, persisted and witnessed.
+	for name, block := range map[string]*types.Block{"witness-nonempty": forkChild, "witness-empty-same-root": emptyChild} {
+		t.Run(name, func(t *testing.T) {
+			chain := newChain(t)
+			witness, err := chain.InsertBlockWithoutSetHead(context.Background(), block, true)
+			if err != nil || witness == nil {
+				t.Fatalf("InsertBlockWithoutSetHead: witness %v, err %v", witness != nil, err)
+			}
+			if !chain.HasBlock(block.Hash(), block.NumberU64()) {
+				t.Fatal("block was not persisted")
+			}
+			stateRoot, receiptRoot, err := ExecuteStateless(context.Background(), gspec.Config, vm.Config{}, block, witness)
+			if err != nil {
+				t.Fatalf("ExecuteStateless failed: %v", err)
+			}
+			if stateRoot != block.Root() || receiptRoot != block.ReceiptHash() {
+				t.Fatalf("stateless roots mismatch: state %x/%x, receipts %x/%x", stateRoot, block.Root(), receiptRoot, block.ReceiptHash())
+			}
+		})
+	}
+
+	t.Run("invalid-forged-existing-root", func(t *testing.T) {
+		chain := newChain(t)
+		if !chain.HasState(badChild.Root()) {
+			t.Fatalf("precondition failed: expected live state for %x", badChild.Root())
+		}
+		if _, err := chain.InsertBlockWithoutSetHead(context.Background(), badChild, false); err == nil {
+			t.Fatal("expected invalid block with forged existing state root to be rejected, got nil")
+		}
+		if chain.HasBlock(badChild.Hash(), badChild.NumberU64()) {
+			t.Fatal("invalid block was persisted")
+		}
+	})
+}
