@@ -92,34 +92,42 @@ func TestNotifyBlockEMAUpdate(t *testing.T) {
 	check("block without peerA", 0.95*0.6425, 0.9999*0.9999*0.0005)
 }
 
-// TestNotifyRequestResultEMAUpdate verifies the latency EMA: the first sample
-// seeds it directly, and once the peer has been active, later samples blend in
-// with latencyEMAAlpha.
-func TestNotifyRequestResultEMAUpdate(t *testing.T) {
+// TestNotifyRequestResultEMA verifies the latency EMA: the first reply seeds
+// it, later samples blend in with latencyEMAAlpha, and after a silence that
+// takes the activity below latencyResetThreshold, the next reply seeds it
+// again instead of blending into the old average.
+func TestNotifyRequestResultEMA(t *testing.T) {
 	s := newStats("peerA")
+	check := func(step string, want time.Duration) {
+		t.Helper()
+		if got := s.GetAllPeerStats()["peerA"].RequestLatencyEMA; got < want-time.Microsecond || got > want+time.Microsecond {
+			t.Fatalf("%s: EMA %v, want %v", step, got, want)
+		}
+	}
 	s.NotifyRequestResult("peerA", 100*time.Millisecond, false)
-	if got := s.GetAllPeerStats()["peerA"].RequestLatencyEMA; got != 100*time.Millisecond {
-		t.Fatalf("first sample should seed the EMA: got %v, want 100ms", got)
-	}
-	s.NotifyBlock(nil, nil)
-	s.NotifyRequestResult("peerA", 1000*time.Millisecond, false)
+	check("first reply", 100*time.Millisecond)
 
-	// Expected: 0.99*100ms + 0.01*1000ms = 109ms
-	got := s.GetAllPeerStats()["peerA"].RequestLatencyEMA
-	want := 109 * time.Millisecond
-	delta := got - want
-	if delta < 0 {
-		delta = -delta
+	s.NotifyBlock(nil, nil)
+	s.NotifyRequestResult("peerA", time.Second, false)
+	check("second reply", 109*time.Millisecond) // 0.99*100ms + 0.01*1s
+
+	// After two active blocks, activity falls below the reset threshold in
+	// 236 empty blocks.
+	for i := 0; i < 400; i++ {
+		s.NotifyBlock(nil, nil)
 	}
-	if delta > 1*time.Microsecond {
-		t.Fatalf("EMA mismatch: got %v, want %v", got, want)
-	}
+	s.NotifyRequestResult("peerA", 300*time.Millisecond, false)
+	check("reply after silence", 300*time.Millisecond)
+
+	// A timeout before the next block blends in.
+	s.NotifyRequestResult("peerA", 5*time.Second, true)
+	check("timeout after the reply", 347*time.Millisecond) // 0.99*300ms + 0.01*5s
 }
 
 // TestLatencyActivity verifies the activity that gates latency protection: a
 // block counts once however many replies it has, timeouts don't count (but do
 // set the EMA), and a peer with a reply in every block needs 16 blocks to
-// reach MinLatencyActivity.
+// reach MinLatencyActivity, which one block without a reply then takes away.
 func TestLatencyActivity(t *testing.T) {
 	s := newStats("burst", "timeout", "steady")
 	for i := 0; i < 100; i++ {
@@ -146,29 +154,8 @@ func TestLatencyActivity(t *testing.T) {
 	if got := s.GetAllPeerStats()["steady"].LatencyActivity; got < MinLatencyActivity {
 		t.Fatalf("activity after 16 active blocks: got %v, want >= %v", got, MinLatencyActivity)
 	}
-}
-
-// TestLatencyRestartsAfterSilence verifies that a peer whose activity has
-// decayed below latencyResetThreshold restarts its latency average from its
-// next reply, instead of blending it into the fast average of its earlier
-// active period, and that later samples blend in again.
-func TestLatencyRestartsAfterSilence(t *testing.T) {
-	s := newStats("peerA")
-	s.NotifyRequestResult("peerA", 50*time.Millisecond, false)
 	s.NotifyBlock(nil, nil)
-
-	// The activity of one active block falls below the threshold in ~190
-	// empty blocks.
-	for i := 0; i < 400; i++ {
-		s.NotifyBlock(nil, nil)
-	}
-	s.NotifyRequestResult("peerA", 300*time.Millisecond, false)
-	if got := s.GetAllPeerStats()["peerA"].RequestLatencyEMA; got != 300*time.Millisecond {
-		t.Fatalf("EMA after silence: got %v, want 300ms", got)
-	}
-	// A timeout before the next block blends in: 0.99*300ms + 0.01*5s = 347ms.
-	s.NotifyRequestResult("peerA", 5*time.Second, true)
-	if got := s.GetAllPeerStats()["peerA"].RequestLatencyEMA; got < 346*time.Millisecond || got > 348*time.Millisecond {
-		t.Fatalf("EMA after a timeout: got %v, want 347ms", got)
+	if got := s.GetAllPeerStats()["steady"].LatencyActivity; got >= MinLatencyActivity {
+		t.Fatalf("activity after an empty block: got %v, want < %v", got, MinLatencyActivity)
 	}
 }
