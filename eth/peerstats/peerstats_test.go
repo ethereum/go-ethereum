@@ -93,13 +93,15 @@ func TestNotifyBlockEMAUpdate(t *testing.T) {
 }
 
 // TestNotifyRequestResultEMAUpdate verifies the latency EMA: the first sample
-// seeds it directly, later samples blend in with latencyEMAAlpha.
+// seeds it directly, and once the peer has been active, later samples blend in
+// with latencyEMAAlpha.
 func TestNotifyRequestResultEMAUpdate(t *testing.T) {
 	s := newStats("peerA")
 	s.NotifyRequestResult("peerA", 100*time.Millisecond, false)
 	if got := s.GetAllPeerStats()["peerA"].RequestLatencyEMA; got != 100*time.Millisecond {
 		t.Fatalf("first sample should seed the EMA: got %v, want 100ms", got)
 	}
+	s.NotifyBlock(nil, nil)
 	s.NotifyRequestResult("peerA", 1000*time.Millisecond, false)
 
 	// Expected: 0.99*100ms + 0.01*1000ms = 109ms
@@ -156,8 +158,7 @@ func TestLatencyActivityGateReachable(t *testing.T) {
 
 // TestTimeoutDoesNotFeedActivity verifies that timeouts update the latency EMA
 // but never contribute to the activity rate — a peer cannot become
-// protection-eligible by timing out. A timeout-only peer also keeps its EMA:
-// the silence reset only applies to peers that earned a fast one.
+// protection-eligible by timing out.
 func TestTimeoutDoesNotFeedActivity(t *testing.T) {
 	s := newStats("peerA")
 	for i := 0; i < 50; i++ {
@@ -174,32 +175,22 @@ func TestTimeoutDoesNotFeedActivity(t *testing.T) {
 	}
 }
 
-// TestLatencyStateForgottenAfterSilence verifies that once a silent peer's
-// activity fully decays, its fast-latency state is reset — a frozen fast EMA
-// from a past active period cannot be re-armed later by rebuilding activity
-// alone.
-func TestLatencyStateForgottenAfterSilence(t *testing.T) {
+// TestLatencyRestartsAfterSilence verifies that a peer whose activity has
+// decayed below latencyResetThreshold restarts its latency average from its
+// next sample, instead of blending it into the fast average of its earlier
+// active period.
+func TestLatencyRestartsAfterSilence(t *testing.T) {
 	s := newStats("peerA")
 	s.NotifyRequestResult("peerA", 50*time.Millisecond, false)
 	s.NotifyBlock(nil, nil)
-	if s.GetAllPeerStats()["peerA"].RequestLatencyEMA != 50*time.Millisecond {
-		t.Fatal("expected EMA seeded before silence")
-	}
 
-	// Enough empty blocks for the activity to decay below the reset
-	// threshold (~200 blocks from a single sample at alpha=0.014).
+	// The activity of one active block falls below the threshold in ~190
+	// empty blocks.
 	for i := 0; i < 400; i++ {
 		s.NotifyBlock(nil, nil)
 	}
-
-	ps := s.GetAllPeerStats()["peerA"]
-	if ps.RequestLatencyEMA != 0 || ps.LatencyActivity != 0 {
-		t.Fatalf("expected fast-latency state forgotten after long silence, got %+v", ps)
-	}
-
-	// A returning peer starts over: the next sample re-seeds the EMA.
 	s.NotifyRequestResult("peerA", 300*time.Millisecond, false)
 	if got := s.GetAllPeerStats()["peerA"].RequestLatencyEMA; got != 300*time.Millisecond {
-		t.Fatalf("expected fresh bootstrap after reset, got %v", got)
+		t.Fatalf("EMA after silence: got %v, want 300ms", got)
 	}
 }

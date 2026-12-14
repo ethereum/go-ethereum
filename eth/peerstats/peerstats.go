@@ -57,12 +57,11 @@ const (
 	// last-sample staleness check (maintainable with one sample per window):
 	// a decaying rate expires on its own and demands sustained useful work.
 	MinLatencyActivity = 0.2
-	// latencyResetThreshold is the activity level below which a peer's
-	// latency state is forgotten entirely. Without this, a peer could
-	// earn a fast EMA, go silent (activity decays, eligibility lost) and
-	// later re-arm the frozen EMA by rebuilding activity alone. Once
-	// activity has decayed this far (~75 minutes of silence from the
-	// eligibility threshold), the peer starts over as a stranger.
+	// latencyResetThreshold is the activity below which a peer's latency
+	// average restarts from its next sample. A new peer starts below it, and
+	// a silent one falls below it ~75 minutes after losing eligibility, so a
+	// fast average from an earlier active period can't be re-armed by
+	// rebuilding activity alone.
 	latencyResetThreshold = 0.001
 )
 
@@ -79,7 +78,6 @@ type peerStats struct {
 	recentFinalized    float64
 	recentIncluded     float64
 	requestLatencyEMA  time.Duration
-	hadSuccess         bool // recorded ≥1 accepted delivery (gates the silence reset)
 	latencyActivity    float64
 	deliveredThisBlock bool // saw ≥1 accepted delivery since the last NotifyBlock
 }
@@ -128,19 +126,6 @@ func (s *Stats) NotifyBlock(inclusions, finalized map[string]int) {
 		}
 		ps.latencyActivity = (1-latencyActivityAlpha)*ps.latencyActivity + latencyActivityAlpha*sample
 		ps.deliveredThisBlock = false
-
-		// A peer silent long enough for its activity to fully decay forgets
-		// its fast-latency history: a frozen fast EMA from a past active
-		// period must not be re-armable by rebuilding activity alone (see
-		// latencyResetThreshold). The hadSuccess gate limits this to peers
-		// that actually earned a fast EMA — a timeout-only peer's activity is
-		// legitimately zero (not decayed-from-high) and its slow EMA should
-		// persist as its penalty rather than being wiped every block.
-		if ps.latencyActivity < latencyResetThreshold && ps.hadSuccess {
-			ps.latencyActivity = 0
-			ps.requestLatencyEMA = 0
-			ps.hadSuccess = false
-		}
 	}
 }
 
@@ -162,12 +147,9 @@ func (s *Stats) NotifyRequestResult(peer string, latency time.Duration, timeout 
 	if ps == nil {
 		return
 	}
-	if ps.requestLatencyEMA == 0 {
-		// Bootstrap the EMA with the first sample so it doesn't drift up
-		// from zero over many samples before reaching realistic values.
-		// A zero EMA marks an uninitialized (or silence-reset) peer; a live
-		// EMA never blends back to exactly zero since every sample is a
-		// positive duration.
+	if ps.latencyActivity < latencyResetThreshold {
+		// A peer without recent activity, new or back from a long silence,
+		// restarts its average from this sample.
 		ps.requestLatencyEMA = latency
 	} else {
 		ps.requestLatencyEMA = time.Duration(
@@ -176,7 +158,6 @@ func (s *Stats) NotifyRequestResult(peer string, latency time.Duration, timeout 
 		)
 	}
 	if !timeout {
-		ps.hadSuccess = true
 		ps.deliveredThisBlock = true
 	}
 }
