@@ -64,8 +64,10 @@ func TestCrossPoolRoutingAndReservations(t *testing.T) {
 		ChainID: config.ChainID, To: &victim, Gas: params.TxGas, GasFeeCap: big.NewInt(3e9), GasTipCap: big.NewInt(1e9),
 	})
 	add(legacyTx, nil)
+	// The forged frame's proofs verify and only its prefix would fail. The
+	// legacy pool's hold on the victim rejects it before the prefix runs.
 	forged := signedPoolTx(t, 2, 0, 0, 4e9, 2e9, nil, func(tx *types.FrameTx) { tx.Sender = victim })
-	add(forged, core.ErrFrameTxInvalidExecution)
+	add(forged, txpool.ErrAlreadyReserved)
 	// The transaction fetcher reads the execution marker of a failed prefix
 	// from the aggregate pool's error.
 	add(signedPoolTx(t, 3, 0, 0, 4e9, 2e9, nil, nil), txpool.ErrValidationExecuted)
@@ -89,8 +91,8 @@ func TestCrossPoolRoutingAndReservations(t *testing.T) {
 	if txs := pending[poolAddress(t, 2)]; len(txs) != 1 || txs[0].Hash != candidate.Hash() {
 		t.Fatal("frame transaction missing from aggregate Pending")
 	}
-	// The victim's higher-priced frame would evict the sole candidate if reservation
-	// acquisition happened after eviction. Both pools must remain untouched.
+	// The reservation refuses the victim's higher-priced frame before it can
+	// evict the sole candidate. Both pools must remain untouched.
 	add(valid, txpool.ErrAlreadyReserved)
 	if !frames.Has(candidate.Hash()) || frames.Has(valid.Hash()) || !legacy.Has(legacyTx.Hash()) {
 		t.Fatal("failed reservation mutated pool contents")

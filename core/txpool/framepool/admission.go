@@ -163,7 +163,8 @@ func (p *FramePool) add(tx *types.Transaction) error {
 // errUnreconciled rejects admissions while the pool's read state is stale.
 var errUnreconciled = fmt.Errorf("%w: head state unavailable", ErrHeadChanged)
 
-// precheckState checks the pool and the static payer after waiting for simLock.
+// precheckState checks the pool, the static payer and whether another subpool
+// holds the sender, after waiting for simLock. commit takes the sender's hold.
 // The caller holds the write lock.
 func (p *FramePool) precheckState(entry *frameTx) error {
 	if p.closed {
@@ -184,7 +185,13 @@ func (p *FramePool) precheckState(entry *frameTx) error {
 	}
 	payer := entry.prefix.Payer
 	coded := entry.prefix.PayFrame >= 0 && p.state.GetCodeSize(payer) != 0
-	return p.checkPayer(entry, p.txs[entry.sender], payer, p.state.GetBalance(payer), coded)
+	if err := p.checkPayer(entry, p.txs[entry.sender], payer, p.state.GetBalance(payer), coded); err != nil {
+		return err
+	}
+	if p.reserver.Has(entry.sender) {
+		return txpool.ErrAlreadyReserved
+	}
+	return nil
 }
 
 // checkPayer checks aggregate payer exposure and the non-canonical paymaster
