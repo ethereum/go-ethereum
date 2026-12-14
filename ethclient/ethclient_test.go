@@ -1088,7 +1088,7 @@ func (s *blockAccessListTestService) GetBlockAccessList(ctx context.Context, blo
 }
 
 // testBlockAccessList builds the fixture through the construction API the
-// block builder uses, then normalizes it the way the RPC endpoint serves it.
+// block builder uses.
 func testBlockAccessList() *bal.BlockAccessList {
 	addr1 := common.HexToAddress("0x000f3df6d732807ef1319fb7b8bb8522d0beac02")
 	addr2 := common.HexToAddress("0x8943545177806ed17b9f23f0a21ee5948ecaa776")
@@ -1097,9 +1097,7 @@ func testBlockAccessList() *bal.BlockAccessList {
 	b.StorageRead(addr1, common.HexToHash("0x02"))
 	b.BalanceChange(1, addr2, uint256.NewInt(1000000000000000000))
 	b.NonceChange(addr2, 1, 1)
-	out := b.ToEncodingObj()
-	out.NormalizeJSON()
-	return out
+	return b.ToEncodingObj()
 }
 
 func TestGetBlockAccessList(t *testing.T) {
@@ -1160,7 +1158,7 @@ func TestGetBlockAccessList(t *testing.T) {
 	if _, err := ec.GetBlockAccessList(context.Background(), ref); !errors.Is(err, ethereum.NotFound) {
 		t.Fatalf("expected ethereum.NotFound for null result, got %v", err)
 	}
-	empty := bal.BlockAccessList{}
+	var empty bal.BlockAccessList
 	service.response = &empty
 	got, err := ec.GetBlockAccessList(context.Background(), ref)
 	if err != nil || got == nil || len(got) != 0 {

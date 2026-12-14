@@ -60,6 +60,5 @@ func (api *BlockChainAPI) GetBlockAccessList(ctx context.Context, blockNrOrHash 
 	if accessList == nil {
 		return nil, &history.PrunedHistoryError{}
 	}
-	accessList.NormalizeJSON()
 	return accessList, nil
 }
