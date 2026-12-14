@@ -2044,8 +2044,16 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, opts 
 		}
 		// Post-merge, recover the parent state without changing the head.
 		log.Debug("Pruned ancestor", "number", block.Number(), "hash", block.Hash())
-		_, err := bc.recoverAncestors(ctx, block, opts.makeWitness)
-		return insertResult{index: it.index}, err
+		parent := bc.GetBlock(block.ParentHash(), block.NumberU64()-1)
+		if parent == nil {
+			return insertResult{index: it.index}, consensus.ErrUnknownAncestor
+		}
+		if _, err := bc.recoverAncestors(ctx, parent); err != nil {
+			return insertResult{index: it.index}, err
+		}
+		res, err := bc.insertChain(ctx, types.Blocks{block}, opts)
+		res.index = it.index
+		return res, err
 
 	// Some other error(except ErrKnownBlock) occurred, abort.
 	// ErrKnownBlock is allowed here since some known blocks
@@ -2660,7 +2668,7 @@ func (bc *BlockChain) insertSideChain(ctx context.Context, block *types.Block, i
 // all the ancestor blocks since that.
 // recoverAncestors is only used post-merge.
 // We return the hash of the latest block that we could correctly validate.
-func (bc *BlockChain) recoverAncestors(ctx context.Context, block *types.Block, makeWitness bool) (common.Hash, error) {
+func (bc *BlockChain) recoverAncestors(ctx context.Context, block *types.Block) (common.Hash, error) {
 	// Gather all the sidechain hashes (full blocks may be memory heavy)
 	var (
 		hashes  []common.Hash
@@ -2700,8 +2708,7 @@ func (bc *BlockChain) recoverAncestors(ctx context.Context, block *types.Block, 
 		} else {
 			b = bc.GetBlock(hashes[i], numbers[i])
 		}
-		opts := insertOptions{makeWitness: makeWitness && i == 0}
-		if _, err := bc.insertChain(ctx, types.Blocks{b}, opts); err != nil {
+		if _, err := bc.insertChain(ctx, types.Blocks{b}, insertOptions{}); err != nil {
 			return b.ParentHash(), err
 		}
 	}
@@ -2958,7 +2965,7 @@ func (bc *BlockChain) SetCanonical(head *types.Block) (common.Hash, error) {
 
 	// Re-execute the reorged chain in case the head state is missing.
 	if !bc.HasState(head.Root()) {
-		if latestValidHash, err := bc.recoverAncestors(context.Background(), head, false); err != nil {
+		if latestValidHash, err := bc.recoverAncestors(context.Background(), head); err != nil {
 			return latestValidHash, err
 		}
 		log.Info("Recovered head state", "number", head.Number(), "hash", head.Hash())
