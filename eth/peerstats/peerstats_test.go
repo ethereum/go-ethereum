@@ -116,62 +116,35 @@ func TestNotifyRequestResultEMAUpdate(t *testing.T) {
 	}
 }
 
-// TestLatencyActivityCapsBurst verifies the per-block contribution is capped:
-// a block with a burst of many accepted deliveries produces the same activity
-// as a block with a single delivery, so eligibility cannot be front-loaded.
-func TestLatencyActivityCapsBurst(t *testing.T) {
-	single := newStats("peerA")
-	single.NotifyRequestResult("peerA", 50*time.Millisecond, false)
-	single.NotifyBlock(nil, nil)
-
-	burst := newStats("peerA")
+// TestLatencyActivity verifies the activity that gates latency protection: a
+// block counts once however many replies it has, timeouts don't count (but do
+// set the EMA), and a peer with a reply in every block needs 16 blocks to
+// reach MinLatencyActivity.
+func TestLatencyActivity(t *testing.T) {
+	s := newStats("burst", "timeout", "steady")
 	for i := 0; i < 100; i++ {
-		burst.NotifyRequestResult("peerA", 50*time.Millisecond, false)
+		s.NotifyRequestResult("burst", 50*time.Millisecond, false)
+		s.NotifyRequestResult("timeout", 5*time.Second, true)
 	}
-	burst.NotifyBlock(nil, nil)
+	s.NotifyRequestResult("steady", 50*time.Millisecond, false)
+	s.NotifyBlock(nil, nil)
 
-	got := burst.GetAllPeerStats()["peerA"].LatencyActivity
-	want := single.GetAllPeerStats()["peerA"].LatencyActivity
-	if got != want {
-		t.Fatalf("burst of 100 deliveries in one block should equal a single delivery: got %f, want %f", got, want)
+	stats := s.GetAllPeerStats()
+	if burst, single := stats["burst"].LatencyActivity, stats["steady"].LatencyActivity; burst != single {
+		t.Fatalf("100 replies in a block gave activity %v, one reply %v", burst, single)
 	}
-	// And one block's contribution must be well under the eligibility gate,
-	// so a single burst block cannot by itself confer protection.
-	if got >= MinLatencyActivity {
-		t.Fatalf("one block should not reach the eligibility gate, got %f >= %f", got, MinLatencyActivity)
+	if got := stats["timeout"]; got.LatencyActivity != 0 || got.RequestLatencyEMA != 5*time.Second {
+		t.Fatalf("after timeouts: activity %v, EMA %v; want 0, 5s", got.LatencyActivity, got.RequestLatencyEMA)
 	}
-}
-
-// TestLatencyActivityGateReachable verifies that a peer sustaining one
-// accepted delivery per block crosses MinLatencyActivity within a
-// reasonable number of blocks (steady state for 1/block is 1.0).
-func TestLatencyActivityGateReachable(t *testing.T) {
-	s := newStats("peerA")
-	for i := 0; i < 20; i++ {
-		s.NotifyRequestResult("peerA", 100*time.Millisecond, false)
+	for i := 1; i < 16; i++ {
+		if got := s.GetAllPeerStats()["steady"].LatencyActivity; got >= MinLatencyActivity {
+			t.Fatalf("activity %v reached the gate after %d blocks", got, i)
+		}
+		s.NotifyRequestResult("steady", 50*time.Millisecond, false)
 		s.NotifyBlock(nil, nil)
 	}
-	if got := s.GetAllPeerStats()["peerA"].LatencyActivity; got < MinLatencyActivity {
-		t.Fatalf("sustained 1 sample/block should reach eligibility, got %f < %f", got, MinLatencyActivity)
-	}
-}
-
-// TestTimeoutDoesNotFeedActivity verifies that timeouts update the latency EMA
-// but never contribute to the activity rate — a peer cannot become
-// protection-eligible by timing out.
-func TestTimeoutDoesNotFeedActivity(t *testing.T) {
-	s := newStats("peerA")
-	for i := 0; i < 50; i++ {
-		s.NotifyRequestResult("peerA", 5*time.Second, true)
-		s.NotifyBlock(nil, nil)
-	}
-	ps := s.GetAllPeerStats()["peerA"]
-	if ps.LatencyActivity != 0 {
-		t.Fatalf("timeouts must not feed activity, got %f", ps.LatencyActivity)
-	}
-	// Timeouts still shape the latency EMA (their penalty), just not activity.
-	if ps.RequestLatencyEMA != 5*time.Second {
-		t.Fatalf("expected timeout EMA at 5s, got %v", ps.RequestLatencyEMA)
+	if got := s.GetAllPeerStats()["steady"].LatencyActivity; got < MinLatencyActivity {
+		t.Fatalf("activity after 16 active blocks: got %v, want >= %v", got, MinLatencyActivity)
 	}
 }
 

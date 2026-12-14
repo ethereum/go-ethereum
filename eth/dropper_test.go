@@ -232,67 +232,19 @@ func TestProtectedByPoolPerPoolIndependence(t *testing.T) {
 	}
 }
 
-// TestProtectedByPoolRequestLatencyBasic verifies the latency protection
-// category: with no competing inclusion stats, the lowest-latency peers
-// (among those meeting the activity threshold) win top-N protection.
-func TestProtectedByPoolRequestLatencyBasic(t *testing.T) {
+// TestProtectedByPoolRequestLatency verifies the latency category: the two
+// fastest of the peers that reach MinLatencyActivity are protected, and a
+// faster peer below it is not.
+func TestProtectedByPoolRequestLatency(t *testing.T) {
 	dialed := makePeers(20) // frac=0.1 → n=2 per category
-	stats := make(map[string]peerstats.PeerStats)
-	// Three peers meet the activity threshold; the two fastest should win.
-	stats[dialed[0].ID().String()] = peerstats.PeerStats{
-		RequestLatencyEMA: 50 * time.Millisecond,
-		LatencyActivity:   peerstats.MinLatencyActivity,
+	stats := map[string]peerstats.PeerStats{
+		dialed[0].ID().String(): {RequestLatencyEMA: 50 * time.Millisecond, LatencyActivity: peerstats.MinLatencyActivity},
+		dialed[1].ID().String(): {RequestLatencyEMA: 100 * time.Millisecond, LatencyActivity: peerstats.MinLatencyActivity},
+		dialed[2].ID().String(): {RequestLatencyEMA: 2 * time.Second, LatencyActivity: peerstats.MinLatencyActivity},
+		dialed[3].ID().String(): {RequestLatencyEMA: 1 * time.Millisecond, LatencyActivity: peerstats.MinLatencyActivity * 0.9},
 	}
-	stats[dialed[1].ID().String()] = peerstats.PeerStats{
-		RequestLatencyEMA: 100 * time.Millisecond,
-		LatencyActivity:   peerstats.MinLatencyActivity,
-	}
-	stats[dialed[2].ID().String()] = peerstats.PeerStats{
-		RequestLatencyEMA: 2 * time.Second,
-		LatencyActivity:   peerstats.MinLatencyActivity,
-	}
-
 	protected := protectedPeersByPool(nil, dialed, stats)
-
-	if !protected[dialed[0]] {
-		t.Error("fastest peer should be protected")
-	}
-	if !protected[dialed[1]] {
-		t.Error("second-fastest peer should be protected")
-	}
-	if protected[dialed[2]] {
-		t.Error("slowest peer should not be in top-2")
-	}
-	if len(protected) != 2 {
-		t.Fatalf("expected top-2 latency protection, got %d", len(protected))
-	}
-}
-
-// TestProtectedByPoolRequestLatencyActivityGate verifies that latency
-// protection requires LatencyActivity >= MinLatencyActivity. A peer just
-// below the threshold is not protected even with the fastest EMA, whether it
-// never sustained activity or its activity has since decayed: a peer cannot
-// serve a burst of fast replies, go silent, and keep the protection.
-func TestProtectedByPoolRequestLatencyActivityGate(t *testing.T) {
-	dialed := makePeers(20)
-	stats := make(map[string]peerstats.PeerStats)
-	// Slower peer at the activity threshold — should be protected.
-	stats[dialed[0].ID().String()] = peerstats.PeerStats{
-		RequestLatencyEMA: 500 * time.Millisecond,
-		LatencyActivity:   peerstats.MinLatencyActivity,
-	}
-	// Faster peer whose activity is just below the threshold.
-	stats[dialed[1].ID().String()] = peerstats.PeerStats{
-		RequestLatencyEMA: 1 * time.Millisecond,
-		LatencyActivity:   peerstats.MinLatencyActivity * 0.9,
-	}
-
-	protected := protectedPeersByPool(nil, dialed, stats)
-
-	if !protected[dialed[0]] {
-		t.Error("peer meeting the activity threshold must be protected")
-	}
-	if protected[dialed[1]] {
-		t.Error("peer below the activity threshold must not be protected despite a faster EMA")
+	if !protected[dialed[0]] || !protected[dialed[1]] || len(protected) != 2 {
+		t.Fatalf("expected exactly peers 0 and 1 protected, got %v", protected)
 	}
 }

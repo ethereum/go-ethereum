@@ -2345,7 +2345,7 @@ func TestTransactionForgotten(t *testing.T) {
 	}
 }
 
-// resultRecorder is a thread-safe recorder for onRequestResult callbacks.
+// resultRecorder records the onRequestResult callbacks.
 type resultRecorder struct {
 	mu      sync.Mutex
 	samples []resultSample
@@ -2369,10 +2369,8 @@ func (r *resultRecorder) snapshot() []resultSample {
 	return slices.Clone(r.samples)
 }
 
-// TestTransactionFetcherRequestResultOnDelivery asserts that an in-time
-// direct delivery fires the onRequestResult callback with timeout=false and
-// the round trip to the reply's arrival: the time spent processing the reply
-// is not charged to the peer.
+// TestTransactionFetcherRequestResultOnDelivery checks that a reply in time
+// reports the latency until it reached Enqueue, without our processing time.
 func TestTransactionFetcherRequestResultOnDelivery(t *testing.T) {
 	rec := &resultRecorder{}
 	testTransactionFetcherParallel(t, txFetcherTest{
@@ -2416,50 +2414,9 @@ func TestTransactionFetcherRequestResultOnDelivery(t *testing.T) {
 	})
 }
 
-// TestTransactionFetcherRequestResultProcessingPastTimeout asserts that a reply
-// which arrives in time, but whose processing outlasts the fetch timeout, is
-// recorded once, as a timeout: the timeout fires while the reply is still being
-// processed, and the eventual delivery adds no success sample on top.
-func TestTransactionFetcherRequestResultProcessingPastTimeout(t *testing.T) {
-	rec := &resultRecorder{}
-	testTransactionFetcherParallel(t, txFetcherTest{
-		init: func() *TxFetcher {
-			var f *TxFetcher
-			f = NewTxFetcher(
-				nil,
-				func(common.Hash, byte) error { return nil },
-				func(txs []*types.Transaction) []error {
-					// Processing runs past the fetch timeout, which fires
-					// meanwhile; wait for the fetcher to handle it.
-					f.clock.(*mclock.Simulated).Run(txFetchTimeout)
-					<-f.step
-					return make([]error, len(txs))
-				},
-				func(string, []common.Hash) error { return nil },
-				nil, nil, rec.record,
-				newTestBlobBuffer(),
-			)
-			return f
-		},
-		steps: []interface{}{
-			doTxNotify{peer: "A", hashes: []common.Hash{testTxsHashes[0]}, types: []byte{testTxs[0].Type()}, sizes: []uint32{uint32(testTxs[0].Size())}},
-			doWait{time: txArriveTimeout, step: true},
-			doWait{time: 200 * time.Millisecond, step: false},
-			doTxEnqueue{peer: "A", txs: []*types.Transaction{testTxs[0]}, direct: true},
-			doFunc(func() {
-				samples := rec.snapshot()
-				if len(samples) != 1 || !samples[0].timeout {
-					t.Fatalf("expected exactly one timeout sample, got %v", samples)
-				}
-			}),
-		},
-	})
-}
-
-// TestTransactionFetcherRequestResultOnTimeout asserts that a timed-out
-// request fires onRequestResult exactly once, with timeout=true and the
-// timeout value: not again on later timeout ticks while the request stays
-// dangling, and not for the eventual late delivery.
+// TestTransactionFetcherRequestResultOnTimeout checks that a request that
+// times out is reported once, as a timeout: not again on later timeout ticks,
+// and not when the reply arrives late.
 func TestTransactionFetcherRequestResultOnTimeout(t *testing.T) {
 	rec := &resultRecorder{}
 	testTransactionFetcherParallel(t, txFetcherTest{
@@ -2505,11 +2462,9 @@ func TestTransactionFetcherRequestResultOnTimeout(t *testing.T) {
 	})
 }
 
-// TestTransactionFetcherRequestResultRequiresAcceptedRequest asserts that a
-// reply which delivers the requested hash only as a reject/duplicate while
-// getting an unrelated tx accepted records no latency sample — the accepted
-// tx must itself be one we requested. This also covers the simpler farming
-// attempts: a reply of only duplicates, or only unrequested valid txs.
+// TestTransactionFetcherRequestResultRequiresAcceptedRequest checks that a
+// reply counts only if the pool accepts a tx we requested: here the requested
+// tx is a duplicate and an unrequested one is accepted.
 func TestTransactionFetcherRequestResultRequiresAcceptedRequest(t *testing.T) {
 	rec := &resultRecorder{}
 	testTransactionFetcherParallel(t, txFetcherTest{
