@@ -247,7 +247,7 @@ type LegacyPool struct {
 
 	currentHead   atomic.Pointer[types.Header] // Current head of the blockchain
 	currentState  *state.StateDB               // Current state in the blockchain head
-	reachBaseFee  *big.Int                     // Lowest fee cap announced, nil if the next block has no base fee
+	reachBaseFee  *big.Int                     // Lowest fee cap announced, nil before London
 	pendingNonces *noncer                      // Pending state tracking virtual nonces
 	reserver      txpool.Reserver              // Address reserver to ensure exclusivity across subpools
 
@@ -338,11 +338,8 @@ func (pool *LegacyPool) Init(gasTip uint64, head *types.Header, reserver txpool.
 	pool.currentState = statedb
 	pool.pendingNonces = newNoncer(statedb)
 
-	// The next block's base fee follows from the head's, or at the fork from
-	// none at all.
-	if pool.chainconfig.IsLondon(new(big.Int).Add(head.Number, big.NewInt(1))) &&
-		(head.BaseFee != nil || !pool.chainconfig.IsLondon(head.Number)) {
-		pool.reachBaseFee = txpool.ReachBaseFee(eip1559.CalcBaseFee(pool.chainconfig, head), -announceThreshold)
+	if head.BaseFee != nil {
+		pool.reachBaseFee = txpool.LowestBaseFee(pool.chainconfig, head, announceHeadstart)
 	}
 	pool.wg.Add(1)
 	go pool.scheduleReorgLoop()
@@ -1270,7 +1267,7 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 			if pool.chainconfig.IsLondon(new(big.Int).Add(reset.newHead.Number, big.NewInt(1))) {
 				pendingBaseFee := eip1559.CalcBaseFee(pool.chainconfig, reset.newHead)
 				pool.priced.SetBaseFee(pendingBaseFee)
-				pool.reachBaseFee = txpool.ReachBaseFee(pendingBaseFee, -announceThreshold)
+				pool.reachBaseFee = txpool.LowestBaseFee(pool.chainconfig, reset.newHead, announceHeadstart)
 			} else {
 				pool.priced.Reheap()
 				pool.reachBaseFee = nil
