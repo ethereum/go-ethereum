@@ -455,6 +455,7 @@ func InspectDatabase(db ethdb.Database, keyPrefix, keyStart []byte) error {
 		numHashPairings    stat
 		hashNumPairings    stat
 		blockAccessList    stat
+		badBlocks          stat
 		legacyTries        stat
 		stateLookups       stat
 		accountTries       stat
@@ -528,6 +529,8 @@ func InspectDatabase(db ethdb.Database, keyPrefix, keyStart []byte) error {
 				hashNumPairings.add(size)
 			case bytes.HasPrefix(key, accessListPrefix) && len(key) == len(accessListPrefix)+8+common.HashLength:
 				blockAccessList.add(size)
+			case bytes.HasPrefix(key, badBlockPrefix) && len(key) == len(badBlockPrefix)+common.HashLength:
+				badBlocks.add(size)
 
 			case IsLegacyTrieNode(key, it.Value()):
 				legacyTries.add(size)
@@ -671,6 +674,7 @@ func InspectDatabase(db ethdb.Database, keyPrefix, keyStart []byte) error {
 		{"Key-Value store", "Block number->hash", numHashPairings.sizeString(), numHashPairings.countString()},
 		{"Key-Value store", "Block hash->number", hashNumPairings.sizeString(), hashNumPairings.countString()},
 		{"Key-Value store", "Block accessList", blockAccessList.sizeString(), blockAccessList.countString()},
+		{"Key-Value store", "Bad blocks", badBlocks.sizeString(), badBlocks.countString()},
 		{"Key-Value store", "Transaction index", txLookups.sizeString(), txLookups.countString()},
 		{"Key-Value store", "Log index filter-map rows", filterMapRows.sizeString(), filterMapRows.countString()},
 		{"Key-Value store", "Log index last-block-of-map", filterMapLastBlock.sizeString(), filterMapLastBlock.countString()},
@@ -730,7 +734,7 @@ var knownMetadataKeys = [][]byte{
 	databaseVersionKey, headHeaderKey, headBlockKey, headFastBlockKey, headFinalizedBlockKey,
 	lastPivotKey, fastTrieProgressKey, snapshotDisabledKey, SnapshotRootKey, snapshotJournalKey,
 	snapshotGeneratorKey, snapshotRecoveryKey, txIndexTailKey, fastTxLookupLimitKey,
-	uncleanShutdownKey, badBlockKey, transitionStatusKey, skeletonSyncStatusKey,
+	uncleanShutdownKey, legacyBadBlockKey, badBlockIndexKey, transitionStatusKey, skeletonSyncStatusKey,
 	persistentStateIDKey, trieJournalKey, snapshotSyncStatusKey, snapSyncStatusFlagKey,
 	filterMapsRangeKey, headStateHistoryIndexKey, headTrienodeHistoryIndexKey,
 }
