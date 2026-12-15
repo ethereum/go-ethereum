@@ -622,6 +622,8 @@ func TestAddDuringSelectiveReset(t *testing.T) {
 		})
 		enteredReset, releaseReset := make(chan struct{}), make(chan struct{})
 		enteredAdd, releaseAdd := make(chan struct{}), make(chan struct{})
+		releaseResetOnce := sync.OnceFunc(func() { close(releaseReset) })
+		defer releaseResetOnce() // A failed assertion must not strand the Reset in the bubble.
 		var resetOnce, addOnce sync.Once
 		chain.setHook(func(root common.Hash) {
 			if root == next.Root {
@@ -653,7 +655,7 @@ func TestAddDuringSelectiveReset(t *testing.T) {
 			t.Fatalf("late admission finished during Reset: %v", err)
 		default:
 		}
-		close(releaseReset)
+		releaseResetOnce()
 		<-resetDone
 		if err := <-result; !errors.Is(err, core.ErrInsufficientFunds) || !errors.Is(err, txpool.ErrValidationExecuted) {
 			t.Fatalf("stale payer exposure admitted: %v", err)
