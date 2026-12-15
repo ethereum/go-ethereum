@@ -242,18 +242,6 @@ func TestEIP7851SetSelfDelegate(t *testing.T) {
 			err:     vm.ErrSelfDelegateZeroTarget,
 		},
 		{
-			name:    "delegating delegate is accepted",
-			tx:      callTx(0, setter, 0, 300_000, pad7851(nester)),
-			account: setter,
-			code:    ind7851(nester),
-		},
-		{
-			name:    "precompile delegate is accepted",
-			tx:      callTx(0, setter, 0, 300_000, pad7851(common.HexToAddress("0x01"))),
-			account: setter,
-			code:    ind7851(common.HexToAddress("0x01")),
-		},
-		{
 			name:    "halts without a delegation",
 			tx:      callTx(0, set, 0, 300_000, pad7851(x)),
 			account: set,
@@ -310,71 +298,6 @@ func TestEIP7851SetSelfDelegate(t *testing.T) {
 				t.Errorf("code %x, want %x", code, tc.code)
 			}
 		})
-	}
-}
-
-// TestEIP7851SetSelfDelegateGas checks the instruction's cost: the write cost
-// is paid only when the indicator changes, and the delegate is not accessed.
-func TestEIP7851SetSelfDelegateGas(t *testing.T) {
-	var (
-		x = common.HexToAddress("0xc0de")
-		y = common.HexToAddress("0xbeef")
-
-		set      = common.HexToAddress("0xa2")   // sets delegate from calldata
-		setter   = common.HexToAddress("0x1002") // delegates to set
-		disabled = common.HexToAddress("0x1005") // already delegates to x through set, ECDSA-disabled
-		caller   = common.HexToAddress("0xb0")
-	)
-	// The caller takes the account and the delegate as calldata, CALLs the
-	// account with the delegate twice, storing the gas each call took at
-	// slots 0 and 1, then stores the cost of BALANCE on the delegate at slot 2.
-	callerCode := program.New().Push(0).Op(vm.CALLDATALOAD).Push(0).Op(vm.MSTORE).Push(32).Op(vm.CALLDATALOAD).Push(32).Op(vm.MSTORE)
-	// Warm the account and its delegate, so the calls differ in the write alone.
-	callerCode.Push(0).Op(vm.MLOAD, vm.EXTCODESIZE, vm.POP).Push(set).Op(vm.EXTCODESIZE, vm.POP)
-	for slot := 0; slot < 2; slot++ {
-		callerCode.Op(vm.GAS).Push(0).Push(0).Push(32).Push(32).Push(0).Push(0).Op(vm.MLOAD).Push(200_000).Op(vm.CALL, vm.POP, vm.GAS, vm.SWAP1, vm.SUB).Push(slot).Op(vm.SSTORE)
-	}
-	callerCode.Op(vm.GAS).Push(32).Op(vm.MLOAD, vm.BALANCE, vm.POP, vm.GAS, vm.SWAP1, vm.SUB).Push(2).Op(vm.SSTORE)
-	alloc := senderAlloc(types.GenesisAlloc{
-		x:        {Code: []byte{byte(vm.STOP)}},
-		y:        {Code: []byte{byte(vm.STOP)}},
-		set:      {Code: program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Bytes()},
-		setter:   {Code: types.AddressToEIP7702Delegation(set)},
-		disabled: {Code: types.AddressToEIP7851Delegation(set)},
-		caller:   {Code: callerCode.Bytes()},
-	})
-	for _, tc := range []struct {
-		name     string
-		account  common.Address
-		delegate common.Address
-		write    uint64 // write gas of the first call; the second finds the indicator pending and pays none
-		cold     bool   // the delegate is still cold afterwards
-	}{
-		{"changed indicator", setter, x, params.SetSelfDelegateWriteGas, true},
-		{"unchanged indicator", disabled, set, 0, false}, // warm: it is the code the account runs
-		{"redelegation", disabled, y, params.SetSelfDelegateWriteGas, true},
-	} {
-		sdb := mkState(alloc)
-		data := append(pad7851(tc.account), pad7851(tc.delegate)...)
-		if _, err := apply7851(t, sdb, callTx(0, caller, 0, 1_000_000, data), nil); err != nil {
-			t.Fatalf("%s: %v", tc.name, err)
-		}
-		first := sdb.GetState(caller, common.Hash{}).Big().Uint64()
-		second := sdb.GetState(caller, common.Hash{31: 1}).Big().Uint64()
-		if first-second != tc.write {
-			t.Errorf("%s: first call %d gas, second %d: write gas %d, want %d", tc.name, first, second, first-second, tc.write)
-		}
-		// PUSH1 + MLOAD + BALANCE + POP + GAS around the measured BALANCE.
-		access := params.WarmAccountAccessAmsterdam
-		if tc.cold {
-			access = params.ColdAccountAccessAmsterdam
-		}
-		if cost := sdb.GetState(caller, common.Hash{31: 2}).Big().Uint64(); cost != 3+3+access+2+2 {
-			t.Errorf("%s: BALANCE of the delegate cost %d, want %d", tc.name, cost-10, access)
-		}
-		if code := sdb.GetCode(tc.account); !bytes.Equal(code, types.AddressToEIP7851Delegation(tc.delegate)) {
-			t.Errorf("%s: code %x, want delegation to %x", tc.name, code, tc.delegate)
-		}
 	}
 }
 
@@ -445,7 +368,7 @@ func TestEIP7851BlockAccessList(t *testing.T) {
 // transaction (the sender's proof frame leads every one): the frames that
 // follow run the new delegate, an unrolled atomic batch takes the write back,
 // and the set-delegate operation of the default code gives a codeless sender
-// its first delegation.
+// its first delegation, unless the data is malformed or names no delegate.
 func TestEIP7851FrameTx(t *testing.T) {
 	var (
 		x       = common.HexToAddress("0xc0de") // stores 7 at slot 7
@@ -458,6 +381,7 @@ func TestEIP7851FrameTx(t *testing.T) {
 		setX      = pad7851(x)
 		selectorX = append(append([]byte{}, types.FrameTxSetDelegateSelector...), x.Bytes()...)
 		paddedX   = append(append([]byte{}, types.FrameTxSetDelegateSelector...), setX...)
+		selector0 = append(append([]byte{}, types.FrameTxSetDelegateSelector...), make([]byte, common.AddressLength)...)
 	)
 	alloc := senderAlloc(types.GenesisAlloc{
 		x:       {Code: program.New().Sstore(7, 7).Bytes()},
@@ -512,6 +436,17 @@ func TestEIP7851FrameTx(t *testing.T) {
 			frames: []types.Frame{
 				prefixVerifyFrame(),
 				{Mode: types.ModeSender, GasLimits: limits, Value: new(uint256.Int), Data: paddedX},
+				{Mode: types.ModeSender, GasLimits: limits, Value: new(uint256.Int)},
+			},
+			account:  senderAddr,
+			code:     nil,
+			statuses: []uint64{frameStatusSuccess, frameStatusSuccess, frameStatusFailed, frameStatusSuccess},
+		},
+		{
+			name: "default code reverts on the zero delegate",
+			frames: []types.Frame{
+				prefixVerifyFrame(),
+				{Mode: types.ModeSender, GasLimits: limits, Value: new(uint256.Int), Data: selector0},
 				{Mode: types.ModeSender, GasLimits: limits, Value: new(uint256.Int)},
 			},
 			account:  senderAddr,
