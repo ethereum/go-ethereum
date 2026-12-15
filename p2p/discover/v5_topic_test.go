@@ -109,7 +109,7 @@ func capableRecord(t *testing.T, port int) *enode.Node {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(db.Close)
+	defer db.Close()
 	ln := enode.NewLocalNode(db, newkey())
 	ln.Set(topicindex.TopicDiscoveryVersion)
 	ln.SetStaticIP(net.IP{127, 0, 0, 1})
@@ -2375,7 +2375,7 @@ func TestTopicSearchRunSubnetLimitEndsPass(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(db.Close)
+		defer db.Close()
 		ln := enode.NewLocalNode(db, newkey())
 		ln.Set(topicindex.TopicDiscoveryVersion)
 		ln.SetStaticIP(net.IP{203, 0, 113, host})

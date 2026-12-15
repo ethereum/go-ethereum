@@ -78,6 +78,7 @@ func TestUDPv5_lookupE2E(t *testing.T) {
 func startLocalhostV5(t *testing.T, cfg Config) *UDPv5 {
 	cfg.PrivateKey = newkey()
 	db, _ := enode.OpenDB("")
+	t.Cleanup(db.Close)
 	ln := enode.NewLocalNode(db, cfg.PrivateKey)
 
 	// Prefix logs with node ID.
