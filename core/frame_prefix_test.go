@@ -172,15 +172,17 @@ func TestFramePrefixFeeChecks(t *testing.T) {
 
 func TestFramePrefixFailure(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		code []byte
+		name    string
+		code    []byte
+		balance int64
 	}{
-		{"verify reverts", program.New().Push(0).Push(0).Op(vm.REVERT).Bytes()},
-		{"no payment approval", program.New().Op(vm.STOP).Bytes()},
-		{"execution approval only", program.New().Push(types.ApproveExecution).Push(0).Push(0).Op(vm.APPROVE).Bytes()},
+		{"verify reverts", program.New().Push(0).Push(0).Op(vm.REVERT).Bytes(), 1e18},
+		{"no payment approval", program.New().Op(vm.STOP).Bytes(), 1e18},
+		{"execution approval only", program.New().Push(types.ApproveExecution).Push(0).Push(0).Op(vm.APPROVE).Bytes(), 1e18},
+		{"payer below the fee budget", nil, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			evm := prefixTestEVM(mkState(senderAlloc(types.GenesisAlloc{senderAddr: {Balance: big.NewInt(1e18), Code: tc.code}})), 5, 0)
+			evm := prefixTestEVM(mkState(senderAlloc(types.GenesisAlloc{senderAddr: {Balance: big.NewInt(tc.balance), Code: tc.code}})), 5, 0)
 			tx := prefixTestTx(t, []types.Frame{prefixVerifyFrame()}, 10, 2)
 			if _, err := ApplyFramePrefix(evm, prefixTestMessage(t, evm, tx), nil, 1); !errors.Is(err, ErrFrameTxInvalidExecution) {
 				t.Fatalf("got %v, want invalid execution", err)
