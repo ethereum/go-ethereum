@@ -476,7 +476,9 @@ func newTestBackend(t *testing.T, n int, gspec *core.Genesis, engine consensus.E
 	// system calls invalidate every generated block unless the contracts they
 	// target are deployed. Anything the caller allocated explicitly wins.
 	for addr, account := range core.SystemContractAllocs() {
-		if _, ok := gspec.Alloc[addr]; !ok {
+		// The EIP-8141 expiry verifier is no system call target. Leaving it out
+		// keeps the block hashes recorded in testdata independent of it.
+		if _, ok := gspec.Alloc[addr]; !ok && addr != params.FrameTxExpiryVerifier {
 			gspec.Alloc[addr] = account
 		}
 	}

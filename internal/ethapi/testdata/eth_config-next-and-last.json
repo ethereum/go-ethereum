@@ -2,9 +2,9 @@
   "current": {
     "activationTime": 0,
     "blobSchedule": {
-      "target": 3,
+      "baseFeeUpdateFraction": 3338477,
       "max": 6,
-      "baseFeeUpdateFraction": 3338477
+      "target": 3
     },
     "chainId": "0x88bb0",
     "forkId": "0xbef71d30",
@@ -27,9 +27,9 @@
   "next": {
     "activationTime": 1742999832,
     "blobSchedule": {
-      "target": 6,
+      "baseFeeUpdateFraction": 5007716,
       "max": 9,
-      "baseFeeUpdateFraction": 5007716
+      "target": 6
     },
     "chainId": "0x88bb0",
     "forkId": "0x0929e24e",
@@ -63,9 +63,9 @@
   "last": {
     "activationTime": 1742999832,
     "blobSchedule": {
-      "target": 6,
+      "baseFeeUpdateFraction": 5007716,
       "max": 9,
-      "baseFeeUpdateFraction": 5007716
+      "target": 6
     },
     "chainId": "0x88bb0",
     "forkId": "0x0929e24e",
