@@ -251,6 +251,10 @@ func TestValidateFrameTransaction(t *testing.T) {
 	}{
 		{name: "valid"},
 		{
+			name:   "explicit target",
+			mutate: func(tx *types.FrameTx) { tx.Frames[1].Target = &common.Address{0xbb} },
+		},
+		{
 			name:   "state gas above the total gas cap",
 			mutate: func(tx *types.FrameTx) { tx.Frames[1].GasLimits.State = params.MaxTxTotalGas + 1 },
 		},
