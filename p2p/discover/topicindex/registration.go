@@ -49,9 +49,9 @@ type Registration struct {
 	// Note: registration buckets are ordered far -> close.
 	buckets [regTableDepth]regBucket
 	heap    regHeap
-	failed  *AskedSet // nodes whose registration failed within the last ad lifetime
+	failed  *RecentRegistrars // nodes whose registration failed within the last ad lifetime
 	// registrars that quoted more than the attempt budget within the last ad lifetime
-	overloaded *AskedSet
+	overloaded *RecentRegistrars
 
 	// rrBucket is the bucket of the last started attempt. Update scans from the
 	// next one.
@@ -136,8 +136,8 @@ func NewRegistration(topic TopicID, cfg Config) *Registration {
 		topic:      topic,
 		cfg:        cfg,
 		log:        cfg.Log.New("topic", topic),
-		failed:     NewAskedSet(cfg),
-		overloaded: NewAskedSet(cfg),
+		failed:     NewRecentRegistrars(cfg),
+		overloaded: NewRecentRegistrars(cfg),
 
 		rrBucket: regTableDepth - 1,
 	}

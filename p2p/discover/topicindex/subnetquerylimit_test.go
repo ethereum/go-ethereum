@@ -25,9 +25,9 @@ import (
 	"github.com/ethereum/go-ethereum/p2p/enode"
 )
 
-func newTestAdmittedSet() (*AdmittedSet, *mclock.Simulated) {
+func newTestSubnetQueryLimit() (*SubnetQueryLimit, *mclock.Simulated) {
 	clock := new(mclock.Simulated)
-	return NewAdmittedSet(Config{AdLifetime: time.Minute, Clock: clock}), clock
+	return NewSubnetQueryLimit(Config{AdLifetime: time.Minute, Clock: clock}), clock
 }
 
 // subnetNodes creates n nodes in 203.0.113.0/24.
@@ -41,8 +41,8 @@ func subnetNodes(n int) []*enode.Node {
 
 // A /24 gets searchSubnetLimit distinct nodes admitted; after that only those
 // are allowed again. Checking a node does not count it.
-func TestAdmittedSetLimit(t *testing.T) {
-	a, _ := newTestAdmittedSet()
+func TestSubnetQueryLimit(t *testing.T) {
+	a, _ := newTestSubnetQueryLimit()
 	nodes := subnetNodes(searchSubnetLimit + 1)
 	for i, n := range nodes[:searchSubnetLimit] {
 		if !a.Allows(n) {
@@ -60,7 +60,7 @@ func TestAdmittedSetLimit(t *testing.T) {
 		t.Fatal("node from another subnet refused")
 	}
 
-	a, _ = newTestAdmittedSet()
+	a, _ = newTestSubnetQueryLimit()
 	nodes = subnetNodes(searchSubnetLimit + 1)
 	for _, n := range nodes[:searchSubnetLimit-1] {
 		a.Add(n)
@@ -79,8 +79,8 @@ func TestAdmittedSetLimit(t *testing.T) {
 }
 
 // LAN and address-less nodes are never counted.
-func TestAdmittedSetExempt(t *testing.T) {
-	a, _ := newTestAdmittedSet()
+func TestSubnetQueryLimitExempt(t *testing.T) {
+	a, _ := newTestSubnetQueryLimit()
 	var nodes []*enode.Node
 	for i := 0; i <= searchSubnetLimit; i++ {
 		nodes = append(nodes,
@@ -102,8 +102,8 @@ func TestAdmittedSetExempt(t *testing.T) {
 
 // A node's slot expires an ad lifetime after its first admission, however
 // often it is admitted again meanwhile.
-func TestAdmittedSetKeepsFirstExpiry(t *testing.T) {
-	a, clock := newTestAdmittedSet()
+func TestSubnetQueryLimitKeepsFirstExpiry(t *testing.T) {
+	a, clock := newTestSubnetQueryLimit()
 	nodes := subnetNodes(searchSubnetLimit + 1)
 	for _, n := range nodes[:searchSubnetLimit] {
 		a.Add(n)

@@ -565,7 +565,7 @@ func TestSearchAdaptiveExplores(t *testing.T) {
 	}
 
 	next := NewSearch(topic1, config)
-	next.SetAsked(s.asked)
+	next.SetAnswered(s.answered)
 	next.AddNodes(nil, nodes)
 	if next.buckets[0].contains(asked.ID()) {
 		t.Fatal("asked node re-admitted by the next pass")
@@ -607,7 +607,7 @@ func TestSearchAdaptiveSpare(t *testing.T) {
 	reply(t, s, 0, 0)
 
 	next := NewSearch(topic1, config)
-	next.SetAsked(s.asked)
+	next.SetAnswered(s.answered)
 	next.AddNodes(nil, seeds)
 	if next.IsDone() {
 		t.Fatal("done with spare nodes still to ask")
@@ -733,7 +733,7 @@ func TestSearchFailedExcluded(t *testing.T) {
 	}
 
 	next := NewSearch(topic1, config)
-	next.SetAsked(s.asked)
+	next.SetAnswered(s.answered)
 	next.SetFailed(s.failed)
 	next.AddNodes(nil, nodes)
 	if next.buckets[0].contains(n.ID()) || next.spare[n.ID()] != nil {
@@ -748,7 +748,7 @@ func TestSearchFailedExcluded(t *testing.T) {
 
 	clock.Run(config.AdLifetime)
 	last := NewSearch(topic1, config)
-	last.SetAsked(s.asked)
+	last.SetAnswered(s.answered)
 	last.SetFailed(s.failed)
 	last.AddNodes(nil, nodes)
 	if !last.buckets[0].contains(n.ID()) {
@@ -767,7 +767,7 @@ func TestSearchFailedSpare(t *testing.T) {
 	reply(t, s, 0, 0)
 
 	second := NewSearch(topic1, config)
-	second.SetAsked(s.asked)
+	second.SetAnswered(s.answered)
 	second.SetFailed(s.failed)
 	second.AddNodes(nil, seeds)
 	failed := second.QueryTarget()
@@ -777,7 +777,7 @@ func TestSearchFailedSpare(t *testing.T) {
 	second.HandleErrorResponse(failed, errors.New("timeout"))
 
 	third := NewSearch(topic1, config)
-	third.SetAsked(s.asked)
+	third.SetAnswered(s.answered)
 	third.SetFailed(s.failed)
 	third.AddNodes(nil, seeds)
 	if third.spare[failed.ID()] != nil {
@@ -829,7 +829,7 @@ func TestSearchAdaptiveAskedByID(t *testing.T) {
 	s.AddQueryResults(s.QueryTarget(), nil)
 
 	next := NewSearch(topic1, config)
-	next.SetAsked(s.asked)
+	next.SetAnswered(s.answered)
 	bumped := nodeWithSeq(n.ID(), n.IP(), n.Seq()+1)
 	next.AddNodes(nil, []*enode.Node{bumped})
 	if next.buckets[0].contains(n.ID()) {
@@ -985,7 +985,7 @@ func TestSearchAdaptiveSpareRotation(t *testing.T) {
 	asked := map[enode.ID]int{}
 	for pass := 0; pass < len(seeds); pass++ {
 		next := NewSearch(topic1, config)
-		next.SetAsked(s.asked)
+		next.SetAnswered(s.answered)
 		next.AddNodes(nil, seeds)
 		for n := next.QueryTarget(); n != nil; n = next.QueryTarget() {
 			asked[n.ID()]++
@@ -1015,7 +1015,7 @@ func TestSearchAdaptiveSpareNoReaskAfterExpiry(t *testing.T) {
 	reply(t, s, 0, 0)
 
 	next := NewSearch(topic1, config)
-	next.SetAsked(s.asked)
+	next.SetAnswered(s.answered)
 	next.SetActiveBucket(s.NextPassBucket())
 	next.AddNodes(nil, seeds) // both are spares
 	asked := map[enode.ID]int{}
@@ -1054,7 +1054,7 @@ func TestSearchAdaptiveSpareAskedFromTable(t *testing.T) {
 			reply(t, s, 0, 0)
 
 			next := NewSearch(topic1, config)
-			next.SetAsked(s.asked)
+			next.SetAnswered(s.answered)
 			next.SetActiveBucket(s.NextPassBucket())
 			next.AddNodes(nil, seeds) // both are spares
 			next.AddQueryResults(next.QueryTarget(), nil)
@@ -1147,16 +1147,16 @@ func subnetTestConfig(t *testing.T) (Config, *mclock.Simulated) {
 // take the subnet's slots from a near node of the same /24.
 func TestSearchSubnetLimitUnqueriedSeeds(t *testing.T) {
 	config, clock := subnetTestConfig(t)
-	asked, failed, admitted := NewAskedSet(config), NewAskedSet(config), NewAdmittedSet(config)
+	answered, failed, subnetLimit := NewRecentRegistrars(config), NewRecentRegistrars(config), NewSubnetQueryLimit(config)
 	seeds := subnetNodesAt(1, 256, 256, 255, 255, 254, 254, 253, 253, 252, 252)
 	helper := nodeAtDistance(enode.ID(topic1), 243, intIP(9))
 	const active = 14
 	for pass := 0; clock.Now() <= mclock.AbsTime(2*config.AdLifetime); pass++ {
 		s := NewSearch(topic1, config)
 		s.SetActiveBucket(active)
-		s.SetAsked(asked)
+		s.SetAnswered(answered)
 		s.SetFailed(failed)
-		s.SetAdmitted(admitted)
+		s.SetSubnetLimit(subnetLimit)
 		s.AddNodes(nil, seeds)
 		near := subnetNodesAt(100+pass, 256-active)[0]
 		s.AddNodes(helper, []*enode.Node{near})
@@ -1173,9 +1173,9 @@ func TestSearchSubnetLimitUnqueriedSeeds(t *testing.T) {
 func TestSearchSubnetLimitDropsHeldNode(t *testing.T) {
 	config, _ := subnetTestConfig(t)
 	config.SearchBucketSize = 1
-	admitted := NewAdmittedSet(config)
+	subnetLimit := NewSubnetQueryLimit(config)
 	s := NewSearch(topic1, config)
-	s.SetAdmitted(admitted)
+	s.SetSubnetLimit(subnetLimit)
 	held := subnetNodesAt(1, 253)[0]
 	s.AddNodes(nil, []*enode.Node{held})
 	b := s.bucket(held.ID())
@@ -1186,7 +1186,7 @@ func TestSearchSubnetLimitDropsHeldNode(t *testing.T) {
 	}
 
 	for _, n := range subnetNodesAt(10, slices.Repeat([]int{200}, searchSubnetLimit)...) {
-		admitted.Add(n)
+		subnetLimit.Add(n)
 	}
 	s.SetActiveBucket(s.bucketIndex(held.ID()))
 	if n := s.QueryTarget(); n != nil {
@@ -1205,11 +1205,11 @@ func TestSearchSubnetLimitDropsHeldNode(t *testing.T) {
 // the passes of a search, until the first of them expire.
 func TestSearchSubnetLimitAcrossPasses(t *testing.T) {
 	config, clock := subnetTestConfig(t)
-	asked, admitted := NewAskedSet(config), NewAdmittedSet(config)
+	answered, subnetLimit := NewRecentRegistrars(config), NewSubnetQueryLimit(config)
 	pass := func(nodes []*enode.Node) (s *Search, got []*enode.Node) {
 		s = NewSearch(topic1, config)
-		s.SetAsked(asked)
-		s.SetAdmitted(admitted)
+		s.SetAnswered(answered)
+		s.SetSubnetLimit(subnetLimit)
 		s.AddNodes(nil, nodes)
 		for n := s.QueryTarget(); n != nil; n = s.QueryTarget() {
 			got = append(got, n)
@@ -1259,38 +1259,38 @@ func (s *Search) admittedCount() (n int) {
 // its subnet reached the limit meanwhile.
 func TestSearchSubnetLimitSpares(t *testing.T) {
 	config, clock := subnetTestConfig(t)
-	asked := NewAskedSet(config)
+	answered := NewRecentRegistrars(config)
 	spares := subnetNodesAt(1, 256, 255)
 	for _, n := range spares {
-		asked.Add(n.ID())
+		answered.Add(n.ID())
 		clock.Run(time.Second)
 	}
 	others := subnetNodesAt(10, slices.Repeat([]int{200}, searchSubnetLimit)...)
-	search := func() (*Search, *AdmittedSet) {
-		admitted := NewAdmittedSet(config)
+	search := func() (*Search, *SubnetQueryLimit) {
+		subnetLimit := NewSubnetQueryLimit(config)
 		for _, n := range others[:searchSubnetLimit-1] {
-			admitted.Add(n)
+			subnetLimit.Add(n)
 		}
 		s := NewSearch(topic1, config)
-		s.SetAsked(asked)
-		s.SetAdmitted(admitted)
+		s.SetAnswered(answered)
+		s.SetSubnetLimit(subnetLimit)
 		s.AddNodes(nil, spares)
 		if len(s.spare) != len(spares) {
 			t.Fatalf("%d spares, want %d", len(s.spare), len(spares))
 		}
-		return s, admitted
+		return s, subnetLimit
 	}
 
-	s, admitted := search()
+	s, subnetLimit := search()
 	if n := s.QueryTarget(); n == nil || n.ID() != spares[0].ID() {
 		t.Fatalf("QueryTarget returned %v, want the longest unasked spare", n)
 	}
-	if admitted.Allows(others[searchSubnetLimit-1]) {
+	if subnetLimit.Allows(others[searchSubnetLimit-1]) {
 		t.Fatal("re-asked spare not counted")
 	}
 
-	s, admitted = search()
-	admitted.Add(others[searchSubnetLimit-1])
+	s, subnetLimit = search()
+	subnetLimit.Add(others[searchSubnetLimit-1])
 	if n := s.QueryTarget(); n != nil {
 		t.Fatalf("QueryTarget returned spare %v over the subnet limit", n.ID())
 	}
@@ -1303,9 +1303,9 @@ func TestSearchSubnetLimitSpares(t *testing.T) {
 // density samples ends the pass instead of querying a helper.
 func TestSearchSubnetLimitDropEndsPass(t *testing.T) {
 	config, _ := subnetTestConfig(t)
-	admitted := NewAdmittedSet(config)
+	subnetLimit := NewSubnetQueryLimit(config)
 	s := NewSearch(topic1, config)
-	s.SetAdmitted(admitted)
+	s.SetSubnetLimit(subnetLimit)
 	s.SetActiveBucket(3)
 	regs := nodesAtDistanceFrom(enode.ID(topic1), 253, 2, 1)
 	helper := nodeAtDistance(enode.ID(topic1), 252, intIP(9))
@@ -1320,14 +1320,14 @@ func TestSearchSubnetLimitDropEndsPass(t *testing.T) {
 
 	counted := subnetNodesAt(10, slices.Repeat([]int{200}, searchSubnetLimit)...)
 	for _, n := range counted[:searchSubnetLimit-1] {
-		admitted.Add(n)
+		subnetLimit.Add(n)
 	}
 	held := subnetNodesAt(1, 253)[0]
 	s.AddNodes(regs[0], []*enode.Node{held})
 	if !s.buckets[3].contains(held.ID()) {
 		t.Fatal("held node not added")
 	}
-	admitted.Add(counted[searchSubnetLimit-1])
+	subnetLimit.Add(counted[searchSubnetLimit-1])
 	if n := s.QueryTarget(); n != nil {
 		t.Fatalf("QueryTarget returned %v after the active bucket was done", n.ID())
 	}

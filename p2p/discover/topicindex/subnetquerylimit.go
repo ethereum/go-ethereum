@@ -25,25 +25,26 @@ import (
 	"github.com/ethereum/go-ethereum/p2p/netutil"
 )
 
-// AdmittedSet remembers the nodes a topic search queried, by /24, for an ad
-// lifetime from the first query: a subnet with searchSubnetLimit distinct IDs
-// counted can only have those queried again. A node whose query failed keeps
-// its slot until it expires. LAN and address-less nodes are not counted.
-type AdmittedSet struct {
+// SubnetQueryLimit is the per-/24 cap on distinct registrars a topic search
+// queries. A registrar is counted for an ad lifetime from its first query: a
+// subnet with searchSubnetLimit distinct IDs counted can only have those
+// queried again. A node whose query failed keeps its slot until it expires.
+// LAN and address-less nodes are not counted.
+type SubnetQueryLimit struct {
 	clock   mclock.Clock
 	ttl     time.Duration
 	subnets map[netip.Prefix]map[enode.ID]mclock.AbsTime // first query
 	expired mclock.AbsTime                               // when expire last ran
 }
 
-// NewAdmittedSet creates an empty set.
-func NewAdmittedSet(cfg Config) *AdmittedSet {
+// NewSubnetQueryLimit creates a limit with no registrars counted.
+func NewSubnetQueryLimit(cfg Config) *SubnetQueryLimit {
 	cfg = cfg.withDefaults()
-	return &AdmittedSet{clock: cfg.Clock, ttl: cfg.AdLifetime, subnets: make(map[netip.Prefix]map[enode.ID]mclock.AbsTime)}
+	return &SubnetQueryLimit{clock: cfg.Clock, ttl: cfg.AdLifetime, subnets: make(map[netip.Prefix]map[enode.ID]mclock.AbsTime)}
 }
 
 // Allows reports whether n may be queried. It does not count n.
-func (a *AdmittedSet) Allows(n *enode.Node) bool {
+func (a *SubnetQueryLimit) Allows(n *enode.Node) bool {
 	key, ok := a.key(n)
 	if !ok {
 		return true
@@ -58,7 +59,7 @@ func (a *AdmittedSet) Allows(n *enode.Node) bool {
 
 // Add counts n against its subnet. Re-adding a counted node keeps its
 // expiry.
-func (a *AdmittedSet) Add(n *enode.Node) {
+func (a *SubnetQueryLimit) Add(n *enode.Node) {
 	key, ok := a.key(n)
 	if !ok {
 		return
@@ -74,7 +75,7 @@ func (a *AdmittedSet) Add(n *enode.Node) {
 	}
 }
 
-func (a *AdmittedSet) key(n *enode.Node) (netip.Prefix, bool) {
+func (a *SubnetQueryLimit) key(n *enode.Node) (netip.Prefix, bool) {
 	ip := n.IP()
 	if ip == nil || netutil.IsLAN(ip) {
 		return netip.Prefix{}, false
@@ -84,7 +85,7 @@ func (a *AdmittedSet) key(n *enode.Node) (netip.Prefix, bool) {
 }
 
 // expire drops the entries past the ttl, at most once a second.
-func (a *AdmittedSet) expire() {
+func (a *SubnetQueryLimit) expire() {
 	now := a.clock.Now()
 	if now.Sub(a.expired) < time.Second && len(a.subnets) > 0 {
 		return

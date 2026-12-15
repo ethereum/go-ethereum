@@ -2111,15 +2111,15 @@ func TestTopicSearchNextPassDeadFrontier(t *testing.T) {
 	helper := nodeAtDistance(enode.ID(topic), 256-3, net.IP{198, 51, 100, 1})
 	s := &topicSearch{
 		activeBucket: 10,
-		asked:        topicindex.NewAskedSet(topicindex.Config{}),
-		failed:       topicindex.NewAskedSet(topicindex.Config{}),
+		answered:     topicindex.NewRecentRegistrars(topicindex.Config{}),
+		failed:       topicindex.NewRecentRegistrars(topicindex.Config{}),
 	}
 	var got []int
 	var deadAsked int
 	for range 6 {
 		state := topicindex.NewSearch(topic, topicindex.Config{})
 		state.SetActiveBucket(s.activeBucket)
-		state.SetAsked(s.asked)
+		state.SetAnswered(s.answered)
 		state.SetFailed(s.failed)
 		state.AddNodes(nil, []*enode.Node{dead, helper})
 		for n := state.QueryTarget(); n != nil; n = state.QueryTarget() {
@@ -2153,12 +2153,12 @@ func TestTopicSearchNextPassPlacedFailures(t *testing.T) {
 		nodeAtDistance(enode.ID(topic), 256-11, net.IP{198, 51, 100, 1}),
 		nodeAtDistance(enode.ID(topic), 256-11, net.IP{192, 0, 2, 1}),
 	}
-	s := &topicSearch{activeBucket: 10, asked: topicindex.NewAskedSet(topicindex.Config{})}
+	s := &topicSearch{activeBucket: 10, answered: topicindex.NewRecentRegistrars(topicindex.Config{})}
 	var got []int
 	for range 2 {
 		state := topicindex.NewSearch(topic, topicindex.Config{})
 		state.SetActiveBucket(s.activeBucket)
-		state.SetAsked(s.asked)
+		state.SetAnswered(s.answered)
 		state.AddNodes(nil, append([]*enode.Node{dead}, helpers...))
 		for n := state.QueryTarget(); n != nil; n = state.QueryTarget() {
 			if n.ID() == dead.ID() {
@@ -2194,7 +2194,7 @@ func TestTopicSearchRunPartialReply(t *testing.T) {
 		quit:         make(chan struct{}),
 		resultCh:     make(chan *enode.Node, 200),
 		resultFilter: topicindex.NewSearchFilter(sys.config),
-		asked:        topicindex.NewAskedSet(sys.config),
+		answered:     topicindex.NewRecentRegistrars(sys.config),
 		queryCh:      make(chan topicQueryJob),
 		queryRespCh:  make(chan topicQueryResult),
 		readCh:       make(chan struct{}, 1),
@@ -2291,7 +2291,7 @@ func TestTopicSearchRunUnsupportedAds(t *testing.T) {
 				quit:         make(chan struct{}),
 				resultCh:     make(chan *enode.Node, 200),
 				resultFilter: topicindex.NewSearchFilter(sys.config),
-				asked:        topicindex.NewAskedSet(sys.config),
+				answered:     topicindex.NewRecentRegistrars(sys.config),
 				queryCh:      make(chan topicQueryJob),
 				queryRespCh:  make(chan topicQueryResult),
 				readCh:       make(chan struct{}, 1),
@@ -2364,7 +2364,7 @@ func TestTopicSearchRunSubnetLimitEndsPass(t *testing.T) {
 		quit:         make(chan struct{}),
 		resultCh:     make(chan *enode.Node, 200),
 		resultFilter: topicindex.NewSearchFilter(sys.config),
-		asked:        topicindex.NewAskedSet(sys.config),
+		answered:     topicindex.NewRecentRegistrars(sys.config),
 		queryCh:      make(chan topicQueryJob),
 		queryRespCh:  make(chan topicQueryResult),
 		readCh:       make(chan struct{}, 1),
@@ -2383,12 +2383,12 @@ func TestTopicSearchRunSubnetLimitEndsPass(t *testing.T) {
 		return ln.Node()
 	}
 	// Nine of the subnet's ten slots are taken.
-	admitted := topicindex.NewAdmittedSet(sys.config)
+	subnetLimit := topicindex.NewSubnetQueryLimit(sys.config)
 	for host := range byte(9) {
-		admitted.Add(record(host + 1))
+		subnetLimit.Add(record(host + 1))
 	}
 	state := topicindex.NewSearch(testTopic1, sys.config)
-	state.SetAdmitted(admitted)
+	state.SetSubnetLimit(subnetLimit)
 	active := state.ActiveBucket()
 	// Two registrars of the same /24 in the active bucket: the first takes the
 	// subnet's last slot, the second is dropped once the first fails.

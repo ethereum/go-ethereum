@@ -58,17 +58,17 @@ type Search struct {
 	// Note: search buckets are ordered far -> close.
 	buckets [searchTableDepth]searchBucket
 
-	active    int
-	start     int                      // the bucket this pass started at
-	asked     *AskedSet                // nodes queried within the last ad lifetime
-	failed    *AskedSet                // nodes whose query failed within the last ad lifetime
-	admitted  *AdmittedSet             // nodes queried within the last ad lifetime, by subnet; nil for no limit
-	spare     map[enode.ID]*enode.Node // asked nodes; the longest unasked is re-asked once if nothing else is left
-	spareUsed bool                     // the pass re-asked its one spare
-	placed    bool                     // a density sample placed the active bucket in this pass
-	replies   int                      // queries answered or failed in this pass
-	askedNow  map[enode.ID]struct{}    // nodes that answered or failed in this pass, not asked again in it
-	ads       int                      // ads the replies of this pass carried
+	active      int
+	start       int                      // the bucket this pass started at
+	answered    *RecentRegistrars        // registrars that answered within the last ad lifetime
+	failed      *RecentRegistrars        // nodes whose query failed within the last ad lifetime
+	subnetLimit *SubnetQueryLimit        // per-/24 cap on distinct registrars queried; nil for no limit
+	spare       map[enode.ID]*enode.Node // asked nodes; the longest unasked is re-asked once if nothing else is left
+	spareUsed   bool                     // the pass re-asked its one spare
+	placed      bool                     // a density sample placed the active bucket in this pass
+	replies     int                      // queries answered or failed in this pass
+	askedNow    map[enode.ID]struct{}    // nodes that answered or failed in this pass, not asked again in it
+	ads         int                      // ads the replies of this pass carried
 
 	bucketCheck  map[int]struct{}
 	resultBuffer []*enode.Node
@@ -93,8 +93,8 @@ func NewSearch(topic TopicID, cfg Config) *Search {
 		log:         cfg.Log.New("topic", topic),
 		topic:       topic,
 		resultSeen:  make(map[enode.ID]uint64),
-		asked:       NewAskedSet(cfg),
-		failed:      NewAskedSet(cfg),
+		answered:    NewRecentRegistrars(cfg),
+		failed:      NewRecentRegistrars(cfg),
 		spare:       make(map[enode.ID]*enode.Node),
 		askedNow:    make(map[enode.ID]struct{}),
 		bucketCheck: make(map[int]struct{}, searchTableDepth),
@@ -137,20 +137,20 @@ func (s *Search) AdsSeen() int {
 	return s.ads
 }
 
-// SetAsked shares the record of queried nodes between search passes.
-func (s *Search) SetAsked(a *AskedSet) {
-	s.asked = a
+// SetAnswered shares the registrars that answered between search passes.
+func (s *Search) SetAnswered(a *RecentRegistrars) {
+	s.answered = a
 }
 
 // SetFailed shares the record of failed nodes between search passes.
-func (s *Search) SetFailed(f *AskedSet) {
+func (s *Search) SetFailed(f *RecentRegistrars) {
 	s.failed = f
 }
 
-// SetAdmitted shares the record of queried nodes between search passes,
-// limiting the distinct nodes of a subnet the search queries.
-func (s *Search) SetAdmitted(a *AdmittedSet) {
-	s.admitted = a
+// SetSubnetLimit shares the subnet query limit between search passes,
+// capping the distinct registrars of a /24 the search queries.
+func (s *Search) SetSubnetLimit(a *SubnetQueryLimit) {
+	s.subnetLimit = a
 }
 
 // IsDone reports when the pass is over. When it returns true, this search
@@ -224,7 +224,7 @@ func (s *Search) AddNodes(src *enode.Node, nodes []*enode.Node) {
 		if s.failed.Has(id) {
 			continue
 		}
-		if s.admitted != nil && !s.admitted.Allows(n) {
+		if s.subnetLimit != nil && !s.subnetLimit.Allows(n) {
 			s.cfg.Log.Debug("Ignoring search node", "id", id, "reason", "subnetlimit")
 			continue
 		}
@@ -235,7 +235,7 @@ func (s *Search) AddNodes(src *enode.Node, nodes []*enode.Node) {
 		if _, ok := s.askedNow[id]; ok {
 			continue
 		}
-		if s.asked.Has(n.ID()) {
+		if s.answered.Has(n.ID()) {
 			s.spare[id] = n
 			continue
 		}
@@ -304,15 +304,15 @@ func (s *Search) QueryTarget() *enode.Node {
 				continue
 			}
 			for id, n := range s.buckets[i].new {
-				if s.admitted != nil {
-					if !s.admitted.Allows(n) {
+				if s.subnetLimit != nil {
+					if !s.subnetLimit.Allows(n) {
 						s.removeNode(id, false)
 						if s.activeDone() {
 							return nil
 						}
 						continue
 					}
-					s.admitted.Add(n)
+					s.subnetLimit.Add(n)
 				}
 				return n
 			}
@@ -324,19 +324,19 @@ func (s *Search) QueryTarget() *enode.Node {
 		var pick *enode.Node
 		var at mclock.AbsTime
 		for id, n := range s.spare {
-			if s.admitted != nil && !s.admitted.Allows(n) {
+			if s.subnetLimit != nil && !s.subnetLimit.Allows(n) {
 				delete(s.spare, id)
 				continue
 			}
-			if t := s.asked.LastAsked(id); pick == nil || t < at {
+			if t := s.answered.LastAsked(id); pick == nil || t < at {
 				pick, at = n, t
 			}
 		}
 		if pick != nil {
 			s.spareUsed = true
 			delete(s.spare, pick.ID())
-			if s.admitted != nil {
-				s.admitted.Add(pick)
+			if s.subnetLimit != nil {
+				s.subnetLimit.Add(pick)
 			}
 			return pick
 		}
@@ -407,7 +407,7 @@ func (s *Search) addReply(from *enode.Node, results []*enode.Node, ads, sent int
 	if sample {
 		s.observe(s.bucketIndex(from.ID()), sent)
 	}
-	s.asked.Add(from.ID())
+	s.answered.Add(from.ID())
 	s.removeNode(from.ID(), true)
 
 	// The results may come from several registrars when the filter mixes

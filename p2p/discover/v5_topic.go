@@ -439,9 +439,9 @@ type topicSearch struct {
 	retried      bool          // the last pass kept its bucket because every query to it failed
 	idlePasses   int           // passes in a row that neither returned anything new nor moved the active bucket
 	queries      atomic.Uint64 // TOPICQUERY requests sent, read by tests
-	asked        *topicindex.AskedSet
-	failed       *topicindex.AskedSet
-	admitted     *topicindex.AdmittedSet
+	answered     *topicindex.RecentRegistrars
+	failed       *topicindex.RecentRegistrars
+	subnetLimit  *topicindex.SubnetQueryLimit
 
 	newNodesCh  chan *enode.Node
 	newNodesSub event.Subscription
@@ -455,9 +455,9 @@ func newTopicSearch(sys *topicSystem, topic topicindex.TopicID, out chan *enode.
 		quit:         make(chan struct{}),
 		resultCh:     out,
 		resultFilter: topicindex.NewSearchFilter(sys.config),
-		asked:        topicindex.NewAskedSet(sys.config),
-		failed:       topicindex.NewAskedSet(sys.config),
-		admitted:     topicindex.NewAdmittedSet(sys.config),
+		answered:     topicindex.NewRecentRegistrars(sys.config),
+		failed:       topicindex.NewRecentRegistrars(sys.config),
+		subnetLimit:  topicindex.NewSubnetQueryLimit(sys.config),
 
 		queryCh:     make(chan topicQueryJob),
 		queryRespCh: make(chan topicQueryResult),
@@ -495,9 +495,9 @@ func (s *topicSearch) runLoop(sys *topicSystem) {
 
 		state := topicindex.NewSearch(s.topic, s.config)
 		state.SetActiveBucket(s.activeBucket)
-		state.SetAsked(s.asked)
+		state.SetAnswered(s.answered)
 		state.SetFailed(s.failed)
-		state.SetAdmitted(s.admitted)
+		state.SetSubnetLimit(s.subnetLimit)
 		nodes := filterTopicDiscovery(sys.transport.tab.allNodes())
 		if len(nodes) == 0 {
 			continue

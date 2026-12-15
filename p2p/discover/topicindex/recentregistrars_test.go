@@ -25,9 +25,9 @@ import (
 
 // An asked node expires an ad lifetime after its first ask, however often it
 // is asked again as a spare meanwhile.
-func TestAskedSetKeepsFirstExpiry(t *testing.T) {
+func TestRecentRegistrarsKeepsFirstExpiry(t *testing.T) {
 	clock := new(mclock.Simulated)
-	a := NewAskedSet(Config{AdLifetime: time.Minute, Clock: clock})
+	a := NewRecentRegistrars(Config{AdLifetime: time.Minute, Clock: clock})
 	id := newNode().ID()
 	a.Add(id)
 	clock.Run(40 * time.Second)
