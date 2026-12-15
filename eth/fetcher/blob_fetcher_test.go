@@ -1178,3 +1178,97 @@ func TestPeerCellDeliveryMerge(t *testing.T) {
 		}
 	}
 }
+
+func newCleanupTestBlobFetcher() *BlobFetcher {
+	return NewBlobFetcher(
+		BlobFetcherFunctions{
+			HasPayload:    func(common.Hash) bool { return false },
+			AddCells:      func(common.Hash, map[string]*PeerCellDelivery, types.CustodyBitmap) {},
+			FetchPayloads: func(string, []common.Hash, types.CustodyBitmap) error { return nil },
+			DropPeer:      func(string) {},
+		},
+		custody,
+		&mockRand{value: 60}, // Force partial requests
+		15,
+	)
+}
+
+// TestBlobFetcherCleanupDiscardsUnrecoverable checks that a partial delivery
+// discards an undelivered transaction once no remaining source can complete it.
+func TestBlobFetcherCleanupDiscardsUnrecoverable(t *testing.T) {
+	testBlobFetcher(t, blobFetcherTest{
+		init: newCleanupTestBlobFetcher,
+		steps: []interface{}{
+			doBlobNotify{peer: "A", hashes: []common.Hash{testBlobTxHashes[0], testBlobTxHashes[1]}, custody: fullCustody},
+			doBlobNotify{peer: "C", hashes: []common.Hash{testBlobTxHashes[0], testBlobTxHashes[1]}, custody: fullCustody},
+			doDrop("C"),
+			// A delivers only tx1, so tx0 has no source left.
+			doBlobEnqueue{
+				peer:    "A",
+				hashes:  []common.Hash{testBlobTxHashes[1]},
+				cells:   [][]kzg4844.Cell{selectCells(testBlobSidecars[1].Cells, custody)},
+				custody: custody,
+			},
+			blobDoFunc(func(f *BlobFetcher) {
+				if h := testBlobTxHashes[0]; f.fetches[h] != nil {
+					t.Errorf("undelivered tx %x still tracked after its last source disappeared", h)
+				}
+				if h := testBlobTxHashes[1]; f.fetches[h] != nil {
+					t.Errorf("delivered tx %x still tracked after completion", h)
+				}
+			}),
+		},
+	})
+}
+
+// TestBlobFetcherCleanupKeepsRecoverable checks that an undelivered transaction
+// stays tracked while another peer can still deliver it.
+func TestBlobFetcherCleanupKeepsRecoverable(t *testing.T) {
+	testBlobFetcher(t, blobFetcherTest{
+		init: newCleanupTestBlobFetcher,
+		steps: []interface{}{
+			doBlobNotify{peer: "A", hashes: []common.Hash{testBlobTxHashes[0], testBlobTxHashes[1]}, custody: fullCustody},
+			doBlobNotify{peer: "C", hashes: []common.Hash{testBlobTxHashes[0], testBlobTxHashes[1]}, custody: fullCustody},
+			doBlobEnqueue{
+				peer:    "A",
+				hashes:  []common.Hash{testBlobTxHashes[1]},
+				cells:   [][]kzg4844.Cell{selectCells(testBlobSidecars[1].Cells, custody)},
+				custody: custody,
+			},
+			blobDoFunc(func(f *BlobFetcher) {
+				if h := testBlobTxHashes[0]; f.fetches[h] == nil {
+					t.Errorf("undelivered tx %x discarded while peer C can still deliver it", h)
+				}
+			}),
+		},
+	})
+}
+
+// TestBlobFetcherEmptyDeliveryReleasesRequest checks that an empty reply
+// completes the peer's outstanding request instead of holding its request slot
+// until the fetch timeout, and discards transactions nobody can deliver.
+func TestBlobFetcherEmptyDeliveryReleasesRequest(t *testing.T) {
+	testBlobFetcher(t, blobFetcherTest{
+		init: newCleanupTestBlobFetcher,
+		steps: []interface{}{
+			// Two full announces pass the availability check and start the fetch.
+			doBlobNotify{peer: "A", hashes: []common.Hash{testBlobTxHashes[0]}, custody: fullCustody},
+			doBlobNotify{peer: "C", hashes: []common.Hash{testBlobTxHashes[0]}, custody: fullCustody},
+			doDrop("C"),
+			blobDoFunc(func(f *BlobFetcher) {
+				if len(f.requests["A"]) == 0 {
+					t.Errorf("expected an outstanding request to peer A")
+				}
+			}),
+			doBlobEnqueue{peer: "A", hashes: []common.Hash{}, cells: [][]kzg4844.Cell{}, custody: custody},
+			blobDoFunc(func(f *BlobFetcher) {
+				if n := len(f.requests["A"]); n != 0 {
+					t.Errorf("peer A still has %d outstanding request(s) after an empty reply", n)
+				}
+				if h := testBlobTxHashes[0]; f.fetches[h] != nil {
+					t.Errorf("tx %x still tracked after its only source replied empty", h)
+				}
+			}),
+		},
+	})
+}

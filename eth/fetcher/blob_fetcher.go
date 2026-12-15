@@ -571,6 +571,17 @@ func (f *BlobFetcher) loop() {
 					break
 				}
 			}
+			if request == nil && len(delivery.txs) == 0 {
+				// An empty reply carries no hashes to match on. It still answers the
+				// outstanding request whose cell mask matches the reply.
+				for i, req := range f.requests[delivery.origin] {
+					if req.cells == delivery.cellBitmap {
+						request = req
+						requestId = i
+						break
+					}
+				}
+			}
 			if request == nil {
 				// peer sent cells not requested. ignore
 				break
@@ -674,6 +685,17 @@ func (f *BlobFetcher) loop() {
 					}
 				}
 			}
+			// Drop undelivered transactions that the remaining sources can no
+			// longer complete, mirroring the timeout and peer-drop paths.
+			for _, hash := range request.txs {
+				if _, ok := delivered[hash]; ok {
+					continue
+				}
+				if f.fetches[hash] != nil && !f.recoverable(hash) {
+					f.discard(hash)
+				}
+			}
+
 			// Something was delivered, try to reschedule requests
 			f.scheduleFetches(timeoutTimer, timeoutTrigger, nil) // Partial delivery may enable others to deliver too
 
