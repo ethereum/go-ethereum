@@ -290,7 +290,8 @@ type Message struct {
 
 	// Frame transaction fields (EIP-8141). FrameMaxFee is the fee budget
 	// covering all of the transaction's gas; GasFeeCap only carries its
-	// per-gas view. TxHash keys the logs the frame loop splits per frame.
+	// per-gas view. TxHash, the hash of the transaction of any type, keys
+	// the logs the frame loop splits per frame.
 	Frames       []types.Frame
 	FrameSigHash common.Hash
 	FrameMaxFee  *uint256.Int
@@ -388,6 +389,7 @@ func TransactionToMessage(tx *types.Transaction, s types.Signer, baseFee *big.In
 		SetCodeAuthorizations: tx.SetCodeAuthorizations(),
 		BlobHashes:            tx.BlobHashes(),
 		BlobGasFeeCap:         blobGasFeeCap,
+		TxHash:                tx.Hash(),
 	}
 	if tx.Type() == types.FrameTxType {
 		// EIP-8141 static constraints are enforced at validation time, not
@@ -398,7 +400,6 @@ func TransactionToMessage(tx *types.Transaction, s types.Signer, baseFee *big.In
 		msg.Frames = tx.Frames()
 		msg.FrameSigHash = s.Hash(tx)
 		msg.FrameMaxFee = tx.FrameMaxFee()
-		msg.TxHash = tx.Hash()
 	}
 	// If baseFee provided, set gasPrice to effectiveGasPrice.
 	if baseFee != nil {
@@ -914,7 +915,8 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 // executeFrameTx is the execute counterpart of an EIP-8141 frame transaction:
 // the frames run in order, each against its own declared per-dimension
 // budgets, with no transaction-level budget, and the gas settles from the
-// frame receipts. The transaction transfers no top-level value.
+// frame receipts. A frame transaction has no top-level value to transfer:
+// TransactionToMessage leaves Message.Value zero, and it is not read here.
 func (st *stateTransition) executeFrameTx(rules params.Rules) (*ExecutionResult, error) {
 	msg := st.msg
 	_, floorDataGas, err := CheckFrameTxIntrinsicGas(msg.Frames, msg.From, msg.GasLimit, rules)
