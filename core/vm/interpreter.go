@@ -145,34 +145,30 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 		mem.Free()
 	}()
 
-	// The pure context of a PROOF frame's verifier (EIP-8141) runs the table
-	// loop over the pure instruction set, in which every instruction the
-	// context does not admit halts.
-	if evm.TxContext.FrameContext.InPureContext() {
-		return evm.execTraced(scope, evm.pureJumpTable())
-	}
 	// The generated fast path resolves its fork gates at generate time, so it
 	// cannot see table changes made by ExtraEips. Those configs run the table
-	// loop, as do tracing and the differential test via forceTableLoop.
-	if evm.forceTableLoop || len(evm.Config.ExtraEips) > 0 || evm.Config.Tracer != nil {
-		return evm.execTraced(scope, evm.table)
+	// loop, as do tracing and the differential test via forceTableLoop. So
+	// does the pure context of a PROOF frame's verifier (EIP-8141).
+	if evm.forceTableLoop || len(evm.Config.ExtraEips) > 0 || evm.Config.Tracer != nil || evm.TxContext.FrameContext.InPureContext() {
+		return evm.execTraced(scope)
 	}
 	return evm.execUntraced(scope)
 }
 
 // execTraced is the old table-walking interpreter loop. It dispatches every
-// opcode through the given operation table and emits the tracing hooks.
+// opcode through the per-fork operation table and emits the tracing hooks.
 //
 // The differential test also runs this loop without a tracer and compares it
 // against the generated execUntraced, which keeps the two from drifting
 // apart.
-func (evm *EVM) execTraced(scope *ScopeContext, jumpTable *JumpTable) (ret []byte, err error) {
+func (evm *EVM) execTraced(scope *ScopeContext) (ret []byte, err error) {
 	var (
-		op          OpCode // current opcode
-		mem         = scope.Memory
-		stack       = scope.Stack
-		contract    = scope.Contract
-		callContext = scope
+		op          OpCode     // current opcode
+		jumpTable   *JumpTable = evm.table
+		mem                    = scope.Memory
+		stack                  = scope.Stack
+		contract               = scope.Contract
+		callContext            = scope
 
 		// For optimisation reason we're using uint64 as the program counter.
 		// It's theoretically possible to go above 2^64. The YP defines the PC
@@ -189,6 +185,11 @@ func (evm *EVM) execTraced(scope *ScopeContext, jumpTable *JumpTable) (ret []byt
 		// The opcode context being provided to tracer
 		traceContext = newOpcodeContext(scope)
 	)
+	// The pure context of a PROOF frame's verifier (EIP-8141) runs over the
+	// pure instruction set, in which every instruction it does not admit halts.
+	if evm.TxContext.FrameContext.InPureContext() {
+		jumpTable = evm.pureJumpTable()
+	}
 	if debug {
 		defer func() { // this deferred method handles exit-with-error
 			// REVERT reports its rollback through OnExit.

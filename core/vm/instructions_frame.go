@@ -523,13 +523,3 @@ func opHasClaim(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	}
 	return nil, nil
 }
-
-// memoryApprove returns the memory size required by APPROVE.
-func memoryApprove(stack *Stack) (uint64, bool) {
-	return calcMemSize64(stack.back(0), stack.back(1))
-}
-
-// memoryFrameDataCopy returns the memory size required by FRAMEDATACOPY.
-func memoryFrameDataCopy(stack *Stack) (uint64, bool) {
-	return calcMemSize64(stack.back(0), stack.back(2))
-}

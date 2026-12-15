@@ -488,7 +488,7 @@ func enable8141(jt *JumpTable) {
 		dynamicGas:  gasReturn,
 		minStack:    minStack(3, 0),
 		maxStack:    maxStack(3, 0),
-		memorySize:  memoryApprove,
+		memorySize:  memoryReturn,
 	}
 	jt[TXPARAM] = &operation{
 		execute:     opTxParam,
@@ -505,10 +505,10 @@ func enable8141(jt *JumpTable) {
 	jt[FRAMEDATACOPY] = &operation{
 		execute:     opFrameDataCopy,
 		constantGas: GasFastestStep,
-		dynamicGas:  gasFrameDataCopy,
+		dynamicGas:  gasCallDataCopy,
 		minStack:    minStack(4, 0),
 		maxStack:    maxStack(4, 0),
-		memorySize:  memoryFrameDataCopy,
+		memorySize:  memoryCallDataCopy,
 	}
 	jt[FRAMEPARAM] = &operation{
 		execute:     opFrameParam,
