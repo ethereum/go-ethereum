@@ -33,7 +33,10 @@ import (
 )
 
 // TestLeanSphincsVerifier checks the verifier against the vectors of the
-// execution specs, and against the package's own signer.
+// execution specs, and against the package's own signer. The eels-* vectors
+// are tests/bogota/eip8141_frame_transactions/leansphincs_vectors.json of
+// ethereum/execution-specs at commit 58942c65b: signatures py-lean-pq 0.23.0b3
+// made at a counter, leaf or digit sum a signer does not use.
 func TestLeanSphincsVerifier(t *testing.T) {
 	if params.LeanSphincsPublicKeyLength != leansphincs.PublicKeySize || params.LeanSphincsSignatureLength != leansphincs.SignatureSize {
 		t.Fatalf("params sizes %d/%d, crypto/leansphincs sizes %d/%d", params.LeanSphincsPublicKeyLength, params.LeanSphincsSignatureLength, leansphincs.PublicKeySize, leansphincs.SignatureSize)
@@ -69,8 +72,8 @@ func TestLeanSphincsVerifier(t *testing.T) {
 	}
 	pk := key.PublicKey()
 	msg := crypto.Keccak256([]byte("msg"))
-	for pad, want := range map[byte]bool{0: true, 1: false} {
-		sig, err := key.Sign(append(bytes.Clone(msg), 0, 0, 0, pad))
+	for pad, want := range []bool{true, false} {
+		sig, err := key.Sign(append(bytes.Clone(msg), 0, 0, 0, byte(pad)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -98,6 +101,7 @@ func TestSecp256k1Verifier(t *testing.T) {
 		{"valid", input(signer, sig[64], sig[:64]), true},
 		{"high s", input(signer, sig[64]^1, append(bytes.Clone(sig[:32]), common.LeftPadBytes(highS.Bytes(), 32)...)), false},
 		{"recovery id 27", input(signer, sig[64]+27, sig[:64]), false},
+		{"no curve point at r", input(signer, 0, []byte{31: 5, 63: 1}), false},
 		{"other signer", input(make([]byte, 32), sig[64], sig[:64]), false},
 		{"one byte long", append(input(signer, sig[64], sig[:64]), 0), false},
 	} {
