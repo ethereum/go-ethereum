@@ -137,12 +137,12 @@ type stTransaction struct {
 
 type stTransactionMarshaling struct {
 	GasPrice             *math.HexOrDecimal256
-	MaxFeePerGas         *math.HexOrDecimal256
+	MaxFeePerGas         *stBig
 	MaxPriorityFeePerGas *stBig
 	Nonce                *math.HexOrDecimal256
 	GasLimit             []math.HexOrDecimal64
 	PrivateKey           hexutil.Bytes
-	BlobGasFeeCap        *math.HexOrDecimal256
+	BlobGasFeeCap        *stBig
 	ChainID              *math.HexOrDecimal256
 	MaxFee               *stBig
 	NonceKeys            []*stBig
@@ -155,11 +155,13 @@ type stBig big.Int
 
 // UnmarshalText implements encoding.TextUnmarshaler.
 func (i *stBig) UnmarshalText(input []byte) error {
-	v, ok := new(big.Int).SetString(strings.TrimPrefix(string(input), "0x"), 16)
+	s, base := string(input), 10
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		s, base = s[2:], 16
+	}
+	v, ok := new(big.Int).SetString(s, base)
 	if !ok {
-		if v, ok = new(big.Int).SetString(string(input), 10); !ok {
-			return fmt.Errorf("invalid hex or decimal integer %q", input)
-		}
+		return fmt.Errorf("invalid hex or decimal integer %q", input)
 	}
 	*i = (stBig)(*v)
 	return nil
@@ -170,10 +172,10 @@ func (i *stBig) MarshalText() ([]byte, error) {
 	return (*math.HexOrDecimal256)(i).MarshalText()
 }
 
-// stFrame is a single frame of an EIP-8141 frame transaction. The numeric
-// fields are parsed with arbitrary precision so that fixtures probing the
-// field bounds can be loaded; such a transaction can never be RLP-decoded
-// and is rejected when the message is built.
+// stFrame is a single frame of an EIP-8141 frame transaction. The gas limits
+// are parsed as 256-bit integers so that fixtures probing their 64-bit bound
+// can be loaded; such a transaction can never be RLP-decoded and is rejected
+// when the message is built.
 type stFrame struct {
 	Mode          math.HexOrDecimal64   `json:"mode"`
 	Flags         math.HexOrDecimal64   `json:"flags"`
@@ -184,8 +186,8 @@ type stFrame struct {
 	Data          hexutil.Bytes         `json:"data"`
 }
 
-// stUint64 converts an arbitrary-precision frame gas budget, rejecting a value
-// that does not fit its 64-bit encoding.
+// stUint64 converts a frame gas budget, rejecting a value that does not fit
+// its 64-bit encoding.
 func stUint64(v *math.HexOrDecimal256, name string) (uint64, error) {
 	if v == nil {
 		return 0, nil

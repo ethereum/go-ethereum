@@ -19,6 +19,7 @@ package tests
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"math/rand"
@@ -77,6 +78,19 @@ func TestState(t *testing.T) {
 		st.walk(t, dir, func(t *testing.T, name string, test *StateTest) {
 			execStateTest(t, st, test)
 		})
+	}
+}
+
+// Tests that the fee fields of a state test transaction read unprefixed
+// integers as decimal and prefixed ones as hexadecimal, whatever their width.
+func TestStateTransactionFees(t *testing.T) {
+	var tx stTransaction
+	input := `{"maxFeePerGas":"10","maxPriorityFeePerGas":"0x10","maxFeePerBlobGas":"0X1` + strings.Repeat("0", 64) + `"}`
+	if err := json.Unmarshal([]byte(input), &tx); err != nil {
+		t.Fatal(err)
+	}
+	if tx.MaxFeePerGas.Uint64() != 10 || tx.MaxPriorityFeePerGas.Uint64() != 16 || tx.BlobGasFeeCap.BitLen() != 257 {
+		t.Fatalf("wrong fees: %v %v %v", tx.MaxFeePerGas, tx.MaxPriorityFeePerGas, tx.BlobGasFeeCap)
 	}
 }
 
