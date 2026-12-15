@@ -120,7 +120,7 @@ func TestSelectiveResetPayerChanges(t *testing.T) {
 			addPoolTx(t, pool, unrelated, nil)
 			assertSimulations(t, pool, 4)
 			payer := poolAddress(t, 20)
-			balance := new(uint256.Int).Add(txCost(sponsored[1]), txCost(sponsored[2]))
+			balance := new(uint256.Int).Add(sponsored[1].FrameMaxFee(), sponsored[2].FrameMaxFee())
 			code := approveCode(program.New(), types.ApprovePayment)
 			accesses := bal.NewConstructionBlockAccessList()
 			if coded {
@@ -190,7 +190,7 @@ func TestSelectiveResetSharedSponsorBalance(t *testing.T) {
 	// The sponsor now covers only the ten highest priorities.
 	balance := new(uint256.Int)
 	for _, tx := range sponsored[6:] {
-		balance.Add(balance, txCost(tx))
+		balance.Add(balance, tx.FrameMaxFee())
 	}
 	last := setBalance(next, 102, balance)
 	pool.Reset(next, last)
@@ -446,11 +446,7 @@ func TestResetReorgPublicReinjection(t *testing.T) {
 	assertReleased(t, other, poolAddress(t, 1))
 	newHead := chain.extend(ancestor, 102, []*types.Transaction{included}, bal.NewConstructionBlockAccessList(), nil)
 	waitAnnounced(t, pool)
-	discover, insert := make(chan core.NewTxsEvent, 10), make(chan core.NewTxsEvent, 10)
-	subDiscover := pool.SubscribeTransactions(discover, false)
-	subInsert := pool.SubscribeTransactions(insert, true)
-	defer subDiscover.Unsubscribe()
-	defer subInsert.Unsubscribe()
+	discover, insert := subscribeEvents(t, pool, 10)
 	pool.Reset(old, newHead)
 	waitAnnounced(t, pool)
 	assertLive(t, pool, good, true)
@@ -465,16 +461,8 @@ func TestResetReorgPublicReinjection(t *testing.T) {
 	default:
 		t.Fatal("missing reorg-inclusive event")
 	}
-	select {
-	case event := <-insert:
-		t.Fatalf("unexpected extra reinjection event: %v", event.Txs)
-	default:
-	}
-	select {
-	case event := <-discover:
-		t.Fatalf("recovered tx announced as discovery: %v", event.Txs)
-	default:
-	}
+	assertNoEvent(t, insert, "unexpected extra reinjection event")
+	assertNoEvent(t, discover, "recovered tx announced as discovery")
 	assertFramePoolConsistent(t, pool)
 }
 
@@ -624,7 +612,7 @@ func TestAddDuringSelectiveReset(t *testing.T) {
 	}
 	addPoolTx(t, pool, existing, nil)
 	old := chain.CurrentBlock()
-	balance := new(uint256.Int).Add(txCost(existing), txCost(incoming))
+	balance := new(uint256.Int).Add(existing.FrameMaxFee(), incoming.FrameMaxFee())
 	balance.Sub(balance, uint256.NewInt(1))
 	accesses := bal.NewConstructionBlockAccessList()
 	accesses.BalanceChange(1, poolAddress(t, 20), balance)
@@ -672,6 +660,26 @@ func TestAddDuringSelectiveReset(t *testing.T) {
 	assertFramePoolConsistent(t, pool)
 }
 
+// A transaction removed while a Reset revalidates the pool is not resurrected
+// by its simulation result, nor is its sender reservation released twice.
+func TestResetRemovalDuringRevalidation(t *testing.T) {
+	pool, chain, other := setupFramePool(t, 10, nil)
+	tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
+	addPoolTx(t, pool, tx, nil)
+	old := chain.CurrentBlock()
+	next := chain.extend(old, 101, nil, nil, nil)
+	entered, release := chain.pauseStateAt(next.Root)
+	done := make(chan struct{})
+	go func() { pool.Reset(old, next); close(done) }()
+	<-entered // Reset took its snapshot of the pool.
+	pool.Clear()
+	close(release)
+	<-done
+	assertLive(t, pool, tx, false)
+	assertReleased(t, other, poolAddress(t, 1))
+	assertFramePoolConsistent(t, pool)
+}
+
 func TestResetReorgAdmissionLimits(t *testing.T) {
 	for _, limit := range []string{"payer-exposure", "coded-cap", "replacement", "capacity", "sender-hold", "missing-history"} {
 		t.Run(limit, func(t *testing.T) {
@@ -686,7 +694,7 @@ func TestResetReorgAdmissionLimits(t *testing.T) {
 			}
 			pool, chain, other := setupFramePool(t, slots, func(s *state.StateDB) {
 				if limit == "payer-exposure" {
-					s.SetBalance(poolAddress(t, 20), txCost(recovered), tracing.BalanceChangeUnspecified)
+					s.SetBalance(poolAddress(t, 20), recovered.FrameMaxFee(), tracing.BalanceChangeUnspecified)
 				}
 				if limit == "coded-cap" {
 					s.SetCode(poolAddress(t, 20), approveCode(program.New(), types.ApprovePayment), tracing.CodeChangeUnspecified)

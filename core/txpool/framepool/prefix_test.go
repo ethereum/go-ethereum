@@ -93,10 +93,11 @@ func TestClassifyPrefixShapes(t *testing.T) {
 			}
 		}
 	}
-	cases := []struct {
+	type invalidCase struct {
 		name   string
 		frames []types.Frame
-	}{
+	}
+	cases := []invalidCase{
 		{"empty", nil}, {"expiry only", []types.Frame{expiry}},
 		{"expiry late", []types.Frame{self, expiry}},
 		{"expiry twice", []types.Frame{expiry, expiry, self}},
@@ -115,28 +116,16 @@ func TestClassifyPrefixShapes(t *testing.T) {
 	}
 	for flags := uint64(0); flags < 8; flags++ {
 		if flags != 2 && flags != 3 {
-			cases = append(cases, struct {
-				name   string
-				frames []types.Frame
-			}{fmt.Sprintf("sender flags %d", flags), []types.Frame{{Mode: types.ModeVerify, Flags: flags}, pay}})
+			cases = append(cases, invalidCase{fmt.Sprintf("sender flags %d", flags), []types.Frame{{Mode: types.ModeVerify, Flags: flags}, pay}})
 		}
 		if flags != 1 {
-			cases = append(cases, struct {
-				name   string
-				frames []types.Frame
-			}{fmt.Sprintf("pay flags %d", flags), []types.Frame{only, {Mode: types.ModeVerify, Flags: flags}}})
+			cases = append(cases, invalidCase{fmt.Sprintf("pay flags %d", flags), []types.Frame{only, {Mode: types.ModeVerify, Flags: flags}}})
 		}
 		if flags != 0 {
-			cases = append(cases, struct {
-				name   string
-				frames []types.Frame
-			}{fmt.Sprintf("expiry flags %d", flags), []types.Frame{{Mode: types.ModeVerify, Flags: flags, Target: &params.FrameTxExpiryVerifier, Data: make([]byte, 8)}, self}})
+			cases = append(cases, invalidCase{fmt.Sprintf("expiry flags %d", flags), []types.Frame{{Mode: types.ModeVerify, Flags: flags, Target: &params.FrameTxExpiryVerifier, Data: make([]byte, 8)}, self}})
 		}
 	}
-	cases = append(cases, struct {
-		name   string
-		frames []types.Frame
-	}{"pay wrong mode", []types.Frame{only, {Mode: types.ModeDefault, Flags: 1}}})
+	cases = append(cases, invalidCase{"pay wrong mode", []types.Frame{only, {Mode: types.ModeDefault, Flags: 1}}})
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := ClassifyPrefix(tc.frames, sender); !errors.Is(err, ErrInvalidPrefix) {

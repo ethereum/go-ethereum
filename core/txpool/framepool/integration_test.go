@@ -20,7 +20,6 @@ import (
 	"errors"
 	"math/big"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -56,7 +55,7 @@ func TestFetcherThrottlesExecutedRejections(t *testing.T) {
 			s.SetCode(poolAddress(t, 20), approveCode(program.New(), types.ApprovePayment), tracing.CodeChangeUnspecified)
 		}, txpool.ErrInflightTxLimitReached},
 		{"payer exposure", func(s *state.StateDB) {
-			s.SetBalance(poolAddress(t, 20), txCost(winner), tracing.BalanceChangeUnspecified)
+			s.SetBalance(poolAddress(t, 20), winner.FrameMaxFee(), tracing.BalanceChangeUnspecified)
 		}, core.ErrInsufficientFunds},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -97,14 +96,7 @@ func TestFetcherThrottlesExecutedRejections(t *testing.T) {
 
 			// The candidate passes every read-state check, then waits before
 			// simulation while the winner takes the payer's capacity.
-			entered, release := make(chan struct{}), make(chan struct{})
-			var statesOpened atomic.Int32
-			chain.setHook(func(common.Hash) {
-				if statesOpened.Add(1) == 1 {
-					close(entered)
-					<-release
-				}
-			})
+			entered, release := chain.pauseStateAt(chain.CurrentBlock().Root)
 			type outcome struct {
 				elapsed time.Duration
 				err     error

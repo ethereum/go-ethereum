@@ -91,24 +91,23 @@ func (c *testBlockChain) setHook(hook func(common.Hash)) {
 	defer c.lock.Unlock()
 	c.hook = hook
 }
-func (c *testBlockChain) advance(timestamp uint64, change func(*state.StateDB)) *types.Header {
-	c.lock.Lock()
-	defer c.lock.Unlock()
-	next := types.CopyHeader(c.head)
-	next.ParentHash = c.head.Hash()
-	next.Number.Add(next.Number, common.Big1)
-	next.Root = common.BigToHash(next.Number)
-	next.Time = timestamp
-	statedb := c.states[c.head.Root].Copy()
-	if change != nil {
-		change(statedb)
-	}
-	c.states[next.Root], c.head = statedb, next
-	c.blocks[next.Hash()] = types.NewBlockWithHeader(next)
-	return next
+
+// pauseStateAt replaces the hook by one that blocks the first opening of the
+// state at root: entered is closed once that caller waits, and it resumes when
+// release is closed. Later openings pass, so a competing caller can overtake.
+func (c *testBlockChain) pauseStateAt(root common.Hash) (entered, release chan struct{}) {
+	entered, release = make(chan struct{}), make(chan struct{})
+	var paused atomic.Bool
+	c.setHook(func(opened common.Hash) {
+		if opened == root && paused.CompareAndSwap(false, true) {
+			close(entered)
+			<-release
+		}
+	})
+	return entered, release
 }
 
-func poolKey(t *testing.T, id int) *ecdsa.PrivateKey {
+func poolKey(t testing.TB, id int) *ecdsa.PrivateKey {
 	t.Helper()
 	key, err := crypto.HexToECDSA(fmt.Sprintf("%064x", id))
 	if err != nil {
@@ -116,7 +115,7 @@ func poolKey(t *testing.T, id int) *ecdsa.PrivateKey {
 	}
 	return key
 }
-func poolAddress(t *testing.T, id int) common.Address {
+func poolAddress(t testing.TB, id int) common.Address {
 	t.Helper()
 	return crypto.PubkeyToAddress(poolKey(t, id).PublicKey)
 }
@@ -198,28 +197,20 @@ func signedPoolTx(t *testing.T, senderID, payerID int, nonce, fee, tip uint64, d
 	return types.NewTx(inner)
 }
 
-func poolTxData(tx *types.Transaction) *types.FrameTx {
-	return &types.FrameTx{
+// forgeProof returns tx with the proof of its first proof frame zeroed, so
+// that its claim no longer holds.
+func forgeProof(tx *types.Transaction) *types.Transaction {
+	inner := &types.FrameTx{
 		ChainID: uint256.MustFromBig(tx.ChainId()), Nonce: tx.Nonce(), Sender: *tx.FrameSender(),
 		Frames: slices.Clone(tx.Frames()),
 		Fees:   types.Fees{MaxFee: tx.FrameMaxFee(), MaxPriorityFeePerGas: uint256.MustFromBig(tx.GasTipCap())},
 	}
-}
-
-// forgeProof returns tx with the proof of its first proof frame zeroed, so
-// that its claim no longer holds.
-func forgeProof(tx *types.Transaction) *types.Transaction {
-	inner := poolTxData(tx)
 	data := slices.Clone(inner.Frames[0].Data)
 	clear(data[params.FrameTxClaimLength:])
 	inner.Frames[0].Data = data
 	return types.NewTx(inner)
 }
 
-// txCost returns the payer reservation of a pool transaction: its max_fee.
-func txCost(tx *types.Transaction) *uint256.Int {
-	return tx.FrameMaxFee()
-}
 func addPoolTx(t *testing.T, pool *FramePool, tx *types.Transaction, want error) {
 	t.Helper()
 	if err := pool.Add([]*types.Transaction{tx}, true)[0]; !errors.Is(err, want) {
@@ -241,6 +232,32 @@ func waitAnnounced(t *testing.T, p *FramePool) {
 		if time.Now().After(deadline) {
 			t.Fatalf("dispatcher published %d of %d acceptances", p.published.Load(), queued)
 		}
+	}
+}
+
+// subscribeEvents subscribes to the pool's acceptance events over channels of
+// the given capacity: discover excludes transactions recovered by a reorg,
+// insert includes them. The subscriptions end before the pool is closed.
+func subscribeEvents(t *testing.T, pool *FramePool, capacity int) (discover, insert chan core.NewTxsEvent) {
+	t.Helper()
+	discover, insert = make(chan core.NewTxsEvent, capacity), make(chan core.NewTxsEvent, capacity)
+	subDiscover := pool.SubscribeTransactions(discover, false)
+	subInsert := pool.SubscribeTransactions(insert, true)
+	t.Cleanup(func() {
+		subInsert.Unsubscribe()
+		subDiscover.Unsubscribe()
+	})
+	return discover, insert
+}
+
+// assertNoEvent fails with reason if a buffered subscription holds an event.
+// Callers run waitAnnounced first, after which none is in flight either.
+func assertNoEvent(t *testing.T, events chan core.NewTxsEvent, reason string) {
+	t.Helper()
+	select {
+	case got := <-events:
+		t.Fatalf("%s: %v", reason, got.Txs)
+	default:
 	}
 }
 func assertLive(t *testing.T, pool *FramePool, tx *types.Transaction, want bool) {
@@ -407,8 +424,8 @@ func TestPayerReplacementAccounting(t *testing.T) {
 	same := signedPoolTx(t, 1, 20, 0, 22, 3, nil, nil)
 	moved := signedPoolTx(t, 1, 21, 0, 25, 4, nil, nil)
 	pool, _, _ := setupFramePool(t, 10, func(s *state.StateDB) {
-		s.SetBalance(poolAddress(t, 20), txCost(same), tracing.BalanceChangeUnspecified)
-		s.SetBalance(poolAddress(t, 21), txCost(moved), tracing.BalanceChangeUnspecified)
+		s.SetBalance(poolAddress(t, 20), same.FrameMaxFee(), tracing.BalanceChangeUnspecified)
+		s.SetBalance(poolAddress(t, 21), moved.FrameMaxFee(), tracing.BalanceChangeUnspecified)
 		s.SetBalance(poolAddress(t, 22), new(uint256.Int), tracing.BalanceChangeUnspecified)
 	})
 	addPoolTx(t, pool, initial, nil)
@@ -438,7 +455,7 @@ func TestAggregateExposureAndPaymasterCap(t *testing.T) {
 			first := signedPoolTx(t, 1, 20, 0, 20, 2, nil, nil)
 			pool, _, other := setupFramePool(t, 10, func(s *state.StateDB) {
 				if tc.fundOne {
-					s.SetBalance(poolAddress(t, 20), txCost(first), tracing.BalanceChangeUnspecified)
+					s.SetBalance(poolAddress(t, 20), first.FrameMaxFee(), tracing.BalanceChangeUnspecified)
 				}
 				if tc.coded {
 					s.SetCode(poolAddress(t, 20), approveCode(program.New(), types.ApprovePayment), tracing.CodeChangeUnspecified)
@@ -494,11 +511,7 @@ func TestCapacityEffectiveTipAndFailedHold(t *testing.T) {
 	addPoolTx(t, pool, lowEffective, nil)
 	addPoolTx(t, pool, otherTx, nil)
 	waitAnnounced(t, pool)
-	discover, insert := make(chan core.NewTxsEvent, 1), make(chan core.NewTxsEvent, 1)
-	subDiscover := pool.SubscribeTransactions(discover, false)
-	subInsert := pool.SubscribeTransactions(insert, true)
-	defer subDiscover.Unsubscribe()
-	defer subInsert.Unsubscribe()
+	discover, insert := subscribeEvents(t, pool, 1)
 	if err := other.Hold(poolAddress(t, 3)); err != nil {
 		t.Fatal(err)
 	}
@@ -509,11 +522,7 @@ func TestCapacityEffectiveTipAndFailedHold(t *testing.T) {
 	assertFramePoolConsistent(t, pool)
 	waitAnnounced(t, pool)
 	for _, events := range []chan core.NewTxsEvent{discover, insert} {
-		select {
-		case got := <-events:
-			t.Fatalf("failed sender hold emitted an acceptance event: %v", got)
-		default:
-		}
+		assertNoEvent(t, events, "failed sender hold emitted an acceptance event")
 	}
 	if err := other.Release(poolAddress(t, 3)); err != nil {
 		t.Fatal(err)
@@ -554,7 +563,7 @@ func TestResetNonceAndExpiry(t *testing.T) {
 	addPoolTx(t, pool, expiring, nil)
 	addPoolTx(t, pool, included, nil)
 	old := chain.CurrentBlock()
-	equal := chain.advance(101, func(s *state.StateDB) { s.SetNonce(poolAddress(t, 2), 1, tracing.NonceChangeUnspecified) })
+	equal := chain.extend(old, 101, nil, nil, func(s *state.StateDB) { s.SetNonce(poolAddress(t, 2), 1, tracing.NonceChangeUnspecified) })
 	pool.Reset(old, equal)
 	assertLive(t, pool, expiring, true)
 	assertLive(t, pool, included, false)
@@ -562,7 +571,7 @@ func TestResetNonceAndExpiry(t *testing.T) {
 	if pool.Nonce(poolAddress(t, 2)) != 1 {
 		t.Fatal("Nonce did not fall back to new head state")
 	}
-	pool.Reset(equal, chain.advance(102, nil))
+	pool.Reset(equal, chain.extend(equal, 102, nil, nil, nil))
 	assertLive(t, pool, expiring, false)
 	assertReleased(t, other, poolAddress(t, 1))
 	assertFramePoolConsistent(t, pool)
@@ -581,11 +590,11 @@ func TestResetPayerShortfallAndCode(t *testing.T) {
 			unrelated := signedPoolTx(t, 4, 0, 0, 20, 1, nil, nil)
 			addPoolTx(t, pool, unrelated, nil)
 			old := chain.CurrentBlock()
-			next := chain.advance(101, func(s *state.StateDB) {
+			next := chain.extend(old, 101, nil, nil, func(s *state.StateDB) {
 				if coded {
 					s.SetCode(poolAddress(t, 20), approveCode(program.New(), types.ApprovePayment), tracing.CodeChangeUnspecified)
 				} else {
-					balance := new(uint256.Int).Add(txCost(sponsored[1]), txCost(sponsored[2]))
+					balance := new(uint256.Int).Add(sponsored[1].FrameMaxFee(), sponsored[2].FrameMaxFee())
 					s.SetBalance(poolAddress(t, 20), balance, tracing.BalanceChangeUnspecified)
 				}
 			})
@@ -616,7 +625,7 @@ func TestResetRefreshesEffectiveTips(t *testing.T) {
 			addPoolTx(t, pool, uncapped, nil)
 			assertSimulations(t, pool, 2)
 			old := chain.CurrentBlock()
-			next := chain.advance(101, nil)
+			next := chain.extend(old, 101, nil, nil, nil)
 			next.BaseFee = big.NewInt(19)
 			if selective {
 				list := bal.NewConstructionBlockAccessList().ToEncodingObj()
@@ -714,11 +723,7 @@ func TestPendingFiltersAndLiveRetrieval(t *testing.T) {
 
 func TestAcceptedEventsAndRemoval(t *testing.T) {
 	pool, _, other := setupFramePool(t, 1, nil)
-	discover, insert := make(chan core.NewTxsEvent, 10), make(chan core.NewTxsEvent, 10)
-	subDiscover := pool.SubscribeTransactions(discover, false)
-	subInsert := pool.SubscribeTransactions(insert, true)
-	defer subDiscover.Unsubscribe()
-	defer subInsert.Unsubscribe()
+	discover, insert := subscribeEvents(t, pool, 10)
 	first := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
 	addPoolTx(t, pool, first, nil)
 	addPoolTx(t, pool, signedPoolTx(t, 2, 0, 0, 20, 1, nil, nil), txpool.ErrUnderpriced)
@@ -742,11 +747,7 @@ func TestAcceptedEventsAndRemoval(t *testing.T) {
 				t.Fatal("missing acceptance event")
 			}
 		}
-		select {
-		case got := <-events:
-			t.Fatalf("rejected or removed transaction emitted acceptance event: %v", got)
-		default:
-		}
+		assertNoEvent(t, events, "rejected or removed transaction emitted acceptance event")
 	}
 	// Raising the floor released exposure as well as the sender reservation.
 	pool.SetGasTip(big.NewInt(1))
@@ -769,11 +770,7 @@ func TestAcceptedEventsSubscriberReadsPool(t *testing.T) {
 				old = chain.extend(ancestor, 101, []*types.Transaction{tx}, nil, nil)
 				pool.Reset(ancestor, old)
 			}
-			discover, insert := make(chan core.NewTxsEvent), make(chan core.NewTxsEvent)
-			subDiscover := pool.SubscribeTransactions(discover, false)
-			subInsert := pool.SubscribeTransactions(insert, true)
-			defer subDiscover.Unsubscribe()
-			defer subInsert.Unsubscribe()
+			discover, insert := subscribeEvents(t, pool, 0)
 
 			// The transaction becomes visible only after its commit, so every
 			// event is sent after the subscriber has read the pool.
@@ -821,11 +818,7 @@ func TestAcceptedEventsSubscriberReadsPool(t *testing.T) {
 // order: a replaced transaction is never announced after its replacement.
 func TestAcceptedEventsCommitOrder(t *testing.T) {
 	pool, _, _ := setupFramePool(t, 10, nil)
-	discover, insert := make(chan core.NewTxsEvent), make(chan core.NewTxsEvent)
-	subDiscover := pool.SubscribeTransactions(discover, false)
-	subInsert := pool.SubscribeTransactions(insert, true)
-	defer subDiscover.Unsubscribe()
-	defer subInsert.Unsubscribe()
+	discover, insert := subscribeEvents(t, pool, 0)
 
 	txs := []*types.Transaction{
 		signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil),
@@ -955,7 +948,7 @@ func TestCloseReleasesPool(t *testing.T) {
 	}
 	addPoolTx(t, pool, tx, ErrClosed)
 	old := chain.CurrentBlock()
-	pool.Reset(old, chain.advance(101, nil))
+	pool.Reset(old, chain.extend(old, 101, nil, nil, nil))
 	if pool.head.Load() != old {
 		t.Fatal("closed pool followed the new head")
 	}
@@ -967,18 +960,12 @@ func TestCloseReleasesPool(t *testing.T) {
 func TestAdmissionHeadChangeRetry(t *testing.T) {
 	pool, chain, other := setupFramePool(t, 10, nil)
 	old := chain.CurrentBlock()
-	entered, release := make(chan struct{}), make(chan struct{})
-	chain.setHook(func(root common.Hash) {
-		if root == old.Root {
-			close(entered)
-			<-release
-		}
-	})
+	entered, release := chain.pauseStateAt(old.Root)
 	tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
 	result := make(chan error, 1)
 	go func() { result <- pool.Add([]*types.Transaction{tx}, true)[0] }()
 	<-entered
-	next := chain.advance(101, func(s *state.StateDB) { s.SetNonce(poolAddress(t, 1), 1, tracing.NonceChangeUnspecified) })
+	next := chain.extend(old, 101, nil, nil, func(s *state.StateDB) { s.SetNonce(poolAddress(t, 1), 1, tracing.NonceChangeUnspecified) })
 	pool.Reset(old, next)
 	close(release)
 	if err := <-result; !errors.Is(err, core.ErrNonceTooLow) {
@@ -992,29 +979,17 @@ func TestAdmissionHeadChangeRetry(t *testing.T) {
 func TestAdmissionHeadChangeRetryBound(t *testing.T) {
 	pool, chain, other := setupFramePool(t, 10, nil)
 	old := chain.CurrentBlock()
-	first, releaseFirst := make(chan struct{}), make(chan struct{})
-	chain.setHook(func(root common.Hash) {
-		if root == old.Root {
-			close(first)
-			<-releaseFirst
-		}
-	})
+	first, releaseFirst := chain.pauseStateAt(old.Root)
 	tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
 	result := make(chan error, 1)
 	go func() { result <- pool.Add([]*types.Transaction{tx}, true)[0] }()
 	<-first
-	next := chain.advance(101, nil)
+	next := chain.extend(old, 101, nil, nil, nil)
 	pool.Reset(old, next)
-	second, releaseSecond := make(chan struct{}), make(chan struct{})
-	chain.setHook(func(root common.Hash) {
-		if root == next.Root {
-			close(second)
-			<-releaseSecond
-		}
-	})
+	second, releaseSecond := chain.pauseStateAt(next.Root)
 	close(releaseFirst)
 	<-second
-	pool.Reset(next, chain.advance(102, nil))
+	pool.Reset(next, chain.extend(next, 102, nil, nil, nil))
 	close(releaseSecond)
 	if err := <-result; !errors.Is(err, ErrHeadChanged) {
 		t.Fatalf("got %v, want bounded retry error", err)
@@ -1083,7 +1058,7 @@ func TestConcurrentPayerAdmission(t *testing.T) {
 	for id := range 10 {
 		tx := signedPoolTx(t, id+1, 20, 0, 20, 2, nil, nil)
 		txs = append(txs, tx)
-		if cost := txCost(tx); cost.Gt(&largest) {
+		if cost := tx.FrameMaxFee(); cost.Gt(&largest) {
 			largest.Set(cost)
 		}
 	}
@@ -1116,38 +1091,28 @@ func TestConcurrentPayerAdmission(t *testing.T) {
 func TestAdmissionCheapPoolRejections(t *testing.T) {
 	deadline := uint64(101)
 	for _, tc := range []struct {
-		name   string
-		makeTx func(*testing.T, *types.Transaction) *types.Transaction
-		want   error
+		name            string
+		sender          int
+		nonce, fee, tip uint64
+		deadline        *uint64
+		want            error
 	}{
-		{"known", func(_ *testing.T, tx *types.Transaction) *types.Transaction { return tx }, txpool.ErrAlreadyKnown},
-		{"replacement fee cap", func(t *testing.T, _ *types.Transaction) *types.Transaction {
-			return signedPoolTx(t, 1, 0, 0, 21, 3, nil, nil)
-		}, txpool.ErrReplaceUnderpriced},
-		{"replacement tip", func(t *testing.T, _ *types.Transaction) *types.Transaction {
-			return signedPoolTx(t, 1, 0, 0, 22, 2, nil, nil)
-		}, txpool.ErrReplaceUnderpriced},
-		{"sender nonce", func(t *testing.T, _ *types.Transaction) *types.Transaction {
-			return signedPoolTx(t, 1, 0, 1, 22, 3, nil, nil)
-		}, ErrSenderPending},
-		{"capacity tip", func(t *testing.T, _ *types.Transaction) *types.Transaction {
-			return signedPoolTx(t, 2, 0, 0, 20, 1, nil, nil)
-		}, txpool.ErrUnderpriced},
-		{"capacity equal priority", func(t *testing.T, _ *types.Transaction) *types.Transaction {
-			return signedPoolTx(t, 2, 0, 0, 20, 2, nil, nil)
-		}, txpool.ErrUnderpriced},
-		{"capacity expiry", func(t *testing.T, _ *types.Transaction) *types.Transaction {
-			return signedPoolTx(t, 2, 0, 0, 100, 20, &deadline, nil)
-		}, txpool.ErrUnderpriced},
+		{name: "known", want: txpool.ErrAlreadyKnown},
+		{"replacement fee cap", 1, 0, 21, 3, nil, txpool.ErrReplaceUnderpriced},
+		{"replacement tip", 1, 0, 22, 2, nil, txpool.ErrReplaceUnderpriced},
+		{"sender nonce", 1, 1, 22, 3, nil, ErrSenderPending},
+		{"capacity tip", 2, 0, 20, 1, nil, txpool.ErrUnderpriced},
+		{"capacity equal priority", 2, 0, 20, 2, nil, txpool.ErrUnderpriced},
+		{"capacity expiry", 2, 0, 100, 20, &deadline, txpool.ErrUnderpriced},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pool, chain, other := setupFramePool(t, 1, nil)
 			victim := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
 			addPoolTx(t, pool, victim, nil)
 			waitAnnounced(t, pool)
-			tx := tc.makeTx(t, victim)
+			tx := victim // The known case resubmits the victim itself.
 			if tc.want != txpool.ErrAlreadyKnown {
-				tx = forgeProof(tx)
+				tx = forgeProof(signedPoolTx(t, tc.sender, 0, tc.nonce, tc.fee, tc.tip, tc.deadline, nil))
 				// The standalone interface still verifies claims instead of
 				// consulting replacement or capacity policy.
 				if err := pool.ValidateTxBasics(tx); !errors.Is(err, core.ErrFrameTxInvalidExecution) {
@@ -1164,11 +1129,7 @@ func TestAdmissionCheapPoolRejections(t *testing.T) {
 			if statesOpened != 0 {
 				t.Fatalf("cheap rejection opened %d simulation states", statesOpened)
 			}
-			select {
-			case got := <-events:
-				t.Fatalf("cheap rejection emitted acceptance: %v", got)
-			default:
-			}
+			assertNoEvent(t, events, "cheap rejection emitted acceptance")
 			assertLive(t, pool, victim, true)
 			assertReleased(t, other, poolAddress(t, 2))
 			assertFramePoolConsistent(t, pool)
@@ -1197,7 +1158,7 @@ func TestAdmissionPoolPrechecksRecheckedAtCommit(t *testing.T) {
 			s.SetCode(poolAddress(t, 20), approveCode(program.New(), types.ApprovePayment), tracing.CodeChangeUnspecified)
 		}, false, false, false, txpool.ErrInflightTxLimitReached},
 		{"payer exposure", 20, func(s *state.StateDB) {
-			s.SetBalance(poolAddress(t, 20), txCost(exposed), tracing.BalanceChangeUnspecified)
+			s.SetBalance(poolAddress(t, 20), exposed.FrameMaxFee(), tracing.BalanceChangeUnspecified)
 		}, false, false, false, core.ErrInsufficientFunds},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1214,14 +1175,7 @@ func TestAdmissionPoolPrechecksRecheckedAtCommit(t *testing.T) {
 			} else if !tc.duplicate {
 				winner = signedPoolTx(t, 2, tc.payer, 0, 40, 4, nil, nil)
 			}
-			entered, release := make(chan struct{}), make(chan struct{})
-			var statesOpened atomic.Int32
-			chain.setHook(func(common.Hash) {
-				if statesOpened.Add(1) == 1 {
-					close(entered)
-					<-release
-				}
-			})
+			entered, release := chain.pauseStateAt(chain.CurrentBlock().Root)
 			result := make(chan error, 1)
 			go func() { result <- pool.Add([]*types.Transaction{candidate}, true)[0] }()
 			<-entered // The candidate passed all early checks.
@@ -1263,7 +1217,7 @@ func TestAdmissionExecutionMarker(t *testing.T) {
 	}{
 		{"nonce", 0, nil, 1, core.ErrNonceTooHigh, false},
 		{"payer exposure", 20, func(s *state.StateDB) {
-			s.SetBalance(poolAddress(t, 20), txCost(signedPoolTx(t, 1, 20, 0, 20, 2, nil, nil)), tracing.BalanceChangeUnspecified)
+			s.SetBalance(poolAddress(t, 20), signedPoolTx(t, 1, 20, 0, 20, 2, nil, nil).FrameMaxFee(), tracing.BalanceChangeUnspecified)
 		}, 0, core.ErrInsufficientFunds, false},
 		{"coded paymaster", 20, func(s *state.StateDB) {
 			s.SetCode(poolAddress(t, 20), approveCode(program.New(), types.ApprovePayment), tracing.CodeChangeUnspecified)

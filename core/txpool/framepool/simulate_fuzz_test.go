@@ -205,12 +205,8 @@ func newFuzzEnv(tb testing.TB) *fuzzEnv {
 	config.AmsterdamTime = new(uint64)
 	env := &fuzzEnv{config: &config}
 	for id := 1; id <= 2; id++ {
-		key, err := crypto.HexToECDSA(fmt.Sprintf("%064x", id))
-		if err != nil {
-			tb.Fatal(err)
-		}
-		env.keys = append(env.keys, key)
-		env.eoas = append(env.eoas, crypto.PubkeyToAddress(key.PublicKey))
+		env.keys = append(env.keys, poolKey(tb, id))
+		env.eoas = append(env.eoas, poolAddress(tb, id))
 	}
 	others := []common.Address{fuzzContractSender, fuzzPaymaster, fuzzFactory, fuzzDelegate, fuzzUnused, params.FrameTxExpiryVerifier, params.FrameTxEntryPoint, {}}
 	env.universe = slices.Concat(env.eoas, fuzzHelpers, fuzzPrecompiles, others)
@@ -223,7 +219,6 @@ type fuzzCodeGen struct {
 	in      *fuzzInput
 	targets []common.Address
 	frames  int
-	proofs  int
 }
 
 func fuzzPrologue(scope byte) []byte {
@@ -494,7 +489,7 @@ type fuzzCase struct {
 
 // generate decodes a transaction and head state. It returns nil for inputs the
 // pool rejects before simulation: static, signature or prefix-shape errors.
-func (env *fuzzEnv) generate(data []byte) *fuzzCase {
+func (env *fuzzEnv) generate(tb testing.TB, data []byte) *fuzzCase {
 	in := &fuzzInput{data: data}
 	world := make(fuzzWorld)
 	shape := in.byte()
@@ -520,7 +515,7 @@ func (env *fuzzEnv) generate(data []byte) *fuzzCase {
 		proofCount++
 	}
 	frameCount += proofCount
-	g := &fuzzCodeGen{in: in, targets: env.targets, frames: frameCount, proofs: proofCount}
+	g := &fuzzCodeGen{in: in, targets: env.targets, frames: frameCount}
 
 	for _, helper := range fuzzHelpers {
 		switch in.intn(6) {
@@ -770,25 +765,13 @@ func (env *fuzzEnv) generate(data []byte) *fuzzCase {
 		BaseFee: new(big.Int).SetUint64(fuzzPick(in, feeCap, 1, feeCap/2)), ExcessBlobGas: new(uint64), BlobGasUsed: new(uint64),
 	}
 	signer := types.MakeSigner(env.config, head.Number, head.Time)
-	sign := func(i int, hash common.Hash) {
-		sig, err := crypto.Sign(hash[:], signers[i])
-		if err != nil {
-			panic(err)
-		}
-		proof := frames[i].Data[params.FrameTxClaimLength:]
-		proof[0] = sig[64]
-		copy(proof[1:], sig[:64])
-	}
-	// Signatures over an explicit message are part of the canonical hash.
-	for i := range signers {
-		if msg := common.Hash(frames[i].Data[common.HashLength:params.FrameTxClaimLength]); signers[i] != nil && msg != (common.Hash{}) {
-			sign(i, msg)
-		}
-	}
+	// The canonical hash commits to the length of every proof, not to its
+	// bytes, so all claims are signed over the final-length placeholders.
 	hash := signer.Hash(types.NewTx(inner))
-	for i := range signers {
-		if msg := common.Hash(frames[i].Data[common.HashLength:params.FrameTxClaimLength]); signers[i] != nil && msg == (common.Hash{}) {
-			sign(i, hash)
+	for i, key := range signers {
+		if key != nil {
+			_, msg, _ := frames[i].ResolveClaim(hash)
+			signProofFrame(tb, &frames[i], msg, key)
 		}
 	}
 	tx := types.NewTx(inner)
@@ -1032,7 +1015,7 @@ func FuzzSimulationDependencies(f *testing.F) {
 	env := newFuzzEnv(f)
 	fuzzSeeds(f)
 	f.Fuzz(func(t *testing.T, data []byte) {
-		c := env.generate(data)
+		c := env.generate(t, data)
 		if c == nil {
 			return
 		}
@@ -1151,7 +1134,7 @@ func FuzzSimulationSoundness(f *testing.F) {
 	env := newFuzzEnv(f)
 	fuzzSeeds(f)
 	f.Fuzz(func(t *testing.T, data []byte) {
-		c := env.generate(data)
+		c := env.generate(t, data)
 		if c == nil {
 			return
 		}

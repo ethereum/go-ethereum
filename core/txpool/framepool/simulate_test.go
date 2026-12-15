@@ -76,13 +76,8 @@ func signProofFrame(t testing.TB, frame *types.Frame, hash common.Hash, key *ecd
 
 func runSimulation(t *testing.T, sender common.Address, frames []types.Frame, code map[common.Address][]byte) (*simResult, error) {
 	t.Helper()
-	result, _, _, err := runSimulationState(t, sender, frames, code)
+	result, _, _, err := runSimulationAlter(t, sender, frames, code, nil)
 	return result, err
-}
-
-func runSimulationState(t *testing.T, sender common.Address, frames []types.Frame, code map[common.Address][]byte) (*simResult, *state.StateDB, *types.Transaction, error) {
-	t.Helper()
-	return runSimulationAlter(t, sender, frames, code, nil)
 }
 
 // runSimulationAlter lets alter adjust the head state before simulation.
@@ -441,7 +436,7 @@ func TestSimulationPayerDependencies(t *testing.T) {
 			} else {
 				code[payer] = approveCode(program.New(), types.ApproveExecutionAndPayment)
 			}
-			result, sdb, tx, err := runSimulationState(t, simulationSender, frames, code)
+			result, sdb, tx, err := runSimulationAlter(t, simulationSender, frames, code, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
