@@ -2383,6 +2383,32 @@ func testFrameTx(nonce uint64) *types.Transaction {
 	})
 }
 
+// testFrameTxs returns n frame transactions with consecutive nonces starting
+// at *nonce, which is advanced so that later batches do not repeat them.
+func testFrameTxs(nonce *uint64, n int) []*types.Transaction {
+	txs := make([]*types.Transaction, n)
+	for i := range txs {
+		txs[i] = testFrameTx(*nonce)
+		*nonce++
+	}
+	return txs
+}
+
+// rejectFrameTxs returns a pool that rejects every frame transaction after
+// executing validation, counting the ones it is handed in passed.
+func rejectFrameTxs(passed *int) func([]*types.Transaction) []error {
+	return func(txs []*types.Transaction) []error {
+		errs := make([]error, len(txs))
+		for i, tx := range txs {
+			if tx.Type() == types.FrameTxType {
+				*passed++
+				errs[i] = errValidationExecuted
+			}
+		}
+		return errs
+	}
+}
+
 // Tests that rejections after executing validation code charge the delivering
 // peer 40ms each, in addition to the generic throttle for other rejections.
 func TestTransactionFetcherValidationThrottle(t *testing.T) {
@@ -2390,52 +2416,33 @@ func TestTransactionFetcherValidationThrottle(t *testing.T) {
 
 	ms := time.Millisecond
 	tests := []struct {
-		name   string
-		count  int
-		reject func(i int) error
-		sleeps []time.Duration
+		name     string
+		count    int
+		rejected int // Length of the rejected prefix of the batch
+		err      error
+		sleeps   []time.Duration
 	}{
-		{"executed rejections", 4, func(int) error { return errValidationExecuted }, []time.Duration{360 * ms}},
-		{"single executed rejection", 8, func(i int) error {
-			if i == 0 {
-				return errValidationExecuted
-			}
-			return nil
-		}, []time.Duration{40 * ms}},
-		{"executed rejections below other-reject ratio", 32, func(i int) error {
-			if i < 8 {
-				return errValidationExecuted
-			}
-			return nil
-		}, []time.Duration{320 * ms}},
-		{"executed underpriced rejections", 4, func(int) error {
-			return fmt.Errorf("%w (%w)", txpool.ErrReplaceUnderpriced, txpool.ErrValidationExecuted)
-		}, []time.Duration{160 * ms}},
-		{"unexecuted frame rejections", 4, func(int) error {
-			return fmt.Errorf("%w: VERIFY frame failed", core.ErrFrameTxInvalidExecution)
-		}, []time.Duration{200 * ms}},
-		{"other rejections", 4, func(int) error { return core.ErrNonceTooLow }, []time.Duration{200 * ms}},
-		{"few other rejections", 8, func(i int) error {
-			if i == 0 {
-				return core.ErrNonceTooLow
-			}
-			return nil
-		}, nil},
+		{"executed rejections", 4, 4, errValidationExecuted, []time.Duration{360 * ms}},
+		{"single executed rejection", 8, 1, errValidationExecuted, []time.Duration{40 * ms}},
+		{"executed rejections below other-reject ratio", 32, 8, errValidationExecuted, []time.Duration{320 * ms}},
+		{"executed underpriced rejections", 4, 4, fmt.Errorf("%w (%w)", txpool.ErrReplaceUnderpriced, txpool.ErrValidationExecuted), []time.Duration{160 * ms}},
+		{"unexecuted frame rejections", 4, 4, fmt.Errorf("%w: VERIFY frame failed", core.ErrFrameTxInvalidExecution), []time.Duration{200 * ms}},
+		{"other rejections", 4, 4, core.ErrNonceTooLow, []time.Duration{200 * ms}},
+		{"few other rejections", 8, 1, core.ErrNonceTooLow, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f, _, sleeps := newThrottleTestFetcher(t, func(txs []*types.Transaction) []error {
 				errs := make([]error, len(txs))
 				for i, tx := range txs {
-					errs[i] = tt.reject(int(tx.Nonce()))
+					if int(tx.Nonce()) < tt.rejected {
+						errs[i] = tt.err
+					}
 				}
 				return errs
 			}, func(string, []common.Hash) error { return nil }, nil)
 
-			txs := make([]*types.Transaction, tt.count)
-			for i := range txs {
-				txs[i] = testFrameTx(uint64(i))
-			}
+			txs := testFrameTxs(new(uint64), tt.count)
 			if err := f.Enqueue("peer", eth.ETH70, txs, false); err != nil {
 				t.Fatal(err)
 			}
@@ -2454,26 +2461,10 @@ func TestTransactionFetcherValidationDebt(t *testing.T) {
 	t.Parallel()
 
 	var passed int // Frame transactions handed to the pool
-	f, _, sleeps := newThrottleTestFetcher(t, func(txs []*types.Transaction) []error {
-		errs := make([]error, len(txs))
-		for i, tx := range txs {
-			if tx.Type() == types.FrameTxType {
-				passed++
-				errs[i] = errValidationExecuted
-			}
-		}
-		return errs
-	}, func(string, []common.Hash) error { return nil }, nil)
+	f, _, sleeps := newThrottleTestFetcher(t, rejectFrameTxs(&passed), func(string, []common.Hash) error { return nil }, nil)
 
 	var nonce uint64
-	frames := func(n int) []*types.Transaction {
-		txs := make([]*types.Transaction, n)
-		for i := range txs {
-			txs[i] = testFrameTx(nonce)
-			nonce++
-		}
-		return txs
-	}
+	frames := func(n int) []*types.Transaction { return testFrameTxs(&nonce, n) }
 	legacy := []*types.Transaction{types.NewTransaction(0, common.Address{}, new(big.Int), 0, new(big.Int), nil)}
 	ms := time.Millisecond
 	for i, step := range []struct {
@@ -2535,27 +2526,11 @@ func TestTransactionFetcherValidationDebtNodeWide(t *testing.T) {
 	t.Parallel()
 
 	var passed int // Frame transactions handed to the pool
-	f, clock, sleeps := newThrottleTestFetcher(t, func(txs []*types.Transaction) []error {
-		errs := make([]error, len(txs))
-		for i, tx := range txs {
-			if tx.Type() == types.FrameTxType {
-				passed++
-				errs[i] = errValidationExecuted
-			}
-		}
-		return errs
-	}, func(string, []common.Hash) error { return nil }, nil)
+	f, clock, sleeps := newThrottleTestFetcher(t, rejectFrameTxs(&passed), func(string, []common.Hash) error { return nil }, nil)
 	f.sleep = func(d time.Duration) { *sleeps = append(*sleeps, d) }
 
 	var nonce uint64
-	frames := func(n int) []*types.Transaction {
-		txs := make([]*types.Transaction, n)
-		for i := range txs {
-			txs[i] = testFrameTx(nonce)
-			nonce++
-		}
-		return txs
-	}
+	frames := func(n int) []*types.Transaction { return testFrameTxs(&nonce, n) }
 	deliver := func(peer string, txs []*types.Transaction, wantPassed int, wantSleep time.Duration) {
 		t.Helper()
 		passed, *sleeps = 0, nil

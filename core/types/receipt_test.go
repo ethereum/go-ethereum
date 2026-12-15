@@ -752,21 +752,13 @@ func TestFrameReceiptUnmarshalJSON(t *testing.T) {
 // the JSON-RPC field names as well as the transaction's own.
 func TestFrameTxUnmarshalRPCNames(t *testing.T) {
 	target := common.Address{0xbb}
-	tx := NewTx(&FrameTx{
-		ChainID: uint256.NewInt(1),
-		Sender:  common.Address{0xaa},
-		Frames: []Frame{{
-			Mode:      ModeSender,
-			Target:    &target,
-			GasLimits: Limits{Execution: 30000, State: 100},
-			Value:     uint256.NewInt(0),
-			Data:      []byte{0x1},
-		}},
-		Fees: Fees{
-			MaxFee:               uint256.NewInt(100),
-			MaxPriorityFeePerGas: uint256.NewInt(2),
-		},
-	})
+	inner := testFrameTx(nil)
+	inner.Sender = common.Address{0xaa}
+	inner.Frames[0].Target = &target
+	inner.Frames[0].GasLimits = Limits{Execution: 30000, State: 100}
+	inner.Frames[0].Data = []byte{0x1}
+	inner.Fees = Fees{MaxFee: uint256.NewInt(100), MaxPriorityFeePerGas: uint256.NewInt(2)}
+	tx := NewTx(inner)
 	own, err := json.Marshal(tx)
 	if err != nil {
 		t.Fatal(err)
