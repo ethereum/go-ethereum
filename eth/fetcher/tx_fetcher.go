@@ -575,7 +575,7 @@ func (f *TxFetcher) chargeFrameDebt(peer string, charge time.Duration) time.Dura
 	defer f.debtLock.Unlock()
 
 	now := f.clock.Now()
-	f.nodeDebt.owed = f.nodeDebt.remaining(now) + charge*frameNodeRejectThrottle/frameRejectThrottle
+	f.nodeDebt.owed = f.nodeDebt.remaining(now) + charge/(frameRejectThrottle/frameNodeRejectThrottle)
 	f.nodeDebt.updated = now
 	return max(f.chargePeerFrameDebt(peer, charge, now), f.nodeDebt.owed)
 }
