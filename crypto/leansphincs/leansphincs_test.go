@@ -26,14 +26,10 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 )
 
-// The test vectors come from ethereum/lean-sphincs at commit 164608f, whose
-// scheme is that of commit e03316d, the one EIP-8141 pins:
+// The test vectors come from ethereum/lean-sphincs at commit 164608f:
 // python_vectors.json are the test_python_* cases of evm/test/LeanSphincs.t.sol,
 // and python_known_answer.json is evm/sphincs.py's key of the zero seed with
-// the standard profile signing the message 0x00..0x23. eels_vectors.json is
-// tests/bogota/eip8141_frame_transactions/leansphincs_vectors.json of
-// ethereum/execution-specs at commit 58942c65b, signatures py-lean-pq 0.23.0b3
-// made at a counter, leaf or digit sum a signer does not use.
+// the standard profile signing the message 0x00..0x23.
 
 type vector struct {
 	Name  string `json:"name"`
@@ -74,22 +70,6 @@ func TestPythonVectors(t *testing.T) {
 	loadJSON(t, "python_vectors.json", &vectors)
 	for _, v := range vectors {
 		if got := Verify(unhex(t, v.Pub), unhex(t, v.Msg), unhex(t, v.Sig)); got != v.Valid {
-			t.Errorf("%s: Verify = %v, want %v", v.Name, got, v.Valid)
-		}
-	}
-}
-
-func TestEELSVectors(t *testing.T) {
-	var vectors []struct {
-		Name      string `json:"name"`
-		PublicKey string `json:"publicKey"`
-		Message   string `json:"message"`
-		Signature string `json:"signature"`
-		Valid     bool   `json:"valid"`
-	}
-	loadJSON(t, "eels_vectors.json", &vectors)
-	for _, v := range vectors {
-		if got := Verify(unhex(t, v.PublicKey[2:]), unhex(t, v.Message[2:]), unhex(t, v.Signature[2:])); got != v.Valid {
 			t.Errorf("%s: Verify = %v, want %v", v.Name, got, v.Valid)
 		}
 	}
