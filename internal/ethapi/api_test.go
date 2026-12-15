@@ -5430,3 +5430,53 @@ func TestGetHeaderByNumberUnresolvedTag(t *testing.T) {
 		}
 	}
 }
+
+// TestCreateAccessListExcludedSlotConverges checks that eth_createAccessList
+// terminates when the recipient reads its own storage slot only if enough gas is
+// left. The slot is recorded on the first run and must stay warm on the next run,
+// otherwise the recorded list alternates between two values forever (#36400).
+func TestCreateAccessListExcludedSlotConverges(t *testing.T) {
+	t.Parallel()
+	from := common.HexToAddress("0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b")
+	contract := common.HexToAddress("0x000000000000000000000000000000000000c0de")
+	delegated := common.HexToAddress("0x000000000000000000000000000000000000aaaa")
+	// GAS PUSH3 0x012c00 LT PUSH1 0x0a JUMPI STOP JUMPDEST PUSH1 0x00 SLOAD POP STOP
+	code := common.Hex2Bytes("5a62012c0010600a57005b6000545000")
+	genesis := &core.Genesis{
+		Config: params.MergedTestChainConfig,
+		Alloc: types.GenesisAlloc{
+			from:      {Balance: big.NewInt(params.Ether)},
+			contract:  {Code: code},
+			delegated: {Balance: big.NewInt(params.Ether), Code: append(common.Hex2Bytes("ef0100"), contract.Bytes()...)},
+		},
+	}
+	backend := newTestBackend(t, 1, genesis, beacon.New(ethash.NewFaker()), func(i int, b *core.BlockGen) {
+		b.SetPoS()
+	})
+	api := NewBlockChainAPI(backend)
+
+	for _, tc := range []struct {
+		name string
+		from common.Address
+		to   common.Address
+	}{
+		{"recipient reads its own slot", from, contract},
+		{"delegated sender reads its own slot", delegated, delegated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			gas := hexutil.Uint64(100000)
+			sender, to := tc.from, tc.to
+			res, err := api.CreateAccessList(ctx, TransactionArgs{From: &sender, To: &to, Gas: &gas}, nil, nil)
+			if err != nil {
+				t.Fatalf("CreateAccessList did not converge: %v", err)
+			}
+			want := &types.AccessList{{Address: contract, StorageKeys: []common.Hash{{}}}}
+			if tc.from == delegated {
+				want = &types.AccessList{{Address: delegated, StorageKeys: []common.Hash{{}}}}
+			}
+			require.Equal(t, want, res.Accesslist)
+		})
+	}
+}
