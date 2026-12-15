@@ -675,16 +675,15 @@ func (tx *Transaction) Hash() common.Hash {
 	}
 
 	var h common.Hash
-	switch inner := tx.inner.(type) {
-	case *LegacyTx:
-		h = rlpHash(inner)
-	case *FrameTx:
+	if tx.Type() == LegacyTxType {
+		h = rlpHash(tx.inner)
+	} else if frametx, ok := tx.inner.(*FrameTx); ok {
 		// The identifying hash of a frame transaction binds its canonical
 		// signature hash to the digests of its proofs (EIP-8141); the
 		// transaction trie still stores the typed encoding.
-		h = inner.hash()
-	default:
-		h = prefixedRlpHash(tx.Type(), inner)
+		h = frametx.hash()
+	} else {
+		h = prefixedRlpHash(tx.Type(), tx.inner)
 	}
 	tx.hash.Store(&h)
 	return h
