@@ -305,14 +305,8 @@ func (s *modernSigner) SignatureValues(tx *Transaction, sig []byte) (R, S, V *bi
 	return R, S, V, nil
 }
 
-// NewBogotaSigner returns a signer that accepts
-// - EIP-8141 frame transactions
-// - EIP-7702 set code transactions
-// - EIP-4844 blob transactions
-// - EIP-1559 dynamic fee transactions
-// - EIP-2930 access list transactions,
-// - EIP-155 replay protected transactions, and
-// - legacy Homestead transactions.
+// NewBogotaSigner returns a signer that accepts EIP-8141 frame transactions
+// and every transaction type NewPragueSigner accepts.
 func NewBogotaSigner(chainId *big.Int) Signer {
 	return newModernSigner(chainId, forks.Bogota)
 }
