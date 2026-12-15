@@ -368,25 +368,30 @@ type BlockOverrides struct {
 	Random common.Hash
 	// BaseFee overrides the block base fee.
 	BaseFee *big.Int
+	// BlobBaseFee overrides the blob base fee, which feeds into the
+	// BLOBBASEFEE opcode.
+	BlobBaseFee *big.Int
 }
 
 func (o BlockOverrides) MarshalJSON() ([]byte, error) {
 	type override struct {
-		Number     *hexutil.Big    `json:"number,omitempty"`
-		Difficulty *hexutil.Big    `json:"difficulty,omitempty"`
-		Time       hexutil.Uint64  `json:"time,omitempty"`
-		GasLimit   hexutil.Uint64  `json:"gasLimit,omitempty"`
-		Coinbase   *common.Address `json:"feeRecipient,omitempty"`
-		Random     *common.Hash    `json:"prevRandao,omitempty"`
-		BaseFee    *hexutil.Big    `json:"baseFeePerGas,omitempty"`
+		Number      *hexutil.Big    `json:"number,omitempty"`
+		Difficulty  *hexutil.Big    `json:"difficulty,omitempty"`
+		Time        hexutil.Uint64  `json:"time,omitempty"`
+		GasLimit    hexutil.Uint64  `json:"gasLimit,omitempty"`
+		Coinbase    *common.Address `json:"feeRecipient,omitempty"`
+		Random      *common.Hash    `json:"prevRandao,omitempty"`
+		BaseFee     *hexutil.Big    `json:"baseFeePerGas,omitempty"`
+		BlobBaseFee *hexutil.Big    `json:"blobBaseFee,omitempty"`
 	}
 
 	output := override{
-		Number:     (*hexutil.Big)(o.Number),
-		Difficulty: (*hexutil.Big)(o.Difficulty),
-		Time:       hexutil.Uint64(o.Time),
-		GasLimit:   hexutil.Uint64(o.GasLimit),
-		BaseFee:    (*hexutil.Big)(o.BaseFee),
+		Number:      (*hexutil.Big)(o.Number),
+		Difficulty:  (*hexutil.Big)(o.Difficulty),
+		Time:        hexutil.Uint64(o.Time),
+		GasLimit:    hexutil.Uint64(o.GasLimit),
+		BaseFee:     (*hexutil.Big)(o.BaseFee),
+		BlobBaseFee: (*hexutil.Big)(o.BlobBaseFee),
 	}
 	if o.Coinbase != (common.Address{}) {
 		output.Coinbase = &o.Coinbase
