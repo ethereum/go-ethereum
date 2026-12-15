@@ -107,6 +107,21 @@ func (c *testBlockChain) pauseStateAt(root common.Hash) (entered, release chan s
 	return entered, release
 }
 
+// strictReserver fails the test when the pool releases a sender it does not
+// hold, such as one released twice.
+type strictReserver struct {
+	txpool.Reserver
+	t *testing.T
+}
+
+func (r *strictReserver) Release(addr common.Address) error {
+	err := r.Reserver.Release(addr)
+	if err != nil {
+		r.t.Errorf("release of %v: %v", addr, err)
+	}
+	return err
+}
+
 func poolKey(t testing.TB, id int) *ecdsa.PrivateKey {
 	t.Helper()
 	key, err := crypto.HexToECDSA(fmt.Sprintf("%064x", id))
@@ -142,7 +157,7 @@ func setupFramePool(t *testing.T, slots uint64, change func(*state.StateDB)) (*F
 	}
 	tracker := txpool.NewReservationTracker()
 	pool := New(Config{GlobalSlots: slots, PriceBump: 10}, chain, nil)
-	if err := pool.Init(1, head, tracker.NewHandle(0)); err != nil {
+	if err := pool.Init(1, head, &strictReserver{Reserver: tracker.NewHandle(0), t: t}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { pool.Close() })
@@ -352,6 +367,7 @@ func TestValidateTxBasics(t *testing.T) {
 			if err := pool.ValidateTxBasics(tx); !errors.Is(err, tc.want) {
 				t.Fatalf("got %v, want %v", err, tc.want)
 			}
+			addPoolTx(t, pool, tx, tc.want) // Admission rejects it the same way.
 		})
 	}
 	if err := pool.ValidateTxBasics(valid); err != nil {
@@ -665,7 +681,9 @@ func TestCapacityMultipleVictims(t *testing.T) {
 	for _, tx := range txs {
 		assertLive(t, pool, tx, true)
 	}
-	addPoolTx(t, pool, signedPoolTx(t, 5, 0, 0, 100, 5, nil, threeSlots), nil)
+	winner := signedPoolTx(t, 5, 0, 0, 100, 5, nil, threeSlots)
+	addPoolTx(t, pool, winner, nil)
+	assertLive(t, pool, winner, true)
 	for i, tx := range txs {
 		assertLive(t, pool, tx, i == 2)
 	}
@@ -936,16 +954,26 @@ func TestAcceptedEventsStalledSubscriber(t *testing.T) {
 }
 
 // Close drops the contents with their sender reservations, after which the
-// pool refuses transactions and ignores new heads.
+// pool refuses transactions, one still being simulated included, and ignores
+// new heads.
 func TestCloseReleasesPool(t *testing.T) {
 	pool, chain, other := setupFramePool(t, 10, nil)
 	tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
 	addPoolTx(t, pool, tx, nil)
+	entered, release := chain.pauseStateAt(chain.CurrentBlock().Root)
+	simulating, result := signedPoolTx(t, 2, 0, 0, 20, 2, nil, nil), make(chan error, 1)
+	go func() { result <- pool.Add([]*types.Transaction{simulating}, true)[0] }()
+	<-entered
 	for range 2 { // Closing twice is harmless.
 		if err := pool.Close(); err != nil {
 			t.Fatal(err)
 		}
 	}
+	close(release)
+	if err := <-result; !errors.Is(err, ErrClosed) {
+		t.Fatalf("admission across Close: %v", err)
+	}
+	assertReleased(t, other, poolAddress(t, 2))
 	addPoolTx(t, pool, tx, ErrClosed)
 	old := chain.CurrentBlock()
 	pool.Reset(old, chain.extend(old, 101, nil, nil, nil))

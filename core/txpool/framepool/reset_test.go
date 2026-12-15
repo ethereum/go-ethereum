@@ -23,6 +23,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
@@ -233,6 +234,7 @@ func TestSelectiveResetBalanceEmptiness(t *testing.T) {
 			})
 			pool.Reset(old, next)
 			assertSimulations(t, pool, 1)
+			assertLive(t, pool, flipped, true)
 			assertLive(t, pool, steady, true)
 			assertFramePoolConsistent(t, pool)
 		})
@@ -598,86 +600,100 @@ func TestResetAfterFailedState(t *testing.T) {
 	assertFramePoolConsistent(t, pool)
 }
 
+// An admission whose simulation a Reset overtakes, and one that arrives while
+// the Reset is in flight, both wait for it and are judged at the new head,
+// where the payer cannot cover them. synctest.Wait returns once every
+// goroutine is blocked, which shows that neither finishes before the Reset.
 func TestAddDuringSelectiveReset(t *testing.T) {
-	pool, chain, _ := setupFramePool(t, 10, nil)
-	existing := signedPoolTx(t, 1, 20, 0, 20, 3, nil, nil)
-	incoming := signedPoolTx(t, 2, 20, 0, 20, 2, nil, nil)
-	late := signedPoolTx(t, 3, 20, 0, 21, 2, nil, nil)
-	lateSender, lateChecked := poolAddress(t, 3), make(chan struct{})
-	pool.hasPendingAuth = func(addr common.Address) bool {
-		if addr == lateSender {
-			close(lateChecked) // The last step before admission looks for a Reset.
+	synctest.Test(t, func(t *testing.T) {
+		pool, chain, _ := setupFramePool(t, 10, nil)
+		existing := signedPoolTx(t, 1, 20, 0, 20, 3, nil, nil)
+		incoming := signedPoolTx(t, 2, 20, 0, 20, 2, nil, nil)
+		late := signedPoolTx(t, 3, 20, 0, 21, 2, nil, nil)
+		addPoolTx(t, pool, existing, nil)
+		assertSimulations(t, pool, 1)
+		old := chain.CurrentBlock()
+		balance := new(uint256.Int).Add(existing.FrameMaxFee(), incoming.FrameMaxFee())
+		balance.Sub(balance, uint256.NewInt(1))
+		accesses := bal.NewConstructionBlockAccessList()
+		accesses.BalanceChange(1, poolAddress(t, 20), balance)
+		next := chain.extend(old, 101, nil, accesses, func(s *state.StateDB) {
+			s.SetBalance(poolAddress(t, 20), balance, tracing.BalanceChangeUnspecified)
+		})
+		enteredReset, releaseReset := make(chan struct{}), make(chan struct{})
+		enteredAdd, releaseAdd := make(chan struct{}), make(chan struct{})
+		var resetOnce, addOnce sync.Once
+		chain.setHook(func(root common.Hash) {
+			if root == next.Root {
+				resetOnce.Do(func() {
+					close(enteredReset)
+					<-releaseReset
+				})
+			} else if root == old.Root {
+				addOnce.Do(func() {
+					close(enteredAdd)
+					<-releaseAdd
+				})
+			}
+		})
+		result, lateResult := make(chan error, 1), make(chan error, 1)
+		go func() { result <- pool.Add([]*types.Transaction{incoming}, true)[0] }()
+		<-enteredAdd // Admission already captured the old generation.
+		resetDone := make(chan struct{})
+		go func() { pool.Reset(old, next); close(resetDone) }()
+		<-enteredReset
+		go func() { lateResult <- pool.Add([]*types.Transaction{late}, true)[0] }()
+		close(releaseAdd) // Stale simulation finishes while Reset is still in flight.
+		synctest.Wait()
+		assertSimulations(t, pool, 1) // The stale prefix ran, the late one did not.
+		select {
+		case err := <-result:
+			t.Fatalf("stale admission finished during Reset: %v", err)
+		case err := <-lateResult:
+			t.Fatalf("late admission finished during Reset: %v", err)
+		default:
 		}
-		return false
-	}
-	addPoolTx(t, pool, existing, nil)
-	old := chain.CurrentBlock()
-	balance := new(uint256.Int).Add(existing.FrameMaxFee(), incoming.FrameMaxFee())
-	balance.Sub(balance, uint256.NewInt(1))
-	accesses := bal.NewConstructionBlockAccessList()
-	accesses.BalanceChange(1, poolAddress(t, 20), balance)
-	next := chain.extend(old, 101, nil, accesses, func(s *state.StateDB) {
-		s.SetBalance(poolAddress(t, 20), balance, tracing.BalanceChangeUnspecified)
-	})
-	enteredReset, releaseReset := make(chan struct{}), make(chan struct{})
-	enteredAdd, releaseAdd := make(chan struct{}), make(chan struct{})
-	var resetOnce, addOnce sync.Once
-	chain.setHook(func(root common.Hash) {
-		if root == next.Root {
-			resetOnce.Do(func() {
-				close(enteredReset)
-				<-releaseReset
-			})
-		} else if root == old.Root {
-			addOnce.Do(func() {
-				close(enteredAdd)
-				<-releaseAdd
-			})
+		close(releaseReset)
+		<-resetDone
+		if err := <-result; !errors.Is(err, core.ErrInsufficientFunds) || !errors.Is(err, txpool.ErrValidationExecuted) {
+			t.Fatalf("stale payer exposure admitted: %v", err)
 		}
+		if err := <-lateResult; !errors.Is(err, core.ErrInsufficientFunds) || errors.Is(err, txpool.ErrValidationExecuted) {
+			t.Fatalf("admission during Reset: %v", err)
+		}
+		assertLive(t, pool, existing, true)
+		assertLive(t, pool, incoming, false)
+		assertFramePoolConsistent(t, pool)
 	})
-	result := make(chan error, 1)
-	go func() { result <- pool.Add([]*types.Transaction{incoming}, true)[0] }()
-	<-enteredAdd // Admission already captured the old generation.
-	resetDone := make(chan struct{})
-	go func() { pool.Reset(old, next); close(resetDone) }()
-	<-enteredReset
-	// An admission that arrives now waits for the new head, where the payer
-	// cannot cover it, rather than executing against the old one.
-	lateResult := make(chan error, 1)
-	go func() { lateResult <- pool.Add([]*types.Transaction{late}, true)[0] }()
-	<-lateChecked
-	close(releaseAdd) // Stale simulation finishes while Reset is still in flight.
-	close(releaseReset)
-	<-resetDone
-	if err := <-result; !errors.Is(err, core.ErrInsufficientFunds) {
-		t.Fatalf("stale payer exposure admitted: %v", err)
-	}
-	if err := <-lateResult; !errors.Is(err, core.ErrInsufficientFunds) || errors.Is(err, txpool.ErrValidationExecuted) {
-		t.Fatalf("admission during Reset: %v", err)
-	}
-	assertLive(t, pool, existing, true)
-	assertLive(t, pool, incoming, false)
-	assertFramePoolConsistent(t, pool)
 }
 
-// A transaction removed while a Reset revalidates the pool is not resurrected
-// by its simulation result, nor is its sender reservation released twice.
+// A transaction removed while a Reset revalidates the pool is neither removed
+// again, when the new head no longer admits it, nor resurrected by its
+// simulation result, when it does. The test reserver catches a second release.
 func TestResetRemovalDuringRevalidation(t *testing.T) {
-	pool, chain, other := setupFramePool(t, 10, nil)
-	tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
-	addPoolTx(t, pool, tx, nil)
-	old := chain.CurrentBlock()
-	next := chain.extend(old, 101, nil, nil, nil)
-	entered, release := chain.pauseStateAt(next.Root)
-	done := make(chan struct{})
-	go func() { pool.Reset(old, next); close(done) }()
-	<-entered // Reset took its snapshot of the pool.
-	pool.Clear()
-	close(release)
-	<-done
-	assertLive(t, pool, tx, false)
-	assertReleased(t, other, poolAddress(t, 1))
-	assertFramePoolConsistent(t, pool)
+	for _, included := range []bool{true, false} {
+		t.Run(fmt.Sprintf("included=%v", included), func(t *testing.T) {
+			pool, chain, other := setupFramePool(t, 10, nil)
+			tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
+			addPoolTx(t, pool, tx, nil)
+			old := chain.CurrentBlock()
+			next := chain.extend(old, 101, nil, nil, func(s *state.StateDB) {
+				if included {
+					s.SetNonce(poolAddress(t, 1), 1, tracing.NonceChangeUnspecified)
+				}
+			})
+			entered, release := chain.pauseStateAt(next.Root)
+			done := make(chan struct{})
+			go func() { pool.Reset(old, next); close(done) }()
+			<-entered // Reset took its snapshot of the pool.
+			pool.Clear()
+			close(release)
+			<-done
+			assertLive(t, pool, tx, false)
+			assertReleased(t, other, poolAddress(t, 1))
+			assertFramePoolConsistent(t, pool)
+		})
+	}
 }
 
 func TestResetReorgAdmissionLimits(t *testing.T) {
