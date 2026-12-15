@@ -102,7 +102,7 @@ func (tt *TransactionTest) Run() error {
 			if err = tx.FrameTxValidateStatic(); err != nil {
 				return
 			}
-			cost, err = core.FrameTxIntrinsicGas(tx.Frames(), sender)
+			cost, err = types.FrameTxIntrinsicGas(tx.Frames(), sender)
 		} else {
 			cost, err = core.IntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations(), sender, tx.To(), value, rules)
 		}
