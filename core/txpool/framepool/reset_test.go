@@ -28,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/tracing"
+	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/core/vm"
@@ -223,10 +224,12 @@ func TestSelectiveResetBalanceEmptiness(t *testing.T) {
 			accesses := bal.NewConstructionBlockAccessList()
 			accesses.BalanceChange(1, flipping, balance)
 			accesses.BalanceChange(1, poolAddress(t, 2), uint256.NewInt(1))
+			accesses.BalanceChange(1, poolAddress(t, 20), uint256.NewInt(1e17)) // The shared payer stays solvent.
 			old := chain.CurrentBlock()
 			next := chain.extend(old, 101, nil, accesses, func(s *state.StateDB) {
 				s.SetBalance(flipping, balance, tracing.BalanceChangeUnspecified)
 				s.SetBalance(poolAddress(t, 2), uint256.NewInt(1), tracing.BalanceChangeUnspecified)
+				s.SetBalance(poolAddress(t, 20), uint256.NewInt(1e17), tracing.BalanceChangeUnspecified)
 			})
 			pool.Reset(old, next)
 			assertSimulations(t, pool, 1)
@@ -611,6 +614,14 @@ func TestAddDuringSelectiveReset(t *testing.T) {
 	pool, chain, _ := setupFramePool(t, 10, nil)
 	existing := signedPoolTx(t, 1, 20, 0, 20, 3, nil, nil)
 	incoming := signedPoolTx(t, 2, 20, 0, 20, 2, nil, nil)
+	late := signedPoolTx(t, 3, 20, 0, 21, 2, nil, nil)
+	lateSender, lateChecked := poolAddress(t, 3), make(chan struct{})
+	pool.hasPendingAuth = func(addr common.Address) bool {
+		if addr == lateSender {
+			close(lateChecked) // The last step before admission looks for a Reset.
+		}
+		return false
+	}
 	addPoolTx(t, pool, existing, nil)
 	old := chain.CurrentBlock()
 	balance := new(uint256.Int).Add(txCost(existing), txCost(incoming))
@@ -642,11 +653,19 @@ func TestAddDuringSelectiveReset(t *testing.T) {
 	resetDone := make(chan struct{})
 	go func() { pool.Reset(old, next); close(resetDone) }()
 	<-enteredReset
+	// An admission that arrives now waits for the new head, where the payer
+	// cannot cover it, rather than executing against the old one.
+	lateResult := make(chan error, 1)
+	go func() { lateResult <- pool.Add([]*types.Transaction{late}, true)[0] }()
+	<-lateChecked
 	close(releaseAdd) // Stale simulation finishes while Reset is still in flight.
 	close(releaseReset)
 	<-resetDone
 	if err := <-result; !errors.Is(err, core.ErrInsufficientFunds) {
 		t.Fatalf("stale payer exposure admitted: %v", err)
+	}
+	if err := <-lateResult; !errors.Is(err, core.ErrInsufficientFunds) || errors.Is(err, txpool.ErrValidationExecuted) {
+		t.Fatalf("admission during Reset: %v", err)
 	}
 	assertLive(t, pool, existing, true)
 	assertLive(t, pool, incoming, false)

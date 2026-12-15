@@ -327,6 +327,7 @@ func TestValidateTxBasics(t *testing.T) {
 		{"shape before proof", func(tx *types.FrameTx) { tx.Frames = append(tx.Frames, verifyFrame(types.ApproveExecutionAndPayment)) }, ErrInvalidPrefix},
 		{"execution budget before proof", func(tx *types.FrameTx) { tx.Frames[1].GasLimits.Execution = MaxVerifyGas }, ErrPrefixGasLimit},
 		{"state budget before proof", func(tx *types.FrameTx) { tx.Frames[1].GasLimits.State = MaxVerifyStateGas + 1 }, ErrPrefixGasLimit},
+		{"tip below the pool's before proof", func(tx *types.FrameTx) { tx.Fees.MaxPriorityFeePerGas = new(uint256.Int) }, txpool.ErrTxGasPriceTooLow},
 		{"bad proof", nil, core.ErrFrameTxInvalidExecution},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -639,6 +640,29 @@ func TestResetRefreshesEffectiveTips(t *testing.T) {
 	}
 }
 
+// A transaction needing several slots displaces the lowest priorities, wherever
+// they sit in the heap, and only if it outranks every one of them.
+func TestCapacityMultipleVictims(t *testing.T) {
+	pool, _, _ := setupFramePool(t, 4, nil)
+	var txs []*types.Transaction
+	for i, tip := range []uint64{4, 2, 5, 3} {
+		txs = append(txs, signedPoolTx(t, i+1, 0, 0, 100, tip, nil, nil))
+		addPoolTx(t, pool, txs[i], nil)
+	}
+	threeSlots := func(tx *types.FrameTx) {
+		tx.Frames = append(tx.Frames, types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 100_000}, Value: new(uint256.Int), Data: make([]byte, 2*txSlotSize)})
+	}
+	addPoolTx(t, pool, signedPoolTx(t, 5, 0, 0, 100, 4, nil, threeSlots), txpool.ErrUnderpriced)
+	for _, tx := range txs {
+		assertLive(t, pool, tx, true)
+	}
+	addPoolTx(t, pool, signedPoolTx(t, 5, 0, 0, 100, 5, nil, threeSlots), nil)
+	for i, tx := range txs {
+		assertLive(t, pool, tx, i == 2)
+	}
+	assertFramePoolConsistent(t, pool)
+}
+
 func TestPendingFiltersAndLiveRetrieval(t *testing.T) {
 	pool, _, _ := setupFramePool(t, 10, nil)
 	tx := signedPoolTx(t, 1, 0, 0, 20, 5, nil, nil)
@@ -680,6 +704,9 @@ func TestPendingFiltersAndLiveRetrieval(t *testing.T) {
 		t.Fatal("pending content incorrect")
 	}
 	pool.Clear()
+	if from, _ = pool.ContentFrom(poolAddress(t, 1)); len(from) != 0 {
+		t.Fatal("removed transaction remains in the sender's content")
+	}
 	if pool.Get(tx.Hash()) != nil || pool.GetRLP(tx.Hash(), 72) != nil || pool.GetMetadata(tx.Hash()) != nil || pool.Status(tx.Hash()) != txpool.TxStatusUnknown {
 		t.Fatal("removed transaction remains exposed to retrieval or announcements")
 	}
@@ -915,6 +942,28 @@ func TestAcceptedEventsStalledSubscriber(t *testing.T) {
 	waitAnnounced(t, pool)
 }
 
+// Close drops the contents with their sender reservations, after which the
+// pool refuses transactions and ignores new heads.
+func TestCloseReleasesPool(t *testing.T) {
+	pool, chain, other := setupFramePool(t, 10, nil)
+	tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
+	addPoolTx(t, pool, tx, nil)
+	for range 2 { // Closing twice is harmless.
+		if err := pool.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	addPoolTx(t, pool, tx, ErrClosed)
+	old := chain.CurrentBlock()
+	pool.Reset(old, chain.advance(101, nil))
+	if pool.head.Load() != old {
+		t.Fatal("closed pool followed the new head")
+	}
+	assertLive(t, pool, tx, false)
+	assertReleased(t, other, poolAddress(t, 1))
+	assertFramePoolConsistent(t, pool)
+}
+
 func TestAdmissionHeadChangeRetry(t *testing.T) {
 	pool, chain, other := setupFramePool(t, 10, nil)
 	old := chain.CurrentBlock()
@@ -1137,17 +1186,19 @@ func TestAdmissionPoolPrechecksRecheckedAtCommit(t *testing.T) {
 		setup       func(*state.StateDB)
 		replacement bool
 		duplicate   bool
+		raiseTip    bool // the pool's minimum tip rises instead of a winner arriving
 		want        error
 	}{
-		{"known", 0, nil, false, true, txpool.ErrAlreadyKnown},
-		{"replacement", 0, nil, true, false, txpool.ErrReplaceUnderpriced},
-		{"capacity", 0, nil, false, false, txpool.ErrUnderpriced},
+		{"known", 0, nil, false, true, false, txpool.ErrAlreadyKnown},
+		{"replacement", 0, nil, true, false, false, txpool.ErrReplaceUnderpriced},
+		{"capacity", 0, nil, false, false, false, txpool.ErrUnderpriced},
+		{"gas tip", 0, nil, false, false, true, txpool.ErrTxGasPriceTooLow},
 		{"coded paymaster", 20, func(s *state.StateDB) {
 			s.SetCode(poolAddress(t, 20), approveCode(program.New(), types.ApprovePayment), tracing.CodeChangeUnspecified)
-		}, false, false, txpool.ErrInflightTxLimitReached},
+		}, false, false, false, txpool.ErrInflightTxLimitReached},
 		{"payer exposure", 20, func(s *state.StateDB) {
 			s.SetBalance(poolAddress(t, 20), txCost(exposed), tracing.BalanceChangeUnspecified)
-		}, false, false, core.ErrInsufficientFunds},
+		}, false, false, false, core.ErrInsufficientFunds},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			slots := uint64(1)
@@ -1174,7 +1225,11 @@ func TestAdmissionPoolPrechecksRecheckedAtCommit(t *testing.T) {
 			result := make(chan error, 1)
 			go func() { result <- pool.Add([]*types.Transaction{candidate}, true)[0] }()
 			<-entered // The candidate passed all early checks.
-			addPoolTx(t, pool, winner, nil)
+			if tc.raiseTip {
+				pool.SetGasTip(big.NewInt(4))
+			} else {
+				addPoolTx(t, pool, winner, nil)
+			}
 			close(release)
 			err := <-result
 			if !errors.Is(err, tc.want) {
@@ -1183,7 +1238,7 @@ func TestAdmissionPoolPrechecksRecheckedAtCommit(t *testing.T) {
 			if marked := errors.Is(err, txpool.ErrValidationExecuted); marked == tc.duplicate {
 				t.Fatalf("rejection %v: execution marker %v", err, marked)
 			}
-			assertLive(t, pool, winner, true)
+			assertLive(t, pool, winner, !tc.raiseTip)
 			if !tc.duplicate {
 				assertLive(t, pool, candidate, false)
 			}
