@@ -498,6 +498,12 @@ func (st *stateTransition) buyGas() error {
 			if overflow {
 				return fmt.Errorf("invalid blobBaseFee: %v", st.evm.Context.BlobBaseFee)
 			}
+			// Skip the blob fee if the blob fee cap is zero and the base fee checks are
+			// disabled (eth_simulateV1), as preCheck skips the cap check. The context
+			// keeps the real blob base fee for the BLOBBASEFEE opcode.
+			if st.evm.Config.NoBaseFee && st.msg.BlobGasFeeCap.BitLen() == 0 {
+				blobBaseFee = new(uint256.Int)
+			}
 			blobFee := new(uint256.Int).SetUint64(blobGas)
 
 			// In practice, overflow checking is unnecessary, as blobBaseFee cannot exceed
