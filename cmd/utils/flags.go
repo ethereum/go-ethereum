@@ -613,7 +613,7 @@ var (
 	}
 	MinerPrewarmFlag = &cli.BoolFlag{
 		Name:     "miner.prewarm",
-		Usage:    "Build the pending block on each new head to warm the state caches for the next payload (adds a block's execution and state root per head)",
+		Usage:    "Build the next block on each new head, to warm the state caches and keep its transactions' executions for the next payload (adds a block's execution and state root per head)",
 		Category: flags.MinerCategory,
 	}
 

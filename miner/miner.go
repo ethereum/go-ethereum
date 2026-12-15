@@ -53,7 +53,7 @@ type Config struct {
 	Recommit            time.Duration  // The time interval for miner to re-create mining work.
 	MaxBlobsPerBlock    int            // Maximum number of blobs per block (0 for unset uses protocol default)
 	ParallelWorkers     int            // Goroutines executing transactions ahead of their commit (0 or 1 for a sequential fill)
-	Prewarm             bool           // Build the pending block on each new head, warming the state caches for the next payload
+	Prewarm             bool           // Build the next block on each new head, warming the state caches and keeping its executions for the payload
 }
 
 // DefaultConfig contains default settings for miner.
@@ -85,6 +85,8 @@ type Miner struct {
 	prewarmQuit   chan struct{}               // Closed by Close, nil unless Config.Prewarm
 	prewarmDone   chan struct{}               // Closed when the prewarm loop has returned
 	payloadParent atomic.Pointer[common.Hash] // The parent of the latest payload, which the prewarm skips
+	lastPayload   atomic.Pointer[nextPayload] // What the payloads so far tell about the next, nil before the first
+	kept          atomic.Pointer[keptSet]     // The executions of the prewarm's latest build
 	closeOnce     sync.Once
 }
 

@@ -189,8 +189,9 @@ func current(sdb *state.StateDB, k Key) Value {
 // Apply commits the execution to sdb, whose transaction context must be the
 // transaction's, and finalises the transaction. It returns the transaction's
 // access-list entries as the block records them, nil before Amsterdam. A
-// result holds only where it isn't stale, and is applied once: Apply changes
-// its access list.
+// result holds only where it isn't stale. Apply changes the result's access
+// list, so a result with one is applied once; Apply doesn't change a result
+// without one, which can be applied to several blocks, also at once.
 func (r *Result) Apply(sdb *state.StateDB, coinbase common.Address, rules params.Rules) *bal.ConstructionBlockAccessList {
 	for k, v := range r.writes {
 		if exists, ok := r.writes[Key{Addr: k.Addr, Field: Exists}]; ok && !exists.Bool() {

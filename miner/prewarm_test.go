@@ -57,6 +57,15 @@ func newPrewarmMiner(t *testing.T, engine consensus.Engine) (*Miner, *testWorker
 	return miner, b, clock
 }
 
+// prebuilt returns the executions the prewarm kept from its build on head, nil
+// if it hasn't built on head.
+func prebuilt(miner *Miner, head common.Hash) *keptSet {
+	if kept := miner.kept.Load(); kept != nil && kept.header.ParentHash == head {
+		return kept
+	}
+	return nil
+}
+
 func newHeads(b *testWorkerBackend, n int) []*types.Block {
 	_, blocks, _ := core.GenerateChainWithGenesis(b.genesis, ethash.NewFaker(), n, nil)
 	return blocks
@@ -71,9 +80,10 @@ func insertHeads(t *testing.T, b *testWorkerBackend, blocks ...*types.Block) {
 	}
 }
 
-// TestPrewarm checks that a new head gets its pending block built once the
-// delay has passed, with the pool's transactions, that Close cancels a build
-// not started yet, and that without Config.Prewarm the miner starts no prewarm.
+// TestPrewarm checks that a new head gets its next block built once the delay
+// has passed, with the executions of the pool's transactions kept, that Close
+// cancels a build not started yet, and that without Config.Prewarm the miner
+// starts no prewarm.
 func TestPrewarm(t *testing.T) {
 	setPrewarmMaxAge(t, math.MaxInt64) // the test chain's blocks date from 1970
 	miner, b, clock := newPrewarmMiner(t, ethash.NewFaker())
@@ -84,20 +94,19 @@ func TestPrewarm(t *testing.T) {
 	insertHeads(t, b, head)
 	clock.WaitForTimers(1)
 	clock.Run(prewarmDelay - 1)
-	if miner.pending.resolve(head.Hash()) != nil {
-		t.Fatal("pending block built before the delay")
+	if prebuilt(miner, head.Hash()) != nil {
+		t.Fatal("next block built before the delay")
 	}
 	clock.Run(1)
-	built := miner.pending.resolve(head.Hash())
-	if built == nil {
-		t.Fatal("no pending block built on the new head")
+	kept := prebuilt(miner, head.Hash())
+	if kept == nil {
+		t.Fatal("no next block built on the new head")
 	}
-	if built.block.ParentHash() != head.Hash() {
-		t.Fatalf("pending block on %x, want %x", built.block.ParentHash(), head.Hash())
+	if kept.header.Time != head.Time()+defaultPayloadGap || kept.coinbase != testConfig.PendingFeeRecipient {
+		t.Fatalf("next block at %d for %x, want %d for %x", kept.header.Time, kept.coinbase, head.Time()+defaultPayloadGap, testConfig.PendingFeeRecipient)
 	}
-	txs := built.block.Transactions()
-	if len(txs) != len(pendingTxs) || txs[0].Hash() != pendingTxs[0].Hash() {
-		t.Fatalf("pending block has %d transactions, want the pool's %d", len(txs), len(pendingTxs))
+	if _, ok := kept.results[pendingTxs[0].Hash()]; len(kept.results) != len(pendingTxs) || !ok {
+		t.Fatalf("%d executions kept, want the pool's %d", len(kept.results), len(pendingTxs))
 	}
 
 	insertHeads(t, b, heads[1])
@@ -113,8 +122,8 @@ func TestPrewarm(t *testing.T) {
 		t.Fatal("Close waits for a build that hasn't started")
 	}
 	clock.Run(prewarmDelay)
-	if miner.pending.resolve(heads[1].Hash()) != nil {
-		t.Fatal("pending block built after Close")
+	if prebuilt(miner, heads[1].Hash()) != nil {
+		t.Fatal("next block built after Close")
 	}
 
 	if New(b, testConfig, ethash.NewFaker()).prewarmDone != nil {
@@ -123,7 +132,7 @@ func TestPrewarm(t *testing.T) {
 }
 
 // TestPrewarmStaleHead checks that a head older than prewarmMaxAge, one the
-// node is catching up on, gets no pending block.
+// node is catching up on, gets no next block.
 func TestPrewarmStaleHead(t *testing.T) {
 	miner, b, clock := newPrewarmMiner(t, ethash.NewFaker())
 
@@ -131,19 +140,21 @@ func TestPrewarmStaleHead(t *testing.T) {
 	insertHeads(t, b, head)
 	clock.WaitForTimers(1)
 	clock.Run(prewarmDelay)
-	if miner.pending.resolve(head.Hash()) != nil {
-		t.Fatal("pending block built on a head older than prewarmMaxAge")
+	if prebuilt(miner, head.Hash()) != nil {
+		t.Fatal("next block built on a head older than prewarmMaxAge")
 	}
 }
 
 // TestPrewarmSkipsPayloadHead checks that a head a payload builds on within the
-// prewarm's delay gets no pending block: the payload's build loads the same state.
+// prewarm's delay gets no next block: the payload's build loads the same state.
+// The executions kept on the head's parent are dropped all the same.
 func TestPrewarmSkipsPayloadHead(t *testing.T) {
 	setPrewarmMaxAge(t, math.MaxInt64)
 	miner, b, clock := newPrewarmMiner(t, ethash.NewFaker())
 	miner.config.Recommit = time.Duration(math.MaxInt64) // the payload builds once
 
 	head := newHeads(b, 1)[0]
+	miner.kept.Store(newKeptSet(&types.Header{ParentHash: head.ParentHash()}, common.Address{}))
 	insertHeads(t, b, head)
 	payload, err := miner.buildPayload(context.Background(), &BuildPayloadArgs{
 		Parent:       head.Hash(),
@@ -157,14 +168,17 @@ func TestPrewarmSkipsPayloadHead(t *testing.T) {
 
 	clock.WaitForTimers(1)
 	clock.Run(prewarmDelay)
-	if miner.pending.resolve(head.Hash()) != nil {
-		t.Fatal("pending block built on a head a payload builds on")
+	if prebuilt(miner, head.Hash()) != nil {
+		t.Fatal("next block built on a head a payload builds on")
+	}
+	if miner.kept.Load() != nil {
+		t.Fatal("executions kept on the head's parent not dropped")
 	}
 }
 
 // TestPrewarmLatestHead checks that heads arriving before a build is done are
-// not built on one by one, and that the next build is on the latest of them,
-// not before its delay.
+// not built on one by one, that the next build is on the latest of them, not
+// before its delay, and that a build due on an earlier head keeps its set.
 func TestPrewarmLatestHead(t *testing.T) {
 	setPrewarmMaxAge(t, math.MaxInt64)
 	miner, b, clock := newPrewarmMiner(t, ethash.NewFaker())
@@ -176,17 +190,67 @@ func TestPrewarmLatestHead(t *testing.T) {
 	clock.Run(prewarmDelay - 1)
 	insertHeads(t, b, heads[1:]...)
 	clock.Run(1) // the build on the first head finds it superseded
-	if miner.pending.resolve(latest) != nil {
-		t.Fatal("pending block built on the latest head before its delay")
+	if prebuilt(miner, latest) != nil {
+		t.Fatal("next block built on the latest head before its delay")
 	}
 	clock.WaitForTimers(1)
 	if n := clock.ActiveTimers(); n != 1 {
 		t.Fatalf("%d builds scheduled, want 1", n)
 	}
 	clock.Run(prewarmDelay)
-	if miner.pending.resolve(latest) == nil {
-		t.Fatal("no pending block built on the latest head")
+	if prebuilt(miner, latest) == nil {
+		t.Fatal("no next block built on the latest head")
 	}
+	// A build due on a head that is no longer the current one, as after a
+	// reorg back to the latest, leaves the executions kept on the latest.
+	miner.prewarm(heads[0].Header())
+	if prebuilt(miner, latest) == nil {
+		t.Fatal("executions kept on the current head dropped by a build due on an earlier one")
+	}
+}
+
+// TestPrewarmNextPayload checks that the build ahead guesses the next payload's
+// time from the shortest gap from a parent to its payload seen so far, and its
+// fee recipient from the latest payload, and that a payload request the miner
+// rejects changes neither.
+func TestPrewarmNextPayload(t *testing.T) {
+	miner, b, _ := newPrewarmMiner(t, ethash.NewFaker())
+	miner.config.Recommit = time.Duration(math.MaxInt64) // the payload builds once
+
+	head := newHeads(b, 1)[0]
+	insertHeads(t, b, head)
+	check := func(after string, want nextPayload) {
+		t.Helper()
+		if have := miner.nextPayload(); have != want {
+			t.Errorf("after %s: guess %+v, want %+v", after, have, want)
+		}
+	}
+	check("no payload", nextPayload{defaultPayloadGap, testConfig.PendingFeeRecipient})
+	payload, err := miner.buildPayload(context.Background(), &BuildPayloadArgs{
+		Parent:       head.Hash(),
+		Timestamp:    head.Time() + 24,
+		FeeRecipient: common.Address{1},
+	}, false)
+	if err != nil {
+		t.Fatalf("failed to build the payload: %v", err)
+	}
+	t.Cleanup(func() { payload.ResolveFull() }) // its build is done before the chain stops
+	check("a payload", nextPayload{24, common.Address{1}})
+
+	if _, err := miner.buildPayload(context.Background(), &BuildPayloadArgs{
+		Parent:       head.Hash(),
+		Timestamp:    head.Time() + 6,
+		FeeRecipient: common.Address{2},
+		Withdrawals:  types.Withdrawals{}, // before Shanghai
+	}, false); err == nil {
+		t.Fatal("payload with withdrawals before Shanghai built")
+	}
+	check("a rejected request", nextPayload{24, common.Address{1}})
+
+	miner.notePayload(&BuildPayloadArgs{Parent: head.Hash(), Timestamp: head.Time() + 12, FeeRecipient: common.Address{3}})
+	check("a shorter gap", nextPayload{12, common.Address{3}})
+	miner.notePayload(&BuildPayloadArgs{Parent: head.Hash(), Timestamp: head.Time() + 36, FeeRecipient: common.Address{4}})
+	check("a longer gap", nextPayload{12, common.Address{4}})
 }
 
 // blockingEngine holds the miner's builds in Prepare until release is closed.

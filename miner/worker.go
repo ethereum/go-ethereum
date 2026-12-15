@@ -85,6 +85,12 @@ type environment struct {
 	witness *stateless.Witness
 
 	parallel *parallelFill // nil for a sequential fill
+
+	// The executions a build ahead of the payload keeps for the builds on its
+	// parent (Config.Prewarm), and those this build may apply instead.
+	keep      *keptSet
+	kept      *keptSet
+	keptStats keptStats
 }
 
 // txFitsSize reports whether the transaction fits into the block size limit.
@@ -141,6 +147,7 @@ type generateParams struct {
 	slotNum        *uint64           // The slot number (amsterdam field).
 	targetGasLimit *uint64           // The target gas limit requested by the CL (amsterdam field).
 	noTxs          bool              // Flag whether an empty block without any transaction is expected
+	keep           bool              // Keep the executions of the included transactions for the builds on the same parent
 
 	forceOverrides    bool // Flag whether we should overwrite extraData and transactions
 	overrideExtraData []byte
@@ -202,7 +209,13 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 			if errors.Is(err, errBlockInterruptedByTimeout) {
 				log.Warn("Block building is interrupted", "allowance", common.PrettyDuration(miner.config.Recommit))
 			}
+			if work.kept != nil {
+				work.reportKept()
+			}
 		}
+	}
+	if work.keep != nil {
+		miner.kept.Store(work.keep)
 	}
 	// Construct the block body, the withdrawal list should never be null
 	// if Shanghai has been activated.
@@ -353,21 +366,33 @@ func (miner *Miner) prepareWork(ctx context.Context, genParams *generateParams, 
 		}
 		header.SlotNumber = genParams.slotNum
 	}
+	// Applying an execution changes its access list, so executions are kept
+	// only before Amsterdam.
+	keep := genParams.keep && !miner.chainConfig.IsAmsterdam(header.Number, header.Time)
+
 	// Could potentially happen if starting to mine in an odd state.
 	// Note genParams.coinbase can be different with header.Coinbase
 	// since clique algorithm can modify the coinbase field in header.
-	env, err := miner.makeEnv(parent, header, genParams.coinbase, witness)
+	env, err := miner.makeEnv(parent, header, genParams.coinbase, witness, keep)
 	if err != nil {
 		log.Error("Failed to create sealing context", "err", err)
 		return nil, err
+	}
+	// A witness build executes every transaction: the witness holds what they
+	// read.
+	if keep {
+		env.keep = newKeptSet(header, genParams.coinbase)
+	} else if kept := miner.kept.Load(); kept != nil && !genParams.keep && !witness && kept.usable(miner.chainConfig, header, genParams.coinbase) {
+		env.kept = kept
 	}
 	// Run pre-execution system calls
 	env.bal.Merge(core.PreExecution(ctx, header.ParentBeaconRoot, parent, miner.chainConfig, env.evm, header.Number, header.Time))
 	return env, nil
 }
 
-// makeEnv creates a new environment for the sealing block.
-func (miner *Miner) makeEnv(parent *types.Header, header *types.Header, coinbase common.Address, witness bool) (*environment, error) {
+// makeEnv creates a new environment for the sealing block. A build that keeps
+// its executions fills in parallel, with prebuildWorkers at least.
+func (miner *Miner) makeEnv(parent *types.Header, header *types.Header, coinbase common.Address, witness bool, keep bool) (*environment, error) {
 	// Retrieve the parent state to execute on top.
 	state, err := miner.chain.StateAtForkBoundary(parent, header)
 	if err != nil {
@@ -376,9 +401,13 @@ func (miner *Miner) makeEnv(parent *types.Header, header *types.Header, coinbase
 	// One worker adds only the checks to a sequential fill. Witness builds
 	// collect what the block state reads, and receipts before Byzantium hold
 	// the state root after each transaction: those fill sequentially.
+	workers := miner.config.ParallelWorkers
+	if keep {
+		workers = max(workers, prebuildWorkers)
+	}
 	var fill *parallelFill
-	if miner.config.ParallelWorkers >= 2 && !witness && miner.chainConfig.IsByzantium(header.Number) {
-		if state, fill, err = newParallelFill(state, parent, miner.config.ParallelWorkers); err != nil {
+	if workers >= 2 && !witness && miner.chainConfig.IsByzantium(header.Number) {
+		if state, fill, err = newParallelFill(state, parent, workers); err != nil {
 			return nil, err
 		}
 	}
@@ -529,6 +558,10 @@ func (miner *Miner) commitTransactions(ctx context.Context, env *environment, pl
 		// Start executing the transaction
 		env.state.SetTxContext(tx.Hash(), env.tcount, uint32(env.tcount+1))
 
+		if env.applyKept(tx, rules) {
+			txs.Shift()
+			continue
+		}
 		if err := miner.commitTransaction(ctx, env, tx); env.keepSender(tx, err) {
 			txs.Shift()
 		} else {

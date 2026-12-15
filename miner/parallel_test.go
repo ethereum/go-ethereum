@@ -456,25 +456,32 @@ func (miner *Miner) parallelTestParams(coinbase common.Address) *generateParams 
 	return params
 }
 
+// forkConfig returns a merged chain config whose latest fork from genesis on
+// is fork: shanghai, osaka, amsterdam or bogota.
+func forkConfig(fork string) *params.ChainConfig {
+	config := *params.MergedTestChainConfig
+	config.BlobScheduleConfig = params.DefaultBlobSchedule
+	switch fork {
+	case "shanghai":
+		config.CancunTime, config.PragueTime, config.OsakaTime = nil, nil, nil
+		config.BlobScheduleConfig = nil
+	case "amsterdam":
+		config.AmsterdamTime = new(uint64)
+	case "bogota":
+		config.AmsterdamTime, config.BogotaTime = new(uint64), new(uint64)
+	}
+	return &config
+}
+
 // TestParallelFill builds blocks of random workloads sequentially and with the
 // parallel engine, and checks that they are the same.
 func TestParallelFill(t *testing.T) {
 	var total parallel.Stats
 	for _, fork := range []string{"shanghai", "osaka", "amsterdam", "bogota"} {
-		config := *params.MergedTestChainConfig
-		config.BlobScheduleConfig = params.DefaultBlobSchedule
-		switch fork {
-		case "shanghai":
-			config.CancunTime, config.PragueTime, config.OsakaTime = nil, nil, nil
-			config.BlobScheduleConfig = nil
-		case "amsterdam":
-			config.AmsterdamTime = new(uint64)
-		case "bogota":
-			config.AmsterdamTime, config.BogotaTime = new(uint64), new(uint64)
-		}
+		config := forkConfig(fork)
 		for seed := int64(1); seed <= 8; seed++ {
 			t.Run(fmt.Sprintf("%s/%d", fork, seed), func(t *testing.T) {
-				w := newParallelWorkload(&config, seed)
+				w := newParallelWorkload(config, seed)
 				// Half the blocks take all the transactions, half fill up.
 				fill := seed%2 == 1
 				w.generate(150+w.rand.Intn(100), fill)

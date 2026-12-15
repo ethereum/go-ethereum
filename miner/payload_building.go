@@ -292,6 +292,9 @@ func (miner *Miner) buildPayload(ctx context.Context, args *BuildPayloadArgs, wi
 	if empty.err != nil {
 		return nil, empty.err
 	}
+	if miner.config.Prewarm {
+		miner.notePayload(args)
+	}
 	// Construct a payload object for return.
 	payload := newPayload(empty.block, empty.requests, empty.witness, payloadID)
 

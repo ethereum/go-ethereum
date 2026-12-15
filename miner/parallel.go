@@ -111,6 +111,7 @@ func (miner *Miner) newParallelEngine(ctx context.Context, env *environment) (*p
 		Reader:      fill.reader,
 		JumpDests:   miner.chain.JumpDestCache(),
 		Precompiles: miner.chain.PrecompileCache(),
+		TrackHeader: env.keep != nil,
 	})
 	if err != nil {
 		return nil, err
@@ -190,6 +191,11 @@ func (miner *Miner) planParallel(engine *parallel.Engine, env *environment, rule
 		gas += ltx.Gas
 		blobs += need
 		t := engine.NewTask(ltx, sender, last[sender])
+		if env.kept != nil {
+			if r := env.kept.get(env, ltx.Hash); r != nil {
+				t.SetPreset(r)
+			}
+		}
 		last[sender] = t
 		tasks = append(tasks, t)
 		txs.Shift()
@@ -229,12 +235,27 @@ func (b *parallelBlock) Admit(t *parallel.Task) (parallel.Verdict, error) {
 	return parallel.Include, nil
 }
 
-// Apply implements parallel.Block. It takes the gas from the block's gas pool
-// as the transaction's state transition does, applies the execution's writes
-// and gives the receipt the transaction's place in the block.
+// Apply implements parallel.Block. A build that keeps executions keeps r.
 func (b *parallelBlock) Apply(t *parallel.Task, r *speculative.Result) error {
-	env, tx := b.env, b.tx
-	if err := b.chargeGas(tx, r); err != nil {
+	if err := b.env.applyResult(b.tx, r, b.rules); err != nil {
+		return err
+	}
+	if b.env.keep != nil {
+		b.env.keep.add(b.tx.Hash(), r, t.HeaderReads())
+	}
+	if r == t.Preset() {
+		b.env.keptStats.applied++
+	}
+	return nil
+}
+
+// applyResult includes tx with r, an execution whose reads hold on the block's
+// state. It takes the gas from the block's gas pool as the transaction's state
+// transition does, applies the execution's writes and gives the receipt the
+// transaction's place in the block. If it returns an error, the block is
+// unchanged.
+func (env *environment) applyResult(tx *types.Transaction, r *speculative.Result, rules fillRules) error {
+	if err := env.chargeGas(tx, r, rules); err != nil {
 		return err
 	}
 	env.state.SetTxContext(tx.Hash(), env.tcount, uint32(env.tcount+1))
@@ -251,14 +272,14 @@ func (b *parallelBlock) Apply(t *parallel.Task, r *speculative.Result) error {
 
 // chargeGas takes the gas of the execution r of tx from the block's gas pool.
 // If that fails, the pool is unchanged.
-func (b *parallelBlock) chargeGas(tx *types.Transaction, r *speculative.Result) error {
+func (env *environment) chargeGas(tx *types.Transaction, r *speculative.Result, rules fillRules) error {
 	var (
-		gp   = b.env.gasPool
+		gp   = env.gasPool
 		snap = gp.Snapshot()
 		used = r.Receipt.GasUsed
 		err  error
 	)
-	if b.rules.isAmsterdam {
+	if rules.isAmsterdam {
 		if err = gp.CheckGasAmsterdam(min(tx.Gas(), params.MaxTxGas), tx.Gas()); err == nil {
 			err = gp.ChargeGasAmsterdam(r.ExecutionGas, r.StateGas, used)
 		}
@@ -273,9 +294,16 @@ func (b *parallelBlock) chargeGas(tx *types.Transaction, r *speculative.Result) 
 	return err
 }
 
-// Execute implements parallel.Block with the sequential fill's execution.
+// Execute implements parallel.Block with the sequential fill's execution. It
+// applies the task's kept execution instead where it holds, as the sequential
+// fill does: the committer passes every task here once it fills sequentially.
+// A kept execution the committer found stale is checked once more, which
+// costs its reads, not an execution.
 func (b *parallelBlock) Execute(t *parallel.Task) bool {
 	env, tx := b.env, b.tx
+	if r := t.Preset(); r != nil && env.applyKeptResult(tx, r, b.rules) {
+		return true
+	}
 	env.state.SetTxContext(tx.Hash(), env.tcount, uint32(env.tcount+1))
 	return env.keepSender(tx, b.miner.commitTransaction(b.ctx, env, tx))
 }
