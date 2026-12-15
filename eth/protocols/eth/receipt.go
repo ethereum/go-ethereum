@@ -88,21 +88,25 @@ func (r *Receipt) encodeForHash(bloomBuf *[6]byte, out *bytes.Buffer) {
 	if r.TxType != 0 {
 		out.WriteByte(r.TxType)
 	}
-	w := rlp.NewEncoderBuffer(out)
-	l := w.List()
+	// Frame receipts carry no bloom: list = [gasUsed, payer, frameReceipts].
 	if r.TxType == types.FrameTxType {
-		// Frame receipts carry no bloom: list = [gasUsed, payer, frameReceipts].
+		w := rlp.NewEncoderBuffer(out)
+		l := w.List()
 		w.WriteUint64(r.GasUsed)
 		w.WriteBytes(r.Payer)
 		w.Write(r.FrameReceipts)
-	} else {
-		// Encode list = [postStateOrStatus, gasUsed, bloom, logs].
-		w.WriteBytes(r.PostStateOrStatus)
-		w.WriteUint64(r.GasUsed)
-		bloom := r.bloom(bloomBuf)
-		w.WriteBytes(bloom[:])
-		w.Write(r.Logs)
+		w.ListEnd(l)
+		w.Flush()
+		return
 	}
+	// Encode list = [postStateOrStatus, gasUsed, bloom, logs].
+	w := rlp.NewEncoderBuffer(out)
+	l := w.List()
+	w.WriteBytes(r.PostStateOrStatus)
+	w.WriteUint64(r.GasUsed)
+	bloom := r.bloom(bloomBuf)
+	w.WriteBytes(bloom[:])
+	w.Write(r.Logs)
 	w.ListEnd(l)
 	w.Flush()
 }

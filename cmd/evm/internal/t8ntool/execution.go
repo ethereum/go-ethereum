@@ -277,10 +277,9 @@ func (pre *Prestate) Apply(vmConfig vm.Config, chainConfig *params.ChainConfig, 
 			rejectedTxs = append(rejectedTxs, &rejectedTx{i, err.Error()})
 			continue
 		}
-		// Blob-carrying transactions (blob and frame txs) contribute their
-		// blob gas to the block's allowance.
-		txBlobGas := tx.BlobGas()
-		if txBlobGas > 0 {
+		txBlobGas := uint64(0)
+		if tx.BlobGas() > 0 {
+			txBlobGas = uint64(params.BlobTxBlobGasPerBlob * len(tx.BlobHashes()))
 			max := eip4844.MaxBlobGasPerBlock(chainConfig, pre.Env.Timestamp)
 			if used := blobGasUsed + txBlobGas; used > max {
 				err := fmt.Errorf("blob gas (%d) would exceed maximum allowance %d", used, max)

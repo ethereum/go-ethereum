@@ -259,25 +259,26 @@ func (p *StateProcessor) processParallel(ctx context.Context, block *types.Block
 	// Run out the pipeline on the paths that abandon the block half way through.
 	defer pipeline.abandon()
 
-	for i, tx := range txs {
+	for i := range txs {
 		res, err := exec.result(i)
 		if err != nil {
 			return nil, err
 		}
 		receipt := res.receipt
 
-		executionReservation, stateReservation := min(tx.Gas(), params.MaxTxGas), tx.Gas()
-		if tx.Type() == types.FrameTxType {
-			executionReservation, stateReservation, err = types.FrameTxGasReservation(tx.Frames(), *tx.FrameSender())
+		gasLimit := txs[i].Gas()
+		executionGas, stateGas := min(gasLimit, params.MaxTxGas), gasLimit
+		if txs[i].Type() == types.FrameTxType {
+			executionGas, stateGas, err = types.FrameTxGasReservation(txs[i].Frames(), *txs[i].FrameSender())
 			if err != nil {
-				return nil, fmt.Errorf("could not apply tx %d [%v]: %w", i, tx.Hash().Hex(), ErrGasUintOverflow)
+				return nil, fmt.Errorf("could not apply tx %d [%v]: %w", i, txs[i].Hash().Hex(), ErrGasUintOverflow)
 			}
 		}
-		if err := gp.CheckGasAmsterdam(executionReservation, stateReservation); err != nil {
-			return nil, fmt.Errorf("could not apply tx %d [%v]: %w", i, tx.Hash().Hex(), err)
+		if err := gp.CheckGasAmsterdam(executionGas, stateGas); err != nil {
+			return nil, fmt.Errorf("could not apply tx %d [%v]: %w", i, txs[i].Hash().Hex(), err)
 		}
 		if err := gp.ChargeGasAmsterdam(res.execution, res.state, receipt.GasUsed); err != nil {
-			return nil, fmt.Errorf("could not apply tx %d [%v]: %w", i, tx.Hash().Hex(), err)
+			return nil, fmt.Errorf("could not apply tx %d [%v]: %w", i, txs[i].Hash().Hex(), err)
 		}
 		// Correct the receipt object with block-level fields
 		receipt.CumulativeGasUsed = gp.CumulativeUsed()

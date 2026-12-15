@@ -261,12 +261,12 @@ type TxFetcher struct {
 
 	buffer *blobpool.BlobBuffer
 
-	step     chan struct{}       // Notification channel when the fetcher loop iterates
-	clock    mclock.Clock        // Monotonic clock or simulated clock for tests
-	realTime func() time.Time    // Real system time or simulated time for tests
-	rand     *mrand.Rand         // Randomizer to use in tests instead of map range loops (soft-random)
-	sleep    func(time.Duration) // Delivery throttle, replaced in tests to avoid real sleeping
+	step     chan struct{}    // Notification channel when the fetcher loop iterates
+	clock    mclock.Clock     // Monotonic clock or simulated clock for tests
+	realTime func() time.Time // Real system time or simulated time for tests
+	rand     *mrand.Rand      // Randomizer to use in tests instead of map range loops (soft-random)
 
+	sleep    func(time.Duration)              // Delivery throttle, replaced in tests to avoid real sleeping
 	debtLock sync.Mutex                       // Protects debts and nodeDebt, used outside the fetcher loop
 	debts    lru.BasicLRU[string, *frameDebt] // Validation throttle debt per peer ID, kept across disconnects
 	nodeDebt frameDebt                        // Validation throttle debt of all peers together

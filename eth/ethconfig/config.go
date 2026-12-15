@@ -162,10 +162,11 @@ type Config struct {
 	// Mining options
 	Miner miner.Config
 
-	// Transaction pool options. FramePool controls the dedicated EIP-8141
-	// public-mempool subpool; it is configurable through TOML, not CLI flags.
-	TxPool    legacypool.Config
-	BlobPool  blobpool.Config
+	// Transaction pool options
+	TxPool   legacypool.Config
+	BlobPool blobpool.Config
+
+	// FramePool configures the EIP-8141 frame transaction pool (TOML only).
 	FramePool framepool.Config
 
 	// Gas Price Oracle options
