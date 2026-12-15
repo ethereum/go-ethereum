@@ -103,7 +103,9 @@ func prefixVerifyFrame() types.Frame {
 func TestFramePrefixExecution(t *testing.T) {
 	target := common.HexToAddress("0xcafe")
 	alloc := senderAlloc(types.GenesisAlloc{target: {Code: program.New().Sstore(42, 42).Bytes(), Balance: big.NewInt(100)}})
-	tx := prefixTestTx(t, []types.Frame{prefixVerifyFrame(), {Mode: types.ModeSender, Target: &target, GasLimits: types.Limits{Execution: 100_000, State: 200_000}, Value: uint256.NewInt(7)}}, 10, 2)
+	// The state budget exceeds params.MaxTxTotalGas, which does not bound a
+	// frame transaction's max_gas.
+	tx := prefixTestTx(t, []types.Frame{prefixVerifyFrame(), {Mode: types.ModeSender, Target: &target, GasLimits: types.Limits{Execution: 100_000, State: params.MaxTxTotalGas + 1}, Value: uint256.NewInt(7)}}, 10, 2)
 	for _, prefixOnly := range []bool{true, false} {
 		sdb := mkState(alloc)
 		evm := prefixTestEVM(sdb, 5, 0)
