@@ -87,14 +87,14 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 	if !rules.IsBogota && tx.Type() == types.FrameTxType {
 		return fmt.Errorf("%w: type %d rejected, pool not yet in Bogota", core.ErrTxTypeNotSupported, tx.Type())
 	}
-	// Frame transactions may reference blobs, but the pool can't carry their
-	// sidecars and the miner doesn't count their blob gas. Admitting one would
-	// get it into a payload that fails validation.
-	if tx.Type() == types.FrameTxType && len(tx.BlobHashes()) > 0 {
-		return fmt.Errorf("%w: frame transaction with %d blob hashes", core.ErrTxTypeNotSupported, len(tx.BlobHashes()))
-	}
-	// Reject malformed frames before sender recovery or intrinsic gas calculation.
 	if tx.Type() == types.FrameTxType {
+		// Frame transactions may reference blobs, but the pool can't carry their
+		// sidecars and the miner doesn't count their blob gas. Admitting one would
+		// get it into a payload that fails validation.
+		if len(tx.BlobHashes()) > 0 {
+			return fmt.Errorf("%w: frame transaction with %d blob hashes", core.ErrTxTypeNotSupported, len(tx.BlobHashes()))
+		}
+		// Reject malformed frames before sender recovery or intrinsic gas calculation.
 		if err := tx.FrameTxValidateStatic(); err != nil {
 			return err
 		}

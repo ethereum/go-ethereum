@@ -295,9 +295,7 @@ func (p *FramePool) SetGasTip(tip *big.Int) {
 
 // Has reports whether the transaction is currently accepted in the pool.
 func (p *FramePool) Has(hash common.Hash) bool {
-	p.lock.RLock()
-	defer p.lock.RUnlock()
-	return p.all[hash] != nil
+	return p.Get(hash) != nil
 }
 
 // Get retrieves a live accepted transaction.
@@ -312,13 +310,11 @@ func (p *FramePool) Get(hash common.Hash) *types.Transaction {
 
 // GetRLP retrieves a live transaction's network encoding.
 func (p *FramePool) GetRLP(hash common.Hash, _ uint) []byte {
-	p.lock.RLock()
-	defer p.lock.RUnlock()
-	entry := p.all[hash]
-	if entry == nil {
+	tx := p.Get(hash)
+	if tx == nil {
 		return nil
 	}
-	encoded, err := rlp.EncodeToBytes(entry.tx)
+	encoded, err := rlp.EncodeToBytes(tx)
 	if err != nil {
 		log.Error("Failed to encode framepool transaction", "hash", hash, "err", err)
 		return nil
@@ -328,10 +324,8 @@ func (p *FramePool) GetRLP(hash common.Hash, _ uint) []byte {
 
 // GetMetadata retrieves a live transaction's type and encoded size.
 func (p *FramePool) GetMetadata(hash common.Hash) *txpool.TxMetadata {
-	p.lock.RLock()
-	defer p.lock.RUnlock()
-	if entry := p.all[hash]; entry != nil {
-		return &txpool.TxMetadata{Type: types.FrameTxType, Size: entry.tx.Size(), SizeWithoutBlob: entry.tx.Size()}
+	if tx := p.Get(hash); tx != nil {
+		return &txpool.TxMetadata{Type: types.FrameTxType, Size: tx.Size(), SizeWithoutBlob: tx.Size()}
 	}
 	return nil
 }
