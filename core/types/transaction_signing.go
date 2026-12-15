@@ -272,11 +272,7 @@ func (s *modernSigner) Sender(tx *Transaction) (common.Address, error) {
 	if tt == FrameTxType {
 		// EIP-8141: The sender is explicit in the transaction payload; the
 		// claims of its proof frames are verified during state transition.
-		sender := tx.FrameSender()
-		if sender == nil {
-			return common.Address{}, ErrInvalidSig
-		}
-		return *sender, nil
+		return *tx.FrameSender(), nil
 	}
 	// 'modern' txs are defined to use 0 and 1 as their recovery
 	// id, add 27 to become equivalent to unprotected Homestead signatures.
