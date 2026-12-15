@@ -81,9 +81,12 @@ func (tt *TransactionTest) Run() error {
 		if err != nil {
 			return
 		}
-		// Gas limit cap and set code checks shared with core and the txpool
-		if err = core.CheckGasLimitCap(tx.Gas(), rules); err != nil {
-			return
+		// Gas limit cap and set code checks shared with core and the txpool.
+		// A frame transaction's max_gas is not capped.
+		if tx.Type() != types.FrameTxType {
+			if err = core.CheckGasLimitCap(tx.Gas(), rules); err != nil {
+				return
+			}
 		}
 		if tx.Type() == types.SetCodeTxType {
 			if err = core.CheckSetCodeTx(tx.To(), tx.SetCodeAuthorizations()); err != nil {
