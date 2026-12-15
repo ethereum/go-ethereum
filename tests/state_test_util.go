@@ -158,6 +158,8 @@ func (i *stBig) UnmarshalText(input []byte) error {
 	s, base := string(input), 10
 	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
 		s, base = s[2:], 16
+	} else if s == "" {
+		s = "0"
 	}
 	v, ok := new(big.Int).SetString(s, base)
 	if !ok {
@@ -596,6 +598,12 @@ func (tx *stTransaction) toMessage(ps stPostState, baseFee *big.Int, signer type
 	var accessList types.AccessList
 	if tx.AccessLists != nil && tx.AccessLists[ps.Indexes.Data] != nil {
 		accessList = *tx.AccessLists[ps.Indexes.Data]
+	}
+	// Only a frame transaction's fee fields are probed beyond 256 bits.
+	for _, fee := range []*big.Int{tx.MaxFeePerGas, tx.MaxPriorityFeePerGas, tx.BlobGasFeeCap} {
+		if fee != nil && fee.BitLen() > 256 {
+			return nil, errors.New("fee field exceeds 256 bits")
+		}
 	}
 	// If baseFee provided, set gasPrice to effectiveGasPrice.
 	gasPrice := tx.GasPrice

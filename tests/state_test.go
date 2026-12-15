@@ -82,15 +82,29 @@ func TestState(t *testing.T) {
 }
 
 // Tests that the fee fields of a state test transaction read unprefixed
-// integers as decimal and prefixed ones as hexadecimal, whatever their width.
+// integers as decimal, prefixed ones as hexadecimal and the empty string as
+// zero, and that a fee beyond 256 bits loads but fails an ordinary transaction.
 func TestStateTransactionFees(t *testing.T) {
-	var tx stTransaction
-	input := `{"maxFeePerGas":"10","maxPriorityFeePerGas":"0x10","maxFeePerBlobGas":"0X1` + strings.Repeat("0", 64) + `"}`
-	if err := json.Unmarshal([]byte(input), &tx); err != nil {
-		t.Fatal(err)
-	}
-	if tx.MaxFeePerGas.Uint64() != 10 || tx.MaxPriorityFeePerGas.Uint64() != 16 || tx.BlobGasFeeCap.BitLen() != 257 {
-		t.Fatalf("wrong fees: %v %v %v", tx.MaxFeePerGas, tx.MaxPriorityFeePerGas, tx.BlobGasFeeCap)
+	wide := `"0X1` + strings.Repeat("0", 64) + `"`
+	for i, fees := range []string{
+		`"maxFeePerGas":"10","maxPriorityFeePerGas":"0x10","maxFeePerBlobGas":""`,
+		`"maxFeePerGas":` + wide,
+		`"maxPriorityFeePerGas":` + wide,
+		`"maxFeePerBlobGas":` + wide,
+	} {
+		var tx stTransaction
+		input := `{"data":[""],"gasLimit":["21000"],"value":["0"],"sender":"0x00000000000000000000000000000000000000aa",` + fees + `}`
+		if err := json.Unmarshal([]byte(input), &tx); err != nil {
+			t.Fatalf("%s: %v", fees, err)
+		}
+		msg, err := tx.toMessage(stPostState{}, big.NewInt(7), nil)
+		if i > 0 {
+			if err == nil {
+				t.Errorf("%s: no error", fees)
+			}
+		} else if err != nil || msg.GasFeeCap.Uint64() != 10 || msg.GasTipCap.Uint64() != 16 || !msg.BlobGasFeeCap.IsZero() {
+			t.Errorf("%s: wrong message %+v, error %v", fees, msg, err)
+		}
 	}
 }
 
