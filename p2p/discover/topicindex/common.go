@@ -98,7 +98,7 @@ func (t TopicID) String() string {
 // It indicates that the event should not be scheduled.
 const Never = ^mclock.AbsTime(0)
 
-// TopicDiscovery is the "topic-discovery" ENR entry. It signals that a node
+// TopicDiscovery is the "ng" ENR entry. It signals that a node
 // implements the topic discovery capability for Discv5 and is willing to
 // participate in topic service tables, registrations, and lookups. The value
 // is an unsigned integer identifying the supported protocol version, so
@@ -109,7 +109,7 @@ type TopicDiscovery uint
 // TopicDiscoveryVersion is the protocol version implemented by this code.
 const TopicDiscoveryVersion TopicDiscovery = 1
 
-func (TopicDiscovery) ENRKey() string { return "td" }
+func (TopicDiscovery) ENRKey() string { return "ng" }
 
 // SupportsTopicDiscovery reports whether n advertises a version of the topic
 // discovery capability that this implementation supports. A node whose ENR

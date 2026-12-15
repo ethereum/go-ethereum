@@ -224,7 +224,7 @@ func (reg *topicReg) registrationLoop(sys *topicSystem) {
 		// Initialize the registration state with topic discovery nodes only.
 		nodes := filterTopicDiscovery(sys.transport.tab.allNodes())
 		if len(nodes) == 0 {
-			continue // No nodes with the td entry, retry later.
+			continue // No nodes with the ng entry, retry later.
 		}
 		shuffleNodes(nodes)
 		reg.state.AddNodes(nil, nodes)

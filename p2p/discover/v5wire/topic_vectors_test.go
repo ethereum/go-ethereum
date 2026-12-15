@@ -30,11 +30,11 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 )
 
-// tdEntry is the topic discovery ENR entry, declared here to keep v5wire
+// ngEntry is the topic discovery ENR entry, declared here to keep v5wire
 // independent of topicindex.
-type tdEntry uint
+type ngEntry uint
 
-func (tdEntry) ENRKey() string { return "td" }
+func (ngEntry) ENRKey() string { return "ng" }
 
 // TestVectorsTopicMessages pins the TopDisc message encodings of the discv5
 // wire test vectors in the devp2p specs: each message encodes to the expected
@@ -44,16 +44,16 @@ func TestVectorsTopicMessages(t *testing.T) {
 	rec.SetSeq(1)
 	rec.Set(enr.IP(net.IP{127, 0, 0, 1}))
 	rec.Set(enr.UDP(30303))
-	rec.Set(tdEntry(1))
+	rec.Set(ngEntry(1))
 	if err := enode.SignV4(&rec, testKeyA); err != nil {
 		t.Fatal(err)
 	}
 	wantENR := vectorBytes(`
-		f888b840f36f7d2609019afe961991302e5269e47d9401f33faf6e56ba1b81f9
-		a827de5778c20038bcf71e98ed832aec61ff7ed9454b1893ad41ff20d3bf9d63
-		ca65c04901826964827634826970847f00000189736563703235366b31a10313
-		d14211e0287b2361a1615890a9b5212080546d0a257ae4cff96cf534992cb982
-		7464018375647082765f`)
+		f888b84013c714ff5e0c1a966248f77dd04c447e1ea38889785327626e214dd5
+		23fe3a52778c58a4cd104802ac56ca7df3bdb5b9b3c428d5976beb119957c397
+		084a0b2e01826964827634826970847f000001826e670189736563703235366b
+		31a10313d14211e0287b2361a1615890a9b5212080546d0a257ae4cff96cf534
+		992cb98375647082765f`)
 	if enc, _ := rlp.EncodeToBytes(&rec); !bytes.Equal(enc, wantENR) {
 		t.Fatalf("wrong ENR encoding:\n got %x\nwant %x", enc, wantENR)
 	}
@@ -71,22 +71,22 @@ func TestVectorsTopicMessages(t *testing.T) {
 			msg:  &Regtopic{ReqID: []byte{0, 0, 0, 1}, Topic: topic, Ticket: []byte{}, ENR: &rec, Buckets: []uint{256, 255, 254}},
 			want: `
 				07f8b98400000001a0acac0a3cfc659b9392c42a643065965e71cae5229afead
-				e460788cca53315f8980f888b840f36f7d2609019afe961991302e5269e47d94
-				01f33faf6e56ba1b81f9a827de5778c20038bcf71e98ed832aec61ff7ed9454b
-				1893ad41ff20d3bf9d63ca65c04901826964827634826970847f000001897365
-				63703235366b31a10313d14211e0287b2361a1615890a9b5212080546d0a257a
-				e4cff96cf534992cb9827464018375647082765fc782010081ff81fe`,
+				e460788cca53315f8980f888b84013c714ff5e0c1a966248f77dd04c447e1ea3
+				8889785327626e214dd523fe3a52778c58a4cd104802ac56ca7df3bdb5b9b3c4
+				28d5976beb119957c397084a0b2e01826964827634826970847f000001826e67
+				0189736563703235366b31a10313d14211e0287b2361a1615890a9b521208054
+				6d0a257ae4cff96cf534992cb98375647082765fc782010081ff81fe`,
 		},
 		{
 			name: "REGTOPIC retry with ticket",
 			msg:  &Regtopic{ReqID: []byte{0, 0, 0, 2}, Topic: topic, Ticket: ticket, ENR: &rec, Buckets: []uint{256, 255, 254}},
 			want: `
 				07f8c98400000002a0acac0a3cfc659b9392c42a643065965e71cae5229afead
-				e460788cca53315f89900102030405060708090a0b0c0d0e0f10f888b840f36f
-				7d2609019afe961991302e5269e47d9401f33faf6e56ba1b81f9a827de5778c2
-				0038bcf71e98ed832aec61ff7ed9454b1893ad41ff20d3bf9d63ca65c0490182
-				6964827634826970847f00000189736563703235366b31a10313d14211e0287b
-				2361a1615890a9b5212080546d0a257ae4cff96cf534992cb982746401837564
+				e460788cca53315f89900102030405060708090a0b0c0d0e0f10f888b84013c7
+				14ff5e0c1a966248f77dd04c447e1ea38889785327626e214dd523fe3a52778c
+				58a4cd104802ac56ca7df3bdb5b9b3c428d5976beb119957c397084a0b2e0182
+				6964827634826970847f000001826e670189736563703235366b31a10313d142
+				11e0287b2361a1615890a9b5212080546d0a257ae4cff96cf534992cb9837564
 				7082765fc782010081ff81fe`,
 		},
 		{
@@ -115,11 +115,11 @@ func TestVectorsTopicMessages(t *testing.T) {
 			name: "TOPICNODES one advertisement",
 			msg:  &TopicNodes{ReqID: []byte{0, 0, 0, 3}, RespCount: 1, Nodes: []*enr.Record{&rec}},
 			want: `
-				0af892840000000301f88af888b840f36f7d2609019afe961991302e5269e47d
-				9401f33faf6e56ba1b81f9a827de5778c20038bcf71e98ed832aec61ff7ed945
-				4b1893ad41ff20d3bf9d63ca65c04901826964827634826970847f0000018973
-				6563703235366b31a10313d14211e0287b2361a1615890a9b5212080546d0a25
-				7ae4cff96cf534992cb9827464018375647082765f`,
+				0af892840000000301f88af888b84013c714ff5e0c1a966248f77dd04c447e1e
+				a38889785327626e214dd523fe3a52778c58a4cd104802ac56ca7df3bdb5b9b3
+				c428d5976beb119957c397084a0b2e01826964827634826970847f000001826e
+				670189736563703235366b31a10313d14211e0287b2361a1615890a9b5212080
+				546d0a257ae4cff96cf534992cb98375647082765f`,
 		},
 		{
 			name: "TOPICNODES empty",
