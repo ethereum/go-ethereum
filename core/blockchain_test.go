@@ -4202,49 +4202,28 @@ func TestEIP7702(t *testing.T) {
 // derives the same frame receipt logs and accepts the block.
 func TestEIP8141(t *testing.T) {
 	var (
-		config  = *params.MergedTestChainConfig
-		engine  = beacon.New(ethash.NewFaker())
-		key1, _ = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
-		addr1   = crypto.PubkeyToAddress(key1.PublicKey)
-		aa      = common.HexToAddress("0x000000000000000000000000000000000000aaaa")
-		funds   = new(big.Int).Mul(common.Big1, big.NewInt(params.Ether))
-		zero    = uint64(0)
+		engine = beacon.New(ethash.NewFaker())
+		aa     = common.HexToAddress("0x000000000000000000000000000000000000aaaa")
+		funds  = new(big.Int).Mul(common.Big1, big.NewInt(params.Ether))
 	)
-	config.AmsterdamTime = &zero
-	config.BogotaTime = &zero
 	alloc := SystemContractAllocs()
-	alloc[addr1] = types.Account{Balance: funds}
+	alloc[senderAddr] = types.Account{Balance: funds}
 	// The address 0xAAAA sstores 42 into slot 42 and emits an empty log.
 	alloc[aa] = types.Account{Code: program.New().Sstore(0x42, 0x42).Push(0).Push(0).Op(vm.LOG0).Bytes()}
-	gspec := &Genesis{Config: &config, Alloc: alloc}
-	signer := types.LatestSigner(&config)
+	gspec := &Genesis{Config: bogotaConfig(), Alloc: alloc}
 
-	frametx := &types.FrameTx{
-		ChainID: uint256.MustFromBig(config.ChainID),
-		Sender:  addr1,
-		Frames: []types.Frame{
-			// The signature hash commits to the proof's length: sign over
-			// a placeholder of the final length.
-			secp256k1ProofFrame(addr1),
-			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 100_000}, Value: uint256.NewInt(0)},
-			{Mode: types.ModeSender, Target: &aa, GasLimits: types.Limits{Execution: 300_000, State: 200_000}, Value: uint256.NewInt(0)},
-			// Runs out of gas, failing the transaction without undoing the others.
-			{Mode: types.ModeSender, Target: &aa, GasLimits: types.Limits{Execution: 1}, Value: uint256.NewInt(0)},
-		},
-		Fees: types.Fees{
-			MaxFee:               uint256.NewInt(1e16),
-			MaxPriorityFeePerGas: uint256.NewInt(2),
-		},
-	}
-	// Sign the canonical signature hash with the sender key and fill in the
-	// proof as v || r || s.
-	signProofFrame(t, &frametx.Frames[0], signer.Hash(types.NewTx(frametx)), key1)
-
+	// The proof frame of the sender's signature leads these frames.
+	tx := prefixTestTx(t, []types.Frame{
+		{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 100_000}, Value: uint256.NewInt(0)},
+		{Mode: types.ModeSender, Target: &aa, GasLimits: types.Limits{Execution: 300_000, State: 200_000}, Value: uint256.NewInt(0)},
+		// Runs out of gas, failing the transaction without undoing the others.
+		{Mode: types.ModeSender, Target: &aa, GasLimits: types.Limits{Execution: 1}, Value: uint256.NewInt(0)},
+	}, 1e10, 2)
 	_, blocks, generated := GenerateChainWithGenesis(gspec, engine, 1, func(i int, b *BlockGen) {
 		// Run the EIP-4788 system call with the zero root set by the chain
 		// maker, so the generated access list matches block processing.
 		b.SetParentBeaconRoot(common.Hash{})
-		b.AddTx(types.NewTx(frametx))
+		b.AddTx(tx)
 	})
 	// The transaction status is derived from the frames, both when the
 	// receipt is produced and when it is read back from the database.
@@ -4277,10 +4256,10 @@ func TestEIP8141(t *testing.T) {
 			}
 			// Verify the sender's nonce was incremented by the payment approval
 			// and the sender paid for the transaction.
-			if nonce := state.GetNonce(addr1); nonce != 1 {
+			if nonce := state.GetNonce(senderAddr); nonce != 1 {
 				t.Fatalf("sender nonce wrong: expected 1, got %d", nonce)
 			}
-			if balance := state.GetBalance(addr1); balance.CmpBig(funds) >= 0 {
+			if balance := state.GetBalance(senderAddr); balance.CmpBig(funds) >= 0 {
 				t.Fatalf("sender balance not charged: %v", balance)
 			}
 			// Verify the frame transaction receipt.
@@ -4289,24 +4268,27 @@ func TestEIP8141(t *testing.T) {
 				t.Fatalf("expected 1 receipt, got %d", len(receipts))
 			}
 			receipt := receipts[0]
-			if receipt.Payer == nil || *receipt.Payer != addr1 {
-				t.Fatalf("receipt payer wrong: expected %v, got %v", addr1, receipt.Payer)
+			if receipt.Payer == nil || *receipt.Payer != senderAddr {
+				t.Fatalf("receipt payer wrong: expected %v, got %v", senderAddr, receipt.Payer)
 			}
 			if receipt.Status != types.ReceiptStatusFailed {
 				t.Fatalf("stored receipt status wrong: expected %d, got %d", types.ReceiptStatusFailed, receipt.Status)
 			}
 			wantFrames := []uint64{types.ReceiptStatusSuccessful, types.ReceiptStatusSuccessful, types.ReceiptStatusSuccessful, types.ReceiptStatusFailed}
+			wantLogs := []int{0, 0, 1, 0} // Only the successful SENDER frame keeps its log.
 			if len(receipt.FrameReceipts) != len(wantFrames) {
 				t.Fatalf("expected %d frame receipts, got %d", len(wantFrames), len(receipt.FrameReceipts))
 			}
-			// Only the successful SENDER frame keeps its log.
 			for i, frameReceipt := range receipt.FrameReceipts {
 				if frameReceipt.Status != wantFrames[i] {
 					t.Fatalf("frame %d status wrong: expected %d, got %d", i, wantFrames[i], frameReceipt.Status)
 				}
-				if wantLogs := i == 2; (len(frameReceipt.Logs) == 1) != wantLogs || (wantLogs && frameReceipt.Logs[0].Address != aa) {
-					t.Fatalf("frame %d logs wrong: %v", i, frameReceipt.Logs)
+				if len(frameReceipt.Logs) != wantLogs[i] {
+					t.Fatalf("frame %d has %d logs, want %d", i, len(frameReceipt.Logs), wantLogs[i])
 				}
+			}
+			if log := receipt.FrameReceipts[2].Logs[0]; log.Address != aa {
+				t.Fatalf("SENDER frame log wrong: %v", log)
 			}
 		})
 	}
@@ -4316,37 +4298,17 @@ func TestEIP8141(t *testing.T) {
 // for a frame transaction per dimension, like sequential execution: a frame
 // transaction whose state budget fills the whole block gas limit is valid.
 func TestEIP8141ParallelStateReservation(t *testing.T) {
-	var (
-		config  = *params.MergedTestChainConfig
-		engine  = beacon.New(ethash.NewFaker())
-		key1, _ = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
-		addr1   = crypto.PubkeyToAddress(key1.PublicKey)
-		zero    = uint64(0)
-	)
-	config.AmsterdamTime = &zero
-	config.BogotaTime = &zero
+	engine := beacon.New(ethash.NewFaker())
 	alloc := SystemContractAllocs()
-	alloc[addr1] = types.Account{Balance: big.NewInt(params.Ether)}
-	gspec := &Genesis{Config: &config, Alloc: alloc, GasLimit: 1_000_000}
-	signer := types.LatestSigner(&config)
+	alloc[senderAddr] = types.Account{Balance: big.NewInt(params.Ether)}
+	gspec := &Genesis{Config: bogotaConfig(), Alloc: alloc, GasLimit: 1_000_000}
 
-	frametx := &types.FrameTx{
-		ChainID: uint256.MustFromBig(config.ChainID),
-		Sender:  addr1,
-		Frames: []types.Frame{
-			secp256k1ProofFrame(addr1),
-			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 50_000, State: gspec.GasLimit}, Value: uint256.NewInt(0)},
-		},
-		Fees: types.Fees{
-			MaxFee:               uint256.NewInt(1e16),
-			MaxPriorityFeePerGas: uint256.NewInt(2),
-		},
-	}
-	signProofFrame(t, &frametx.Frames[0], signer.Hash(types.NewTx(frametx)), key1)
-
+	tx := prefixTestTx(t, []types.Frame{
+		{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 50_000, State: gspec.GasLimit}, Value: uint256.NewInt(0)},
+	}, 1e9, 2)
 	_, blocks, _ := GenerateChainWithGenesis(gspec, engine, 1, func(i int, b *BlockGen) {
 		b.SetParentBeaconRoot(common.Hash{})
-		b.AddTx(types.NewTx(frametx))
+		b.AddTx(tx)
 	})
 	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), gspec, engine, DefaultConfig())
 	if err != nil {
