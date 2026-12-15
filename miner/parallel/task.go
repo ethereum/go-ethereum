@@ -34,11 +34,14 @@ type Task struct {
 	lazy   *txpool.LazyTransaction
 	next   *Task // the sender's next task, which waits for this one's execution
 
+	preset *speculative.Result // an execution made before the run (SetPreset)
+
 	// Guarded by the run's lock.
-	state   taskState
-	dropped bool                // left out of the block: its execution is discarded
-	result  *speculative.Result // the execution, its writes in the store; nil if none
-	evm     *vm.EVM             // the EVM executing it
+	state       taskState
+	dropped     bool                // left out of the block: its execution is discarded
+	result      *speculative.Result // the execution, its writes in the store; nil if none
+	headerReads HeaderReads         // the header values the execution read, if tracked
+	evm         *vm.EVM             // the EVM executing it
 }
 
 type taskState uint8
@@ -57,6 +60,22 @@ func (t *Task) Sender() common.Address { return t.sender }
 
 // Lazy returns the task's transaction as the pool handed it out.
 func (t *Task) Lazy() *txpool.LazyTransaction { return t.lazy }
+
+// SetPreset gives the task an execution of its transaction made before the
+// run. A worker takes it as the task's execution instead of executing the
+// transaction, within the window as any task: the committer applies it if it
+// holds, and executes the transaction if not. It must be called before the
+// run.
+func (t *Task) SetPreset(r *speculative.Result) { t.preset = r }
+
+// Preset returns the execution SetPreset gave the task, nil if none.
+func (t *Task) Preset() *speculative.Result { return t.preset }
+
+// HeaderReads returns the header values the engine's execution of the task
+// read, if it tracks them (Config.TrackHeader): none if the task's result is
+// its preset. It is valid once the committer has the task's result, the one
+// Block.Apply gets.
+func (t *Task) HeaderReads() HeaderReads { return t.headerReads }
 
 // taskHeap orders the ready tasks by position.
 type taskHeap []*Task
@@ -147,8 +166,12 @@ func (r *run) worker() {
 		if t == nil {
 			return
 		}
-		res, _ := r.e.execute(t, r.running)
-		r.finish(t, res)
+		if t.preset != nil {
+			r.finish(t, t.preset, 0)
+			continue
+		}
+		res, reads, _ := r.e.execute(t, r.running)
+		r.finish(t, res, reads)
 	}
 }
 
@@ -171,7 +194,9 @@ func (r *run) take() *Task {
 			r.release(t.next)
 			continue
 		}
-		r.executions++
+		if t.preset == nil {
+			r.executions++
+		}
 		return t
 	}
 }
@@ -189,13 +214,13 @@ func (r *run) running(t *Task, evm *vm.EVM) {
 
 // finish records the execution of t and publishes its writes, unless t is
 // out of the block, and readies the sender's next task.
-func (r *run) finish(t *Task, res *speculative.Result) {
+func (r *run) finish(t *Task, res *speculative.Result, reads HeaderReads) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	t.state, t.evm = executed, nil
 	if !t.dropped && !r.stopped {
-		t.result = res
+		t.result, t.headerReads = res, reads
 		if res != nil {
 			r.e.store.publish(t.pos, res.Writes(), res.Codes())
 			if r.e.published != nil {

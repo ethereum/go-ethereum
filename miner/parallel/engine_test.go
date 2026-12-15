@@ -384,6 +384,229 @@ func TestEngineCommit(t *testing.T) {
 	}
 }
 
+// keepingBlock is a testBlock that keeps the executions it applies.
+type keepingBlock struct {
+	testBlock
+	kept map[common.Hash]*speculative.Result
+}
+
+func (b *keepingBlock) Apply(t *Task, r *speculative.Result) error {
+	b.kept[t.Lazy().Hash] = r
+	return b.testBlock.Apply(t, r)
+}
+
+// TestEnginePreset runs tasks with executions made before the run (presets):
+// the engine takes one instead of executing its transaction, its sender's next
+// task waits for it and reads its writes, and the block executes a task whose
+// preset is stale. A preset of a sender the block dropped is left out.
+func TestEnginePreset(t *testing.T) {
+	env := newTestEnv(t, 2)
+	newTask := func(e *Engine, lazy *txpool.LazyTransaction, prev *Task) *Task {
+		sender, _ := types.Sender(types.LatestSigner(env.config), lazy.Tx)
+		return e.NewTask(lazy, sender, prev)
+	}
+	// Two increments of the counter, executed in a run of their own.
+	first, second := env.tx(0, env.counter, 0), env.tx(1, env.counter, 0)
+	state, e := env.engine(1)
+	ahead := &keepingBlock{testBlock: testBlock{env: env, state: state}, kept: make(map[common.Hash]*speculative.Result)}
+	if _, err := e.Run([]*Task{newTask(e, first, nil), newTask(e, second, nil)}, ahead); err != nil {
+		t.Fatal(err)
+	}
+	if len(ahead.kept) != 2 {
+		t.Fatalf("applied %d executions, want 2", len(ahead.kept))
+	}
+
+	// The first increment's preset holds. The first sender's next increment
+	// waits for it, and reads its write. The second increment's preset, made
+	// after the first only, is stale after both.
+	next := env.tx(0, env.counter, 0)
+	state, cfg := env.parent(1)
+	synctest.Test(t, func(t *testing.T) {
+		e, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t0 := newTask(e, first, nil)
+		t0.SetPreset(ahead.kept[first.Hash])
+		t1 := newTask(e, next, t0)
+		t2 := newTask(e, second, nil)
+		t2.SetPreset(ahead.kept[second.Hash])
+		tasks := []*Task{t0, t1, t2}
+		block := &testBlock{env: env, state: state}
+		if stopped, err := e.Run(tasks, block); stopped || err != nil {
+			t.Fatalf("run: stopped %v, err %v", stopped, err)
+		}
+		want := Stats{Tasks: 3, Applied: 2, Stale: 1, Executions: 1}
+		have := e.Stats()
+		have.Wait = 0
+		if have != want {
+			t.Errorf("stats: have %+v, want %+v", have, want)
+		}
+		checkSequential(t, block, tasks, 3, nil)
+		if v := state.GetState(env.counter, common.Hash{}); v != common.BigToHash(big.NewInt(3)) {
+			t.Errorf("counter: have %x, want 3", v)
+		}
+	})
+
+	// The block skips the first increment: its sender's next one is left out
+	// with it, though it has a preset.
+	state, e = env.engine(1)
+	ahead = &keepingBlock{testBlock: testBlock{env: env, state: state}, kept: make(map[common.Hash]*speculative.Result)}
+	prev := newTask(e, first, nil)
+	if _, err := e.Run([]*Task{prev, newTask(e, next, prev)}, ahead); err != nil {
+		t.Fatal(err)
+	}
+	if ahead.kept[next.Hash] == nil {
+		t.Fatal("next increment not applied")
+	}
+	state, cfg = env.parent(1)
+	synctest.Test(t, func(t *testing.T) {
+		e, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wait := watchPublished(t, e)
+		t0 := newTask(e, first, nil)
+		t1 := newTask(e, next, t0)
+		t1.SetPreset(ahead.kept[next.Hash])
+		tasks := []*Task{t0, t1}
+		admit := func(_ *testBlock, t *Task) (Verdict, error) {
+			if t == t0 {
+				return Skip, nil
+			}
+			return Include, nil
+		}
+		block := &testBlock{env: env, state: state}
+		block.admit = func(t *Task) (Verdict, error) {
+			if t == t0 {
+				wait(1) // once the preset's writes are published
+			}
+			return admit(block, t)
+		}
+		if stopped, err := e.Run(tasks, block); stopped || err != nil {
+			t.Fatalf("run: stopped %v, err %v", stopped, err)
+		}
+		if s := e.Stats(); s.Skipped != 2 || s.Applied != 0 {
+			t.Errorf("stats: %+v, want 2 skipped", s)
+		}
+		if versioned(e, 1) {
+			t.Error("dropped preset's writes not withdrawn")
+		}
+		checkSequential(t, block, tasks, 0, admit)
+	})
+}
+
+// TestEnginePresetWindow checks that workers take a preset within the
+// lookahead window only, as any task, and that the run's stop withdraws its
+// writes.
+func TestEnginePresetWindow(t *testing.T) {
+	window := windowSize(2)
+	env := newTestEnv(t, window+1)
+	newTask := func(e *Engine, lazy *txpool.LazyTransaction) *Task {
+		sender, _ := types.Sender(types.LatestSigner(env.config), lazy.Tx)
+		return e.NewTask(lazy, sender, nil)
+	}
+	// Payments at the window's last position and past it, executed ahead.
+	edge := []*txpool.LazyTransaction{env.tx(window-1, env.payee, 0), env.tx(window, env.payee, 0)}
+	state, e := env.engine(1)
+	ahead := &keepingBlock{testBlock: testBlock{env: env, state: state}, kept: make(map[common.Hash]*speculative.Result)}
+	if _, err := e.Run([]*Task{newTask(e, edge[0]), newTask(e, edge[1])}, ahead); err != nil {
+		t.Fatal(err)
+	}
+
+	state, cfg := env.parent(2)
+	synctest.Test(t, func(t *testing.T) {
+		e, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var tasks []*Task
+		for i := range window - 1 {
+			tasks = append(tasks, newTask(e, env.tx(i, env.payee, 0)))
+		}
+		for _, lazy := range edge {
+			task := newTask(e, lazy)
+			task.SetPreset(ahead.kept[lazy.Hash])
+			tasks = append(tasks, task)
+		}
+		var inside, past bool
+		block := &testBlock{env: env, state: state}
+		block.admit = func(*Task) (Verdict, error) {
+			synctest.Wait() // until the workers can take no more tasks
+			inside, past = versioned(e, window-1), versioned(e, window)
+			return Stop, nil
+		}
+		if stopped, err := e.Run(tasks, block); !stopped || err != nil {
+			t.Fatalf("run: stopped %v, err %v", stopped, err)
+		}
+		if !inside || past {
+			t.Errorf("writes published: at the window's last position %v, past it %v; want true, false", inside, past)
+		}
+		if versioned(e, window-1) {
+			t.Error("preset's writes not withdrawn at the stop")
+		}
+	})
+}
+
+// presetBlock is a testBlock that applies a task's preset instead of
+// executing it where it holds, as the committer passes every task to Execute
+// once it fills sequentially.
+type presetBlock struct {
+	testBlock
+	presets int // presets applied by Execute
+}
+
+func (b *presetBlock) Execute(t *Task) bool {
+	if r := t.Preset(); r != nil && !r.Stale(b.state) {
+		b.presets++
+		return b.Apply(t, r) == nil
+	}
+	return b.testBlock.Execute(t)
+}
+
+// TestEnginePresetFallback checks that a task's preset reaches the block once
+// the engine fills sequentially: the block changes the counter behind the
+// engine's back, so that the calls of it before the task make it fall back.
+func TestEnginePresetFallback(t *testing.T) {
+	window := windowSize(2)
+	env := newTestEnv(t, window+1)
+	payment := env.tx(window, env.payee, 0)
+	state, e := env.engine(2)
+	ahead := &keepingBlock{testBlock: testBlock{env: env, state: state}, kept: make(map[common.Hash]*speculative.Result)}
+	sender, _ := types.Sender(types.LatestSigner(env.config), payment.Tx)
+	if _, err := e.Run([]*Task{e.NewTask(payment, sender, nil)}, ahead); err != nil {
+		t.Fatal(err)
+	}
+
+	state, e = env.engine(2)
+	var tasks []*Task
+	for i := range window {
+		lazy := env.tx(i, env.counter, 0)
+		sender, _ := types.Sender(types.LatestSigner(env.config), lazy.Tx)
+		tasks = append(tasks, e.NewTask(lazy, sender, nil))
+	}
+	last := e.NewTask(payment, sender, nil)
+	last.SetPreset(ahead.kept[payment.Hash])
+	tasks = append(tasks, last)
+	block := &presetBlock{testBlock: testBlock{env: env, state: state}}
+	block.admit = func(t *Task) (Verdict, error) {
+		if t.pos == 0 {
+			block.state.SetState(env.counter, common.Hash{}, common.BigToHash(big.NewInt(100)))
+			block.state.Finalise(block.rules())
+		}
+		return Include, nil
+	}
+	if stopped, err := e.Run(tasks, block); stopped || err != nil {
+		t.Fatalf("run: stopped %v, err %v", stopped, err)
+	}
+	if s := e.Stats(); s.Fallbacks != 1 || block.presets != 1 {
+		t.Errorf("fallbacks %d, presets applied after them %d; want 1 and 1", s.Fallbacks, block.presets)
+	}
+	if len(block.included) != len(tasks) {
+		t.Errorf("included %d, want %d", len(block.included), len(tasks))
+	}
+}
+
 // TestEngineRequirements checks the balances a result needs without having
 // read them: the sender's, for its gas, and that of an account that may be
 // empty, for not being empty. The block changes the balance behind the

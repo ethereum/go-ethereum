@@ -66,6 +66,10 @@ type Config struct {
 	// Caches of the chain, shared with the block's EVM.
 	JumpDests   vm.JumpDestCache
 	Precompiles *vm.PrecompileCache
+
+	// TrackHeader records which header values each execution reads
+	// (Task.HeaderReads), at the cost of a hook on every opcode.
+	TrackHeader bool
 }
 
 // Verdict is what the block decides about the next candidate.

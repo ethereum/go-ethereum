@@ -33,8 +33,9 @@ import (
 var errUnavailable = errors.New("transaction no longer available")
 
 // execute executes the transaction of t on the state its position sees, and
-// records the execution. It reports the EVM to running before it starts.
-func (e *Engine) execute(t *Task, running func(*Task, *vm.EVM)) (res *speculative.Result, err error) {
+// records the execution, with the header values it read if the engine tracks
+// them. It reports the EVM to running before it starts.
+func (e *Engine) execute(t *Task, running func(*Task, *vm.EVM)) (res *speculative.Result, reads HeaderReads, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Error("Speculative transaction execution panicked", "hash", t.lazy.Hash, "err", r, "stack", string(debug.Stack()))
@@ -43,16 +44,16 @@ func (e *Engine) execute(t *Task, running func(*Task, *vm.EVM)) (res *speculativ
 	}()
 	tx := t.lazy.Resolve()
 	if tx == nil {
-		return nil, errUnavailable
+		return nil, 0, errUnavailable
 	}
 	msg, err := core.TransactionToMessage(tx, e.signer, e.cfg.Header.BaseFee)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	reader := newVersionedReader(t.pos, e.store, e.cfg.Reader)
 	sdb, err := state.NewWithReader(e.cfg.Root, e.cfg.Database, reader)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	rec := speculative.NewRecorder(sdb, reader, e.cfg.Coinbase)
 	rec.SetSender(t.sender, speculative.UpfrontCost(tx))
@@ -60,7 +61,11 @@ func (e *Engine) execute(t *Task, running func(*Task, *vm.EVM)) (res *speculativ
 	blockCtx := e.blockCtx
 	blockCtx.GetHash = core.GetHashFn(e.cfg.Header, e.cfg.Chain) // keeps a cache of its own
 	blockCtx.CanTransfer = rec.CanTransfer
-	evm := vm.NewEVM(blockCtx, rec, e.cfg.ChainConfig, vm.Config{})
+	var vmConfig vm.Config
+	if e.cfg.TrackHeader {
+		vmConfig.Tracer = reads.hooks()
+	}
+	evm := vm.NewEVM(blockCtx, rec, e.cfg.ChainConfig, vmConfig)
 	defer evm.Release()
 	evm.SetJumpDestCache(e.cfg.JumpDests)
 	evm.SetPrecompileCache(e.cfg.Precompiles)
@@ -71,15 +76,15 @@ func (e *Engine) execute(t *Task, running func(*Task, *vm.EVM)) (res *speculativ
 	sdb.SetTxContext(tx.Hash(), t.pos, uint32(t.pos+1))
 	receipt, accessList, err := core.ApplyTransactionWithEVM(context.Background(), msg, gp, sdb, e.cfg.Header.Number, common.Hash{}, e.cfg.Header.Time, tx, evm)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if err := sdb.Error(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if res, err = rec.Result(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	res.Receipt, res.AccessList = receipt, accessList
 	res.ExecutionGas, res.StateGas = gp.CumulativeExecution(), gp.CumulativeState()
-	return res, nil
+	return res, reads, nil
 }
