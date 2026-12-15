@@ -18,7 +18,7 @@ var _ = (*stTransactionMarshaling)(nil)
 func (s stTransaction) MarshalJSON() ([]byte, error) {
 	type stTransaction struct {
 		GasPrice             *math.HexOrDecimal256 `json:"gasPrice"`
-		MaxFeePerGas         *stBig                `json:"maxFeePerGas"`
+		MaxFeePerGas         *math.HexOrDecimal256 `json:"maxFeePerGas"`
 		MaxPriorityFeePerGas *stBig                `json:"maxPriorityFeePerGas"`
 		Nonce                *math.HexOrDecimal256 `json:"nonce"`
 		To                   string                `json:"to"`
@@ -29,7 +29,7 @@ func (s stTransaction) MarshalJSON() ([]byte, error) {
 		PrivateKey           hexutil.Bytes         `json:"secretKey"`
 		Sender               *common.Address       `json:"sender"`
 		BlobVersionedHashes  []common.Hash         `json:"blobVersionedHashes,omitempty"`
-		BlobGasFeeCap        *stBig                `json:"maxFeePerBlobGas,omitempty"`
+		BlobGasFeeCap        *math.HexOrDecimal256 `json:"maxFeePerBlobGas,omitempty"`
 		AuthorizationList    []*stAuthorization    `json:"authorizationList,omitempty"`
 		ChainID              *math.HexOrDecimal256 `json:"chainId,omitempty"`
 		MaxFee               *stBig                `json:"maxFee,omitempty"`
@@ -38,7 +38,7 @@ func (s stTransaction) MarshalJSON() ([]byte, error) {
 	}
 	var enc stTransaction
 	enc.GasPrice = (*math.HexOrDecimal256)(s.GasPrice)
-	enc.MaxFeePerGas = (*stBig)(s.MaxFeePerGas)
+	enc.MaxFeePerGas = (*math.HexOrDecimal256)(s.MaxFeePerGas)
 	enc.MaxPriorityFeePerGas = (*stBig)(s.MaxPriorityFeePerGas)
 	enc.Nonce = (*math.HexOrDecimal256)(s.Nonce)
 	enc.To = s.To
@@ -54,7 +54,7 @@ func (s stTransaction) MarshalJSON() ([]byte, error) {
 	enc.PrivateKey = s.PrivateKey
 	enc.Sender = s.Sender
 	enc.BlobVersionedHashes = s.BlobVersionedHashes
-	enc.BlobGasFeeCap = (*stBig)(s.BlobGasFeeCap)
+	enc.BlobGasFeeCap = (*math.HexOrDecimal256)(s.BlobGasFeeCap)
 	enc.AuthorizationList = s.AuthorizationList
 	enc.ChainID = (*math.HexOrDecimal256)(s.ChainID)
 	enc.MaxFee = (*stBig)(s.MaxFee)
@@ -72,7 +72,7 @@ func (s stTransaction) MarshalJSON() ([]byte, error) {
 func (s *stTransaction) UnmarshalJSON(input []byte) error {
 	type stTransaction struct {
 		GasPrice             *math.HexOrDecimal256 `json:"gasPrice"`
-		MaxFeePerGas         *stBig                `json:"maxFeePerGas"`
+		MaxFeePerGas         *math.HexOrDecimal256 `json:"maxFeePerGas"`
 		MaxPriorityFeePerGas *stBig                `json:"maxPriorityFeePerGas"`
 		Nonce                *math.HexOrDecimal256 `json:"nonce"`
 		To                   *string               `json:"to"`
@@ -83,7 +83,7 @@ func (s *stTransaction) UnmarshalJSON(input []byte) error {
 		PrivateKey           *hexutil.Bytes        `json:"secretKey"`
 		Sender               *common.Address       `json:"sender"`
 		BlobVersionedHashes  []common.Hash         `json:"blobVersionedHashes,omitempty"`
-		BlobGasFeeCap        *stBig                `json:"maxFeePerBlobGas,omitempty"`
+		BlobGasFeeCap        *math.HexOrDecimal256 `json:"maxFeePerBlobGas,omitempty"`
 		AuthorizationList    []*stAuthorization    `json:"authorizationList,omitempty"`
 		ChainID              *math.HexOrDecimal256 `json:"chainId,omitempty"`
 		MaxFee               *stBig                `json:"maxFee,omitempty"`

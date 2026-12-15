@@ -137,12 +137,12 @@ type stTransaction struct {
 
 type stTransactionMarshaling struct {
 	GasPrice             *math.HexOrDecimal256
-	MaxFeePerGas         *stBig
+	MaxFeePerGas         *math.HexOrDecimal256
 	MaxPriorityFeePerGas *stBig
 	Nonce                *math.HexOrDecimal256
 	GasLimit             []math.HexOrDecimal64
 	PrivateKey           hexutil.Bytes
-	BlobGasFeeCap        *stBig
+	BlobGasFeeCap        *math.HexOrDecimal256
 	ChainID              *math.HexOrDecimal256
 	MaxFee               *stBig
 	NonceKeys            []*stBig
@@ -184,20 +184,8 @@ type stFrame struct {
 	Data          hexutil.Bytes         `json:"data"`
 }
 
-// gasLimits converts the frame's arbitrary-precision gas budgets, rejecting
-// values that do not fit their 64-bit encoding.
-func (f *stFrame) gasLimits() (types.Limits, error) {
-	execution, err := stUint64(f.GasLimit, "gas limit")
-	if err != nil {
-		return types.Limits{}, err
-	}
-	state, err := stUint64(f.StateGasLimit, "state gas limit")
-	if err != nil {
-		return types.Limits{}, err
-	}
-	return types.Limits{Execution: execution, State: state}, nil
-}
-
+// stUint64 converts an arbitrary-precision frame gas budget, rejecting a value
+// that does not fit its 64-bit encoding.
 func stUint64(v *math.HexOrDecimal256, name string) (uint64, error) {
 	if v == nil {
 		return 0, nil
@@ -523,7 +511,11 @@ func (tx *stTransaction) toMessage(ps stPostState, baseFee *big.Int, signer type
 		}
 		frames := make([]types.Frame, len(tx.Frames))
 		for i, frame := range tx.Frames {
-			limits, err := frame.gasLimits()
+			execution, err := stUint64(frame.GasLimit, "gas limit")
+			if err != nil {
+				return nil, fmt.Errorf("frame %d: %v", i, err)
+			}
+			state, err := stUint64(frame.StateGasLimit, "state gas limit")
 			if err != nil {
 				return nil, fmt.Errorf("frame %d: %v", i, err)
 			}
@@ -538,7 +530,7 @@ func (tx *stTransaction) toMessage(ps stPostState, baseFee *big.Int, signer type
 				Mode:      uint64(frame.Mode),
 				Flags:     uint64(frame.Flags),
 				Target:    frame.Target,
-				GasLimits: limits,
+				GasLimits: types.Limits{Execution: execution, State: state},
 				Value:     value,
 				Data:      frame.Data,
 			}
@@ -548,10 +540,6 @@ func (tx *stTransaction) toMessage(ps stPostState, baseFee *big.Int, signer type
 			if nonceKeys[i], err = toU256(key); err != nil {
 				return nil, fmt.Errorf("nonce key %d: %v", i, err)
 			}
-		}
-		blobHashes := tx.BlobVersionedHashes
-		if blobHashes == nil {
-			blobHashes = []common.Hash{}
 		}
 		ftx := &types.FrameTx{
 			ChainID:   chainID,
@@ -563,7 +551,7 @@ func (tx *stTransaction) toMessage(ps stPostState, baseFee *big.Int, signer type
 				MaxFee:               maxFee,
 				MaxPriorityFeePerGas: tip,
 			},
-			BlobVersionedHashes: blobHashes,
+			BlobVersionedHashes: tx.BlobVersionedHashes,
 		}
 		return core.TransactionToMessage(types.NewTx(ftx), signer, baseFee)
 	}
