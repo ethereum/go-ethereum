@@ -41,22 +41,22 @@ func TestClassifyPrefixShapes(t *testing.T) {
 	// Expected positions are absolute. Include a post-op that, if counted,
 	// would blow the prefix budget.
 	for _, test := range []struct {
-		frames                              []types.Frame
-		proofs, expiry, deploy, verify, pay int
-		payer                               common.Address
+		frames                      []types.Frame
+		proofs, expiry, deploy, pay int
+		payer                       common.Address
 	}{
-		{[]types.Frame{self}, 0, -1, -1, 0, -1, sender},
-		{[]types.Frame{deploy, self}, 0, -1, 0, 1, -1, sender},
-		{[]types.Frame{only, pay}, 0, -1, -1, 0, 1, sponsor},
-		{[]types.Frame{deploy, only, pay}, 0, -1, 0, 1, 2, sponsor},
-		{[]types.Frame{expiry, self}, 0, 0, -1, 1, -1, sender},
-		{[]types.Frame{proof, expiry, only, pay}, 1, 1, -1, 2, 3, sponsor},
-		{[]types.Frame{proof, proof, expiry, deploy, only, pay}, 2, 2, 3, 4, 5, sponsor},
+		{[]types.Frame{self}, 0, -1, -1, -1, sender},
+		{[]types.Frame{deploy, self}, 0, -1, 0, -1, sender},
+		{[]types.Frame{only, pay}, 0, -1, -1, 1, sponsor},
+		{[]types.Frame{deploy, only, pay}, 0, -1, 0, 2, sponsor},
+		{[]types.Frame{expiry, self}, 0, 0, -1, -1, sender},
+		{[]types.Frame{proof, expiry, only, pay}, 1, 1, -1, 3, sponsor},
+		{[]types.Frame{proof, proof, expiry, deploy, only, pay}, 2, 2, 3, 5, sponsor},
 	} {
 		frames := append(test.frames, types.Frame{Mode: types.ModeDefault, GasLimits: types.Limits{Execution: math.MaxUint64}})
 		want := Prefix{
 			ProofFrames: test.proofs, ExpiryFrame: test.expiry, DeployFrame: test.deploy,
-			VerifyFrame: test.verify, PayFrame: test.pay, Payer: test.payer, End: len(test.frames) - 1,
+			PayFrame: test.pay, Payer: test.payer, End: len(test.frames) - 1,
 		}
 		if test.expiry >= 0 {
 			want.ExpiryDeadline = 0x123456789abcdef0

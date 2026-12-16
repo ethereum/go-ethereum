@@ -47,7 +47,6 @@ type Prefix struct {
 	ExpiryFrame    int
 	ExpiryDeadline uint64
 	DeployFrame    int
-	VerifyFrame    int
 	PayFrame       int
 	End            int
 	Payer          common.Address
@@ -59,7 +58,7 @@ type Prefix struct {
 // proof verification. A deploy must immediately follow the leading proofs
 // and optional expiry. Later DEFAULT frames are post-ops.
 func ClassifyPrefix(frames []types.Frame, sender common.Address) (Prefix, error) {
-	prefix := Prefix{ExpiryFrame: -1, DeployFrame: -1, VerifyFrame: -1, PayFrame: -1, End: -1}
+	prefix := Prefix{ExpiryFrame: -1, DeployFrame: -1, PayFrame: -1, End: -1}
 	invalid := func(reason string) (Prefix, error) {
 		return Prefix{}, fmt.Errorf("%w: %s", ErrInvalidPrefix, reason)
 	}
@@ -89,7 +88,6 @@ func ClassifyPrefix(frames []types.Frame, sender common.Address) (Prefix, error)
 	if verify.Mode != types.ModeVerify || verify.ResolvedTarget(sender) != sender {
 		return invalid("sender verification must target sender")
 	}
-	prefix.VerifyFrame = start
 	switch verify.Flags {
 	case types.ApproveExecutionAndPayment:
 		prefix.End = start
