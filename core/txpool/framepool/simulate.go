@@ -91,15 +91,10 @@ func (p *FramePool) simulate(head *types.Header, statedb *state.StateDB, tx *typ
 	return simulate(p.chain.Config(), head, statedb, tx, prefix)
 }
 
-// simulate consumes a fresh disposable StateDB at head.Root. Protocol-verifier
-// claims must already have been verified and the prefix classified; proof
-// frames with contract verifiers run here, in the pure context, and a claim
-// that does not hold fails the simulation. The full transaction is
-// retained for introspection and maximum-cost approval accounting.
-// APPROVE's nonce increment and full maximum-cost debit remain in statedb;
-// callers must discard it on both success and failure. Dependencies describe
-// head-state inputs, including native default VERIFY and delegated frame targets.
-// Coded paymasters use the generic trace policy, with no canonical exception.
+// simulate runs a classified prefix after protocol proof verification.
+// Contract verifiers still run here. The full transaction is needed for
+// introspection and escrow. Discard statedb even on success: APPROVE
+// increments the nonce and charges the payer.
 func simulate(config *params.ChainConfig, head *types.Header, statedb *state.StateDB, tx *types.Transaction, prefix Prefix) (*simResult, error) {
 	msg, err := core.TransactionToMessage(tx, types.MakeSigner(config, head.Number, head.Time), head.BaseFee)
 	if err != nil {

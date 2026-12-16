@@ -59,11 +59,8 @@ func (p *FramePool) classify(tx *types.Transaction, head *types.Header) (Prefix,
 	return ClassifyPrefix(tx.Frames(), sender)
 }
 
-// verifyProtocolClaims evaluates the proof frames whose verifier is a
-// protocol verifier, which depend on no state, in frame order, stopping at
-// the first claim that does not hold. Proof frames with contract verifiers
-// are left to the prefix simulation, which takes the claims checked here as
-// holding.
+// verifyProtocolClaims checks stateless proofs, leaving contract verifiers
+// to the prefix simulation.
 func (p *FramePool) verifyProtocolClaims(tx *types.Transaction, head *types.Header, prefix Prefix) error {
 	if prefix.ProofFrames == 0 {
 		return nil
@@ -87,10 +84,7 @@ func verifyProtocolClaims(proofs []types.Frame, sender common.Address, sigHash c
 		if frame.GasLimits.Execution < params.WarmAccountAccessAmsterdam+verifier.Gas {
 			return fmt.Errorf("%w: proof frame %d cannot cover its verifier", core.ErrFrameTxInvalidExecution, i)
 		}
-		key, msg, proof := frame.ResolveClaim(sigHash)
-		input := make([]byte, 0, params.FrameTxClaimLength+len(proof))
-		input = append(append(append(input, key[:]...), msg[:]...), proof...)
-		if !verifier.Verify(input) {
+		if !verifier.Verify(frame.VerifierInput(sigHash)) {
 			return fmt.Errorf("%w: proof frame %d claim does not hold", core.ErrFrameTxInvalidExecution, i)
 		}
 	}
@@ -111,12 +105,9 @@ func (p *FramePool) Add(txs []*types.Transaction, _ bool) []error {
 	return errs
 }
 
-// add validates a frame transaction and, if it passes, inserts it into the
-// pool, replacing the sender's pending transaction when the fees are bumped.
-// Reset sets reorg when reinjecting transactions from displaced blocks: it
-// already owns the generation, so the call skips the reset wait, and the
-// acceptance is announced only to reorg-inclusive subscribers. Rejections
-// after any prefix execution carry txpool.ErrValidationExecuted.
+// add validates and inserts one transaction. Reorg reinjection already owns
+// the reset generation, so it skips the wait and notifies only subscribers
+// that requested reorgs. See rejected for execution accounting.
 func (p *FramePool) add(tx *types.Transaction, reorg bool) error {
 	validatedHead := p.head.Load()
 	prefix, err := p.classify(tx, validatedHead)
@@ -226,11 +217,8 @@ func rejected(err error, executed bool) error {
 	return fmt.Errorf("%w (%w)", err, txpool.ErrValidationExecuted)
 }
 
-// precheckState rejects, before any prefix execution, a transaction whose
-// sender nonce or payer capacity already fails at the pool's read state. The
-// payer is static: the target of the payment-approving prefix frame. commit
-// rechecks the payer against the simulated approval. The caller holds the
-// write lock.
+// precheckState checks nonce and capacity using the static payer. commit
+// checks the simulated approval again. The caller holds the write lock.
 func (p *FramePool) precheckState(entry *frameTx) error {
 	nonce, next := p.state.GetNonce(entry.sender), entry.tx.Nonce()
 	if next < nonce {
@@ -383,13 +371,29 @@ func (p *FramePool) capacityVictims(entry, old *frameTx, collect bool) ([]*frame
 	if len(p.evict) == 0 {
 		return nil, txpool.ErrUnderpriced
 	}
-	cursor := evictionCursor{heap: p.evict, front: []int{0}}
+	// Walk the heap without popping live entries. We need at most four
+	// victims plus the replaced entry, so scan the small frontier directly.
+	front := make([]int, 1, txMaxSize/txSlotSize+2)
 	var victims []*frameTx
 	for needed > 0 {
-		victim := cursor.next()
-		if victim == nil {
+		if len(front) == 0 {
 			return nil, txpool.ErrUnderpriced
 		}
+		best := 0
+		for i := 1; i < len(front); i++ {
+			if p.evict.Less(front[i], front[best]) {
+				best = i
+			}
+		}
+		root := front[best]
+		front[best] = front[len(front)-1]
+		front = front[:len(front)-1]
+		for _, child := range [...]int{2*root + 1, 2*root + 2} {
+			if child < len(p.evict) {
+				front = append(front, child)
+			}
+		}
+		victim := p.evict[root]
 		if victim == old {
 			continue
 		}

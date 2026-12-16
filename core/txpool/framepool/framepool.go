@@ -116,7 +116,6 @@ type FramePool struct {
 	slots     uint64
 	evict     evictHeap
 	byAccount map[common.Address]map[common.Hash]accountFields
-	bySlot    map[common.Address]map[common.Hash]map[common.Hash]struct{}
 
 	// Acceptances are queued under lock in commit order and published by a
 	// single dispatcher, so neither admission nor Reset waits on subscribers.
@@ -151,7 +150,6 @@ func New(config Config, chain BlockChain, hasPendingAuth func(common.Address) bo
 		txs:            make(map[common.Address]*frameTx), all: make(map[common.Hash]*frameTx),
 		payers:       make(map[common.Address]*payerUsage),
 		byAccount:    make(map[common.Address]map[common.Hash]accountFields),
-		bySlot:       make(map[common.Address]map[common.Hash]map[common.Hash]struct{}),
 		announceWake: make(chan struct{}, 1),
 	}
 	p.gasTip.Store(new(uint256.Int))
@@ -498,15 +496,6 @@ func (p *FramePool) indexDependencies(entry *frameTx) {
 		}
 		p.byAccount[addr][hash] = fields
 	}
-	for slot := range entry.dependencies.slots {
-		if p.bySlot[entry.sender] == nil {
-			p.bySlot[entry.sender] = make(map[common.Hash]map[common.Hash]struct{})
-		}
-		if p.bySlot[entry.sender][slot] == nil {
-			p.bySlot[entry.sender][slot] = make(map[common.Hash]struct{})
-		}
-		p.bySlot[entry.sender][slot][hash] = struct{}{}
-	}
 }
 
 func (p *FramePool) unindexDependencies(entry *frameTx) {
@@ -516,15 +505,6 @@ func (p *FramePool) unindexDependencies(entry *frameTx) {
 		if len(p.byAccount[addr]) == 0 {
 			delete(p.byAccount, addr)
 		}
-	}
-	for slot := range entry.dependencies.slots {
-		delete(p.bySlot[entry.sender][slot], hash)
-		if len(p.bySlot[entry.sender][slot]) == 0 {
-			delete(p.bySlot[entry.sender], slot)
-		}
-	}
-	if len(p.bySlot[entry.sender]) == 0 {
-		delete(p.bySlot, entry.sender)
 	}
 }
 

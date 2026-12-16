@@ -19,7 +19,6 @@ package framepool
 import (
 	"bytes"
 	"cmp"
-	"container/heap"
 
 	"github.com/ethereum/go-ethereum/core/types"
 )
@@ -75,36 +74,4 @@ func (h *evictHeap) Pop() any {
 	*h = (*h)[:last]
 	tx.index = -1
 	return tx
-}
-
-// evictionCursor walks a heap in priority order without modifying it. Only the
-// visited frontier is allocated; a rejected admission never pops live entries.
-type evictionCursor struct {
-	heap  evictHeap
-	front []int
-}
-
-func (c evictionCursor) Len() int { return len(c.front) }
-func (c evictionCursor) Less(i, j int) bool {
-	return compareEviction(c.heap[c.front[i]], c.heap[c.front[j]]) < 0
-}
-func (c evictionCursor) Swap(i, j int) { c.front[i], c.front[j] = c.front[j], c.front[i] }
-func (c *evictionCursor) Push(x any)   { c.front = append(c.front, x.(int)) }
-func (c *evictionCursor) Pop() any {
-	last := len(c.front) - 1
-	i := c.front[last]
-	c.front = c.front[:last]
-	return i
-}
-func (c *evictionCursor) next() *frameTx {
-	if len(c.front) == 0 {
-		return nil
-	}
-	i := heap.Pop(c).(int)
-	for _, child := range [...]int{2*i + 1, 2*i + 2} {
-		if child < len(c.heap) {
-			heap.Push(c, child)
-		}
-	}
-	return c.heap[i]
 }

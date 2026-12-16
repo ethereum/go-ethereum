@@ -298,12 +298,11 @@ func assertFramePoolConsistent(t *testing.T, p *FramePool) {
 	p.lock.RLock()
 	defer p.lock.RUnlock()
 	accounts := make(map[common.Address]map[common.Hash]accountFields)
-	slots := make(map[common.Address]map[common.Hash]map[common.Hash]struct{})
 	usages := make(map[common.Address]*payerUsage)
 	var used uint64
 	for sender, entry := range p.txs {
 		hash := entry.tx.Hash()
-		if p.all[hash] != entry || p.evict[entry.index] != entry {
+		if sender != entry.sender || p.all[hash] != entry || p.evict[entry.index] != entry {
 			t.Fatal("live transaction missing from lookup or eviction heap")
 		}
 		used += numSlots(entry.tx)
@@ -328,17 +327,8 @@ func assertFramePoolConsistent(t *testing.T, p *FramePool) {
 			}
 			accounts[addr][hash] = fields
 		}
-		for slot := range entry.dependencies.slots {
-			if slots[sender] == nil {
-				slots[sender] = make(map[common.Hash]map[common.Hash]struct{})
-			}
-			if slots[sender][slot] == nil {
-				slots[sender][slot] = make(map[common.Hash]struct{})
-			}
-			slots[sender][slot][hash] = struct{}{}
-		}
 	}
-	if used != p.slots || len(p.all) != len(p.txs) || len(p.evict) != len(p.txs) || !reflect.DeepEqual(usages, p.payers) || !reflect.DeepEqual(accounts, p.byAccount) || !reflect.DeepEqual(slots, p.bySlot) {
+	if used != p.slots || len(p.all) != len(p.txs) || len(p.evict) != len(p.txs) || !reflect.DeepEqual(usages, p.payers) || !reflect.DeepEqual(accounts, p.byAccount) {
 		t.Fatal("pool accounting or dependency indexes inconsistent with live contents")
 	}
 	for i := 1; i < len(p.evict); i++ {

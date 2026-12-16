@@ -382,9 +382,13 @@ func (p *FramePool) headChanges(oldHead, newHead *types.Header) (map[common.Hash
 					mark(hash).simulate = true
 				}
 			}
-			for _, change := range account.StorageChanges {
-				for hash := range p.bySlot[account.Address][common.Hash(change.Slot.Bytes32())] {
-					mark(hash).simulate = true
+			// Only the sender's transaction can depend on its storage.
+			if entry := p.txs[account.Address]; entry != nil {
+				for _, change := range account.StorageChanges {
+					if _, ok := entry.dependencies.slots[change.Slot.Bytes32()]; ok {
+						mark(entry.tx.Hash()).simulate = true
+						break
+					}
 				}
 			}
 		}

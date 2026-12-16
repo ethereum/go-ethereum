@@ -26,10 +26,8 @@ const (
 	txMaxSize  = 4 * txSlotSize
 )
 
-// Config contains the resource limits of the frame transaction pool. The pool
-// keeps one executable transaction per sender and no queue, so the legacy
-// pool's per-account and queue limits have no counterpart here. The minimum
-// tip is shared with the other subpools through txpool.New.
+// Config contains the resource limits of the frame transaction pool.
+// The minimum tip is shared with the other subpools through txpool.New.
 type Config struct {
 	GlobalSlots uint64 // Maximum number of 32 KiB transaction slots
 	PriceBump   uint64 // Minimum percentage increase of both replacement fees
