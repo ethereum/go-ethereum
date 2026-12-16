@@ -792,6 +792,7 @@ func TestAdmissionExecutionMarker(t *testing.T) {
 		{"replacement", plain, signedPoolTx(t, 1, 0, 0, 40, 4, nil, nil), nil, txpool.ErrReplaceUnderpriced, true},
 		{"capacity", plain, signedPoolTx(t, 2, 0, 0, 40, 4, nil, nil), nil, txpool.ErrUnderpriced, true},
 		{"gas tip", plain, nil, nil, txpool.ErrTxGasPriceTooLow, true},
+		{"pending authorization", plain, nil, nil, txpool.ErrInflightTxLimitReached, true},
 		{"nonce", signedPoolTx(t, 1, 0, 1, 20, 2, nil, nil), nil, nil, core.ErrNonceTooHigh, false},
 		{"default sponsor", sponsored, winner, nil, nil, false},
 		{"coded paymaster", sponsored, winner, func(s *state.StateDB) {
@@ -827,6 +828,9 @@ func TestAdmissionExecutionMarker(t *testing.T) {
 				}
 			} else if tc.want == txpool.ErrTxGasPriceTooLow {
 				chain.setHook(func(common.Hash) { pool.SetGasTip(big.NewInt(4)) })
+			} else if tc.want == txpool.ErrInflightTxLimitReached {
+				// The legacy pool accepts one for the sender while the prefix runs.
+				chain.setHook(func(common.Hash) { pool.hasPendingAuth = func(common.Address) bool { return true } })
 			}
 			err := pool.Add([]*types.Transaction{tc.candidate}, true)[0]
 			if !errors.Is(err, tc.want) || errors.Is(err, txpool.ErrValidationExecuted) != tc.marked {
@@ -844,7 +848,7 @@ func TestAdmissionExecutionMarker(t *testing.T) {
 			if tc.want != nil && tc.want != txpool.ErrAlreadyKnown && tc.want != txpool.ErrReplaceUnderpriced {
 				assertReleased(t, other, poolAddress(t, 1))
 			}
-			if tc.want == txpool.ErrInflightTxLimitReached {
+			if tc.intervening != nil && tc.want == txpool.ErrInflightTxLimitReached {
 				// Replacement gets credit for its own coded paymaster slot.
 				addPoolTx(t, pool, signedPoolTx(t, 2, 20, 0, 44, 5, nil, nil), nil)
 			}
