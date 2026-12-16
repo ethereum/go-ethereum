@@ -26,7 +26,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/quic-go/quic-go"
 	"golang.org/x/time/rate"
@@ -34,14 +33,6 @@ import (
 	"github.com/ethereum/go-ethereum/p2p/netutil"
 	p2pquic "github.com/ethereum/go-ethereum/p2p/quic"
 )
-
-// quicWTPath is the HTTP path browsers and nodes use to open a WebTransport
-// session to a devp2p node.
-const quicWTPath = "/devp2p"
-
-// quicConnectTimeout is the time a client has to send its CONNECT request after
-// the QUIC connection is established.
-const quicConnectTimeout = 2 * time.Second
 
 // quicConfig is the QUIC config shared by the listener and dialer.
 // Both are required by WebTransport.
