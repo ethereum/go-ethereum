@@ -996,9 +996,11 @@ func (s *syncerV2) gapHeader(num uint64, hash common.Hash) *types.Header {
 	return rawdb.ReadHeader(s.db, hash, num)
 }
 
-// fetchAccessLists returns BALs in the same order as the input hashes.
-// Header-committed empty BALs need no peer request. Peer responses are verified
-// against their corresponding headers.
+// fetchAccessLists fetches BALs for the given block hashes from
+// remote peers. It runs its own event loop to assign requests
+// to idle peers and process responses asynchronously. Each BAL is verified
+// against its header before being accepted. Results are returned in the
+// same order as the input hashes.
 func (s *syncerV2) fetchAccessLists(hashes []common.Hash, headers map[common.Hash]*types.Header, cancel chan struct{}) ([]rlp.RawValue, error) {
 	log.Debug("Fetching BALs for catch-up", "blocks", len(hashes))
 
@@ -1010,17 +1012,12 @@ func (s *syncerV2) fetchAccessLists(hashes []common.Hash, headers map[common.Has
 	peerDropSub := s.peerDrop.Subscribe(peerDrop)
 	defer peerDropSub.Unsubscribe()
 
-	var (
-		pending = make(map[common.Hash]struct{}, len(hashes))
-		fetched = make(map[common.Hash]rlp.RawValue, len(hashes))
-	)
+	// pending = hashes not yet assigned to a peer, fetched = collected results.
+	pending := make(map[common.Hash]struct{}, len(hashes))
 	for _, h := range hashes {
-		if header := headers[h]; header != nil && header.BlockAccessListHash != nil && *header.BlockAccessListHash == types.EmptyBlockAccessListHash {
-			fetched[h] = rlp.EmptyList
-			continue
-		}
 		pending[h] = struct{}{}
 	}
+	fetched := make(map[common.Hash]rlp.RawValue, len(hashes))
 
 	// refused tracks the mapping between BAL and peerset which doesn't have
 	// it available.
@@ -1032,18 +1029,7 @@ func (s *syncerV2) fetchAccessLists(hashes []common.Hash, headers map[common.Has
 		lastStallLog       = time.Now()
 		lastFetched        = 0
 	)
-	for {
-		s.lock.Lock()
-		s.accessListSynced += uint64(len(fetched) - lastFetched)
-		lastFetched = len(fetched)
-		s.refreshProgressLocked()
-		balFetchedGauge.Update(int64(s.accessListSynced))
-		balTotalGauge.Update(int64(s.accessListTotal))
-		s.lock.Unlock()
-
-		if len(fetched) == len(hashes) {
-			break
-		}
+	for len(fetched) < len(hashes) {
 		if err := s.checkAccessListProgress(pending, refused); err != nil {
 			log.Warn("BAL fetch cannot progress", "err", err, "fetched", len(fetched), "remaining", len(pending))
 			return nil, err
@@ -1078,6 +1064,13 @@ func (s *syncerV2) fetchAccessLists(hashes []common.Hash, headers map[common.Has
 		case res := <-accessListResps:
 			s.processAccessListResponse(res, headers, pending, fetched, refused)
 		}
+		s.lock.Lock()
+		s.accessListSynced += uint64(len(fetched) - lastFetched)
+		lastFetched = len(fetched)
+		s.refreshProgressLocked()
+		balFetchedGauge.Update(int64(s.accessListSynced))
+		balTotalGauge.Update(int64(s.accessListTotal))
+		s.lock.Unlock()
 	}
 	// Assemble results in input order
 	results := make([]rlp.RawValue, len(hashes))
