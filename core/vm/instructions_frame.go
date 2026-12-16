@@ -69,7 +69,7 @@ type FrameContext struct {
 	journal []frameChargeChange
 }
 
-// frameChargeChange undoes an ownership change; a refill also lowers a receipt.
+// frameChargeChange records the previous owner and any cross-frame refund.
 type frameChargeChange struct {
 	key    FrameChargeKey
 	owner  int    // Previous owner, or -1 if the slot wasn't charged.
