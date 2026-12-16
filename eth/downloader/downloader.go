@@ -407,13 +407,6 @@ func (d *Downloader) synchronise(beaconPing chan struct{}) (err error) {
 		}
 	}()
 
-	// Disable chain mutations when snap sync is selected, ensuring the
-	// downloader is the sole mutator.
-	if mode == ethconfig.SnapSync {
-		if err := d.blockchain.SnapSyncStart(); err != nil {
-			return err
-		}
-	}
 	// Reset the queue, peer set and wake channels to clean any internal leftover state
 	d.queue.Reset(blockCacheMaxItems, blockCacheInitialItems)
 	d.peers.Reset()
@@ -518,16 +511,26 @@ func (d *Downloader) syncToHead(beaconPing chan struct{}) (err error) {
 	if mode == ethconfig.SnapSync && pivot == nil {
 		pivot = d.blockchain.CurrentBlock()
 	}
-	// If the snap syncer froze its pivot in a previous cycle, resume against
-	// the frozen header instead of a fresh one.
-	if mode == ethconfig.SnapSync && pivot != nil {
-		if frozen := d.snapSyncer.FrozenPivot(); frozen != nil {
+	if mode == ethconfig.SnapSync {
+		var (
+			config = d.blockchain.Config()
+			snapV2 = d.snapSyncer.Version() == snap.SNAP2
+		)
+		// Resume trie generation if the frozen pivot is still eligible.
+		if frozen := d.snapSyncer.FrozenPivot(); frozen != nil && (!snapV2 || config.IsAmsterdam(frozen.Number, frozen.Time)) {
 			if d.isFrozenPivotCanonical(frozen) {
 				log.Info("Resuming snap sync against frozen pivot", "number", frozen.Number, "hash", frozen.Hash())
 				pivot = frozen
 			} else {
 				log.Warn("Frozen pivot is no longer canonical", "number", frozen.Number, "hash", frozen.Hash())
 			}
+		}
+		if snapV2 && !config.IsAmsterdam(pivot.Number, pivot.Time) {
+			return fmt.Errorf("snap/2 pivot %d predates Amsterdam", pivot.Number)
+		}
+		// Disable chain mutations only once snap sync can start.
+		if err := d.blockchain.SnapSyncStart(); err != nil {
+			return err
 		}
 	}
 	height := latest.Number.Uint64()
