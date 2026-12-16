@@ -86,6 +86,8 @@ func TestEIP8151RawCode(t *testing.T) {
 				db.SetCode(eip8151Signer, tc.code, tracing.CodeChangeUnspecified)
 			}
 			evm := newEIP8151EVM(db, true)
+
+			// The first call warms the signer, so the second costs 3000 gas.
 			checkECRecover(t, evm, eip8151Input(), 5900, 5900, tc.permitted, nil)
 			checkECRecover(t, evm, eip8151Input(), 3000, 3000, tc.permitted, nil)
 			if db.AddressInAccessList(target) {
