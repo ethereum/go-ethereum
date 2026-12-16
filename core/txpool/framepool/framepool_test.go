@@ -865,135 +865,78 @@ func TestAdmissionCheapPoolRejections(t *testing.T) {
 }
 
 // Pool policy rechecked at commit can reject a candidate after its prefix ran.
-// Such rejections carry the execution marker, except duplicates.
-func TestAdmissionPoolPrechecksRecheckedAtCommit(t *testing.T) {
-	exposed := signedPoolTx(t, 2, 20, 0, 40, 4, nil, nil)
+// An intervening admission can invalidate an early pool check. Only failures
+// after execution carry the marker, and duplicates are never charged.
+func TestAdmissionExecutionMarker(t *testing.T) {
+	plain := signedPoolTx(t, 1, 0, 0, 22, 3, nil, nil)
+	sponsored := signedPoolTx(t, 1, 20, 0, 22, 3, nil, nil)
+	winner := signedPoolTx(t, 2, 20, 0, 40, 4, nil, nil)
 	for _, tc := range []struct {
-		name        string
-		payer       int
-		setup       func(*state.StateDB)
-		replacement bool
-		duplicate   bool
-		raiseTip    bool // the pool's minimum tip rises instead of a winner arriving
-		want        error
+		name                   string
+		candidate, intervening *types.Transaction
+		setup                  func(*state.StateDB)
+		want                   error
+		marked                 bool
 	}{
-		{"known", 0, nil, false, true, false, txpool.ErrAlreadyKnown},
-		{"replacement", 0, nil, true, false, false, txpool.ErrReplaceUnderpriced},
-		{"capacity", 0, nil, false, false, false, txpool.ErrUnderpriced},
-		{"gas tip", 0, nil, false, false, true, txpool.ErrTxGasPriceTooLow},
-		{"coded paymaster", 20, func(s *state.StateDB) {
+		{"known", plain, plain, nil, txpool.ErrAlreadyKnown, false},
+		{"replacement", plain, signedPoolTx(t, 1, 0, 0, 40, 4, nil, nil), nil, txpool.ErrReplaceUnderpriced, true},
+		{"capacity", plain, signedPoolTx(t, 2, 0, 0, 40, 4, nil, nil), nil, txpool.ErrUnderpriced, true},
+		{"gas tip", plain, nil, nil, txpool.ErrTxGasPriceTooLow, true},
+		{"nonce", signedPoolTx(t, 1, 0, 1, 20, 2, nil, nil), nil, nil, core.ErrNonceTooHigh, false},
+		{"default sponsor", sponsored, winner, nil, nil, false},
+		{"coded paymaster", sponsored, winner, func(s *state.StateDB) {
 			s.SetCode(poolAddress(t, 20), approveCode(program.New(), types.ApprovePayment), tracing.CodeChangeUnspecified)
-		}, false, false, false, txpool.ErrInflightTxLimitReached},
-		{"payer exposure", 20, func(s *state.StateDB) {
-			s.SetBalance(poolAddress(t, 20), exposed.FrameMaxFee(), tracing.BalanceChangeUnspecified)
-		}, false, false, false, core.ErrInsufficientFunds},
+		}, txpool.ErrInflightTxLimitReached, false},
+		{"payer exposure", sponsored, winner, func(s *state.StateDB) {
+			s.SetBalance(poolAddress(t, 20), winner.FrameMaxFee(), tracing.BalanceChangeUnspecified)
+		}, core.ErrInsufficientFunds, false},
+		{"trace violation", plain, nil, func(s *state.StateDB) {
+			s.SetCode(poolAddress(t, 1), approveCode(program.New().Op(vm.NUMBER, vm.POP), types.ApproveExecutionAndPayment), tracing.CodeChangeUnspecified)
+		}, ErrTraceViolation, true},
+		{"failed verify", plain, nil, func(s *state.StateDB) {
+			s.SetCode(poolAddress(t, 1), []byte{byte(vm.PUSH0), byte(vm.DUP1), byte(vm.REVERT)}, tracing.CodeChangeUnspecified)
+		}, core.ErrFrameTxInvalidExecution, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			slots := uint64(1)
-			if tc.payer != 0 {
-				slots = 10
+			slots := uint64(10)
+			if tc.want == txpool.ErrUnderpriced {
+				slots = 1
 			}
 			pool, chain, other := setupFramePool(t, slots, tc.setup)
-			candidate := signedPoolTx(t, 1, tc.payer, 0, 22, 3, nil, nil)
-			winner := candidate
-			if tc.replacement {
+			if tc.want == txpool.ErrReplaceUnderpriced {
 				addPoolTx(t, pool, signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil), nil)
-				winner = signedPoolTx(t, 1, 0, 0, 40, 4, nil, nil)
-			} else if !tc.duplicate {
-				winner = signedPoolTx(t, 2, tc.payer, 0, 40, 4, nil, nil)
 			}
-			entered, release := chain.pauseStateAt(chain.CurrentBlock().Root)
-			result, won := make(chan error, 1), make(chan error, 1)
-			if tc.raiseTip {
-				go func() { result <- pool.Add([]*types.Transaction{candidate}, true)[0] }()
-				<-entered
-				pool.SetGasTip(big.NewInt(4))
-				won <- nil
-			} else {
-				// Simulations are serialized: the winner holds the simulation lock
-				// while the candidate passes its early checks and queues behind it.
-				go func() { won <- pool.Add([]*types.Transaction{winner}, true)[0] }()
-				<-entered
-				var once sync.Once
-				passed := make(chan struct{})
+			// The auth check is after the early checks but before simLock.
+			// Commit another transaction exactly in this window.
+			if tc.intervening != nil {
 				pool.hasPendingAuth = func(common.Address) bool {
-					once.Do(func() { close(passed) })
+					pool.hasPendingAuth = nil
+					addPoolTx(t, pool, tc.intervening, nil)
+					pool.simulations.Store(0)
 					return false
 				}
-				go func() { result <- pool.Add([]*types.Transaction{candidate}, true)[0] }()
-				<-passed
+			} else if tc.want == txpool.ErrTxGasPriceTooLow {
+				chain.setHook(func(common.Hash) { pool.SetGasTip(big.NewInt(4)) })
 			}
-			close(release)
-			if err := <-won; err != nil {
-				t.Fatalf("winner rejected: %v", err)
+			err := pool.Add([]*types.Transaction{tc.candidate}, true)[0]
+			if !errors.Is(err, tc.want) || errors.Is(err, txpool.ErrValidationExecuted) != tc.marked {
+				t.Fatalf("got %v, want %v with execution marker %v", err, tc.want, tc.marked)
 			}
-			err := <-result
-			if !errors.Is(err, tc.want) {
-				t.Fatalf("stale pool precheck committed: got %v, want %v", err, tc.want)
+			if tc.marked || tc.want == nil || tc.want == txpool.ErrAlreadyKnown {
+				assertSimulations(t, pool, 1)
+			} else {
+				assertSimulations(t, pool, 0)
 			}
-			// Payer conflicts are caught at the read state, before the prefix runs.
-			if marked := errors.Is(err, txpool.ErrValidationExecuted); marked != (!tc.duplicate && tc.payer == 0) {
-				t.Fatalf("rejection %v: execution marker %v", err, marked)
+			if tc.intervening != nil {
+				assertLive(t, pool, tc.intervening, true)
 			}
-			assertLive(t, pool, winner, !tc.raiseTip)
-			if !tc.duplicate {
-				assertLive(t, pool, candidate, false)
-			}
-			if !tc.replacement && !tc.duplicate {
+			assertLive(t, pool, tc.candidate, tc.want == nil || tc.want == txpool.ErrAlreadyKnown)
+			if tc.want != nil && tc.want != txpool.ErrAlreadyKnown && tc.want != txpool.ErrReplaceUnderpriced {
 				assertReleased(t, other, poolAddress(t, 1))
-			}
-			assertFramePoolConsistent(t, pool)
-		})
-	}
-}
-
-// Nonce, payer exposure and coded paymaster rejections known from the read
-// state precede execution and are unmarked; failed prefixes are marked.
-func TestAdmissionExecutionMarker(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		payer    int
-		setup    func(*state.StateDB)
-		nonce    uint64
-		want     error
-		executed bool
-	}{
-		{"nonce", 0, nil, 1, core.ErrNonceTooHigh, false},
-		{"default sponsor", 20, nil, 0, nil, false},
-		{"payer exposure", 20, func(s *state.StateDB) {
-			s.SetBalance(poolAddress(t, 20), signedPoolTx(t, 1, 20, 0, 20, 2, nil, nil).FrameMaxFee(), tracing.BalanceChangeUnspecified)
-		}, 0, core.ErrInsufficientFunds, false},
-		{"coded paymaster", 20, func(s *state.StateDB) {
-			s.SetCode(poolAddress(t, 20), approveCode(program.New(), types.ApprovePayment), tracing.CodeChangeUnspecified)
-		}, 0, txpool.ErrInflightTxLimitReached, false},
-		{"trace violation", 0, func(s *state.StateDB) {
-			s.SetCode(poolAddress(t, 2), approveCode(program.New().Op(vm.NUMBER, vm.POP), types.ApproveExecutionAndPayment), tracing.CodeChangeUnspecified)
-		}, 0, ErrTraceViolation, true},
-		{"failed verify", 0, func(s *state.StateDB) {
-			s.SetCode(poolAddress(t, 2), []byte{byte(vm.PUSH0), byte(vm.DUP1), byte(vm.REVERT)}, tracing.CodeChangeUnspecified)
-		}, 0, core.ErrFrameTxInvalidExecution, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			pool, _, other := setupFramePool(t, 10, tc.setup)
-			if tc.payer != 0 {
-				addPoolTx(t, pool, signedPoolTx(t, 1, tc.payer, 0, 20, 2, nil, nil), nil)
-			}
-			pool.simulations.Store(0)
-			err := pool.Add([]*types.Transaction{signedPoolTx(t, 2, tc.payer, tc.nonce, 20, 2, nil, nil)}, true)[0]
-			if !errors.Is(err, tc.want) || errors.Is(err, txpool.ErrValidationExecuted) != tc.executed {
-				t.Fatalf("got %v, want %v with execution marker %v", err, tc.want, tc.executed)
-			}
-			want := uint64(0)
-			if tc.executed || tc.want == nil {
-				want = 1
-			}
-			assertSimulations(t, pool, want)
-			if tc.want != nil {
-				assertReleased(t, other, poolAddress(t, 2))
 			}
 			if tc.want == txpool.ErrInflightTxLimitReached {
 				// Replacement gets credit for its own coded paymaster slot.
-				addPoolTx(t, pool, signedPoolTx(t, 1, tc.payer, 0, 22, 3, nil, nil), nil)
+				addPoolTx(t, pool, signedPoolTx(t, 2, 20, 0, 44, 5, nil, nil), nil)
 			}
 			assertFramePoolConsistent(t, pool)
 		})
