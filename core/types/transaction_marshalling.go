@@ -534,11 +534,7 @@ func (tx *Transaction) UnmarshalJSON(input []byte) error {
 		if dec.ChainID == nil {
 			return errors.New("missing required field 'chainId' in transaction")
 		}
-		var overflow bool
-		itx.ChainID, overflow = uint256.FromBig(dec.ChainID.ToInt())
-		if overflow {
-			return errors.New("'chainId' value overflows uint256")
-		}
+		itx.ChainID = uint256.MustFromBig(dec.ChainID.ToInt())
 		if dec.Nonce == nil {
 			return errors.New("missing required field 'nonce' in transaction")
 		}
@@ -562,15 +558,11 @@ func (tx *Transaction) UnmarshalJSON(input []byte) error {
 		if dec.MaxFee == nil {
 			return errors.New("missing required field 'maxFee' for txdata")
 		}
-		if itx.Fees.MaxFee, overflow = uint256.FromBig((*big.Int)(dec.MaxFee)); overflow {
-			return errors.New("'maxFee' value overflows uint256")
-		}
+		itx.Fees.MaxFee = uint256.MustFromBig(dec.MaxFee.ToInt())
 		if dec.MaxPriorityFeePerGas == nil {
 			return errors.New("missing required field 'maxPriorityFeePerGas' for txdata")
 		}
-		if itx.Fees.MaxPriorityFeePerGas, overflow = uint256.FromBig((*big.Int)(dec.MaxPriorityFeePerGas)); overflow {
-			return errors.New("'maxPriorityFeePerGas' value overflows uint256")
-		}
+		itx.Fees.MaxPriorityFeePerGas = uint256.MustFromBig(dec.MaxPriorityFeePerGas.ToInt())
 		itx.BlobVersionedHashes = dec.BlobVersionedHashes
 		if itx.BlobVersionedHashes == nil {
 			itx.BlobVersionedHashes = []common.Hash{}
