@@ -4254,13 +4254,9 @@ func TestEIP8141(t *testing.T) {
 			if actual := state.GetState(aa, fortyTwo); actual.Cmp(fortyTwo) != 0 {
 				t.Fatalf("aa storage wrong: expected %d, got %d", fortyTwo, actual)
 			}
-			// Verify the sender's nonce was incremented by the payment approval
-			// and the sender paid for the transaction.
+			// Verify the sender's nonce was incremented by the payment approval.
 			if nonce := state.GetNonce(senderAddr); nonce != 1 {
 				t.Fatalf("sender nonce wrong: expected 1, got %d", nonce)
-			}
-			if balance := state.GetBalance(senderAddr); balance.CmpBig(funds) >= 0 {
-				t.Fatalf("sender balance not charged: %v", balance)
 			}
 			// Verify the frame transaction receipt.
 			receipts := chain.GetReceiptsByHash(blocks[0].Hash())
@@ -4268,6 +4264,11 @@ func TestEIP8141(t *testing.T) {
 				t.Fatalf("expected 1 receipt, got %d", len(receipts))
 			}
 			receipt := receipts[0]
+			// The payer is charged the gas used and gets the rest of its escrow back.
+			paid := new(big.Int).Mul(receipt.EffectiveGasPrice, new(big.Int).SetUint64(receipt.GasUsed))
+			if balance := state.GetBalance(senderAddr); balance.CmpBig(new(big.Int).Sub(funds, paid)) != 0 {
+				t.Fatalf("sender balance %v, want %v less than %v", balance, paid, funds)
+			}
 			if receipt.Payer == nil || *receipt.Payer != senderAddr {
 				t.Fatalf("receipt payer wrong: expected %v, got %v", senderAddr, receipt.Payer)
 			}
