@@ -55,9 +55,8 @@ func (diff *StateOverride) has(address common.Address) bool {
 	return ok
 }
 
-// Apply overrides the fields of specified accounts into the given state. With
-// deleteEmptyObjects, an account that the overrides leave empty is removed.
-func (diff *StateOverride) Apply(statedb *state.StateDB, precompiles vm.PrecompiledContracts, deleteEmptyObjects bool) error {
+// Apply overrides the fields of specified accounts into the given state.
+func (diff *StateOverride) Apply(statedb *state.StateDB, precompiles vm.PrecompiledContracts, rules params.Rules) error {
 	if diff == nil {
 		return nil
 	}
@@ -122,7 +121,7 @@ func (diff *StateOverride) Apply(statedb *state.StateDB, precompiles vm.Precompi
 	// Where EIP-158 is active, overrides do not leave an empty account (EIP-161,
 	// EIP-7523), unless the caller sets a non-zero storage slot. Finalise with
 	// deleteEmptyObjects would also remove those, as it ignores storage.
-	if deleteEmptyObjects {
+	if rules.IsEIP158 {
 		for _, addr := range addrs {
 			account := (*diff)[addr]
 			if account.writesAccount() && statedb.Empty(addr) && !account.hasStorage() {
@@ -134,6 +133,19 @@ func (diff *StateOverride) Apply(statedb *state.StateDB, precompiles vm.Precompi
 	// By using finalize, the overrides are semantically behaving as
 	// if they were created in a transaction just before the tracing occur.
 	statedb.Finalise(params.Rules{})
+	if rules.IsMerge {
+		if err := statedb.Error(); err != nil {
+			return err
+		}
+		for _, addr := range addrs {
+			if !(*diff)[addr].writesAccount() || statedb.GetNonce(addr) != 0 || statedb.GetCodeHash(addr) != types.EmptyCodeHash {
+				continue
+			}
+			if statedb.HasStorage(addr) {
+				return &invalidParamsError{fmt.Sprintf("account %s has storage but zero nonce and no code", addr)}
+			}
+		}
+	}
 	return nil
 }
 
