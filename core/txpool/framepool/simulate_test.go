@@ -28,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/tracing"
+	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/core/vm/program"
@@ -120,6 +121,30 @@ func runSimulationAlter(t *testing.T, sender common.Address, frames []types.Fram
 	head := &types.Header{Number: big.NewInt(1), Time: 100, Difficulty: new(big.Int), BaseFee: big.NewInt(10), GasLimit: 30_000_000}
 	result, err := simulate(&config, head, sdb, tx, prefix)
 	return result, sdb, tx, err
+}
+
+// A pure contract proof can read GAS, while the sender's VERIFY can inspect
+// its own code. The proof is checked during simulation, not statelessly.
+func TestContractProofAdmission(t *testing.T) {
+	pool, _, _ := setupFramePool(t, 10, func(s *state.StateDB) {
+		s.SetCode(simulationHelper, program.New().Op(vm.GAS, vm.POP, vm.STOP).Bytes(), tracing.CodeChangeUnspecified)
+		code := approveCode(program.New().Op(vm.ADDRESS, vm.EXTCODESIZE, vm.POP), types.ApproveExecutionAndPayment)
+		s.SetCode(poolAddress(t, 1), code, tracing.CodeChangeUnspecified)
+	})
+	for _, gas := range []uint64{1, 10_000} {
+		tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, func(tx *types.FrameTx) {
+			tx.Frames[0].Target = &simulationHelper
+			tx.Frames[0].GasLimits.Execution = gas
+		})
+		if err := pool.ValidateTxBasics(tx); err != nil {
+			t.Fatal(err)
+		}
+		if gas == 1 {
+			addPoolTx(t, pool, tx, txpool.ErrValidationExecuted)
+		} else {
+			addPoolTx(t, pool, tx, nil)
+		}
+	}
 }
 
 func TestSimulationBannedOpcodes(t *testing.T) {
