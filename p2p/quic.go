@@ -22,8 +22,6 @@ import (
 	"errors"
 	"net"
 	"net/netip"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -158,19 +156,6 @@ func (l *quicListener) removeIP(ip netip.Addr) {
 	if l.ipConns[ip] == 0 {
 		delete(l.ipConns, ip)
 	}
-}
-
-// parseCap parses a "name/version" capability entry, e.g. "eth/70".
-func parseCap(s string) (Cap, bool) {
-	i := strings.LastIndexByte(s, '/')
-	if i <= 0 {
-		return Cap{}, false
-	}
-	version, err := strconv.ParseUint(s[i+1:], 10, 0)
-	if err != nil {
-		return Cap{}, false
-	}
-	return Cap{Name: s[:i], Version: uint(version)}, true
 }
 
 func (l *quicListener) Accept() (net.Conn, error) {

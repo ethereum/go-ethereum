@@ -19,6 +19,7 @@ package p2p
 import (
 	"cmp"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/p2p/enode"
@@ -91,6 +92,19 @@ type Cap struct {
 
 func (cap Cap) String() string {
 	return fmt.Sprintf("%s/%d", cap.Name, cap.Version)
+}
+
+// parseCap parses a "name/version" capability entry, e.g. "eth/70".
+func parseCap(s string) (Cap, bool) {
+	i := strings.LastIndexByte(s, '/')
+	if i <= 0 {
+		return Cap{}, false
+	}
+	version, err := strconv.ParseUint(s[i+1:], 10, 0)
+	if err != nil {
+		return Cap{}, false
+	}
+	return Cap{Name: s[:i], Version: uint(version)}, true
 }
 
 // Cmp defines the canonical sorting order of capabilities.
