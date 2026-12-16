@@ -22,6 +22,7 @@ import (
 	"bytes"
 	"errors"
 	"math/big"
+	"slices"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -375,88 +376,46 @@ func TestEIP7851FrameTx(t *testing.T) {
 		set     = common.HexToAddress("0xa1")   // sets delegate from calldata
 		account = common.HexToAddress("0x1001") // delegates to set
 
-		ind51     = types.AddressToEIP7851Delegation
-		slot      = common.BigToHash(big.NewInt(7))
-		limits    = types.Limits{Execution: 100_000, State: 500_000}
-		setX      = pad7851(x)
-		selectorX = append(append([]byte{}, types.FrameTxSetDelegateSelector...), x.Bytes()...)
-		paddedX   = append(append([]byte{}, types.FrameTxSetDelegateSelector...), setX...)
-		selector0 = append(append([]byte{}, types.FrameTxSetDelegateSelector...), make([]byte, common.AddressLength)...)
+		slot     = common.BigToHash(big.NewInt(7))
+		limits   = types.Limits{Execution: 100_000, State: 500_000}
+		code     = types.AddressToEIP7851Delegation(x)
+		success  = []uint64{frameStatusSuccess, frameStatusSuccess, frameStatusSuccess, frameStatusSuccess}
+		rollback = []uint64{frameStatusSuccess, frameStatusSuccess, frameStatusSuccess, frameStatusFailed}
+		reverted = []uint64{frameStatusSuccess, frameStatusSuccess, frameStatusFailed, frameStatusSuccess}
 	)
 	alloc := senderAlloc(types.GenesisAlloc{
 		x:       {Code: program.New().Sstore(7, 7).Bytes()},
 		set:     {Code: program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Bytes()},
 		account: {Code: types.AddressToEIP7702Delegation(set)},
 	})
+	selector := types.FrameTxSetDelegateSelector
 	for _, tc := range []struct {
 		name     string
-		frames   []types.Frame
-		account  common.Address
+		target   *common.Address
+		data     []byte
+		batch    bool
 		code     []byte
 		statuses []uint64
-		written  bool // slot 7 of account holds 7
+		written  bool // slot 7 of the called account holds 7
 	}{
-		{
-			name: "next frame runs the new delegate",
-			frames: []types.Frame{
-				prefixVerifyFrame(),
-				{Mode: types.ModeSender, Target: &account, GasLimits: limits, Value: new(uint256.Int), Data: setX},
-				{Mode: types.ModeSender, Target: &account, GasLimits: limits, Value: new(uint256.Int)},
-			},
-			account:  account,
-			code:     ind51(x),
-			statuses: []uint64{frameStatusSuccess, frameStatusSuccess, frameStatusSuccess, frameStatusSuccess},
-			written:  true,
-		},
-		{
-			name: "unrolled batch takes the write back",
-			frames: []types.Frame{
-				prefixVerifyFrame(),
-				{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, Target: &account, GasLimits: limits, Value: new(uint256.Int), Data: setX},
-				{Mode: types.ModeSender, Target: &account, GasLimits: types.Limits{Execution: 100}, Value: new(uint256.Int)},
-			},
-			account:  account,
-			code:     types.AddressToEIP7702Delegation(set),
-			statuses: []uint64{frameStatusSuccess, frameStatusSuccess, frameStatusSuccess, frameStatusFailed},
-		},
-		{
-			name: "default code sets the first delegation",
-			frames: []types.Frame{
-				prefixVerifyFrame(),
-				{Mode: types.ModeSender, GasLimits: limits, Value: new(uint256.Int), Data: selectorX},
-				{Mode: types.ModeSender, GasLimits: limits, Value: new(uint256.Int)},
-			},
-			account:  senderAddr,
-			code:     ind51(x),
-			statuses: []uint64{frameStatusSuccess, frameStatusSuccess, frameStatusSuccess, frameStatusSuccess},
-			written:  true,
-		},
-		{
-			name: "default code reverts on malformed data",
-			frames: []types.Frame{
-				prefixVerifyFrame(),
-				{Mode: types.ModeSender, GasLimits: limits, Value: new(uint256.Int), Data: paddedX},
-				{Mode: types.ModeSender, GasLimits: limits, Value: new(uint256.Int)},
-			},
-			account:  senderAddr,
-			code:     nil,
-			statuses: []uint64{frameStatusSuccess, frameStatusSuccess, frameStatusFailed, frameStatusSuccess},
-		},
-		{
-			name: "default code reverts on the zero delegate",
-			frames: []types.Frame{
-				prefixVerifyFrame(),
-				{Mode: types.ModeSender, GasLimits: limits, Value: new(uint256.Int), Data: selector0},
-				{Mode: types.ModeSender, GasLimits: limits, Value: new(uint256.Int)},
-			},
-			account:  senderAddr,
-			code:     nil,
-			statuses: []uint64{frameStatusSuccess, frameStatusSuccess, frameStatusFailed, frameStatusSuccess},
-		},
+		{"new delegate", &account, pad7851(x), false, code, success, true},
+		{"batch rollback", &account, pad7851(x), true, alloc[account].Code, rollback, false},
+		{"default code", nil, slices.Concat(selector, x[:]), false, code, success, true},
+		{"malformed data", nil, slices.Concat(selector, pad7851(x)), false, nil, reverted, false},
+		{"zero delegate", nil, slices.Concat(selector, common.Address{}.Bytes()), false, nil, reverted, false},
 	} {
+		frames := []types.Frame{
+			prefixVerifyFrame(),
+			{Mode: types.ModeSender, Target: tc.target, GasLimits: limits, Value: new(uint256.Int), Data: tc.data},
+			{Mode: types.ModeSender, Target: tc.target, GasLimits: limits, Value: new(uint256.Int)},
+		}
+		if tc.batch {
+			frames[1].Flags = types.AtomicBatchFlag
+			frames[2].GasLimits = types.Limits{Execution: 100} // Force rollback.
+		}
 		sdb := mkState(alloc)
 		evm := prefixTestEVM(sdb, 5, 0)
-		result, err := ApplyMessage(evm, prefixTestMessage(t, evm, prefixTestTx(t, tc.frames, 10, 2)), nil)
+		result, err := ApplyMessage(evm, prefixTestMessage(t, evm, prefixTestTx(t, frames, 10, 2)), nil)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
@@ -465,10 +424,14 @@ func TestEIP7851FrameTx(t *testing.T) {
 				t.Errorf("%s: frame %d status %d, want %d", tc.name, i, have, want)
 			}
 		}
-		if code := sdb.GetCode(tc.account); !bytes.Equal(code, tc.code) {
+		target := senderAddr
+		if tc.target != nil {
+			target = *tc.target
+		}
+		if code := sdb.GetCode(target); !bytes.Equal(code, tc.code) {
 			t.Errorf("%s: code %x, want %x", tc.name, code, tc.code)
 		}
-		if written := sdb.GetState(tc.account, slot) == slot; written != tc.written {
+		if written := sdb.GetState(target, slot) == slot; written != tc.written {
 			t.Errorf("%s: delegate ran %v, want %v", tc.name, written, tc.written)
 		}
 	}
