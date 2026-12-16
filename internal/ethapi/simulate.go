@@ -364,10 +364,11 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 	if block.BlockOverrides.BlobBaseFee != nil {
 		blockContext.BlobBaseFee = block.BlockOverrides.BlobBaseFee.ToInt()
 	}
-	precompiles := sim.activePrecompiles(header)
+	rules := sim.chainConfig.Rules(header.Number, header.Difficulty.Sign() == 0, header.Time)
+	precompiles := vm.ActivePrecompiledContracts(rules)
 
 	// State overrides are applied prior to execution of a block
-	if err := block.StateOverrides.Apply(sim.state, precompiles, sim.chainConfig.IsEIP158(header.Number)); err != nil {
+	if err := block.StateOverrides.Apply(sim.state, precompiles, rules); err != nil {
 		return nil, nil, nil, err
 	}
 	var (
@@ -561,14 +562,6 @@ func (sim *simulator) sanitizeCall(call *TransactionArgs, state vm.StateDB, head
 	call.Gas = (*hexutil.Uint64)(&gas)
 
 	return gasCapped, call.CallDefaults(0, header.BaseFee, sim.chainConfig.ChainID)
-}
-
-func (sim *simulator) activePrecompiles(base *types.Header) vm.PrecompiledContracts {
-	var (
-		isMerge = (base.Difficulty.Sign() == 0)
-		rules   = sim.chainConfig.Rules(base.Number, isMerge, base.Time)
-	)
-	return vm.ActivePrecompiledContracts(rules)
 }
 
 // sanitizeChain checks the chain integrity. Specifically it checks that

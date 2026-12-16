@@ -107,7 +107,7 @@ func TestStateOverrideMovePrecompile(t *testing.T) {
 	for i, tt := range testSuite {
 		cpy := maps.Clone(precompiles)
 		// Apply overrides
-		err := tt.overrides.Apply(statedb, cpy, true)
+		err := tt.overrides.Apply(statedb, cpy, params.Rules{IsEIP158: true})
 		if tt.fail {
 			if err == nil {
 				t.Errorf("test %d: want error, have nothing", i)
@@ -187,7 +187,7 @@ func TestStateOverrideEmptyAccount(t *testing.T) {
 				t.Fatalf("failed to create statedb: %v", err)
 			}
 			overrides := StateOverride{addr: tt.override}
-			if err := overrides.Apply(statedb, nil, deleteEmptyObjects); err != nil {
+			if err := overrides.Apply(statedb, nil, params.Rules{IsEIP158: deleteEmptyObjects}); err != nil {
 				t.Fatalf("%s: failed to apply overrides: %v", tt.name, err)
 			}
 			want := tt.create || (tt.write && !deleteEmptyObjects)
@@ -233,7 +233,7 @@ func TestStateOverrideEmptiedAccount(t *testing.T) {
 			source:   OverrideAccount{MovePrecompileTo: &common.Address{0xdd}},
 		}
 		precompiles := vm.PrecompiledContracts{source: &precompileContract{}}
-		if err := overrides.Apply(statedb, precompiles, deleteEmptyObjects); err != nil {
+		if err := overrides.Apply(statedb, precompiles, params.Rules{IsEIP158: deleteEmptyObjects}); err != nil {
 			t.Fatalf("failed to apply overrides: %v", err)
 		}
 		removed := deleteEmptyObjects
@@ -256,5 +256,49 @@ func TestStateOverrideEmptiedAccount(t *testing.T) {
 		if !statedb.Exist(source) || statedb.GetState(source, common.Hash{}) != slot {
 			t.Errorf("deleteEmptyObjects %v: move-only override changed the source account", deleteEmptyObjects)
 		}
+	}
+}
+
+func TestStateOverrideStorageAfterMerge(t *testing.T) {
+	var (
+		addr       = common.Address{0xaa}
+		one        = hexutil.Uint64(1)
+		code       = hexutil.Bytes{0}
+		delegation = hexutil.Bytes(types.AddressToDelegation(common.Address{1}))
+		balance    = (*hexutil.Big)(big.NewInt(1))
+		slot       = map[common.Hash]common.Hash{{1}: {1}}
+	)
+	for _, tt := range []struct {
+		name     string
+		override OverrideAccount
+		reject   bool
+	}{
+		{"storage only", OverrideAccount{State: slot}, true},
+		{"funded", OverrideAccount{Balance: balance, StateDiff: map[common.Hash]common.Hash{{3}: {3}}}, true},
+		{"inherited", OverrideAccount{Balance: balance}, true},
+		{"partial clear", OverrideAccount{Balance: balance, StateDiff: map[common.Hash]common.Hash{{1}: {}}}, true},
+		{"full clear", OverrideAccount{Balance: balance, State: map[common.Hash]common.Hash{}}, false},
+		{"last slot cleared", OverrideAccount{Balance: balance, StateDiff: map[common.Hash]common.Hash{{1}: {}, {2}: {}}}, false},
+		{"nonce", OverrideAccount{Nonce: &one}, false},
+		{"code", OverrideAccount{Code: &code}, false},
+		{"delegation", OverrideAccount{Code: &delegation}, false},
+		{"empty diff", OverrideAccount{StateDiff: map[common.Hash]common.Hash{}}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+			s.SetState(addr, common.Hash{1}, common.Hash{1})
+			s.SetState(addr, common.Hash{2}, common.Hash{2})
+			s.IntermediateRoot(params.Rules{})
+			overrides := StateOverride{addr: tt.override}
+			err := overrides.Apply(s, nil, params.Rules{IsEIP158: true, IsMerge: true})
+			if tt.reject {
+				var rpcErr rpc.Error
+				if !errors.As(err, &rpcErr) || rpcErr.ErrorCode() != -32602 {
+					t.Fatalf("want -32602, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

@@ -3128,7 +3128,7 @@ func TestSimulateV1TransferLogs(t *testing.T) {
 }
 
 // TestSimulateV1EmptyOverride checks that an account that the overrides leave empty
-// does not exist, with no storage, unless the override sets a non-zero slot.
+// is removed, and that storage without code or a nonce causes rejection.
 func TestSimulateV1EmptyOverride(t *testing.T) {
 	t.Parallel()
 
@@ -3160,7 +3160,7 @@ func TestSimulateV1EmptyOverride(t *testing.T) {
 			},
 		}
 		backend := newTestBackend(t, 1, gspec, beacon.New(ethash.NewFaker()), func(i int, b *core.BlockGen) {})
-		simulate := func(blocks []simBlock) []*simBlockResult {
+		simulate := func(blocks []simBlock, reject bool) []*simBlockResult {
 			t.Helper()
 			stateDB, baseHeader, err := backend.StateAndHeaderByNumberOrHash(context.Background(), rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
 			require.NoError(t, err)
@@ -3172,6 +3172,12 @@ func TestSimulateV1EmptyOverride(t *testing.T) {
 				budget:      newGasBudget(0),
 			}
 			results, err := sim.execute(context.Background(), blocks)
+			if reject {
+				var rpcErr rpc.Error
+				require.ErrorAs(t, err, &rpcErr)
+				require.Equal(t, ErrCodeInvalidParams, rpcErr.ErrorCode())
+				return nil
+			}
 			require.NoError(t, err)
 			require.Len(t, results, len(blocks))
 			return results
@@ -3182,7 +3188,7 @@ func TestSimulateV1EmptyOverride(t *testing.T) {
 			if authorityOverride != nil {
 				block.StateOverrides = &override.StateOverride{addr: *authorityOverride}
 			}
-			return uint64(simulate([]simBlock{block})[0].Calls[0].GasUsed)
+			return uint64(simulate([]simBlock{block}, false)[0].Calls[0].GasUsed)
 		}
 		authGas := func(authorityOverride *override.OverrideAccount) uint64 {
 			t.Helper()
@@ -3215,7 +3221,7 @@ func TestSimulateV1EmptyOverride(t *testing.T) {
 					StateOverrides: &override.StateOverride{addr: override.OverrideAccount{Code: &readSlot0}},
 					Calls:          []TransactionArgs{{From: &sender, To: &addr}},
 				},
-			})
+			}, false)
 			return common.BytesToHash(results[1].Calls[0].ReturnValue)
 		}
 		emptyAccount := override.OverrideAccount{Nonce: &zero, Balance: (*hexutil.Big)(new(big.Int)), Code: &empty}
@@ -3223,13 +3229,9 @@ func TestSimulateV1EmptyOverride(t *testing.T) {
 			t.Errorf("emptied contract: slot 0 = %x, want zero", got)
 		}
 		emptyWithStorage := override.OverrideAccount{Code: &empty, StateDiff: map[common.Hash]common.Hash{{}: slot0}}
-		if got := readsSlot0(common.Address{0xdd}, emptyWithStorage); got != slot0 {
-			t.Errorf("empty account with a storage override: slot 0 = %x, want %x", got, slot0)
-		}
+		simulate([]simBlock{{StateOverrides: &override.StateOverride{common.Address{0xdd}: emptyWithStorage}}}, true)
 		fundedContract := override.OverrideAccount{Nonce: &zero, Balance: (*hexutil.Big)(big.NewInt(1)), Code: &empty}
-		if got := readsSlot0(contract, fundedContract); got != slot0 {
-			t.Errorf("funded contract: slot 0 = %x, want %x", got, slot0)
-		}
+		simulate([]simBlock{{StateOverrides: &override.StateOverride{contract: fundedContract}}}, true)
 	}
 	t.Run("pre-amsterdam", func(t *testing.T) {
 		run(t, params.MergedTestChainConfig)

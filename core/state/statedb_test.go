@@ -1515,3 +1515,40 @@ func TestStateUnavailable(t *testing.T) {
 		})
 	}
 }
+
+func TestHasStorage(t *testing.T) {
+	db := NewDatabaseForTesting()
+	s, _ := New(types.EmptyRootHash, db)
+	addr := common.Address{1}
+	check := func(want bool) {
+		t.Helper()
+		s.Finalise(params.Rules{})
+		if got := s.HasStorage(addr); got != want {
+			t.Fatalf("HasStorage = %v, want %v", got, want)
+		}
+	}
+	check(false)
+	s.SetState(addr, common.Hash{1}, common.Hash{0x80})
+	s.SetState(addr, common.Hash{2}, common.Hash{31: 1})
+	check(true)
+	root, err := s.Commit(params.Rules{}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err = New(root, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	s.SetState(addr, common.Hash{1}, common.Hash{})
+	check(true)
+	s.SetState(addr, common.Hash{2}, common.Hash{})
+	check(false)
+	s.SetState(addr, common.Hash{2}, common.Hash{31: 1})
+	check(true)
+	s.SetStorage(addr, nil)
+	check(false)
+	if err := s.Error(); err != nil {
+		t.Fatal(err)
+	}
+}
