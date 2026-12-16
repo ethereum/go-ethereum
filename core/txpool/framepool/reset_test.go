@@ -113,7 +113,8 @@ func TestResetPayerChanges(t *testing.T) {
 	assertSimulations(t, pool, 17)
 
 	// First increase the balance by one wei, then leave just enough
-	// for the ten highest priorities, finally install paymaster code.
+	// for the ten highest priorities, finally install paymaster code,
+	// which the one transaction under its cap outlives on the next head.
 	balance := new(uint256.Int)
 	for _, tx := range sponsored[6:] {
 		balance.Add(balance, tx.FrameMaxFee())
@@ -126,6 +127,7 @@ func TestResetPayerChanges(t *testing.T) {
 	}{
 		{uint256.NewInt(1e18 + 1), 16},
 		{balance, 10},
+		{nil, 1},
 		{nil, 1},
 	} {
 		next := chain.extend(old, old.Time+1, func(s *state.StateDB) {
@@ -269,8 +271,8 @@ func TestResetAfterFailedState(t *testing.T) {
 
 	pool.Reset(skipped, next)
 	assertSimulations(t, pool, 2)
-	if pool.Nonce(*invalidated.FrameSender()) != 1 {
-		t.Fatal("Nonce did not fall back to new head state")
+	if pool.head.Load() != next || pool.Nonce(*invalidated.FrameSender()) != 1 {
+		t.Fatal("head or nonce not taken from the new head state")
 	}
 	assertLive(t, pool, valid, true)
 	assertLive(t, pool, invalidated, false)
@@ -322,8 +324,10 @@ func TestResetRemovalDuringRevalidation(t *testing.T) {
 	for _, action := range []string{"clear", "close", "raise tip"} {
 		for _, included := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/included=%v", action, included), func(t *testing.T) {
-				pool, chain, other := setupFramePool(t, 10, nil)
-				tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
+				pool, chain, other := setupFramePool(t, 10, func(s *state.StateDB) {
+					s.SetCode(poolAddress(t, 20), approveCode(program.New(), types.ApprovePayment), tracing.CodeChangeUnspecified)
+				})
+				tx := signedPoolTx(t, 1, 20, 0, 20, 2, nil, nil)
 				addPoolTx(t, pool, tx, nil)
 				old := chain.CurrentBlock()
 				next := chain.extend(old, 101, func(s *state.StateDB) {

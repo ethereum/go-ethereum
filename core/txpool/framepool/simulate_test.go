@@ -131,7 +131,7 @@ func TestContractProofAdmission(t *testing.T) {
 		code := approveCode(program.New().Op(vm.ADDRESS, vm.EXTCODESIZE, vm.POP), types.ApproveExecutionAndPayment)
 		s.SetCode(poolAddress(t, 1), code, tracing.CodeChangeUnspecified)
 	})
-	for _, gas := range []uint64{1, 10_000} {
+	for _, gas := range []uint64{1, params.ColdAccountAccessAmsterdam, 10_000} {
 		tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, func(tx *types.FrameTx) {
 			tx.Frames[0].Target = &simulationHelper
 			tx.Frames[0].GasLimits.Execution = gas
@@ -139,7 +139,7 @@ func TestContractProofAdmission(t *testing.T) {
 		if err := pool.ValidateTxBasics(tx); err != nil {
 			t.Fatal(err)
 		}
-		if gas == 1 {
+		if gas <= params.ColdAccountAccessAmsterdam {
 			addPoolTx(t, pool, tx, txpool.ErrValidationExecuted)
 		} else {
 			addPoolTx(t, pool, tx, nil)
