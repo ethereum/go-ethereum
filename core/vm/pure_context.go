@@ -71,24 +71,12 @@ func newPureInstructionSet(base *JumpTable) *JumpTable {
 	staticCall := *base[STATICCALL]
 	callGas := staticCall.dynamicGas
 	staticCall.dynamicGas = func(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
-		p, ok := evm.precompiles[common.Address(stack.back(1).Bytes20())]
-		if !ok {
-			return GasCosts{}, ErrInvalidInPureContext
-		}
-		if _, stateful := p.(statefulPrecompile); stateful {
+		precompile, active := evm.precompiles[common.Address(stack.back(1).Bytes20())]
+		if _, stateful := precompile.(statefulPrecompile); !active || stateful {
 			return GasCosts{}, ErrInvalidInPureContext
 		}
 		return callGas(evm, contract, stack, mem, memorySize)
 	}
 	jt[STATICCALL] = &staticCall
 	return jt
-}
-
-// pureJumpTable returns the instruction set of the pure context, derived from
-// the active one on first use.
-func (evm *EVM) pureJumpTable() *JumpTable {
-	if evm.pureTable == nil {
-		evm.pureTable = newPureInstructionSet(evm.table)
-	}
-	return evm.pureTable
 }

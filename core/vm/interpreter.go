@@ -188,7 +188,10 @@ func (evm *EVM) execTraced(scope *ScopeContext) (ret []byte, err error) {
 		traceContext = newOpcodeContext(scope)
 	)
 	if evm.TxContext.FrameContext.InPureContext() {
-		jumpTable = evm.pureJumpTable()
+		if evm.pureTable == nil {
+			evm.pureTable = newPureInstructionSet(evm.table)
+		}
+		jumpTable = evm.pureTable
 	}
 	if debug {
 		defer func() { // this deferred method handles exit-with-error
