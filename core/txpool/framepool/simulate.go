@@ -69,6 +69,8 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 		if len(statedb.GetCode(sender)) != 0 {
 			return nil, fmt.Errorf("%w: deploy sender already has code", ErrTraceViolation)
 		}
+		// Stricter than EIP-8141: one authorization could re-delegate a shared
+		// factory and invalidate every pending deploy through it.
 		factory := msg.Frames[prefix.DeployFrame].ResolvedTarget(sender)
 		if _, delegated := types.ParseDelegation(statedb.GetCode(factory)); delegated {
 			return nil, fmt.Errorf("%w: delegated deploy factory", ErrTraceViolation)

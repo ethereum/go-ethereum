@@ -1277,14 +1277,14 @@ func (st *stateTransition) settleGas(rules params.Rules, floorDataGas uint64) (g
 // settleFrameGas settles both dimensions from the final receipts, which
 // already reflect batch rollbacks and cross-frame refills.
 func (st *stateTransition) settleFrameGas(intrinsicGas, floorDataGas uint64) (*ExecutionResult, error) {
-	msg, context := st.msg, st.evm.FrameContext
+	msg, fc := st.msg, st.evm.FrameContext
 	executionGas, stateGas := types.FrameTxBudgetTotals(msg.Frames)
 	if math.MaxUint64-intrinsicGas < executionGas || math.MaxUint64-intrinsicGas-executionGas < stateGas {
 		return nil, ErrGasUintOverflow
 	}
 	var unusedGas, txStateGas uint64
-	for i := range context.Receipts {
-		receipt := &context.Receipts[i]
+	for i := range fc.Receipts {
+		receipt := &fc.Receipts[i]
 		limits := &msg.Frames[i].GasLimits
 		if receipt.GasUsed > limits.Execution || receipt.StateGasUsed > limits.State {
 			return nil, fmt.Errorf("frame %d gas usage exceeds its budget", i)
@@ -1333,15 +1333,15 @@ func (st *stateTransition) settleFrameGas(intrinsicGas, floorDataGas uint64) (*E
 	}
 	// The fee budget check bounds the burn by the escrow, gas used being
 	// at most max_gas.
-	if burned.Gt(context.MaxCost) {
-		return nil, fmt.Errorf("frame transaction fee exceeds collected maximum: %v > %v", burned, context.MaxCost)
+	if burned.Gt(fc.MaxCost) {
+		return nil, fmt.Errorf("frame transaction fee exceeds collected maximum: %v > %v", burned, fc.MaxCost)
 	}
-	left := new(uint256.Int).Sub(context.MaxCost, burned)
+	left := new(uint256.Int).Sub(fc.MaxCost, burned)
 	priorityFee := new(uint256.Int).SetUint64(gasUsed)
 	if _, overflow := priorityFee.MulOverflow(priorityFee, msg.GasTipCap); overflow || priorityFee.Gt(left) {
 		priorityFee.Set(left)
 	}
-	st.state.AddBalance(*context.Payer, left.Sub(left, priorityFee), tracing.BalanceIncreaseGasReturn)
+	st.state.AddBalance(*fc.Payer, left.Sub(left, priorityFee), tracing.BalanceIncreaseGasReturn)
 	if st.evm.Config.Tracer.HasGasHook() {
 		st.evm.Config.Tracer.EmitGasChange(tracing.Gas{Execution: unusedGas + refund}, tracing.Gas{}, tracing.GasChangeTxLeftOverReturned)
 	}
@@ -1349,8 +1349,8 @@ func (st *stateTransition) settleFrameGas(intrinsicGas, floorDataGas uint64) (*E
 	return &ExecutionResult{
 		UsedGas:       gasUsed,
 		MaxUsedGas:    max(gasUsedBeforeRefund, gasUsed),
-		FramePayer:    context.Payer,
-		FrameReceipts: context.Receipts,
+		FramePayer:    fc.Payer,
+		FrameReceipts: fc.Receipts,
 		GasUsage: &tracing.TxGasUsage{
 			Block:  tracing.Gas{Execution: blockExecutionGas, State: txStateGas},
 			Refund: refund,

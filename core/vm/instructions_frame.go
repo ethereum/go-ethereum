@@ -69,7 +69,7 @@ type FrameContext struct {
 	journal []frameChargeChange
 }
 
-// A refill removes the charge owner and may also reduce its receipt.
+// frameChargeChange undoes an ownership change; a refill also lowers a receipt.
 type frameChargeChange struct {
 	key    FrameChargeKey
 	owner  int    // Previous owner, or -1 if the slot wasn't charged.
@@ -100,7 +100,7 @@ func (fc *FrameContext) ProvesSecp256k1Signature(addr common.Address) bool {
 	return fc.HasClaim(types.AddressClaimKey(params.Secp256k1VerifierAddress), types.AddressClaimKey(addr), fc.SigHash)
 }
 
-// FrameContextSnapshot captures approvals and the lengths of the two journals.
+// FrameContextSnapshot captures approvals, the journal length and the receipt count.
 type FrameContextSnapshot struct {
 	approved bool
 	payer    *common.Address
@@ -113,12 +113,12 @@ func (fc *FrameContext) Snapshot() FrameContextSnapshot {
 	if fc == nil {
 		return FrameContextSnapshot{}
 	}
-	return FrameContextSnapshot{fc.SenderApproved, fc.Payer, len(fc.journal), len(fc.Receipts)}
+	return FrameContextSnapshot{approved: fc.SenderApproved, payer: fc.Payer, journal: len(fc.journal), receipts: len(fc.Receipts)}
 }
 
-// RestoreSnapshot restores a previously captured frame context: the changes
-// journaled since are undone, newest first, and the receipts appended since
-// are dropped.
+// RestoreSnapshot restores a previously captured frame context: approvals are
+// reset, the changes journaled since are undone, newest first, and the
+// receipts appended since are dropped.
 func (fc *FrameContext) RestoreSnapshot(s FrameContextSnapshot) {
 	if fc == nil {
 		return
