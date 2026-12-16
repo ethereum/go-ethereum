@@ -32,17 +32,17 @@ const (
 	txType    = 0x06
 	modeProof = 3 // the frame mode of proof frames
 
-	// Frame union selectors.
-	selectorBasic        = 0x01
-	selectorImplicit     = 0x02
-	selectorProof        = 0x03
+	selectorBasicFrame   = 0x01
 	selectorBasicPayload = 0x01
 
-	gasAmountsSize    = 16
-	basicFrameSize    = 74  // mode, flags, target, limits, value, data offset
-	implicitFrameSize = 54  // mode, flags, limits, value, data offset
-	proofFrameSize    = 106 // mode, flags, target, limits, claim, proof_length
-	payloadSize       = 136 // chain_id, nonce_keys, nonce, sender, frames, fees, blob_versioned_hashes
+	gasAmountsSize = 16
+	frameSize      = 74  // mode, flags, target, limits, value, data offset
+	payloadSize    = 136 // chain_id, nonce_keys, nonce, sender, frames, fees, blob_versioned_hashes
+
+	// A proof frame's data is its claim, key || msg, then the big-endian
+	// length of its proof.
+	claimSize     = 64
+	proofDataSize = claimSize + 4
 )
 
 // signingDomain is the EIP-6493 domain of frame transaction signature hashes.
@@ -54,25 +54,15 @@ type GasAmounts struct {
 	State     uint64
 }
 
-// ProofClaim is the claim a proof frame proves.
-type ProofClaim struct {
-	Key common.Hash
-	Msg common.Hash
-}
-
-// Frame is one option of the Frame union: a proof frame if Mode is the proof
-// mode, otherwise a frame with or without a target.
+// Frame is the BasicFrame option of the Frame union. A proof frame holds its
+// claim and the length of its proof in Data.
 type Frame struct {
 	Mode   uint8
 	Flags  uint8
-	Target *common.Address // nil for a frame that targets the sender; proof frames always have one
+	Target common.Address // the zero address means no target
 	Limits GasAmounts
-
-	Value uint256.Int // not in proof frames
-	Data  []byte      // not in proof frames
-
-	Claim       ProofClaim // proof frames only
-	ProofLength uint32     // proof frames only
+	Value  uint256.Int
+	Data   []byte
 }
 
 // Fees is the FrameTxFees container.
@@ -94,17 +84,6 @@ type Transaction struct {
 	Proofs              [][]byte
 }
 
-func (f *Frame) selector() byte {
-	switch {
-	case f.Mode == modeProof:
-		return selectorProof
-	case f.Target == nil:
-		return selectorImplicit
-	default:
-		return selectorBasic
-	}
-}
-
 func (g *GasAmounts) appendSSZ(b []byte) []byte {
 	return appendUint64(appendUint64(b, g.Execution), g.State)
 }
@@ -119,19 +98,11 @@ func (g *GasAmounts) root() [32]byte {
 }
 
 func (f *Frame) appendSSZ(b []byte) []byte {
-	sel := f.selector()
-	b = append(b, sel)
+	b = append(b, selectorBasicFrame)
 	start := len(b)
 	b = append(b, f.Mode, f.Flags)
-	if sel != selectorImplicit {
-		b = append(b, f.Target[:]...)
-	}
+	b = append(b, f.Target[:]...)
 	b = f.Limits.appendSSZ(b)
-	if sel == selectorProof {
-		b = append(b, f.Claim.Key[:]...)
-		b = append(b, f.Claim.Msg[:]...)
-		return binary.LittleEndian.AppendUint32(b, f.ProofLength)
-	}
 	b = appendUint256(b, &f.Value)
 	pos := len(b)
 	b = append(b, 0, 0, 0, 0)
@@ -140,61 +111,34 @@ func (f *Frame) appendSSZ(b []byte) []byte {
 }
 
 func (f *Frame) decode(buf []byte) error {
-	if len(buf) == 0 {
+	if len(buf) == 0 || buf[0] != selectorBasicFrame {
 		return errSelector
 	}
-	sel, body := buf[0], buf[1:]
-	switch sel {
-	case selectorProof:
-		if len(body) != proofFrameSize {
-			return errSize
-		}
-		f.Target = new(common.Address)
-		copy(f.Target[:], body[2:22])
-		f.Limits.decode(body[22:])
-		copy(f.Claim.Key[:], body[38:70])
-		copy(f.Claim.Msg[:], body[70:102])
-		f.ProofLength = binary.LittleEndian.Uint32(body[102:])
-	case selectorBasic, selectorImplicit:
-		fixed, at := basicFrameSize, 22
-		if sel == selectorImplicit {
-			fixed, at = implicitFrameSize, 2
-		}
-		parts, err := variableParts(body, fixed, fixed-4)
-		if err != nil {
-			return err
-		}
-		if sel == selectorBasic {
-			f.Target = new(common.Address)
-			copy(f.Target[:], body[2:22])
-		}
-		f.Limits.decode(body[at:])
-		f.Value.UnmarshalSSZ(body[at+gasAmountsSize : at+gasAmountsSize+32])
-		f.Data = common.CopyBytes(parts[0])
-	default:
-		return errSelector
+	body := buf[1:]
+	parts, err := variableParts(body, frameSize, frameSize-4)
+	if err != nil {
+		return err
 	}
 	f.Mode, f.Flags = body[0], body[1]
-	if (sel == selectorProof) != (f.Mode == modeProof) {
-		return errProofs
-	}
+	copy(f.Target[:], body[2:22])
+	f.Limits.decode(body[22:])
+	f.Value.UnmarshalSSZ(body[22+gasAmountsSize : 22+gasAmountsSize+32])
+	f.Data = common.CopyBytes(parts[0])
 	return nil
 }
 
 func (f *Frame) root() [32]byte {
-	mode, flags := [32]byte{f.Mode}, [32]byte{f.Flags}
-	switch f.selector() {
-	case selectorProof:
-		claim := hashPair(f.Claim.Key, f.Claim.Msg)
-		return unionRoot(selectorProof, containerRoot(0b11001111,
-			mode, flags, addressChunk(*f.Target), f.Limits.root(), [32]byte{}, [32]byte{}, claim, uint64Chunk(uint64(f.ProofLength))))
-	case selectorImplicit:
-		return unionRoot(selectorImplicit, containerRoot(0b111011,
-			mode, flags, [32]byte{}, f.Limits.root(), uint256Chunk(&f.Value), bytesRoot(f.Data)))
-	default:
-		return unionRoot(selectorBasic, containerRoot(0b111111,
-			mode, flags, addressChunk(*f.Target), f.Limits.root(), uint256Chunk(&f.Value), bytesRoot(f.Data)))
+	return unionRoot(selectorBasicFrame, containerRoot(0b111111,
+		[32]byte{f.Mode}, [32]byte{f.Flags}, addressChunk(f.Target), f.Limits.root(), uint256Chunk(&f.Value), bytesRoot(f.Data)))
+}
+
+// proofLength returns the proof length a proof frame commits to, and false if
+// the frame's data is not a claim followed by a length.
+func (f *Frame) proofLength() (uint32, bool) {
+	if len(f.Data) != proofDataSize {
+		return 0, false
 	}
+	return binary.BigEndian.Uint32(f.Data[claimSize:]), true
 }
 
 // DecodeTransaction decodes the SSZ encoding of a frame transaction, without
@@ -222,20 +166,19 @@ func DecodeTransaction(b []byte) (*Transaction, error) {
 	// Proof frames come first, and each has its proof at its own index.
 	var n int
 	for i := range tx.Frames {
-		if tx.Frames[i].Mode == modeProof {
-			if i != n {
-				return nil, errProofs
-			}
-			n++
+		f := &tx.Frames[i]
+		if f.Mode != modeProof {
+			continue
 		}
+		length, ok := f.proofLength()
+		if i != n || !ok || !f.Value.IsZero() || f.Target == (common.Address{}) ||
+			n >= len(tx.Proofs) || uint64(len(tx.Proofs[n])) != uint64(length) {
+			return nil, errProofs
+		}
+		n++
 	}
 	if len(tx.Proofs) != n {
 		return nil, errProofs
-	}
-	for i, p := range tx.Proofs {
-		if uint64(len(p)) != uint64(tx.Frames[i].ProofLength) {
-			return nil, errProofs
-		}
 	}
 	return tx, nil
 }

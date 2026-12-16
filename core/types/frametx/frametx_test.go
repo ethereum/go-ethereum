@@ -29,7 +29,7 @@ import (
 )
 
 // testdata/transaction-hash-vectors.json is assets/eip-8141/transaction-hash-vectors.json
-// of ethereum/EIPs at 2e99e89526c004c87fb17c83250ebdbaedd7c2a1.
+// of ethereum/EIPs at 03f379c364d3dd9d28fed6ccd18d18b4b2e9ab95.
 type vector struct {
 	Name           string        `json:"name"`
 	RawTransaction hexutil.Bytes `json:"rawTransaction"`
@@ -161,8 +161,18 @@ func TestDecodeInvalid(t *testing.T) {
 		{"truncated", mixed[:len(mixed)-1], errProofs},
 		{"payload selector", mutate(func(b []byte) []byte { b[8] = 0x02; return b }), errSelector},
 		{"frame selector 0", mutate(func(b []byte) []byte { b[frameStart(b, 0)] = 0; return b }), errSelector},
-		{"frame selector 4", mutate(func(b []byte) []byte { b[frameStart(b, 0)] = 4; return b }), errSelector},
+		{"frame selector 2", mutate(func(b []byte) []byte { b[frameStart(b, 0)] = 2; return b }), errSelector},
+		{"frame selector 3", mutate(func(b []byte) []byte { b[frameStart(b, 0)] = 3; return b }), errSelector},
 		{"proof frame mode", mutate(func(b []byte) []byte { b[frameStart(b, 0)+1] = 1; return b }), errProofs},
+		{"proof frame value", reencode(func(tx *Transaction) { tx.Frames[0].Value.SetUint64(1) }), errProofs},
+		{"proof frame without target", reencode(func(tx *Transaction) { tx.Frames[0].Target = common.Address{} }), errProofs},
+		{"proof frame claim only", reencode(func(tx *Transaction) { tx.Frames[0].Data = tx.Frames[0].Data[:claimSize] }), errProofs},
+		{"proof frame data byte after length", reencode(func(tx *Transaction) { tx.Frames[0].Data = append(tx.Frames[0].Data, 0) }), errProofs},
+		{"proof frame short length", reencode(func(tx *Transaction) { tx.Frames[0].Data = tx.Frames[0].Data[:proofDataSize-1] }), errProofs},
+		{"proof frame length byte order", reencode(func(tx *Transaction) {
+			d := tx.Frames[0].Data
+			d[claimSize], d[claimSize+3] = d[claimSize+3], d[claimSize]
+		}), errProofs},
 		{"missing proof", reencode(func(tx *Transaction) { tx.Proofs = tx.Proofs[:len(tx.Proofs)-1] }), errProofs},
 		{"extra proof", reencode(func(tx *Transaction) { tx.Proofs = append(tx.Proofs, nil) }), errProofs},
 		{"proof length", reencode(func(tx *Transaction) { tx.Proofs[0] = append(tx.Proofs[0], 0) }), errProofs},
