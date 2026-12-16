@@ -244,6 +244,7 @@ func TestResetReorg(t *testing.T) {
 	assertNoEvent(t, insert, "unexpected re-insertion")
 	assertLive(t, pool, tx, false)
 	addPoolTx(t, pool, tx, nil)
+	assertLive(t, pool, tx, true)
 	assertFramePoolConsistent(t, pool)
 }
 
@@ -331,27 +332,41 @@ func TestAddDuringReset(t *testing.T) {
 // again, when the new head no longer admits it, nor resurrected by its
 // simulation result, when it does. The test reserver catches a second release.
 func TestResetRemovalDuringRevalidation(t *testing.T) {
-	for _, included := range []bool{true, false} {
-		t.Run(fmt.Sprintf("included=%v", included), func(t *testing.T) {
-			pool, chain, other := setupFramePool(t, 10, nil)
-			tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
-			addPoolTx(t, pool, tx, nil)
-			old := chain.CurrentBlock()
-			next := chain.extend(old, 101, nil, nil, func(s *state.StateDB) {
-				if included {
-					s.SetNonce(poolAddress(t, 1), 1, tracing.NonceChangeUnspecified)
+	for _, action := range []string{"clear", "close", "raise tip"} {
+		for _, included := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/included=%v", action, included), func(t *testing.T) {
+				pool, chain, other := setupFramePool(t, 10, nil)
+				tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
+				addPoolTx(t, pool, tx, nil)
+				old := chain.CurrentBlock()
+				next := chain.extend(old, 101, nil, nil, func(s *state.StateDB) {
+					if included {
+						s.SetNonce(poolAddress(t, 1), 1, tracing.NonceChangeUnspecified)
+					}
+				})
+				entered, release := chain.pauseStateAt(next.Root)
+				done := make(chan struct{})
+				go func() {
+					pool.Reset(old, next)
+					close(done)
+				}()
+				<-entered // Reset took its snapshot of the pool.
+				switch action {
+				case "clear":
+					pool.Clear()
+				case "close":
+					if err := pool.Close(); err != nil {
+						t.Error(err)
+					}
+				case "raise tip":
+					pool.SetGasTip(big.NewInt(3))
 				}
+				close(release)
+				<-done
+				assertLive(t, pool, tx, false)
+				assertReleased(t, other, poolAddress(t, 1))
+				assertFramePoolConsistent(t, pool)
 			})
-			entered, release := chain.pauseStateAt(next.Root)
-			done := make(chan struct{})
-			go func() { pool.Reset(old, next); close(done) }()
-			<-entered // Reset took its snapshot of the pool.
-			pool.Clear()
-			close(release)
-			<-done
-			assertLive(t, pool, tx, false)
-			assertReleased(t, other, poolAddress(t, 1))
-			assertFramePoolConsistent(t, pool)
-		})
+		}
 	}
 }
