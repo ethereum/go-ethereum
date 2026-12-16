@@ -29,7 +29,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/core/vm/program"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -37,9 +36,8 @@ import (
 )
 
 // extend creates either branch of a synthetic chain. Every snapshot has a unique
-// root, including competing blocks at the same height. A nil access list models
-// unavailable BAL data; an empty constructed list models an unrelated block.
-func (c *testBlockChain) extend(parent *types.Header, timestamp uint64, txs []*types.Transaction, accesses *bal.ConstructionBlockAccessList, change func(*state.StateDB)) *types.Header {
+// root, including competing blocks at the same height.
+func (c *testBlockChain) extend(parent *types.Header, timestamp uint64, change func(*state.StateDB)) *types.Header {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 	next := types.CopyHeader(parent)
@@ -51,14 +49,7 @@ func (c *testBlockChain) extend(parent *types.Header, timestamp uint64, txs []*t
 	if change != nil {
 		change(statedb)
 	}
-	block := types.NewBlockWithHeader(next).WithBody(types.Body{Transactions: txs})
-	if accesses != nil {
-		list := accesses.ToEncodingObj()
-		hash := list.Hash()
-		next.BlockAccessListHash = &hash
-		block = types.NewBlockWithHeader(next).WithBody(types.Body{Transactions: txs}).WithAccessList(list)
-	}
-	c.states[next.Root], c.blocks[next.Hash()], c.head = statedb, block, next
+	c.states[next.Root], c.head = statedb, next
 	return next
 }
 
@@ -70,7 +61,6 @@ func assertSimulations(t *testing.T, p *FramePool, want uint64) {
 }
 
 // Even a change outside the sender and payer can invalidate an approval.
-// Use an empty block access list to ensure the head state is authoritative.
 func TestResetValidation(t *testing.T) {
 	sender, helper := poolAddress(t, 1), poolAddress(t, 20)
 	slot := common.HexToHash("0x42")
@@ -100,7 +90,7 @@ func TestResetValidation(t *testing.T) {
 			tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
 			addPoolTx(t, pool, tx, nil)
 			old := chain.CurrentBlock()
-			pool.Reset(old, chain.extend(old, 101, nil, bal.NewConstructionBlockAccessList(), test.change))
+			pool.Reset(old, chain.extend(old, 101, test.change))
 			assertLive(t, pool, tx, false)
 			assertReleased(t, other, sender)
 			assertFramePoolConsistent(t, pool)
@@ -138,7 +128,7 @@ func TestResetPayerChanges(t *testing.T) {
 		{balance, 10},
 		{nil, 1},
 	} {
-		next := chain.extend(old, old.Time+1, nil, nil, func(s *state.StateDB) {
+		next := chain.extend(old, old.Time+1, func(s *state.StateDB) {
 			if round.balance != nil {
 				s.SetBalance(sponsor, round.balance, tracing.BalanceChangeUnspecified)
 			} else {
@@ -162,7 +152,7 @@ func TestResetPayerChanges(t *testing.T) {
 }
 
 // EIP-8151: ECRECOVER no longer answers once the owner disables its key.
-func TestSelectiveResetOwnerCode(t *testing.T) {
+func TestResetOwnerCode(t *testing.T) {
 	owner, ownerKey := poolAddress(t, 3), poolKey(t, 3)
 	hash := crypto.Keccak256Hash([]byte("owner approves"))
 	sig, err := crypto.Sign(hash[:], ownerKey)
@@ -185,9 +175,7 @@ func TestSelectiveResetOwnerCode(t *testing.T) {
 
 	// Even an unrelated change must replay the prefix, not evict it.
 	old := chain.CurrentBlock()
-	accesses := bal.NewConstructionBlockAccessList()
-	accesses.CodeChange(poolAddress(t, 4), 1, types.AddressToEIP7851Delegation(poolAddress(t, 2)))
-	next := chain.extend(old, 101, nil, accesses, func(s *state.StateDB) {
+	next := chain.extend(old, 101, func(s *state.StateDB) {
 		s.SetCode(poolAddress(t, 4), types.AddressToEIP7851Delegation(poolAddress(t, 2)), tracing.CodeChangeUnspecified)
 	})
 	pool.Reset(old, next)
@@ -195,9 +183,7 @@ func TestSelectiveResetOwnerCode(t *testing.T) {
 	assertLive(t, pool, tx, true)
 
 	// The owner disabling its key fails the verifier.
-	accesses = bal.NewConstructionBlockAccessList()
-	accesses.CodeChange(owner, 1, types.AddressToEIP7851Delegation(poolAddress(t, 2)))
-	last := chain.extend(next, 102, nil, accesses, func(s *state.StateDB) {
+	last := chain.extend(next, 102, func(s *state.StateDB) {
 		s.SetCode(owner, types.AddressToEIP7851Delegation(poolAddress(t, 2)), tracing.CodeChangeUnspecified)
 	})
 	pool.Reset(next, last)
@@ -214,11 +200,11 @@ func TestResetExpiry(t *testing.T) {
 	addPoolTx(t, pool, tx, nil)
 	assertSimulations(t, pool, 1)
 	old := chain.CurrentBlock()
-	next := chain.extend(old, deadline, nil, nil, nil)
+	next := chain.extend(old, deadline, nil)
 	pool.Reset(old, next)
 	assertSimulations(t, pool, 1)
 	assertLive(t, pool, tx, true)
-	last := chain.extend(next, deadline+1, nil, nil, nil)
+	last := chain.extend(next, deadline+1, nil)
 	pool.Reset(next, last)
 	assertSimulations(t, pool, 0)
 	assertLive(t, pool, tx, false)
@@ -232,14 +218,14 @@ func TestResetReorg(t *testing.T) {
 	tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
 	addPoolTx(t, pool, tx, nil)
 	ancestor := chain.CurrentBlock()
-	old := chain.extend(ancestor, 101, []*types.Transaction{tx}, nil, func(s *state.StateDB) {
+	old := chain.extend(ancestor, 101, func(s *state.StateDB) {
 		s.SetNonce(poolAddress(t, 1), 1, tracing.NonceChangeUnspecified)
 	})
 	pool.Reset(ancestor, old)
 	assertLive(t, pool, tx, false)
 	assertReleased(t, other, poolAddress(t, 1))
 	discover, insert := subscribeEvents(t, pool, 1)
-	pool.Reset(old, chain.extend(ancestor, 102, nil, nil, nil))
+	pool.Reset(old, chain.extend(ancestor, 102, nil))
 	assertNoEvent(t, discover, "unexpected discovery")
 	assertNoEvent(t, insert, "unexpected re-insertion")
 	assertLive(t, pool, tx, false)
@@ -259,12 +245,10 @@ func TestResetAfterFailedState(t *testing.T) {
 	addPoolTx(t, pool, invalidated, nil)
 	assertSimulations(t, pool, 2)
 	old := chain.CurrentBlock()
-	accesses := bal.NewConstructionBlockAccessList()
-	accesses.NonceChange(poolAddress(t, 2), 1, 1)
-	skipped := chain.extend(old, 101, nil, accesses, func(s *state.StateDB) {
+	skipped := chain.extend(old, 101, func(s *state.StateDB) {
 		s.SetNonce(poolAddress(t, 2), 1, tracing.NonceChangeUnspecified)
 	})
-	next := chain.extend(skipped, 102, nil, bal.NewConstructionBlockAccessList(), nil)
+	next := chain.extend(skipped, 102, nil)
 	chain.lock.Lock()
 	delete(chain.states, skipped.Root)
 	chain.lock.Unlock()
@@ -301,9 +285,7 @@ func TestAddDuringReset(t *testing.T) {
 	old := chain.CurrentBlock()
 	balance := new(uint256.Int).Add(existing.FrameMaxFee(), late.FrameMaxFee())
 	balance.Sub(balance, uint256.NewInt(1))
-	accesses := bal.NewConstructionBlockAccessList()
-	accesses.BalanceChange(1, poolAddress(t, 20), balance)
-	next := chain.extend(old, 101, nil, accesses, func(s *state.StateDB) {
+	next := chain.extend(old, 101, func(s *state.StateDB) {
 		s.SetBalance(poolAddress(t, 20), balance, tracing.BalanceChangeUnspecified)
 	})
 	entered, release := chain.pauseStateAt(next.Root)
@@ -339,7 +321,7 @@ func TestResetRemovalDuringRevalidation(t *testing.T) {
 				tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
 				addPoolTx(t, pool, tx, nil)
 				old := chain.CurrentBlock()
-				next := chain.extend(old, 101, nil, nil, func(s *state.StateDB) {
+				next := chain.extend(old, 101, func(s *state.StateDB) {
 					if included {
 						s.SetNonce(poolAddress(t, 1), 1, tracing.NonceChangeUnspecified)
 					}
