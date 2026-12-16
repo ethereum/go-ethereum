@@ -45,6 +45,7 @@ var (
 	errClockWarp        = errors.New("reply deadline too far in the future")
 	errClosed           = errors.New("socket closed")
 	errLowPort          = errors.New("low port")
+	errNotInNetRestrict = errors.New("not contained in netrestrict list")
 	errNoUDPEndpoint    = errors.New("node has no UDP endpoint")
 )
 
@@ -616,7 +617,7 @@ func (t *UDPv4) nodeFromRPC(sender netip.AddrPort, rn v4wire.Node) (*enode.Node,
 		return nil, err
 	}
 	if t.netrestrict != nil && !t.netrestrict.Contains(rn.IP) {
-		return nil, errors.New("not contained in netrestrict list")
+		return nil, errNotInNetRestrict
 	}
 	key, err := v4wire.DecodePubkey(crypto.S256(), rn.ID)
 	if err != nil {
@@ -678,6 +679,14 @@ func (t *UDPv4) verifyPing(h *packetHandlerV4, from netip.AddrPort, fromID enode
 
 	if v4wire.Expired(req.Expiration) {
 		return errExpired
+	}
+	// The sender endpoint becomes the node's endpoint in handlePing, so it must
+	// pass the same checks as nodes received in NEIGHBORS responses.
+	if from.Port() <= 1024 {
+		return errLowPort
+	}
+	if t.netrestrict != nil && !t.netrestrict.ContainsAddr(from.Addr()) {
+		return errNotInNetRestrict
 	}
 	senderKey, err := v4wire.DecodePubkey(crypto.S256(), fromKey)
 	if err != nil {
