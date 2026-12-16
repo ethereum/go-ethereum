@@ -110,10 +110,8 @@ func newQUICListener(addr string, tlsConf *tls.Config, limit quicListenerLimits)
 		ConnContext: func(ctx context.Context, info *quic.ClientInfo) (context.Context, error) {
 			// address check
 			ip := netutil.AddrAddr(info.RemoteAddr)
-			if limit.check != nil {
-				if err := limit.check(ip); err != nil {
-					return nil, err
-				}
+			if err := limit.check(ip); err != nil {
+				return nil, err
 			}
 			// maximum connections, including the ones which
 			// are in handshake step
