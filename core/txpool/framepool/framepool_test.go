@@ -363,55 +363,19 @@ func TestForgedAdmissionAndReplacement(t *testing.T) {
 	pool, _, other := setupFramePool(t, 10, nil)
 	victim := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
 	addPoolTx(t, pool, victim, nil)
-	for _, tc := range []struct {
-		name    string
-		corrupt bool
-		want    error
-	}{
-		{"invalid proof", true, core.ErrFrameTxInvalidExecution},
-		{"valid attacker proof without sender approval", false, core.ErrFrameTxInvalidExecution},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			forged := signedPoolTx(t, 2, 0, 0, 40, 4, nil, func(tx *types.FrameTx) { tx.Sender = poolAddress(t, 1) })
-			if tc.corrupt {
-				forged = forgeProof(forged)
-			}
-			addPoolTx(t, pool, forged, tc.want)
-			assertLive(t, pool, victim, true)
-			assertFramePoolConsistent(t, pool)
-
-			// The same forgery for an unpooled sender must never acquire a hold.
-			fresh := signedPoolTx(t, 2, 0, 0, 40, 4, nil, func(tx *types.FrameTx) { tx.Sender = poolAddress(t, 3) })
-			if tc.corrupt {
-				fresh = forgeProof(fresh)
-			}
-			addPoolTx(t, pool, fresh, tc.want)
-			assertReleased(t, other, poolAddress(t, 3))
+	// Neither a bad proof nor a valid one for the wrong signer can
+	// displace a pending sender or acquire a fresh sender's hold.
+	for _, sender := range []int{1, 3} {
+		attack := signedPoolTx(t, 2, 0, 0, 40, 4, nil, func(tx *types.FrameTx) {
+			tx.Sender = poolAddress(t, sender)
 		})
+		for _, tx := range []*types.Transaction{forgeProof(attack), attack} {
+			addPoolTx(t, pool, tx, core.ErrFrameTxInvalidExecution)
+			assertLive(t, pool, victim, true)
+			assertReleased(t, other, poolAddress(t, 3))
+			assertFramePoolConsistent(t, pool)
+		}
 	}
-}
-
-func TestOneSenderAndReplacementFees(t *testing.T) {
-	pool, _, other := setupFramePool(t, 10, nil)
-	initial := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
-	addPoolTx(t, pool, initial, nil)
-	addPoolTx(t, pool, initial, txpool.ErrAlreadyKnown)
-	addPoolTx(t, pool, signedPoolTx(t, 1, 0, 1, 22, 3, nil, nil), ErrSenderPending)
-	for _, fees := range [][2]uint64{{22, 2}, {20, 3}, {21, 3}} {
-		addPoolTx(t, pool, signedPoolTx(t, 1, 0, 0, fees[0], fees[1], nil, nil), txpool.ErrReplaceUnderpriced)
-		assertLive(t, pool, initial, true)
-	}
-	replacement := signedPoolTx(t, 1, 0, 0, 22, 3, nil, nil)
-	addPoolTx(t, pool, replacement, nil)
-	assertLive(t, pool, initial, false)
-	assertLive(t, pool, replacement, true)
-	if err := other.Hold(poolAddress(t, 1)); !errors.Is(err, txpool.ErrAlreadyReserved) {
-		t.Fatalf("replacement lost sender hold: %v", err)
-	}
-	if pending, queued := pool.Stats(); pending != 1 || queued != 0 || pool.Nonce(poolAddress(t, 1)) != 1 {
-		t.Fatalf("one-sender stats: pending=%d queued=%d", pending, queued)
-	}
-	assertFramePoolConsistent(t, pool)
 }
 
 func TestPayerReplacementAccounting(t *testing.T) {
@@ -802,33 +766,18 @@ func TestCheckedPayerCostAndExposure(t *testing.T) {
 	pool, _, other := setupFramePool(t, 10, func(s *state.StateDB) {
 		s.SetBalance(poolAddress(t, 20), max, tracing.BalanceChangeUnspecified)
 	})
-	first := signedPoolTx(t, 1, 20, 0, 20, 2, nil, func(tx *types.FrameTx) {
-		tx.Fees.MaxFee = budget
-	})
+	tx := func(sender int, fee *uint256.Int) *types.Transaction {
+		return signedPoolTx(t, sender, 20, 0, 20, 2, nil, func(tx *types.FrameTx) { tx.Fees.MaxFee = fee })
+	}
+	first := tx(1, budget)
 	addPoolTx(t, pool, first, nil)
-	// Each tx is individually solvent, but summing them overflows uint256.
-	second := signedPoolTx(t, 2, 20, 0, 20, 2, nil, func(tx *types.FrameTx) {
-		tx.Fees.MaxFee = budget
-	})
-	addPoolTx(t, pool, second, core.ErrInsufficientFunds)
-	overflow := signedPoolTx(t, 3, 20, 0, 20, 2, nil, func(tx *types.FrameTx) {
-		tx.Fees.MaxFee = max
-	})
-	addPoolTx(t, pool, overflow, core.ErrInsufficientFunds)
+	// Individually solvent, but the sum overflows uint256.
+	addPoolTx(t, pool, tx(2, budget), core.ErrInsufficientFunds)
+	addPoolTx(t, pool, tx(3, max), core.ErrInsufficientFunds)
 	assertLive(t, pool, first, true)
 	assertReleased(t, other, poolAddress(t, 2))
 	assertReleased(t, other, poolAddress(t, 3))
 	assertFramePoolConsistent(t, pool)
-}
-
-func TestReplacementFractionalBump(t *testing.T) {
-	pool, _, _ := setupFramePool(t, 10, nil)
-	first := signedPoolTx(t, 1, 0, 0, 101, 10, nil, nil)
-	addPoolTx(t, pool, first, nil)
-	// 111/101 is less than a 10% fee-cap increase; don't round down.
-	addPoolTx(t, pool, signedPoolTx(t, 1, 0, 0, 111, 11, nil, nil), txpool.ErrReplaceUnderpriced)
-	assertLive(t, pool, first, true)
-	addPoolTx(t, pool, signedPoolTx(t, 1, 0, 0, 112, 11, nil, nil), nil)
 }
 
 func TestConcurrentPayerAdmission(t *testing.T) {
@@ -868,50 +817,51 @@ func TestConcurrentPayerAdmission(t *testing.T) {
 }
 
 func TestAdmissionCheapPoolRejections(t *testing.T) {
+	pool, chain, other := setupFramePool(t, 1, nil)
+	initial := signedPoolTx(t, 1, 0, 0, 101, 10, nil, nil)
+	addPoolTx(t, pool, initial, nil)
+	chain.setHook(func(common.Hash) { t.Fatal("cheap rejection opened a simulation state") })
+	events, _ := subscribeEvents(t, pool, 1)
+	addPoolTx(t, pool, initial, txpool.ErrAlreadyKnown)
 	deadline := uint64(101)
-	for _, tc := range []struct {
-		name            string
+	for _, test := range []struct {
 		sender          int
 		nonce, fee, tip uint64
 		deadline        *uint64
 		want            error
 	}{
-		{name: "known", want: txpool.ErrAlreadyKnown},
-		{"replacement fee cap", 1, 0, 21, 3, nil, txpool.ErrReplaceUnderpriced},
-		{"replacement tip", 1, 0, 22, 2, nil, txpool.ErrReplaceUnderpriced},
-		{"sender nonce", 1, 1, 22, 3, nil, ErrSenderPending},
-		{"capacity tip", 2, 0, 20, 1, nil, txpool.ErrUnderpriced},
-		{"capacity equal priority", 2, 0, 20, 2, nil, txpool.ErrUnderpriced},
-		{"capacity expiry", 2, 0, 100, 20, &deadline, txpool.ErrUnderpriced},
+		{1, 1, 112, 11, nil, ErrSenderPending},
+		{1, 0, 112, 10, nil, txpool.ErrReplaceUnderpriced},
+		{1, 0, 101, 11, nil, txpool.ErrReplaceUnderpriced},
+		{1, 0, 111, 11, nil, txpool.ErrReplaceUnderpriced}, // Less than a 10% increase.
+		{2, 0, 101, 9, nil, txpool.ErrUnderpriced},
+		{2, 0, 101, 10, nil, txpool.ErrUnderpriced},
+		{2, 0, 101, 20, &deadline, txpool.ErrUnderpriced},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			pool, chain, other := setupFramePool(t, 1, nil)
-			victim := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
-			addPoolTx(t, pool, victim, nil)
-			tx := victim // The known case resubmits the victim itself.
-			if tc.want != txpool.ErrAlreadyKnown {
-				tx = forgeProof(signedPoolTx(t, tc.sender, 0, tc.nonce, tc.fee, tc.tip, tc.deadline, nil))
-				// The standalone interface still verifies claims instead of
-				// consulting replacement or capacity policy.
-				if err := pool.ValidateTxBasics(tx); !errors.Is(err, core.ErrFrameTxInvalidExecution) {
-					t.Fatalf("ValidateTxBasics got %v, want invalid claim", err)
-				}
-			}
-			var statesOpened int
-			chain.setHook(func(common.Hash) { statesOpened++ })
-			events := make(chan core.NewTxsEvent, 1)
-			sub := pool.SubscribeTransactions(events, false)
-			defer sub.Unsubscribe()
-			addPoolTx(t, pool, tx, tc.want)
-			if statesOpened != 0 {
-				t.Fatalf("cheap rejection opened %d simulation states", statesOpened)
-			}
-			assertNoEvent(t, events, "cheap rejection emitted acceptance")
-			assertLive(t, pool, victim, true)
-			assertReleased(t, other, poolAddress(t, 2))
-			assertFramePoolConsistent(t, pool)
-		})
+		tx := signedPoolTx(t, test.sender, 0, test.nonce, test.fee, test.tip, test.deadline, nil)
+		forged := forgeProof(tx)
+		if err := pool.ValidateTxBasics(forged); !errors.Is(err, core.ErrFrameTxInvalidExecution) {
+			t.Fatalf("stateless validation skipped proof: %v", err)
+		}
+		addPoolTx(t, pool, forged, test.want)
+		addPoolTx(t, pool, tx, test.want)
+		assertNoEvent(t, events, "cheap rejection emitted acceptance")
+		assertLive(t, pool, initial, true)
+		assertReleased(t, other, poolAddress(t, 2))
+		assertFramePoolConsistent(t, pool)
 	}
+	chain.setHook(nil)
+	replacement := signedPoolTx(t, 1, 0, 0, 112, 11, nil, nil)
+	addPoolTx(t, pool, replacement, nil)
+	assertLive(t, pool, initial, false)
+	assertLive(t, pool, replacement, true)
+	if err := other.Hold(poolAddress(t, 1)); !errors.Is(err, txpool.ErrAlreadyReserved) {
+		t.Fatalf("replacement lost sender hold: %v", err)
+	}
+	if pending, queued := pool.Stats(); pending != 1 || queued != 0 || pool.Nonce(poolAddress(t, 1)) != 1 {
+		t.Fatalf("one-sender stats: pending=%d queued=%d", pending, queued)
+	}
+	assertFramePoolConsistent(t, pool)
 }
 
 // Pool policy rechecked at commit can reject a candidate after its prefix ran.

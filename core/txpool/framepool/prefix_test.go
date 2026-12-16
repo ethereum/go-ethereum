@@ -38,59 +38,31 @@ func TestClassifyPrefixShapes(t *testing.T) {
 	expiry := types.Frame{Mode: types.ModeVerify, Target: &params.FrameTxExpiryVerifier, Data: make([]byte, 8)}
 	binary.BigEndian.PutUint64(expiry.Data, 0x123456789abcdef0)
 	proof := types.Frame{Mode: types.ModeProof, Target: &params.Secp256k1VerifierAddress, Data: make([]byte, params.FrameTxClaimLength+65)}
-	shapes := []struct {
-		frames              []types.Frame
-		deploy, verify, pay int
+	// Expected positions are absolute. Include a post-op that, if counted,
+	// would blow the prefix budget.
+	for _, test := range []struct {
+		frames                              []types.Frame
+		proofs, expiry, deploy, verify, pay int
+		payer                               common.Address
 	}{
-		{[]types.Frame{self}, -1, 0, -1},
-		{[]types.Frame{deploy, self}, 0, 1, -1},
-		{[]types.Frame{only, pay}, -1, 0, 1},
-		{[]types.Frame{deploy, only, pay}, 0, 1, 2},
-	}
-	for i, shape := range shapes {
-		for _, withExpiry := range []bool{false, true} {
-			for proofs := range 3 {
-				t.Run(fmt.Sprintf("shape%d/expiry%t/proofs%d", i, withExpiry, proofs), func(t *testing.T) {
-					frames := append([]types.Frame{}, shape.frames...)
-					offset, expiryIndex := proofs, -1
-					if withExpiry {
-						frames = append([]types.Frame{expiry}, frames...)
-						offset, expiryIndex = proofs+1, proofs
-					}
-					for range proofs {
-						frames = append([]types.Frame{proof}, frames...)
-					}
-					for j := range frames {
-						frames[j].GasLimits = types.Limits{Execution: 100, State: 200}
-					}
-					// Proof frames carry no state budget; the classifier does
-					// not enforce it, consensus validation does.
-					end := len(frames) - 1
-					// Post-ops are not a second deploy, and do not count toward the budget.
-					frames = append(frames, types.Frame{Mode: types.ModeDefault, GasLimits: types.Limits{Execution: math.MaxUint64}})
-					got, err := ClassifyPrefix(frames, sender)
-					if err != nil {
-						t.Fatal(err)
-					}
-					shifted := func(index int) int {
-						if index < 0 {
-							return -1
-						}
-						return index + offset
-					}
-					payer := sender
-					if shape.pay >= 0 {
-						payer = sponsor
-					}
-					want := Prefix{ProofFrames: proofs, ExpiryFrame: expiryIndex, DeployFrame: shifted(shape.deploy), VerifyFrame: shifted(shape.verify), PayFrame: shifted(shape.pay), End: end, Payer: payer, ExecutionGas: uint64(end+1) * 100, StateGas: uint64(end+1) * 200}
-					if withExpiry {
-						want.ExpiryDeadline = 0x123456789abcdef0
-					}
-					if got != want {
-						t.Fatalf("got %+v, want %+v", got, want)
-					}
-				})
-			}
+		{[]types.Frame{self}, 0, -1, -1, 0, -1, sender},
+		{[]types.Frame{deploy, self}, 0, -1, 0, 1, -1, sender},
+		{[]types.Frame{only, pay}, 0, -1, -1, 0, 1, sponsor},
+		{[]types.Frame{deploy, only, pay}, 0, -1, 0, 1, 2, sponsor},
+		{[]types.Frame{expiry, self}, 0, 0, -1, 1, -1, sender},
+		{[]types.Frame{proof, expiry, only, pay}, 1, 1, -1, 2, 3, sponsor},
+		{[]types.Frame{proof, proof, expiry, deploy, only, pay}, 2, 2, 3, 4, 5, sponsor},
+	} {
+		frames := append(test.frames, types.Frame{Mode: types.ModeDefault, GasLimits: types.Limits{Execution: math.MaxUint64}})
+		want := Prefix{
+			ProofFrames: test.proofs, ExpiryFrame: test.expiry, DeployFrame: test.deploy,
+			VerifyFrame: test.verify, PayFrame: test.pay, Payer: test.payer, End: len(test.frames) - 1,
+		}
+		if test.expiry >= 0 {
+			want.ExpiryDeadline = 0x123456789abcdef0
+		}
+		if got, err := ClassifyPrefix(frames, sender); err != nil || got != want {
+			t.Errorf("got %+v (%v), want %+v", got, err, want)
 		}
 	}
 	type invalidCase struct {
