@@ -51,9 +51,8 @@ const (
 	dependencyCode
 )
 
-// dependencies stores keys only. Each field is independently invalidated by
-// block access list changes; read and written storage slots are always in the
-// sender's account.
+// dependencies holds the state keys a prefix read. Storage slots are always the
+// sender's.
 type dependencies struct {
 	accounts map[common.Address]accountFields
 	slots    map[common.Hash]struct{}
@@ -63,10 +62,8 @@ func (d *dependencies) add(address common.Address, fields accountFields) {
 	d.accounts[address] |= fields
 }
 
-// codeReads records every account whose code the EVM resolves while the
-// prefix executes as a code dependency: the targets it calls, the delegates
-// it follows, and the accounts a state-reading precompile inspects — with
-// EIP-8151, the owner ECRECOVER recovers, whose code decides the result.
+// codeReads records every account whose code the EVM resolves as a code
+// dependency, including the owner an EIP-8151 ECRECOVER inspects.
 type codeReads struct {
 	vm.StateDB
 	deps *dependencies
@@ -229,18 +226,15 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 				if frame != prefix.DeployFrame {
 					reject("creation outside deploy frame")
 				}
-				// A creator unable to afford the endowment fails the creation
-				// without entering it, which would leave its balance an
-				// unrecorded input.
+				// An unaffordable endowment fails the creation without
+				// entering it, leaving the balance an unrecorded input.
 				if stack := scope.StackData(); len(stack) > 0 && !stack[len(stack)-1].IsZero() {
 					reject("value-bearing call or creation")
 				}
-				// A creation fails its precheck, before entering, at the
-				// creator's maximum nonce. Nonces grow by one per creation,
-				// transaction or authorization, so no block advances one by
-				// creatorNonceMargin; only creators this close to the limit
-				// depend on their nonce. Shared CREATE2 factories, whose nonce
-				// every deployment bumps, otherwise stay untracked.
+				// A creation fails before entering at the creator's maximum
+				// nonce. No block advances a nonce by creatorNonceMargin, so
+				// only creators this close to the limit depend on theirs, and
+				// shared factories stay untracked.
 				if creator := scope.Address(); math.MaxUint64-statedb.GetNonce(creator) <= creatorNonceMargin {
 					deps.add(creator, dependencyNonce)
 				}
@@ -271,12 +265,10 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 			}
 		},
 		// Stricter than the pinned EIP-8141 trace rules, like ERC-7562 OP-020:
-		// execution gas depends on the block author, whose account is warm
-		// during inclusion (EIP-3651) but not during simulation, so a prefix
-		// observing gas may pass here and fail for some builders. GAS is
-		// banned except before *CALL; a nested frame running out of gas and
-		// FRAMEPARAM's gas usage of an earlier frame are the other channels.
-		// A failed top-level frame already rejects the prefix.
+		// the author's account is warm during inclusion (EIP-3651) but not here,
+		// so observed gas may differ by builder. A nested out-of-gas is one such
+		// observation, as are GAS, except before *CALL, and an earlier frame's
+		// FRAMEPARAM gas usage.
 		OnExit: func(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
 			if depth >= 1 && (errors.Is(err, vm.ErrOutOfGas) || errors.Is(err, vm.ErrCodeStoreOutOfGas)) {
 				reject("out of gas in nested call")
