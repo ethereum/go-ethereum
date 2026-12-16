@@ -20,13 +20,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"errors"
 	"io"
 	"net"
-	"net/http"
-	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -36,8 +32,6 @@ import (
 	"github.com/ethereum/go-ethereum/p2p/enr"
 	"github.com/ethereum/go-ethereum/p2p/quic"
 	"github.com/ethereum/go-ethereum/rlp"
-	quicgo "github.com/quic-go/quic-go"
-	"github.com/quic-go/webtransport-go"
 )
 
 func newTestQUICListener(t *testing.T) *quicListener {
@@ -58,37 +52,10 @@ func newTestQUICListener(t *testing.T) *quicListener {
 // dialQUICBrowser opens a WebTransport session like a browser, announcing the
 // capabilities in the CONNECT request.
 func dialQUICBrowser(ctx context.Context, ln *quicListener, caps ...string) (*quic.Conn, error) {
-	rot, err := quic.NewCertRotator(log.Root())
+	conn, err := quic.DialWebTransport(ctx, ln.Addr().String(), caps)
 	if err != nil {
 		return nil, err
 	}
-	var qc *quicgo.Conn
-	wd := &webtransport.Dialer{
-		TLSClientConfig: quic.NewTLSConfig(rot),
-		QUICConfig:      quicConfig,
-		DialAddr: func(ctx context.Context, addr string, tlsConf *tls.Config, conf *quicgo.Config) (*quicgo.Conn, error) {
-			var err error
-			qc, err = quicgo.DialAddrEarly(ctx, addr, tlsConf, conf)
-			return qc, err
-		},
-	}
-	var protos []string
-	for _, c := range caps {
-		protos = append(protos, strconv.Quote(c))
-	}
-	hdr := http.Header{}
-	hdr.Set("WT-Available-Protocols", strings.Join(protos, ", "))
-	_, sess, err := wd.Dial(ctx, "https://"+ln.Addr().String()+quicWTPath, hdr)
-	if err != nil {
-		return nil, err
-	}
-	str, err := sess.AcceptStream(ctx)
-	if err != nil {
-		sess.CloseWithError(0, "")
-		return nil, err
-	}
-	conn := quic.NewConn(qc)
-	conn.SetSession(sess, str, nil)
 	return conn, conn.WaitSession()
 }
 

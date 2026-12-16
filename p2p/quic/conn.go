@@ -19,19 +19,35 @@ package quic
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
+	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
+	"github.com/dunglas/httpsfv"
 	"github.com/ethereum/go-ethereum/p2p/enode"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/golang/snappy"
 	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 	"github.com/quic-go/webtransport-go"
 )
+
+// quicConnectTimeout is the time a client has to send its CONNECT request after
+// the QUIC connection is established.
+const quicConnectTimeout = 2 * time.Second
+
+const handshakeTimeout = 5 * time.Second
+
+// quicWTPath is the HTTP path browsers and nodes use to open a WebTransport
+// session to a devp2p node.
+const quicWTPath = "/devp2p"
 
 const quicMaxMsgSize = (1 << 24) - 1
 
@@ -85,15 +101,150 @@ func (c *Conn) CloseWithError(code quic.ApplicationErrorCode, reason string) err
 func (c *Conn) LocalAddr() net.Addr  { return c.qconn.LocalAddr() }
 func (c *Conn) RemoteAddr() net.Addr { return c.qconn.RemoteAddr() }
 
-// NewConn wraps an accepted QUIC connection.
-func NewConn(qconn *quic.Conn) *Conn {
+// NewServerConn wraps an accepted QUIC connection.
+func NewServerConn(ctx context.Context, qconn *quic.Conn) *Conn {
+	c := newConn(qconn)
+	go c.serveWebtransport(ctx)
+	return c
+}
+
+func newConn(qconn *quic.Conn) *Conn {
 	return &Conn{qconn: qconn, pending: make(chan pendingSession, 1)}
 }
 
-// SetSession hands the WebTransport session, its message stream and the
+// serveWebtransport runs HTTP/3 on the connection until it is closed.
+// In WebTransport, CONNECT message is the only HTTP/3 request that client sends.
+func (c *Conn) serveWebtransport(ctx context.Context) {
+	// close the quic connection if the listener is stopped
+	stop := context.AfterFunc(ctx, func() { c.qconn.CloseWithError(0, "") })
+	defer stop()
+
+	h3 := &http3.Server{}
+	webtransport.ConfigureHTTP3Server(h3)
+	h := &quicSessionHandler{
+		conn: c,
+		wt: &webtransport.Server{
+			H3:          h3,
+			CheckOrigin: func(*http.Request) bool { return true },
+		},
+		timer: time.AfterFunc(quicConnectTimeout, func() {
+			c.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeGeneralProtocolError), "CONNECT timeout")
+		}),
+	}
+	defer h.timer.Stop()
+	h3.Handler = http.HandlerFunc(h.handleSession)
+	h.wt.ServeQUICConn(c.qconn)
+}
+
+// quicSessionHandler handles a single QUIC connection's CONNECT request.
+type quicSessionHandler struct {
+	conn  *Conn
+	wt    *webtransport.Server
+	timer *time.Timer
+}
+
+// handleSession upgrades an HTTP/3 request to a WebTransport session and opens
+// a message stream.
+func (h *quicSessionHandler) handleSession(w http.ResponseWriter, r *http.Request) {
+	if !h.timer.Stop() {
+		h.conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeGeneralProtocolError), "multiple CONNECT requests")
+		return
+	}
+	if r.URL.Path != quicWTPath {
+		h.conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeGeneralProtocolError), "invalid CONNECT request")
+		return
+	}
+	caps, err := readConnect(r)
+	if err != nil {
+		h.conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeGeneralProtocolError), "invalid CONNECT request")
+		return
+	}
+	sess, err := h.wt.Upgrade(w, r)
+	if err != nil {
+		h.conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeGeneralProtocolError), "upgrade failed")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), handshakeTimeout)
+	defer cancel()
+	str, err := sess.OpenStreamSync(ctx)
+	if err != nil {
+		h.conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeGeneralProtocolError), "cannot open stream")
+		return
+	}
+	h.conn.setSession(sess, str, caps)
+}
+
+// readConnect parses the WT-Available-Protocols header of the CONNECT request.
+// A browser lists its advertised capabilities.
+func readConnect(r *http.Request) (caps []string, err error) {
+	hdr := r.Header.Values("WT-Available-Protocols")
+	if len(hdr) == 0 {
+		return nil, errors.New("quic: missing WT-Available-Protocols")
+	}
+	list, err := httpsfv.UnmarshalList(hdr)
+	if err != nil {
+		return nil, errors.New("quic: invalid WT-Available-Protocols")
+	}
+	for _, member := range list {
+		item, ok := member.(httpsfv.Item)
+		if !ok {
+			return nil, errors.New("quic: invalid WT-Available-Protocols")
+		}
+		s, ok := item.Value.(string)
+		if !ok {
+			return nil, errors.New("quic: invalid WT-Available-Protocols")
+		}
+		caps = append(caps, s)
+	}
+	return caps, nil
+}
+
+func DialWebTransport(ctx context.Context, addr string, caps []string) (*Conn, error) {
+	tlsconfig := &tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		InsecureSkipVerify: true,
+		NextProtos:         []string{ALPN},
+	}
+	// TODO share this
+	quicConfig := &quic.Config{
+		EnableDatagrams:                  true,
+		EnableStreamResetPartialDelivery: true,
+	}
+
+	var qc *quic.Conn
+	wd := &webtransport.Dialer{
+		TLSClientConfig: tlsconfig,
+		QUICConfig:      quicConfig,
+		DialAddr: func(ctx context.Context, addr string, tlsConf *tls.Config, conf *quic.Config) (*quic.Conn, error) {
+			var err error
+			qc, err = quic.DialAddrEarly(ctx, addr, tlsConf, conf)
+			return qc, err
+		},
+	}
+	var protos []string
+	for _, c := range caps {
+		protos = append(protos, strconv.Quote(c))
+	}
+	hdr := http.Header{}
+	hdr.Set("WT-Available-Protocols", strings.Join(protos, ", "))
+	_, sess, err := wd.Dial(ctx, "https://"+addr+quicWTPath, hdr)
+	if err != nil {
+		return nil, err
+	}
+	str, err := sess.AcceptStream(ctx)
+	if err != nil {
+		sess.CloseWithError(0, "")
+		return nil, err
+	}
+	conn := newConn(qc)
+	conn.setSession(sess, str, caps)
+	return conn, nil
+}
+
+// setSession hands the WebTransport session, its message stream and the
 // capabilities announced in the CONNECT request to WaitSession. It must be
 // called at most once.
-func (c *Conn) SetSession(session *webtransport.Session, str *webtransport.Stream, caps []string) {
+func (c *Conn) setSession(session *webtransport.Session, str *webtransport.Stream, caps []string) {
 	c.pending <- pendingSession{session, str, caps}
 }
 

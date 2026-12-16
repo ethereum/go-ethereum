@@ -21,7 +21,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"net"
-	"net/http"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -29,10 +28,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/dunglas/httpsfv"
 	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
-	"github.com/quic-go/webtransport-go"
 	"golang.org/x/time/rate"
 
 	"github.com/ethereum/go-ethereum/p2p/netutil"
@@ -175,93 +171,6 @@ func (l *quicListener) removeIP(ip netip.Addr) {
 	}
 }
 
-// quicSessionHandler handles a single QUIC connection's CONNECT request.
-type quicSessionHandler struct {
-	conn  *p2pquic.Conn
-	wt    *webtransport.Server
-	timer *time.Timer
-}
-
-// serve runs HTTP/3 on the connection until it is closed.
-// In WebTransport, CONNECT message is the only HTTP/3 request that client sends.
-func (l *quicListener) serve(qc *quic.Conn, c *p2pquic.Conn) {
-	// close the quic connection if the listener is stopped
-	stop := context.AfterFunc(l.ctx, func() { qc.CloseWithError(0, "") })
-	defer stop()
-
-	h3 := &http3.Server{}
-	webtransport.ConfigureHTTP3Server(h3)
-	h := &quicSessionHandler{
-		conn: c,
-		wt: &webtransport.Server{
-			H3:          h3,
-			CheckOrigin: func(*http.Request) bool { return true },
-		},
-		timer: time.AfterFunc(quicConnectTimeout, func() {
-			c.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeGeneralProtocolError), "CONNECT timeout")
-		}),
-	}
-	defer h.timer.Stop()
-	h3.Handler = http.HandlerFunc(h.handleSession)
-	h.wt.ServeQUICConn(qc)
-}
-
-// handleSession upgrades an HTTP/3 request to a WebTransport session and opens
-// a message stream.
-func (h *quicSessionHandler) handleSession(w http.ResponseWriter, r *http.Request) {
-	if !h.timer.Stop() {
-		h.conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeGeneralProtocolError), "multiple CONNECT requests")
-		return
-	}
-	if r.URL.Path != quicWTPath {
-		h.conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeGeneralProtocolError), "invalid CONNECT request")
-		return
-	}
-	caps, err := readConnect(r)
-	if err != nil {
-		h.conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeGeneralProtocolError), "invalid CONNECT request")
-		return
-	}
-	sess, err := h.wt.Upgrade(w, r)
-	if err != nil {
-		h.conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeGeneralProtocolError), "upgrade failed")
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), handshakeTimeout)
-	defer cancel()
-	str, err := sess.OpenStreamSync(ctx)
-	if err != nil {
-		h.conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeGeneralProtocolError), "cannot open stream")
-		return
-	}
-	h.conn.SetSession(sess, str, caps)
-}
-
-// readConnect parses the WT-Available-Protocols header of the CONNECT request.
-// A browser lists its advertised capabilities.
-func readConnect(r *http.Request) (caps []string, err error) {
-	hdr := r.Header.Values("WT-Available-Protocols")
-	if len(hdr) == 0 {
-		return nil, errors.New("quic: missing WT-Available-Protocols")
-	}
-	list, err := httpsfv.UnmarshalList(hdr)
-	if err != nil {
-		return nil, errors.New("quic: invalid WT-Available-Protocols")
-	}
-	for _, member := range list {
-		item, ok := member.(httpsfv.Item)
-		if !ok {
-			return nil, errors.New("quic: invalid WT-Available-Protocols")
-		}
-		s, ok := item.Value.(string)
-		if !ok {
-			return nil, errors.New("quic: invalid WT-Available-Protocols")
-		}
-		caps = append(caps, s)
-	}
-	return caps, nil
-}
-
 // parseCap parses a "name/version" capability entry, e.g. "eth/70".
 func parseCap(s string) (Cap, bool) {
 	i := strings.LastIndexByte(s, '/')
@@ -280,8 +189,7 @@ func (l *quicListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, net.ErrClosed
 	}
-	c := p2pquic.NewConn(qc)
-	go l.serve(qc, c)
+	c := p2pquic.NewServerConn(l.ctx, qc)
 	return c, nil
 }
 
