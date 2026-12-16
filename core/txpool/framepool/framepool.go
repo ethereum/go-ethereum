@@ -37,8 +37,7 @@ import (
 )
 
 var (
-	// ErrHeadChanged is retryable: validation could not commit against a
-	// reconciled head after the bounded head-change retry.
+	// ErrHeadChanged indicates that the pool has no reconciled head for admission.
 	ErrHeadChanged = errors.New("framepool head changed during validation")
 
 	// ErrSenderPending rejects a second nonce from an already pooled sender.

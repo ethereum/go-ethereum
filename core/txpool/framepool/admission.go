@@ -17,7 +17,6 @@
 package framepool
 
 import (
-	"errors"
 	"fmt"
 	"math/big"
 
@@ -105,7 +104,7 @@ func (p *FramePool) Add(txs []*types.Transaction, _ bool) []error {
 	return errs
 }
 
-// add validates and inserts one transaction. See rejected for execution accounting.
+// add marks rejections after prefix execution so the fetcher can charge for them.
 func (p *FramePool) add(tx *types.Transaction) error {
 	validatedHead := p.head.Load()
 	prefix, err := p.classify(tx, validatedHead)
@@ -128,14 +127,6 @@ func (p *FramePool) add(tx *types.Transaction) error {
 	defer p.simLock.Unlock()
 	// Read-state checks populate StateDB caches, so take a write lock.
 	p.lock.Lock()
-	if p.closed {
-		p.lock.Unlock()
-		return ErrClosed
-	}
-	if p.unreconciled {
-		p.lock.Unlock()
-		return errUnreconciled
-	}
 	head := p.head.Load()
 	err = p.precheckState(entry)
 	p.lock.Unlock()
@@ -163,25 +154,27 @@ func (p *FramePool) add(tx *types.Transaction) error {
 	if err == nil {
 		err = p.commit(entry)
 	}
-	return rejected(err)
+	if err != nil {
+		return fmt.Errorf("%w (%w)", err, txpool.ErrValidationExecuted)
+	}
+	return nil
 }
 
 // errUnreconciled rejects admissions while the pool's read state is stale.
 var errUnreconciled = fmt.Errorf("%w: head state unavailable", ErrHeadChanged)
 
-// rejected marks a rejection reached after executing the validation prefix,
-// keeping the cause matchable. Duplicates of accepted transactions, which only
-// concurrent deliveries can reach after execution, stay unmarked.
-func rejected(err error) error {
-	if err == nil || errors.Is(err, txpool.ErrAlreadyKnown) {
-		return err
-	}
-	return fmt.Errorf("%w (%w)", err, txpool.ErrValidationExecuted)
-}
-
-// precheckState checks nonce and capacity using the static payer. commit
-// checks the simulated approval again. The caller holds the write lock.
+// precheckState checks the pool and the static payer after waiting for simLock.
+// The caller holds the write lock.
 func (p *FramePool) precheckState(entry *frameTx) error {
+	if p.closed {
+		return ErrClosed
+	}
+	if p.unreconciled {
+		return errUnreconciled
+	}
+	if p.all[entry.tx.Hash()] != nil {
+		return txpool.ErrAlreadyKnown
+	}
 	nonce, next := p.state.GetNonce(entry.sender), entry.tx.Nonce()
 	if next < nonce {
 		return fmt.Errorf("%w: address %v, tx: %d state: %d", core.ErrNonceTooLow, entry.sender, next, nonce)
@@ -219,7 +212,7 @@ func (p *FramePool) checkPayer(entry, old *frameTx, payer common.Address, balanc
 }
 
 // precheck cheaply rejects duplicates and uncompetitive transactions before
-// claims are verified or the prefix runs; commit repeats it authoritatively.
+// claims are verified or the prefix runs.
 func (p *FramePool) precheck(entry *frameTx) error {
 	p.lock.RLock()
 	defer p.lock.RUnlock()
@@ -262,9 +255,6 @@ func (p *FramePool) checkReplacement(entry *frameTx) (*frameTx, error) {
 // commit computes all policy decisions before taking a new sender hold, then
 // performs only infallible mutations. A replacement retains its existing hold.
 func (p *FramePool) commit(entry *frameTx) error {
-	if p.all[entry.tx.Hash()] != nil {
-		return txpool.ErrAlreadyKnown
-	}
 	if entry.tipCap.Lt(p.gasTip.Load()) {
 		return txpool.ErrTxGasPriceTooLow
 	}

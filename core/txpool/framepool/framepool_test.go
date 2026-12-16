@@ -585,9 +585,8 @@ func TestAcceptedEventsAndRemoval(t *testing.T) {
 	assertFramePoolConsistent(t, pool)
 }
 
-// Acceptance events must be sent without holding the pool or the simulation
-// lock: subscribers read the pool, and may submit to it, before draining
-// their channel.
+// While an event is blocked, a subscriber can read the pool and submit a
+// transaction that fails the nonce check without publishing a second event.
 func TestAcceptedEventsSubscriberReadsPool(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pool, _, _ := setupFramePool(t, 10, nil)
@@ -836,7 +835,7 @@ func TestAdmissionExecutionMarker(t *testing.T) {
 			if !errors.Is(err, tc.want) || errors.Is(err, txpool.ErrValidationExecuted) != tc.marked {
 				t.Fatalf("got %v, want %v with execution marker %v", err, tc.want, tc.marked)
 			}
-			if tc.marked || tc.want == nil || tc.want == txpool.ErrAlreadyKnown {
+			if tc.marked || tc.want == nil {
 				assertSimulations(t, pool, 1)
 			} else {
 				assertSimulations(t, pool, 0)
