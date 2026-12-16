@@ -32,14 +32,7 @@ import (
 	p2pquic "github.com/ethereum/go-ethereum/p2p/quic"
 )
 
-// quicConfig is the QUIC config shared by the listener and dialer.
-// Both are required by WebTransport.
-var quicConfig = &quic.Config{
-	EnableDatagrams:                  true,
-	EnableStreamResetPartialDelivery: true,
-}
-
-// quicListener is a QUIC listener which implements net.Listener
+// quicListener implements an acceptor for QUIC connections.
 type quicListener struct {
 	conn *net.UDPConn
 	tr   *quic.Transport
@@ -86,6 +79,7 @@ func newQUICListener(addr string, tlsConf *tls.Config, limit quicListenerLimits)
 	if err != nil {
 		return nil, err
 	}
+
 	l := &quicListener{conn: udp, ipConns: make(map[netip.Addr]int)}
 	l.ctx, l.cancel = context.WithCancel(context.Background())
 	unverified := rate.NewLimiter(rate.Limit(limit.maxUnverifiedRate), limit.maxUnverifiedRate)
@@ -128,7 +122,9 @@ func newQUICListener(addr string, tlsConf *tls.Config, limit quicListenerLimits)
 			return ctx, nil
 		},
 	}
-	l.ln, err = l.tr.Listen(tlsConf, quicConfig)
+
+	quicconfig := p2pquic.BaseConfig()
+	l.ln, err = l.tr.Listen(tlsConf, &quicconfig)
 	if err != nil {
 		l.tr.Close()
 		udp.Close()
@@ -163,7 +159,7 @@ func (l *quicListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, net.ErrClosed
 	}
-	c := p2pquic.NewServerConn(l.ctx, qc)
+	c := p2pquic.ServeWebTransport(l.ctx, qc)
 	return c, nil
 }
 
