@@ -2389,6 +2389,73 @@ func testFrameTxs(nonce *uint64, count int) []*types.Transaction {
 	return txs
 }
 
+// Tests that a frame transaction whose protocol claim does not hold, which
+// depends on no state, is a protocol violation: the delivering peer is dropped,
+// no later frame transaction of its delivery reaches the pool, and no
+// validation debt is charged.
+func TestTransactionFetcherProofViolation(t *testing.T) {
+	t.Parallel()
+
+	var (
+		clock   = new(mclock.Simulated)
+		frames  = testFrameTxs(new(uint64), addTxsBatchSize)
+		added   []*types.Transaction
+		dropped []string
+		slept   []time.Duration
+	)
+	f := NewTxFetcherForTests(
+		nil,
+		func(common.Hash, byte) error { return nil },
+		func(txs []*types.Transaction) []error {
+			added = append(added, txs...)
+			errs := make([]error, len(txs))
+			for i, tx := range txs {
+				switch tx {
+				case frames[1]:
+					errs[i] = fmt.Errorf("%w: claim does not hold (%w)", core.ErrFrameTxInvalidExecution, txpool.ErrProofVerificationError)
+				case testTxs[0]:
+					errs[i] = txpool.ErrUnderpriced
+				}
+			}
+			return errs
+		},
+		func(string, []common.Hash) error { return nil },
+		func(peer string) { dropped = append(dropped, peer) },
+		nil,
+		newTestBlobBuffer(),
+		clock,
+		func() time.Time { return time.Unix(0, int64(clock.Now())) },
+		rand.New(rand.NewSource(0)),
+	)
+	f.sleep = func(d time.Duration) { slept = append(slept, d) } // the clock stands still, so no charge is paid off
+	f.step = make(chan struct{})
+	f.Start()
+	defer f.Stop()
+
+	// Two batches: a frame transaction, the failing one, another type, and
+	// the remaining frame transactions.
+	txs := append([]*types.Transaction{frames[0], frames[1], testTxs[0]}, frames[2:]...)
+	if err := f.Enqueue("peer", eth.ETH70, txs, false); err != nil {
+		t.Fatal(err)
+	}
+	<-f.step
+	if want := []*types.Transaction{testTxs[0], frames[0], frames[1]}; !slices.Equal(added, want) {
+		t.Fatalf("pool handed %d transactions, want the other type and the frame ones up to the failed claim", len(added))
+	}
+	if !slices.Equal(dropped, []string{"peer"}) {
+		t.Fatalf("dropped %v, want the delivering peer", dropped)
+	}
+	if debt := f.chargeFrameDebt("peer", 0); debt != 0 {
+		t.Fatalf("peer charged %v of validation debt", debt)
+	}
+	if !slices.Equal(slept, []time.Duration{200 * time.Millisecond}) {
+		t.Fatalf("slept %v, want the generic throttle once", slept)
+	}
+	if !f.isKnownUnderpriced(testTxs[0].Hash()) || f.isKnownUnderpriced(frames[2].Hash()) {
+		t.Fatal("results not matched to their transactions")
+	}
+}
+
 // Tests that rejections after executing validation code charge the delivering
 // peer 40ms each, in addition to the generic throttle for other rejections.
 func TestTransactionFetcherValidationThrottle(t *testing.T) {

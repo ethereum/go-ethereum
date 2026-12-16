@@ -25,6 +25,7 @@ import (
 	"math/big"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -133,8 +134,18 @@ func poolAddress(t testing.TB, id int) common.Address {
 
 func setupFramePool(t *testing.T, slots uint64, change func(*state.StateDB)) (*FramePool, *testBlockChain, txpool.Reserver) {
 	t.Helper()
+	return setupFramePoolConfig(t, slots, change, nil)
+}
+
+// setupFramePoolConfig is setupFramePool with the chain config adjusted by
+// configure before the pool starts.
+func setupFramePoolConfig(t *testing.T, slots uint64, change func(*state.StateDB), configure func(*params.ChainConfig)) (*FramePool, *testBlockChain, txpool.Reserver) {
+	t.Helper()
 	config := *params.AllDevChainProtocolChanges
 	config.AmsterdamTime = new(uint64)
+	if configure != nil {
+		configure(&config)
+	}
 	statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
 	if err != nil {
 		t.Fatal(err)
@@ -778,6 +789,83 @@ func TestAdmissionCheapPoolRejections(t *testing.T) {
 		t.Fatalf("one-sender stats: pending=%d queued=%d", pending, queued)
 	}
 	assertFramePoolConsistent(t, pool)
+}
+
+// A protocol claim that does not hold depends on no state, so its rejection
+// carries txpool.ErrProofVerificationError, on which the fetcher drops the
+// delivering peer. Only a verifier that ran and rejected its claim sets it:
+// every budget is checked before any verifier runs. No simulation runs for
+// it, and the pool goes on to the next transaction of the batch.
+func TestClaimCheckViolation(t *testing.T) {
+	claimKey := common.HashLength - common.AddressLength // a claim's key holds the signer's address
+	for _, tc := range []struct {
+		name      string
+		tx        *types.Transaction
+		reason    string
+		violation bool
+	}{
+		{"invalid signature", forgeProof(signedPoolTx(t, 2, 0, 0, 20, 2, nil, nil)), "proof frame 0: claim does not hold", true},
+		{"second claim", signedPoolTx(t, 2, 20, 0, 20, 2, nil, func(tx *types.FrameTx) {
+			copy(tx.Frames[1].Data[claimKey:], poolAddress(t, 3).Bytes())
+		}), "proof frame 1: claim does not hold", true},
+		{"later budget before a failing claim", forgeProof(signedPoolTx(t, 2, 20, 0, 20, 2, nil, func(tx *types.FrameTx) {
+			tx.Frames[1].GasLimits.Execution = secp256k1ProofGas - 1
+		})), "proof frame 1 cannot cover its verifier", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool, _, _ := setupFramePool(t, 10, nil)
+			pool.simulations.Store(0)
+			errs := pool.Add([]*types.Transaction{tc.tx, signedPoolTx(t, 3, 0, 0, 20, 2, nil, nil)}, true)
+			err := errs[0]
+			if errs[1] != nil {
+				t.Fatalf("next transaction refused: %v", errs[1])
+			}
+			if !errors.Is(err, core.ErrFrameTxInvalidExecution) || !strings.Contains(err.Error(), tc.reason) || errors.Is(err, txpool.ErrProofVerificationError) != tc.violation {
+				t.Fatalf("got %v, want %q with violation %v", err, tc.reason, tc.violation)
+			}
+			if errors.Is(err, txpool.ErrValidationExecuted) {
+				t.Fatalf("claim rejection carries the execution marker: %v", err)
+			}
+			assertSimulations(t, pool, 1)
+			assertFramePoolConsistent(t, pool)
+		})
+	}
+}
+
+// Near a fork, honest peers on either side may check a claim under other
+// rules, so a claim that does not hold is refused without the violation.
+func TestFailedClaimNearFork(t *testing.T) {
+	activation := uint64(50) // the head is at 100
+	pool, _, _ := setupFramePoolConfig(t, 10, nil, func(config *params.ChainConfig) {
+		config.BogotaTime = &activation
+	})
+	err := pool.Add([]*types.Transaction{forgeProof(signedPoolTx(t, 2, 0, 0, 20, 2, nil, nil))}, true)[0]
+	if !errors.Is(err, core.ErrFrameTxInvalidExecution) || errors.Is(err, txpool.ErrProofVerificationError) {
+		t.Fatalf("got %v, want a claim rejection without the violation", err)
+	}
+}
+
+// nearFork holds from claimForkMargin before an activation until just short of
+// claimForkMargin after it.
+func TestNearFork(t *testing.T) {
+	config := *params.AllDevChainProtocolChanges
+	config.AmsterdamTime = new(uint64)
+	activation := uint64(1000)
+	config.BogotaTime = &activation
+	for _, tc := range []struct {
+		time uint64
+		near bool
+	}{
+		{0, false},
+		{activation - claimForkMargin - 1, false},
+		{activation - claimForkMargin, true},
+		{activation + claimForkMargin - 1, true},
+		{activation + claimForkMargin, false},
+	} {
+		if near := nearFork(&config, tc.time); near != tc.near {
+			t.Errorf("time %d: got near %v, want %v", tc.time, near, tc.near)
+		}
+	}
 }
 
 // Pool policy rechecked at commit can reject a candidate after its prefix ran.

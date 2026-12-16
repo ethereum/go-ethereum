@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	mrand "math/rand"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -469,7 +470,7 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 		batch = append(poolTxs, blobTxs...)
 
 		// Add regular tx to pool, blob tx to buffer.
-		errs := append(f.addTxs(poolTxs), f.buffer.AddTx(blobTxs, peer)...)
+		errs := append(f.addPoolTxs(poolTxs), f.buffer.AddTx(blobTxs, peer)...)
 
 		hashes := make([]common.Hash, len(batch))
 		for j := range batch {
@@ -480,10 +481,11 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 			if err == nil {
 				accepted = append(accepted, batch[j].Hash())
 			}
-			if errors.Is(err, txpool.ErrKZGVerificationError) || errors.Is(err, txpool.ErrSidecarFormatError) {
-				// KZG verification failed, terminate transaction processing immediately.
-				// Since KZG verification is computationally expensive, this acts as a
-				// defensive measure against potential DoS attacks.
+			if errors.Is(err, txpool.ErrKZGVerificationError) || errors.Is(err, txpool.ErrSidecarFormatError) || errors.Is(err, txpool.ErrProofVerificationError) {
+				// KZG or proof verification failed, terminate transaction processing
+				// immediately. Since such verification is computationally expensive,
+				// and its result depends on no state, this acts as a defensive measure
+				// against potential DoS attacks.
 				violation = err
 			}
 			added = append(added, batch[j].Hash())
@@ -547,7 +549,7 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 	}
 	// Throttle only after the delivery is accounted for, so the stall never
 	// delays request bookkeeping. Mempool rules may legitimately differ between
-	// clients, so peers are throttled, never dropped.
+	// clients, so peers are throttled, not dropped, for failing them.
 	if delay += min(f.chargeFrameDebt(peer, 0), maxFrameThrottleChunk); delay > 0 {
 		f.sleep(delay)
 	}
@@ -573,6 +575,45 @@ func (f *TxFetcher) chargeFrameDebt(peer string, executed int64) time.Duration {
 		f.debts.Remove(peer)
 	}
 	return max(now, deadline, f.nodeDebt).Sub(now)
+}
+
+// addPoolTxs adds the transactions to the pool and returns their errors in
+// order. Frame transactions go in one at a time, so a failed proof claim stops
+// the delivery before the next claim is verified: the frame transactions after
+// it, which all come later in the delivery, get the same error unverified.
+func (f *TxFetcher) addPoolTxs(txs []*types.Transaction) []error {
+	if !slices.ContainsFunc(txs, func(tx *types.Transaction) bool { return tx.Type() == types.FrameTxType }) {
+		return f.addTxs(txs)
+	}
+	var (
+		errs   = make([]error, len(txs))
+		others []*types.Transaction
+		slots  []int
+	)
+	for i, tx := range txs {
+		if tx.Type() != types.FrameTxType {
+			others, slots = append(others, tx), append(slots, i)
+		}
+	}
+	if len(others) > 0 {
+		for j, err := range f.addTxs(others) {
+			errs[slots[j]] = err
+		}
+	}
+	var violation error
+	for i, tx := range txs {
+		switch {
+		case tx.Type() != types.FrameTxType:
+		case violation != nil:
+			errs[i] = violation
+		default:
+			errs[i] = f.addTxs([]*types.Transaction{tx})[0]
+			if errors.Is(errs[i], txpool.ErrProofVerificationError) {
+				violation = errs[i]
+			}
+		}
+	}
+	return errs
 }
 
 // handleAddErrors tracks pool rejections. Rejections reached after executing

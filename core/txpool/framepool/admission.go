@@ -17,6 +17,7 @@
 package framepool
 
 import (
+	"errors"
 	"fmt"
 	"math/big"
 
@@ -67,23 +68,47 @@ func (p *FramePool) verifyProtocolClaims(tx *types.Transaction, head *types.Head
 	rules := p.chain.Config().Rules(head.Number, head.Difficulty == nil || head.Difficulty.Sign() == 0, head.Time)
 	// The same canonical signature hash core.TransactionToMessage installs;
 	// types.Sender alone verifies nothing.
-	return verifyProtocolClaims(tx.Frames()[:prefix.ProofFrames], *tx.FrameSender(), p.signer.Hash(tx), rules)
+	err := verifyProtocolClaims(tx.Frames()[:prefix.ProofFrames], *tx.FrameSender(), p.signer.Hash(tx), rules)
+	// A claim that does not hold depends on no state, so an honest peer, which
+	// checked it before relaying, never delivers one. Near a fork, peers on
+	// either side may check it under other rules, so it is refused as usual.
+	if errors.Is(err, errClaimFailed) && !nearFork(p.chain.Config(), head.Time) {
+		err = fmt.Errorf("%w (%w)", err, txpool.ErrProofVerificationError)
+	}
+	return err
+}
+
+// claimForkMargin is how long before and after a fork activation a failed
+// protocol claim is refused without counting as the delivering peer's fault.
+// It is measured on the local head, so a node whose head lags at a fork does
+// not drop the peers already past it.
+const claimForkMargin = 120 // seconds
+
+// nearFork reports whether a fork activates within claimForkMargin of time.
+func nearFork(config *params.ChainConfig, time uint64) bool {
+	return config.LatestFork(time-min(time, claimForkMargin)) != config.LatestFork(time+claimForkMargin)
 }
 
 // verifyProtocolClaims evaluates the protocol verifiers among the given proof
 // frames natively, in frame order, failing a frame whose budget cannot cover it.
+// The budgets are checked before any verifier runs, so such a failure costs no
+// verification. A claim that does not hold carries errClaimFailed.
 func verifyProtocolClaims(proofs []types.Frame, sender common.Address, sigHash common.Hash, rules params.Rules) error {
+	for i := range proofs {
+		frame := &proofs[i]
+		verifier, ok := vm.LookupProtocolVerifier(rules, frame.ResolvedTarget(sender))
+		if ok && frame.GasLimits.Execution < params.WarmAccountAccessAmsterdam+verifier.Gas {
+			return fmt.Errorf("%w: proof frame %d cannot cover its verifier", core.ErrFrameTxInvalidExecution, i)
+		}
+	}
 	for i := range proofs {
 		frame := &proofs[i]
 		verifier, ok := vm.LookupProtocolVerifier(rules, frame.ResolvedTarget(sender))
 		if !ok {
 			continue
 		}
-		if frame.GasLimits.Execution < params.WarmAccountAccessAmsterdam+verifier.Gas {
-			return fmt.Errorf("%w: proof frame %d cannot cover its verifier", core.ErrFrameTxInvalidExecution, i)
-		}
 		if !verifier.Verify(frame.VerifierInput(sigHash)) {
-			return fmt.Errorf("%w: proof frame %d claim does not hold", core.ErrFrameTxInvalidExecution, i)
+			return fmt.Errorf("%w: proof frame %d: %w", core.ErrFrameTxInvalidExecution, i, errClaimFailed)
 		}
 	}
 	return nil
