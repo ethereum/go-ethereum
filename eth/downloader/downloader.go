@@ -512,12 +512,8 @@ func (d *Downloader) syncToHead(beaconPing chan struct{}) (err error) {
 		pivot = d.blockchain.CurrentBlock()
 	}
 	if mode == ethconfig.SnapSync {
-		var (
-			config = d.blockchain.Config()
-			snapV2 = d.snapSyncer.Version() == snap.SNAP2
-		)
-		// Resume trie generation if the frozen pivot is still eligible.
-		if frozen := d.snapSyncer.FrozenPivot(); frozen != nil && (!snapV2 || config.IsAmsterdam(frozen.Number, frozen.Time)) {
+		// Resume trie generation at the frozen pivot if it is still canonical.
+		if frozen := d.snapSyncer.FrozenPivot(); frozen != nil {
 			if d.isFrozenPivotCanonical(frozen) {
 				log.Info("Resuming snap sync against frozen pivot", "number", frozen.Number, "hash", frozen.Hash())
 				pivot = frozen
@@ -525,7 +521,7 @@ func (d *Downloader) syncToHead(beaconPing chan struct{}) (err error) {
 				log.Warn("Frozen pivot is no longer canonical", "number", frozen.Number, "hash", frozen.Hash())
 			}
 		}
-		if snapV2 && !config.IsAmsterdam(pivot.Number, pivot.Time) {
+		if d.snapSyncer.Version() == snap.SNAP2 && !d.blockchain.Config().IsAmsterdam(pivot.Number, pivot.Time) {
 			return fmt.Errorf("snap/2 pivot %d predates Amsterdam", pivot.Number)
 		}
 		// Disable chain mutations only once snap sync can start.
