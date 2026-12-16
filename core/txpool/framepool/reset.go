@@ -30,27 +30,25 @@ import (
 	"github.com/holiman/uint256"
 )
 
-// Reset revalidates prefixes affected by a linear head advance, falling back to
-// all pending prefixes when dependencies cannot safely describe the transition.
-// Prefixes whose dependencies changed only in balance keep their simulation and
-// are revalidated by payer accounting alone. Admission commits are generation-
-// gated until revalidation and reorg recovery finish, while all prefix execution
-// runs outside the pool lock.
+// Reset revalidates the prefixes a linear head advance affects, or all of them
+// when the block access lists cannot describe the transition. Balance changes
+// that leave an account's emptiness alone are revalidated by payer accounting.
+// Admissions wait for Reset; prefix execution runs outside the pool lock.
 //
-// The caller's old head is ignored: changes are always traversed from the last
-// head the pool reconciled, which a failed Reset does not advance. Until a later
-// Reset succeeds, admissions are rejected as stale.
+// Changes are traversed from the last head the pool reconciled, not the caller's
+// old head. Until a failed Reset is followed by one that succeeds, admissions
+// are rejected as stale.
 func (p *FramePool) Reset(_, newHead *types.Header) {
 	// Subscribers may read the pool or submit transactions, so notify them
-	// only after releasing the reset gate and both locks.
+	// only after releasing both locks.
 	var inserted []*types.Transaction
 	defer func() {
 		if len(inserted) > 0 {
 			p.insertFeed.Send(core.NewTxsEvent{Txs: inserted})
 		}
 	}()
-	p.resetLock.Lock()
-	defer p.resetLock.Unlock()
+	p.simLock.Lock()
+	defer p.simLock.Unlock()
 	start := time.Now()
 	defer func() { resettimeHist.Update(time.Since(start).Nanoseconds()) }()
 	if newHead == nil {
@@ -61,20 +59,12 @@ func (p *FramePool) Reset(_, newHead *types.Header) {
 		p.lock.Unlock()
 		return
 	}
-	p.generation++
-	p.resetDone = make(chan struct{})
 	oldHead := p.head.Load()
 	snapshot := make([]*frameTx, 0, len(p.txs))
 	for _, entry := range p.txs {
 		snapshot = append(snapshot, entry)
 	}
 	p.lock.Unlock()
-	defer func() {
-		p.lock.Lock()
-		close(p.resetDone)
-		p.resetDone = nil
-		p.lock.Unlock()
-	}()
 	affected, displaced := p.headChanges(oldHead, newHead)
 	path, affectedCount := "selective", len(affected)
 	if affected == nil {
@@ -201,8 +191,7 @@ func (p *FramePool) Reset(_, newHead *types.Header) {
 	p.lock.Unlock()
 
 	// These transactions came from displaced blocks, not an eviction history.
-	// Reset still owns the generation, so recovery uses the shared admission
-	// path without waiting on its own resetDone channel.
+	// Reset still holds the simulation lock for the shared admission path.
 	inserted = reinject[:0]
 	for _, tx := range reinject {
 		if err := p.add(tx, true); err != nil {
@@ -214,13 +203,11 @@ func (p *FramePool) Reset(_, newHead *types.Header) {
 	}
 }
 
-// recoverable selects the displaced transactions worth recovering: per sender,
-// only the oldest one at the sender's new-head nonce, since the pool holds a
-// single transaction per sender. A sender's nonce need not advance with each
-// inclusion (EIP-6780: an account created and destroyed in one transaction
-// stays at nonce 0), so senders are deduplicated explicitly. Neither later
-// nonces nor such repeats spend the bound of at most GlobalSlots attempts,
-// which limits how long recovery holds the generation against admissions.
+// recoverable selects, per sender, the oldest displaced transaction at the
+// sender's new-head nonce, at most GlobalSlots of them: recovery holds the
+// simulation lock against admissions. Senders are deduplicated explicitly,
+// since an account created and destroyed in one transaction (EIP-6780) stays
+// at nonce 0.
 func (p *FramePool) recoverable(displaced []*types.Transaction, statedb *state.StateDB) []*types.Transaction {
 	var selected []*types.Transaction
 	seen := make(map[common.Address]struct{})
@@ -239,20 +226,17 @@ func (p *FramePool) recoverable(displaced []*types.Transaction, statedb *state.S
 	return selected
 }
 
-// revalidation describes how a block access list touched one pending prefix.
-// balances lists dependency accounts whose only touched field was the balance;
-// it is irrelevant once simulate is set.
+// revalidation describes how a block access list touched one pending prefix:
+// balances lists the dependencies whose only change was the balance.
 type revalidation struct {
 	simulate bool
 	balances []common.Address
 }
 
-// checkEmptiness requires simulation for balance-only changes that flip any
-// account's EIP-161 emptiness between the pool's read state and the new head.
-// A balance alone cannot otherwise change a passing prefix: balance opcodes are
-// banned and prefix frames carry no value. Payer solvency is rechecked by the
-// accounting rebuild, but emptiness affects account-creation charges and
-// EXTCODEHASH. The read state is at the head every pending prefix passed at.
+// checkEmptiness requires simulation for balance-only changes that flip an
+// account's EIP-161 emptiness, which account-creation charges and EXTCODEHASH
+// observe. A balance alone cannot otherwise change a passing prefix: balance
+// opcodes are banned and prefix frames carry no value.
 func (p *FramePool) checkEmptiness(affected map[common.Hash]*revalidation, statedb *state.StateDB) {
 	if len(affected) == 0 {
 		return
@@ -336,9 +320,8 @@ func (p *FramePool) headChanges(oldHead, newHead *types.Header) (map[common.Hash
 				inclusions[tx.Hash()] = struct{}{}
 			}
 		}
-		// Candidates are in block order, from the common ancestor. Every one
-		// still needs public validation, including signatures; block inclusion
-		// is not a mempool endorsement.
+		// Candidates are in block order, from the common ancestor. Inclusion is
+		// not a mempool endorsement: every one is validated again.
 		var displaced []*types.Transaction
 		for _, block := range slices.Backward(discarded) {
 			for _, tx := range block.Transactions() {

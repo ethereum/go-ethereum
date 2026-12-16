@@ -103,10 +103,8 @@ type FramePool struct {
 	baseFee *big.Int       // Next-block fee used only for eviction pricing.
 
 	lock         sync.RWMutex
-	resetLock    sync.Mutex // Serializes Reset calls, not simulations with readers.
-	generation   uint64
-	resetDone    chan struct{} // Non-nil while Reset is in flight.
-	unreconciled bool          // The last Reset could not open the new head state.
+	simLock      sync.Mutex // Serializes admissions and Reset; readers never wait on it.
+	unreconciled bool       // The last Reset could not open the new head state.
 	closed       bool
 	simulations  atomic.Uint64 // Counts prefix executions, including rejected ones.
 
@@ -340,7 +338,6 @@ func (p *FramePool) Clear() {
 }
 
 func (p *FramePool) clear() {
-	p.generation++
 	for _, entry := range p.txs {
 		p.remove(entry, true)
 	}

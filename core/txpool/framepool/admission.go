@@ -72,8 +72,7 @@ func (p *FramePool) verifyProtocolClaims(tx *types.Transaction, head *types.Head
 }
 
 // verifyProtocolClaims evaluates the protocol verifiers among the given proof
-// frames natively. A frame whose budget cannot cover its verifier fails its
-// claim as it would in a block.
+// frames natively, in frame order, failing a frame whose budget cannot cover it.
 func verifyProtocolClaims(proofs []types.Frame, sender common.Address, sigHash common.Hash, rules params.Rules) error {
 	for i := range proofs {
 		frame := &proofs[i]
@@ -91,9 +90,8 @@ func verifyProtocolClaims(proofs []types.Frame, sender common.Address, sigHash c
 	return nil
 }
 
-// Add validates and immediately integrates the batch. Protocol-verifier claims
-// are checked once per admission; prefix simulations always run outside the
-// pool lock.
+// Add validates and immediately integrates the batch. Prefix simulations run
+// outside the pool lock. Subscribers are notified after it is released.
 func (p *FramePool) Add(txs []*types.Transaction, _ bool) []error {
 	errs := make([]error, len(txs))
 	for i, tx := range txs {
@@ -109,9 +107,9 @@ func (p *FramePool) Add(txs []*types.Transaction, _ bool) []error {
 	return errs
 }
 
-// add validates and inserts one transaction. Reorg reinjection already owns
-// the reset generation, so it skips the wait and notifies only subscribers
-// that requested reorgs. See rejected for execution accounting.
+// add validates and inserts one transaction. Reorg reinjection runs inside
+// Reset, which already holds the simulation lock. See rejected for execution
+// accounting.
 func (p *FramePool) add(tx *types.Transaction, reorg bool) error {
 	validatedHead := p.head.Load()
 	prefix, err := p.classify(tx, validatedHead)
@@ -131,79 +129,51 @@ func (p *FramePool) add(tx *types.Transaction, reorg bool) error {
 	if p.hasPendingAuth != nil && p.hasPendingAuth(entry.sender) {
 		return txpool.ErrInflightTxLimitReached
 	}
-	var executed bool
-	// The simulation runs without the pool lock, so a Reset can land meanwhile
-	// and make its result stale. Retry against the new head once, then give up
-	// with a retryable error rather than chase a moving head indefinitely.
-	for range admitAttempts {
-		// A Reset owns the generation until its fresh results are committed.
-		// Wait without the pool lock before taking a reconciled head snapshot.
-		p.lock.RLock()
-		done := p.resetDone
-		p.lock.RUnlock()
-		if done != nil && !reorg {
-			<-done
-		}
-		// Read-state checks populate StateDB caches, so take a write lock.
-		p.lock.Lock()
-		if p.closed {
-			p.lock.Unlock()
-			return ErrClosed
-		}
-		if p.resetDone != nil && !reorg {
-			p.lock.Unlock()
-			continue
-		}
-		if p.unreconciled {
-			p.lock.Unlock()
-			return rejected(errUnreconciled, executed)
-		}
-		head, generation := p.head.Load(), p.generation
-		err = p.precheckState(entry)
-		p.lock.Unlock()
-		if err != nil {
-			return rejected(err, executed)
-		}
-		// Fork rules and the block gas limit may have changed since the basics
-		// check. Recheck only on a head change, without verifying claims.
-		if head != validatedHead {
-			err = p.validatePolicy(tx, head)
-			if err == nil {
-				validatedHead = head
-			}
-		}
-		if err == nil {
-			var result *simResult
-			statedb, stateErr := p.chain.StateAt(head.Root, head.Number, head.Time)
-			if stateErr != nil {
-				err = stateErr
-			} else {
-				executed = true
-				result, err = p.simulate(head, statedb, tx, prefix)
-				entry.simResult = result
-			}
-		}
-		p.lock.Lock()
-		if generation != p.generation || (p.resetDone != nil && !reorg) {
-			p.lock.Unlock()
-			continue
-		}
-		if p.closed {
-			p.lock.Unlock()
-			return ErrClosed
-		}
-		if err == nil {
-			err = p.commit(entry)
-		}
-		p.lock.Unlock()
-		return rejected(err, executed)
+	// Simulations run without the pool lock, serialized with each other and
+	// with Reset, so the head cannot move under one.
+	if !reorg {
+		p.simLock.Lock()
+		defer p.simLock.Unlock()
 	}
-	return rejected(ErrHeadChanged, executed)
-}
+	// Read-state checks populate StateDB caches, so take a write lock.
+	p.lock.Lock()
+	if p.closed {
+		p.lock.Unlock()
+		return ErrClosed
+	}
+	if p.unreconciled {
+		p.lock.Unlock()
+		return errUnreconciled
+	}
+	head := p.head.Load()
+	err = p.precheckState(entry)
+	p.lock.Unlock()
+	if err != nil {
+		return err
+	}
+	// Fork rules and the block gas limit may have changed since the basics
+	// check. Recheck only on a head change, without verifying claims.
+	if head != validatedHead {
+		if err := p.validatePolicy(tx, head); err != nil {
+			return err
+		}
+	}
+	statedb, err := p.chain.StateAt(head.Root, head.Number, head.Time)
+	if err != nil {
+		return err
+	}
+	entry.simResult, err = p.simulate(head, statedb, tx, prefix)
 
-// admitAttempts bounds how many times add simulates a transaction when a
-// Reset invalidates the head it was simulated against.
-const admitAttempts = 2
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	if p.closed {
+		return ErrClosed
+	}
+	if err == nil {
+		err = p.commit(entry)
+	}
+	return rejected(err)
+}
 
 // errUnreconciled rejects admissions while the pool's read state is stale.
 var errUnreconciled = fmt.Errorf("%w: head state unavailable", ErrHeadChanged)
@@ -211,8 +181,8 @@ var errUnreconciled = fmt.Errorf("%w: head state unavailable", ErrHeadChanged)
 // rejected marks a rejection reached after executing the validation prefix,
 // keeping the cause matchable. Duplicates of accepted transactions, which only
 // concurrent deliveries can reach after execution, stay unmarked.
-func rejected(err error, executed bool) error {
-	if err == nil || !executed || errors.Is(err, txpool.ErrAlreadyKnown) {
+func rejected(err error) error {
+	if err == nil || errors.Is(err, txpool.ErrAlreadyKnown) {
 		return err
 	}
 	return fmt.Errorf("%w (%w)", err, txpool.ErrValidationExecuted)
@@ -257,10 +227,8 @@ func (p *FramePool) checkPayer(entry, old *frameTx, payer common.Address, balanc
 	return nil
 }
 
-// precheck cheaply rejects gossip duplicates and uncompetitive transactions
-// before signature verification or prefix simulation. These decisions use only
-// static transaction fields and the pool's current contents and pricing keys.
-// commit repeats them authoritatively after the expensive work.
+// precheck cheaply rejects duplicates and uncompetitive transactions before
+// claims are verified or the prefix runs; commit repeats it authoritatively.
 func (p *FramePool) precheck(entry *frameTx) error {
 	p.lock.RLock()
 	defer p.lock.RUnlock()

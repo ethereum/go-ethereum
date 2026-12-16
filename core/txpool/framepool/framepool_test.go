@@ -748,13 +748,15 @@ func TestAcceptedEventsAndRemoval(t *testing.T) {
 	assertFramePoolConsistent(t, pool)
 }
 
-// Acceptance events must be sent without holding the pool lock: subscribers
-// such as the broadcast loop read the pool before draining their channel.
+// Acceptance events must be sent without holding the pool or the simulation
+// lock: subscribers read the pool, and may submit to it, before draining
+// their channel.
 func TestAcceptedEventsSubscriberReadsPool(t *testing.T) {
 	for _, reorg := range []bool{false, true} {
 		t.Run(fmt.Sprintf("reorg=%v", reorg), func(t *testing.T) {
 			pool, chain, _ := setupFramePool(t, 10, nil)
 			tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
+			gapped := signedPoolTx(t, 2, 0, 1, 20, 2, nil, nil)
 			ancestor := chain.CurrentBlock()
 			var old *types.Header
 			if reorg {
@@ -769,6 +771,9 @@ func TestAcceptedEventsSubscriberReadsPool(t *testing.T) {
 			go func() {
 				for pool.Get(tx.Hash()) == nil {
 					time.Sleep(time.Millisecond)
+				}
+				if err := pool.Add([]*types.Transaction{gapped}, true)[0]; !errors.Is(err, core.ErrNonceTooHigh) {
+					t.Errorf("submission before draining: %v", err)
 				}
 				var got []*types.Transaction
 				if !reorg {
@@ -857,48 +862,6 @@ func TestCloseReleasesPool(t *testing.T) {
 	pool.Reset(old, chain.extend(old, 101, nil, nil, nil))
 	if pool.head.Load() != old {
 		t.Fatal("closed pool followed the new head")
-	}
-	assertLive(t, pool, tx, false)
-	assertReleased(t, other, poolAddress(t, 1))
-	assertFramePoolConsistent(t, pool)
-}
-
-func TestAdmissionHeadChangeRetry(t *testing.T) {
-	pool, chain, other := setupFramePool(t, 10, nil)
-	old := chain.CurrentBlock()
-	entered, release := chain.pauseStateAt(old.Root)
-	tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
-	result := make(chan error, 1)
-	go func() { result <- pool.Add([]*types.Transaction{tx}, true)[0] }()
-	<-entered
-	next := chain.extend(old, 101, nil, nil, func(s *state.StateDB) { s.SetNonce(poolAddress(t, 1), 1, tracing.NonceChangeUnspecified) })
-	pool.Reset(old, next)
-	close(release)
-	if err := <-result; !errors.Is(err, core.ErrNonceTooLow) {
-		t.Fatalf("stale validation committed: %v", err)
-	}
-	assertLive(t, pool, tx, false)
-	assertReleased(t, other, poolAddress(t, 1))
-	assertFramePoolConsistent(t, pool)
-}
-
-func TestAdmissionHeadChangeRetryBound(t *testing.T) {
-	pool, chain, other := setupFramePool(t, 10, nil)
-	old := chain.CurrentBlock()
-	first, releaseFirst := chain.pauseStateAt(old.Root)
-	tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
-	result := make(chan error, 1)
-	go func() { result <- pool.Add([]*types.Transaction{tx}, true)[0] }()
-	<-first
-	next := chain.extend(old, 101, nil, nil, nil)
-	pool.Reset(old, next)
-	second, releaseSecond := chain.pauseStateAt(next.Root)
-	close(releaseFirst)
-	<-second
-	pool.Reset(next, chain.extend(next, 102, nil, nil, nil))
-	close(releaseSecond)
-	if err := <-result; !errors.Is(err, ErrHeadChanged) {
-		t.Fatalf("got %v, want bounded retry error", err)
 	}
 	assertLive(t, pool, tx, false)
 	assertReleased(t, other, poolAddress(t, 1))
@@ -1080,20 +1043,36 @@ func TestAdmissionPoolPrechecksRecheckedAtCommit(t *testing.T) {
 				winner = signedPoolTx(t, 2, tc.payer, 0, 40, 4, nil, nil)
 			}
 			entered, release := chain.pauseStateAt(chain.CurrentBlock().Root)
-			result := make(chan error, 1)
-			go func() { result <- pool.Add([]*types.Transaction{candidate}, true)[0] }()
-			<-entered // The candidate passed all early checks.
+			result, won := make(chan error, 1), make(chan error, 1)
 			if tc.raiseTip {
+				go func() { result <- pool.Add([]*types.Transaction{candidate}, true)[0] }()
+				<-entered
 				pool.SetGasTip(big.NewInt(4))
+				won <- nil
 			} else {
-				addPoolTx(t, pool, winner, nil)
+				// Simulations are serialized: the winner holds the simulation lock
+				// while the candidate passes its early checks and queues behind it.
+				go func() { won <- pool.Add([]*types.Transaction{winner}, true)[0] }()
+				<-entered
+				var once sync.Once
+				passed := make(chan struct{})
+				pool.hasPendingAuth = func(common.Address) bool {
+					once.Do(func() { close(passed) })
+					return false
+				}
+				go func() { result <- pool.Add([]*types.Transaction{candidate}, true)[0] }()
+				<-passed
 			}
 			close(release)
+			if err := <-won; err != nil {
+				t.Fatalf("winner rejected: %v", err)
+			}
 			err := <-result
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("stale pool precheck committed: got %v, want %v", err, tc.want)
 			}
-			if marked := errors.Is(err, txpool.ErrValidationExecuted); marked == tc.duplicate {
+			// Payer conflicts are caught at the read state, before the prefix runs.
+			if marked := errors.Is(err, txpool.ErrValidationExecuted); marked != (!tc.duplicate && tc.payer == 0) {
 				t.Fatalf("rejection %v: execution marker %v", err, marked)
 			}
 			assertLive(t, pool, winner, !tc.raiseTip)
