@@ -188,6 +188,14 @@ type stFrame struct {
 	Data          hexutil.Bytes         `json:"data"`
 }
 
+// stUint256 converts a fixture integer, defaulting an omitted field to zero.
+func stUint256(value *big.Int) (*uint256.Int, bool) {
+	if value == nil {
+		return new(uint256.Int), false
+	}
+	return uint256.FromBig(value)
+}
+
 // stUint64 converts a frame gas budget, rejecting a value that does not fit
 // its 64-bit encoding.
 func stUint64(v *math.HexOrDecimal256, name string) (uint64, error) {
@@ -483,38 +491,30 @@ func (tx *stTransaction) toMessage(ps stPostState, baseFee *big.Int, signer type
 		}
 		from = crypto.PubkeyToAddress(key.PublicKey)
 	}
-	// EIP-8141 frame transactions carry their whole payload explicitly;
-	// build the transaction and derive the message through the regular
-	// conversion, which enforces the static constraints and the derived
-	// gas anchors.
+	// EIP-8141: derive the message and gas limits from the complete payload.
 	if tx.Frames != nil {
-		chainID := uint256.NewInt(1)
-		if tx.ChainID != nil {
-			var overflow bool
-			if chainID, overflow = uint256.FromBig(tx.ChainID); overflow {
-				return nil, errors.New("chainId exceeds 256 bits")
-			}
+		chainID, overflow := stUint256(tx.ChainID)
+		if overflow {
+			return nil, errors.New("chainId exceeds 256 bits")
 		}
-		toU256 := func(v *big.Int) (*uint256.Int, error) {
-			if v == nil {
-				return new(uint256.Int), nil
-			}
-			out, overflow := uint256.FromBig(v)
-			if overflow {
-				return nil, errors.New("fee field exceeds 256 bits")
-			}
-			return out, nil
+		if tx.ChainID == nil {
+			chainID.SetUint64(1)
 		}
-		tip, err := toU256(tx.MaxPriorityFeePerGas)
-		if err != nil {
-			return nil, err
+		ftx := &types.FrameTx{
+			ChainID:             chainID,
+			Nonce:               nonce,
+			Sender:              from,
+			BlobVersionedHashes: tx.BlobVersionedHashes,
 		}
-		maxFee, err := toU256(tx.MaxFee)
-		if err != nil {
-			return nil, err
+		if ftx.Fees.MaxPriorityFeePerGas, overflow = stUint256(tx.MaxPriorityFeePerGas); overflow {
+			return nil, errors.New("fee field exceeds 256 bits")
 		}
-		frames := make([]types.Frame, len(tx.Frames))
-		for i, frame := range tx.Frames {
+		if ftx.Fees.MaxFee, overflow = stUint256(tx.MaxFee); overflow {
+			return nil, errors.New("fee field exceeds 256 bits")
+		}
+		ftx.Frames = make([]types.Frame, len(tx.Frames))
+		for i := range tx.Frames {
+			frame := &tx.Frames[i]
 			execution, err := stUint64(frame.GasLimit, "gas limit")
 			if err != nil {
 				return nil, fmt.Errorf("frame %d: %v", i, err)
@@ -523,14 +523,11 @@ func (tx *stTransaction) toMessage(ps stPostState, baseFee *big.Int, signer type
 			if err != nil {
 				return nil, fmt.Errorf("frame %d: %v", i, err)
 			}
-			value := new(uint256.Int)
-			if frame.Value != nil {
-				var overflow bool
-				if value, overflow = uint256.FromBig((*big.Int)(frame.Value)); overflow {
-					return nil, fmt.Errorf("frame %d: value exceeds 256 bits", i)
-				}
+			value, overflow := stUint256((*big.Int)(frame.Value))
+			if overflow {
+				return nil, fmt.Errorf("frame %d: value exceeds 256 bits", i)
 			}
-			frames[i] = types.Frame{
+			ftx.Frames[i] = types.Frame{
 				Mode:      uint64(frame.Mode),
 				Flags:     uint64(frame.Flags),
 				Target:    frame.Target,
@@ -539,23 +536,11 @@ func (tx *stTransaction) toMessage(ps stPostState, baseFee *big.Int, signer type
 				Data:      frame.Data,
 			}
 		}
-		nonceKeys := make([]*uint256.Int, len(tx.NonceKeys))
+		ftx.NonceKeys = make([]*uint256.Int, len(tx.NonceKeys))
 		for i, key := range tx.NonceKeys {
-			if nonceKeys[i], err = toU256(key); err != nil {
-				return nil, fmt.Errorf("nonce key %d: %v", i, err)
+			if ftx.NonceKeys[i], overflow = stUint256(key); overflow {
+				return nil, fmt.Errorf("nonce key %d: fee field exceeds 256 bits", i)
 			}
-		}
-		ftx := &types.FrameTx{
-			ChainID:   chainID,
-			NonceKeys: nonceKeys,
-			Nonce:     nonce,
-			Sender:    from,
-			Frames:    frames,
-			Fees: types.Fees{
-				MaxFee:               maxFee,
-				MaxPriorityFeePerGas: tip,
-			},
-			BlobVersionedHashes: tx.BlobVersionedHashes,
 		}
 		return core.TransactionToMessage(types.NewTx(ftx), signer, baseFee)
 	}
