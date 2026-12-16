@@ -116,10 +116,7 @@ func (p *FramePool) add(tx *types.Transaction, reorg bool) error {
 	if err != nil {
 		return err
 	}
-	entry := &frameTx{tx: tx, sender: *tx.FrameSender(), prefix: prefix, index: -1, simResult: new(simResult)}
-	if prefix.ExpiryFrame >= 0 {
-		entry.expiryDeadline = &entry.prefix.ExpiryDeadline
-	}
+	entry := &frameTx{tx: tx, sender: *tx.FrameSender(), prefix: prefix, index: -1}
 	if err := p.precheck(entry); err != nil {
 		return err
 	}

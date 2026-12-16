@@ -18,6 +18,7 @@ package framepool
 
 import (
 	"container/heap"
+	"maps"
 	"slices"
 	"time"
 
@@ -27,17 +28,10 @@ import (
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
-	"github.com/holiman/uint256"
 )
 
-// Reset revalidates the prefixes a linear head advance affects, or all of them
-// when the block access lists cannot describe the transition. Balance changes
-// that leave an account's emptiness alone are revalidated by payer accounting.
-// Admissions wait for Reset; prefix execution runs outside the pool lock.
-//
-// Changes are traversed from the last head the pool reconciled, not the caller's
-// old head. Until a failed Reset is followed by one that succeeds, admissions
-// are rejected as stale.
+// Reset revalidates all pending prefixes against the new head, then tries
+// displaced transactions in block order. Admissions wait; readers don't.
 func (p *FramePool) Reset(_, newHead *types.Header) {
 	// Subscribers may read the pool or submit transactions, so notify them
 	// only after releasing both locks.
@@ -59,35 +53,10 @@ func (p *FramePool) Reset(_, newHead *types.Header) {
 		p.lock.Unlock()
 		return
 	}
-	oldHead := p.head.Load()
-	snapshot := make([]*frameTx, 0, len(p.txs))
-	for _, entry := range p.txs {
-		snapshot = append(snapshot, entry)
-	}
+	snapshot := slices.Clone(p.evict)
 	p.lock.Unlock()
-	affected, displaced := p.headChanges(oldHead, newHead)
-	path, affectedCount := "selective", len(affected)
-	if affected == nil {
-		path, affectedCount = "full", len(snapshot)
-		resetfullMeter.Mark(1)
-	} else {
-		resetselectiveMeter.Mark(1)
-	}
-	var resimulated, accounted, removed, recovered int64
-	defer func() {
-		resetresimulatedMeter.Mark(resimulated)
-		resetaccountedMeter.Mark(accounted)
-		resetreinjectedMeter.Mark(recovered)
-		var oldNumber any
-		if oldHead != nil {
-			oldNumber = oldHead.Number
-		}
-		log.Debug("Reset framepool", "old", oldNumber, "new", newHead.Number, "path", path,
-			"affected", affectedCount, "resimulated", resimulated, "accounted", accounted, "removed", removed)
-	}()
 
-	// This pristine handle becomes the pool's read state only after all of its
-	// disposable simulation copies have been consumed. Never copy p.state.
+	// Run each prefix on a disposable copy, never on the pool's read state.
 	statedb, err := p.chain.StateAt(newHead.Root, newHead.Number, newHead.Time)
 	if err != nil {
 		log.Error("Failed to reset framepool state", "err", err)
@@ -96,99 +65,71 @@ func (p *FramePool) Reset(_, newHead *types.Header) {
 		p.lock.Unlock()
 		return
 	}
-	reinject := p.recoverable(displaced, statedb)
-	p.checkEmptiness(affected, statedb)
+	reinject := p.recoverable(p.head.Load(), newHead, statedb)
+	var resimulated int64
 	results := make([]*simResult, len(snapshot))
 	for i, entry := range snapshot {
-		if entry.expiryDeadline != nil && *entry.expiryDeadline < newHead.Time {
+		if entry.prefix.ExpiryFrame >= 0 && entry.prefix.ExpiryDeadline < newHead.Time {
 			continue
 		}
 		if p.validatePolicy(entry.tx, newHead) != nil {
 			continue
 		}
-		change, changed := affected[entry.tx.Hash()]
-		if affected != nil && !changed {
-			results[i] = entry.simResult
-			continue
-		}
-		if change != nil && !change.simulate {
-			// The shared result is immutable; only the payer balance moved.
-			// The accounting rebuild below evicts payers' lowest priorities.
-			accounted++
-			result := *entry.simResult
-			result.payerBalance = new(uint256.Int).Set(statedb.GetBalance(result.payer))
-			results[i] = &result
-			continue
-		}
-		// The nil result marks a rejected prefix. Immutable signatures have
-		// already been checked at admission and are not verified again.
+		// Immutable signatures were checked at admission. A nil result
+		// means the prefix failed on this head.
 		resimulated++
 		results[i], _ = p.simulate(newHead, statedb.Copy(), entry.tx, entry.prefix)
 	}
+	resetresimulatedMeter.Mark(resimulated)
 	baseFee := eip1559.CalcBaseFee(p.chain.Config(), newHead)
 
 	p.lock.Lock()
+	before := len(p.txs)
 	for i, entry := range snapshot {
-		// Clear, Close or SetGasTip may have removed a snapshot entry while
-		// simulations ran. Never resurrect it or release its hold twice.
-		if p.all[entry.tx.Hash()] != entry {
-			continue
-		}
-		if results[i] == nil {
+		// Clear, Close and SetGasTip may have removed this entry.
+		if p.all[entry.tx.Hash()] == entry && results[i] == nil {
 			p.remove(entry, true)
-			removed++
-			evictedMeter.Mark(1)
 		}
 	}
-	groups := make(map[common.Address][]*frameTx)
+	// The prefix fixes the payer and max fee at admission. Only the
+	// classification as a coded paymaster can change under us.
+	for _, usage := range p.payers {
+		usage.coded = 0
+	}
 	for i, entry := range snapshot {
 		if p.all[entry.tx.Hash()] != entry {
 			continue
 		}
-		if entry.simResult != results[i] {
-			p.unindexDependencies(entry)
-			entry.simResult = results[i]
-			p.indexDependencies(entry)
-		}
+		entry.simResult = results[i]
 		entry.effectiveTip = entry.tx.EffectiveGasTipValue(baseFee)
-		groups[entry.payer] = append(groups[entry.payer], entry)
+		if entry.codedPaymaster {
+			p.payers[entry.payer].coded++
+		}
 	}
 	heap.Init(&p.evict)
-	p.payers = make(map[common.Address]*payerUsage, len(groups))
-	for payer, txs := range groups {
-		// Keeping the highest-priority prefix is equivalent to removing the
-		// lowest-priority txs until both limits fit. Accumulating in this order
-		// avoids ever storing an overflowing aggregate reservation.
-		slices.SortFunc(txs, func(a, b *frameTx) int { return compareEviction(b, a) })
-		usage := &payerUsage{txs: make(map[common.Hash]*frameTx)}
-		for i, entry := range txs {
-			var total uint256.Int
-			_, overflow := total.AddOverflow(&usage.reserved, &entry.maxCost)
-			coded := usage.coded
-			if entry.codedPaymaster {
-				coded++
-			}
-			if overflow || total.Gt(entry.payerBalance) || coded > MaxPendingTxsUsingNonCanonicalPaymaster {
-				for _, victim := range txs[i:] {
-					p.remove(victim, true)
-					removed++
-					evictedMeter.Mark(1)
-				}
+
+	// Only sort the transactions of payers that exceed a limit. Drop
+	// their lowest priorities until the entire remaining prefix fits.
+	for _, entry := range p.txs {
+		usage := p.payers[entry.payer]
+		if !usage.overLimit(entry.payerBalance) {
+			continue
+		}
+		for _, victim := range slices.SortedFunc(maps.Values(usage.txs), compareEviction) {
+			p.remove(victim, true)
+			if !usage.overLimit(entry.payerBalance) {
 				break
 			}
-			usage.reserved.Set(&total)
-			usage.coded = coded
-			usage.txs[entry.tx.Hash()] = entry
-		}
-		if len(usage.txs) != 0 {
-			p.payers[payer] = usage
 		}
 	}
 	p.state, p.baseFee = statedb, baseFee
 	p.head.Store(newHead)
 	p.unreconciled = false
 	p.updateMetrics()
+	removed := before - len(p.txs)
 	p.lock.Unlock()
+	evictedMeter.Mark(int64(removed))
+	log.Debug("Reset framepool", "head", newHead.Number, "resimulated", resimulated, "removed", removed)
 
 	// These transactions came from displaced blocks, not an eviction history.
 	// Reset still holds the simulation lock for the shared admission path.
@@ -197,195 +138,71 @@ func (p *FramePool) Reset(_, newHead *types.Header) {
 		if err := p.add(tx, true); err != nil {
 			rejectedMeter.Mark(1)
 		} else {
-			recovered++
 			inserted = append(inserted, tx)
 		}
 	}
+	resetreinjectedMeter.Mark(int64(len(inserted)))
 }
 
-// recoverable selects, per sender, the oldest displaced transaction at the
-// sender's new-head nonce, at most GlobalSlots of them: recovery holds the
-// simulation lock against admissions. Senders are deduplicated explicitly,
-// since an account created and destroyed in one transaction (EIP-6780) stays
-// at nonce 0.
-func (p *FramePool) recoverable(displaced []*types.Transaction, statedb *state.StateDB) []*types.Transaction {
+// recoverable returns displaced transactions in block order. Stop at 64
+// blocks on either branch and skip recovery if history is missing.
+func (p *FramePool) recoverable(oldHead, newHead *types.Header, statedb *state.StateDB) []*types.Transaction {
+	if oldHead == nil || oldHead.Hash() == newHead.ParentHash {
+		return nil
+	}
+	type branch struct {
+		hash   common.Hash
+		number uint64
+		blocks []*types.Block
+	}
+	old := branch{hash: oldHead.Hash(), number: oldHead.Number.Uint64()}
+	next := branch{hash: newHead.Hash(), number: newHead.Number.Uint64()}
+	for old.hash != next.hash {
+		side := &next
+		if old.number > next.number {
+			side = &old
+		}
+		if len(side.blocks) == 64 || side.number == 0 {
+			return nil
+		}
+		block := p.chain.GetBlock(side.hash, side.number)
+		if block == nil {
+			return nil
+		}
+		side.blocks = append(side.blocks, block)
+		side.hash = block.ParentHash()
+		side.number--
+	}
+	if len(old.blocks) == 0 {
+		return nil
+	}
+	included := make(map[common.Hash]bool)
+	for _, block := range next.blocks {
+		for _, tx := range block.Transactions() {
+			if tx.Type() == types.FrameTxType {
+				included[tx.Hash()] = true
+			}
+		}
+	}
+	// Only retry the oldest eligible transaction per sender. EIP-6780
+	// allows a sender to repeat nonce zero. Bound work under simLock.
 	var selected []*types.Transaction
-	seen := make(map[common.Address]struct{})
-	for i, tx := range displaced {
-		if uint64(len(selected)) == p.config.GlobalSlots {
-			log.Debug("Truncated framepool reorg recovery", "recovering", len(selected), "skipped", len(displaced)-i)
-			break
+	seen := make(map[common.Address]bool)
+	for _, block := range slices.Backward(old.blocks) {
+		for _, tx := range block.Transactions() {
+			if tx.Type() != types.FrameTxType || included[tx.Hash()] {
+				continue
+			}
+			sender := *tx.FrameSender()
+			if seen[sender] || tx.Nonce() != statedb.GetNonce(sender) {
+				continue
+			}
+			seen[sender] = true
+			selected = append(selected, tx)
+			if uint64(len(selected)) == p.config.GlobalSlots {
+				return selected
+			}
 		}
-		sender := *tx.FrameSender()
-		if _, ok := seen[sender]; ok || tx.Nonce() != statedb.GetNonce(sender) {
-			continue
-		}
-		seen[sender] = struct{}{}
-		selected = append(selected, tx)
 	}
 	return selected
-}
-
-// revalidation describes how a block access list touched one pending prefix:
-// balances lists the dependencies whose only change was the balance.
-type revalidation struct {
-	simulate bool
-	balances []common.Address
-}
-
-// checkEmptiness requires simulation for balance-only changes that flip an
-// account's EIP-161 emptiness, which account-creation charges and EXTCODEHASH
-// observe. A balance alone cannot otherwise change a passing prefix: balance
-// opcodes are banned and prefix frames carry no value.
-func (p *FramePool) checkEmptiness(affected map[common.Hash]*revalidation, statedb *state.StateDB) {
-	if len(affected) == 0 {
-		return
-	}
-	flipped := make(map[common.Address]bool)
-	p.lock.Lock() // StateDB reads populate its caches.
-	defer p.lock.Unlock()
-	for _, change := range affected {
-		for _, addr := range change.balances {
-			if change.simulate {
-				break
-			}
-			flip, ok := flipped[addr]
-			if !ok {
-				flip = p.state.Empty(addr) != statedb.Empty(addr)
-				flipped[addr] = flip
-			}
-			change.simulate = flip
-		}
-	}
-}
-
-// headChanges returns nil for the full fallback, or a (possibly empty) affected
-// set for a linear advance. Historical traversal is bounded independently from
-// both heads; missing history or an excessive depth disables recovery entirely.
-func (p *FramePool) headChanges(oldHead, newHead *types.Header) (map[common.Hash]*revalidation, []*types.Transaction) {
-	if oldHead == nil || newHead == nil {
-		log.Debug("Full framepool reset", "reason", "missing head")
-		return nil, nil
-	}
-	old, next := oldHead, newHead
-	var discarded, included []*types.Block
-	var oldBlock, newBlock *types.Block
-	step := func(head, other *types.Header, branch *[]*types.Block, cached **types.Block) *types.Header {
-		if len(*branch) == 64 {
-			log.Debug("Full framepool reset", "reason", "depth bound", "head", head.Number)
-			return nil
-		}
-		if head.Number.Sign() == 0 {
-			log.Debug("Full framepool reset", "reason", "missing common ancestor")
-			return nil
-		}
-		block := *cached
-		if block == nil {
-			block = p.chain.GetBlock(head.Hash(), head.Number.Uint64())
-		}
-		if block == nil {
-			log.Debug("Full framepool reset", "reason", "missing block", "hash", head.Hash(), "number", head.Number)
-			return nil
-		}
-		*branch = append(*branch, block)
-		if block.ParentHash() == other.Hash() {
-			return other
-		}
-		parent := p.chain.GetBlock(block.ParentHash(), block.NumberU64()-1)
-		*cached = parent
-		if parent == nil {
-			log.Debug("Full framepool reset", "reason", "missing block", "hash", block.ParentHash(), "number", block.NumberU64()-1)
-			return nil
-		}
-		return parent.Header()
-	}
-	for old.Hash() != next.Hash() {
-		if next.Number.Cmp(old.Number) >= 0 {
-			next = step(next, old, &included, &newBlock)
-			if next == nil {
-				return nil, nil
-			}
-		} else {
-			old = step(old, next, &discarded, &oldBlock)
-			if old == nil {
-				return nil, nil
-			}
-		}
-	}
-	if len(discarded) != 0 {
-		log.Debug("Full framepool reset", "reason", "reorg")
-		inclusions := make(map[common.Hash]struct{})
-		for _, block := range included {
-			for _, tx := range block.Transactions() {
-				inclusions[tx.Hash()] = struct{}{}
-			}
-		}
-		// Candidates are in block order, from the common ancestor. Inclusion is
-		// not a mempool endorsement: every one is validated again.
-		var displaced []*types.Transaction
-		for _, block := range slices.Backward(discarded) {
-			for _, tx := range block.Transactions() {
-				if _, ok := inclusions[tx.Hash()]; !ok && tx.Type() == types.FrameTxType {
-					displaced = append(displaced, tx)
-				}
-			}
-		}
-		return nil, displaced
-	}
-	config := p.chain.Config()
-	merged := func(head *types.Header) bool { return head.Difficulty == nil || head.Difficulty.Sign() == 0 }
-	if config.Rules(oldHead.Number, merged(oldHead), oldHead.Time) != config.Rules(newHead.Number, merged(newHead), newHead.Time) {
-		log.Debug("Full framepool reset", "reason", "fork-rule change")
-		return nil, nil
-	}
-	for _, block := range included {
-		if block.AccessList() == nil {
-			log.Debug("Full framepool reset", "reason", "missing access list", "hash", block.Hash(), "number", block.NumberU64())
-			return nil, nil
-		}
-	}
-	affected := make(map[common.Hash]*revalidation)
-	mark := func(hash common.Hash) *revalidation {
-		change := affected[hash]
-		if change == nil {
-			change = new(revalidation)
-			affected[hash] = change
-		}
-		return change
-	}
-	p.lock.RLock()
-	defer p.lock.RUnlock()
-	for _, block := range included {
-		for _, account := range *block.AccessList() {
-			var fields accountFields
-			if len(account.BalanceChanges) != 0 {
-				fields |= dependencyBalance
-			}
-			if len(account.NonceChanges) != 0 {
-				fields |= dependencyNonce
-			}
-			if len(account.CodeChanges) != 0 {
-				fields |= dependencyCode
-			}
-			for hash, deps := range p.byAccount[account.Address] {
-				switch touched := deps & fields; {
-				case touched == dependencyBalance:
-					change := mark(hash)
-					change.balances = append(change.balances, account.Address)
-				case touched != 0:
-					mark(hash).simulate = true
-				}
-			}
-			// Only the sender's transaction can depend on its storage.
-			if entry := p.txs[account.Address]; entry != nil {
-				for _, change := range account.StorageChanges {
-					if _, ok := entry.dependencies.slots[change.Slot.Bytes32()]; ok {
-						mark(entry.tx.Hash()).simulate = true
-						break
-					}
-				}
-			}
-		}
-	}
-	return affected, nil
 }

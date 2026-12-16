@@ -274,13 +274,12 @@ func assertReleased(t *testing.T, other txpool.Reserver, sender common.Address) 
 	}
 }
 
-// Accounting and reverse indexes must refer to exactly the accepted contents,
+// Accounting and the eviction heap must refer to exactly the accepted contents,
 // including after rejection, replacement, capacity eviction and head changes.
 func assertFramePoolConsistent(t *testing.T, p *FramePool) {
 	t.Helper()
 	p.lock.RLock()
 	defer p.lock.RUnlock()
-	accounts := make(map[common.Address]map[common.Hash]accountFields)
 	usages := make(map[common.Address]*payerUsage)
 	var used uint64
 	for sender, entry := range p.txs {
@@ -304,15 +303,9 @@ func assertFramePoolConsistent(t *testing.T, p *FramePool) {
 		if usage.coded > MaxPendingTxsUsingNonCanonicalPaymaster || usage.reserved.Gt(entry.payerBalance) {
 			t.Fatal("payer overcommitted")
 		}
-		for addr, fields := range entry.dependencies.accounts {
-			if accounts[addr] == nil {
-				accounts[addr] = make(map[common.Hash]accountFields)
-			}
-			accounts[addr][hash] = fields
-		}
 	}
-	if used != p.slots || len(p.all) != len(p.txs) || len(p.evict) != len(p.txs) || !reflect.DeepEqual(usages, p.payers) || !reflect.DeepEqual(accounts, p.byAccount) {
-		t.Fatal("pool accounting or dependency indexes inconsistent with live contents")
+	if used != p.slots || len(p.all) != len(p.txs) || len(p.evict) != len(p.txs) || !reflect.DeepEqual(usages, p.payers) {
+		t.Fatal("pool accounting inconsistent with live contents")
 	}
 	for i := 1; i < len(p.evict); i++ {
 		if compareEviction(p.evict[i], p.evict[(i-1)/2]) < 0 {
@@ -477,37 +470,21 @@ func TestCapacityAllVictimsAndReplacementCredit(t *testing.T) {
 }
 
 func TestResetRefreshesEffectiveTips(t *testing.T) {
-	for _, selective := range []bool{false, true} {
-		t.Run(fmt.Sprintf("selective=%v", selective), func(t *testing.T) {
-			pool, chain, _ := setupFramePool(t, 2, nil)
-			capped := signedPoolTx(t, 1, 0, 0, 20, 10, nil, nil)
-			uncapped := signedPoolTx(t, 2, 0, 0, 100, 5, nil, nil)
-			addPoolTx(t, pool, capped, nil)
-			addPoolTx(t, pool, uncapped, nil)
-			assertSimulations(t, pool, 2)
-			old := chain.CurrentBlock()
-			next := chain.extend(old, 101, nil, nil, nil)
-			next.BaseFee = big.NewInt(19)
-			if selective {
-				list := bal.NewConstructionBlockAccessList().ToEncodingObj()
-				hash := list.Hash()
-				next.BlockAccessListHash = &hash
-				chain.lock.Lock()
-				chain.blocks[next.Hash()] = types.NewBlockWithHeader(next).WithAccessList(list)
-				chain.lock.Unlock()
-			}
-			pool.Reset(old, next)
-			want := uint64(2)
-			if selective {
-				want = 0
-			}
-			assertSimulations(t, pool, want)
-			addPoolTx(t, pool, signedPoolTx(t, 3, 0, 0, 100, 6, nil, nil), nil)
-			assertLive(t, pool, capped, false)
-			assertLive(t, pool, uncapped, true)
-			assertFramePoolConsistent(t, pool)
-		})
-	}
+	pool, chain, _ := setupFramePool(t, 2, nil)
+	capped := signedPoolTx(t, 1, 0, 0, 20, 10, nil, nil)
+	uncapped := signedPoolTx(t, 2, 0, 0, 100, 5, nil, nil)
+	addPoolTx(t, pool, capped, nil)
+	addPoolTx(t, pool, uncapped, nil)
+	assertSimulations(t, pool, 2)
+	old := chain.CurrentBlock()
+	next := chain.extend(old, 101, nil, nil, nil)
+	next.BaseFee = big.NewInt(19)
+	pool.Reset(old, next)
+	assertSimulations(t, pool, 2)
+	addPoolTx(t, pool, signedPoolTx(t, 3, 0, 0, 100, 6, nil, nil), nil)
+	assertLive(t, pool, capped, false)
+	assertLive(t, pool, uncapped, true)
+	assertFramePoolConsistent(t, pool)
 }
 
 // A transaction needing several slots displaces the lowest priorities, wherever
@@ -740,22 +717,6 @@ func TestCloseReleasesPool(t *testing.T) {
 	assertLive(t, pool, tx, false)
 	assertReleased(t, other, poolAddress(t, 1))
 	assertFramePoolConsistent(t, pool)
-}
-
-func TestDependenciesReleasedOnReplacementAndClear(t *testing.T) {
-	slot := common.HexToHash("0x42")
-	pool, _, other := setupFramePool(t, 10, func(s *state.StateDB) {
-		code := approveCode(program.New().Push(slot).Op(vm.SLOAD, vm.POP), types.ApproveExecutionAndPayment)
-		s.SetCode(poolAddress(t, 1), code, tracing.CodeChangeUnspecified)
-	})
-	first := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
-	second := signedPoolTx(t, 1, 0, 0, 22, 3, nil, nil)
-	addPoolTx(t, pool, first, nil)
-	addPoolTx(t, pool, second, nil)
-	assertFramePoolConsistent(t, pool)
-	pool.Clear()
-	assertFramePoolConsistent(t, pool)
-	assertReleased(t, other, poolAddress(t, 1))
 }
 
 func TestCheckedPayerCostAndExposure(t *testing.T) {

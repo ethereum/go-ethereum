@@ -34,7 +34,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/core/vm/program"
 	"github.com/ethereum/go-ethereum/crypto"
-	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 )
 
@@ -71,267 +70,99 @@ func assertSimulations(t *testing.T, p *FramePool, want uint64) {
 	}
 }
 
-func TestSelectiveResetSenderSlots(t *testing.T) {
-	slot, otherSlot := common.HexToHash("0x42"), common.HexToHash("0x43")
-	pool, chain, other := setupFramePool(t, 10, func(s *state.StateDB) {
-		// A nonzero slot makes the verifier take an invalid jump; zero approves.
-		code := approveCode(program.New().Push(slot).Op(vm.SLOAD).Push(0).Op(vm.JUMPI), types.ApproveExecutionAndPayment)
-		s.SetCode(poolAddress(t, 1), code, tracing.CodeChangeUnspecified)
-	})
-	dependent := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
-	unrelated := signedPoolTx(t, 2, 0, 0, 20, 2, nil, nil)
-	addPoolTx(t, pool, dependent, nil)
-	addPoolTx(t, pool, unrelated, nil)
-	assertSimulations(t, pool, 2)
-	old := chain.CurrentBlock()
-	accesses := bal.NewConstructionBlockAccessList()
-	accesses.StorageWrite(1, poolAddress(t, 1), otherSlot, common.HexToHash("0x01"))
-	accesses.StorageRead(poolAddress(t, 1), slot)
-	next := chain.extend(old, 101, nil, accesses, func(s *state.StateDB) {
-		s.SetState(poolAddress(t, 1), otherSlot, common.HexToHash("0x01"))
-	})
-	pool.Reset(old, next)
-	assertSimulations(t, pool, 0)
-	assertLive(t, pool, dependent, true)
-	accesses = bal.NewConstructionBlockAccessList()
-	accesses.StorageWrite(1, poolAddress(t, 1), slot, common.HexToHash("0x01"))
-	last := chain.extend(next, 102, nil, accesses, func(s *state.StateDB) {
-		s.SetState(poolAddress(t, 1), slot, common.HexToHash("0x01"))
-	})
-	pool.Reset(next, last)
-	assertSimulations(t, pool, 1)
-	assertLive(t, pool, dependent, false)
-	assertLive(t, pool, unrelated, true)
-	assertReleased(t, other, poolAddress(t, 1))
-	assertFramePoolConsistent(t, pool)
-}
-
-// Sponsor balance changes only require accounting. A code change re-executes
-// all sponsored prefixes and applies the coded paymaster cap.
-func TestResetPayerChanges(t *testing.T) {
-	for _, selective := range []bool{false, true} {
-		t.Run(fmt.Sprintf("selective=%v", selective), func(t *testing.T) {
-			pool, chain, other := setupFramePool(t, 32, nil)
-			sponsor := poolAddress(t, 20)
-			var sponsored []*types.Transaction
-			// Leave enough fee headroom for all 16 tips to be distinct.
-			for id := 1; id <= 16; id++ {
-				tx := signedPoolTx(t, id, 20, 0, 40, uint64(id), nil, nil)
-				sponsored = append(sponsored, tx)
-				addPoolTx(t, pool, tx, nil)
-			}
-			unrelated := signedPoolTx(t, 17, 0, 0, 20, 2, nil, nil)
-			addPoolTx(t, pool, unrelated, nil)
-			assertSimulations(t, pool, 17)
-
-			// First increase the balance by one wei, then leave just enough
-			// for the ten highest priorities, finally install paymaster code.
-			balance := new(uint256.Int)
-			for _, tx := range sponsored[6:] {
-				balance.Add(balance, tx.FrameMaxFee())
-			}
-			old := chain.CurrentBlock()
-			code := approveCode(program.New(), types.ApprovePayment)
-			for _, round := range []struct {
-				balance *uint256.Int
-				keep    int
-				sims    uint64
-			}{
-				{uint256.NewInt(1e18 + 1), 16, 0},
-				{balance, 10, 0},
-				{nil, 1, 10},
-			} {
-				accesses := bal.NewConstructionBlockAccessList()
-				if round.balance != nil {
-					accesses.BalanceChange(1, sponsor, round.balance)
-				} else {
-					accesses.CodeChange(sponsor, 1, code)
-				}
-				if !selective {
-					accesses, round.sims = nil, uint64(len(sponsored)+1)
-				}
-				next := chain.extend(old, old.Time+1, nil, accesses, func(s *state.StateDB) {
-					if round.balance != nil {
-						s.SetBalance(sponsor, round.balance, tracing.BalanceChangeUnspecified)
-					} else {
-						s.SetCode(sponsor, code, tracing.CodeChangeUnspecified)
-					}
-				})
-				pool.Reset(old, next)
-				assertSimulations(t, pool, round.sims)
-				drop := len(sponsored) - round.keep
-				for i, tx := range sponsored {
-					assertLive(t, pool, tx, i >= drop)
-					if i < drop {
-						assertReleased(t, other, *tx.FrameSender())
-					}
-				}
-				assertLive(t, pool, unrelated, true)
-				assertFramePoolConsistent(t, pool)
-				sponsored = sponsored[drop:]
-				old = next
-			}
-		})
-	}
-}
-
-// A balance-only change that flips a dependency account's EIP-161 emptiness can
-// change account-creation charges and EXTCODEHASH, so it requires simulation.
-func TestSelectiveResetBalanceEmptiness(t *testing.T) {
-	for _, fund := range []bool{false, true} {
-		t.Run(fmt.Sprintf("fund=%v", fund), func(t *testing.T) {
-			pool, chain, _ := setupFramePool(t, 10, nil)
-			// Sender 40 is unfunded and empty; sender 1 holds a balance.
-			flipping, balance := poolAddress(t, 1), new(uint256.Int)
-			flipped := signedPoolTx(t, 1, 20, 0, 20, 2, nil, nil)
-			if fund {
-				flipping, balance = poolAddress(t, 40), uint256.NewInt(1)
-				flipped = signedPoolTx(t, 40, 20, 0, 20, 2, nil, nil)
-			}
-			steady := signedPoolTx(t, 2, 20, 0, 20, 2, nil, nil)
-			addPoolTx(t, pool, flipped, nil)
-			addPoolTx(t, pool, steady, nil)
-			assertSimulations(t, pool, 2)
-			accesses := bal.NewConstructionBlockAccessList()
-			accesses.BalanceChange(1, flipping, balance)
-			accesses.BalanceChange(1, poolAddress(t, 2), uint256.NewInt(1))
-			accesses.BalanceChange(1, poolAddress(t, 20), uint256.NewInt(1e17)) // The shared payer stays solvent.
-			old := chain.CurrentBlock()
-			next := chain.extend(old, 101, nil, accesses, func(s *state.StateDB) {
-				s.SetBalance(flipping, balance, tracing.BalanceChangeUnspecified)
-				s.SetBalance(poolAddress(t, 2), uint256.NewInt(1), tracing.BalanceChangeUnspecified)
-				s.SetBalance(poolAddress(t, 20), uint256.NewInt(1e17), tracing.BalanceChangeUnspecified)
+// Even a change outside the sender and payer can invalidate an approval.
+// Use an empty block access list to ensure the head state is authoritative.
+func TestResetValidation(t *testing.T) {
+	sender, helper := poolAddress(t, 1), poolAddress(t, 20)
+	slot := common.HexToHash("0x42")
+	precompile := common.HexToAddress("0x0b")
+	for _, test := range []struct {
+		name    string
+		program *program.Program
+		change  func(*state.StateDB)
+	}{
+		{"sender storage", program.New().Push(slot).Op(vm.SLOAD, vm.ISZERO), func(s *state.StateDB) {
+			s.SetState(sender, slot, common.HexToHash("0x01"))
+		}},
+		{"helper code", program.New().Call(nil, helper, 0, 0, 0, 0, 0), func(s *state.StateDB) {
+			s.SetCode(helper, []byte{byte(vm.INVALID)}, tracing.CodeChangeUnspecified)
+		}},
+		{"precompile existence", program.New().Push(precompile).Op(vm.EXTCODEHASH, vm.ISZERO), func(s *state.StateDB) {
+			s.SetBalance(precompile, uint256.NewInt(1), tracing.BalanceChangeUnspecified)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pool, chain, other := setupFramePool(t, 10, func(s *state.StateDB) {
+				code := approveCode(continueIf(test.program), types.ApproveExecutionAndPayment)
+				s.SetCode(sender, types.AddressToEIP7702Delegation(simulationHelper), tracing.CodeChangeUnspecified)
+				s.SetCode(simulationHelper, code, tracing.CodeChangeUnspecified)
+				s.SetCode(helper, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified)
 			})
-			pool.Reset(old, next)
-			assertSimulations(t, pool, 1)
-			assertLive(t, pool, flipped, true)
-			assertLive(t, pool, steady, true)
+			tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
+			addPoolTx(t, pool, tx, nil)
+			old := chain.CurrentBlock()
+			pool.Reset(old, chain.extend(old, 101, nil, bal.NewConstructionBlockAccessList(), test.change))
+			assertLive(t, pool, tx, false)
+			assertReleased(t, other, sender)
 			assertFramePoolConsistent(t, pool)
 		})
 	}
 }
 
-func TestSelectiveResetUnrelatedAndFieldMasks(t *testing.T) {
-	helper := poolAddress(t, 20)
-	pool, chain, _ := setupFramePool(t, 10, func(s *state.StateDB) {
-		s.SetCode(helper, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified)
-		code := approveCode(program.New().Call(nil, helper, 0, 0, 0, 0, 0).Op(vm.POP), types.ApproveExecutionAndPayment)
-		s.SetCode(poolAddress(t, 1), code, tracing.CodeChangeUnspecified)
-	})
-	tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
-	addPoolTx(t, pool, tx, nil)
-	assertSimulations(t, pool, 1)
-	old := chain.CurrentBlock()
-	accesses := bal.NewConstructionBlockAccessList()
-	accesses.BalanceChange(1, poolAddress(t, 30), uint256.NewInt(1))
-	accesses.NonceChange(poolAddress(t, 30), 1, 1)
-	accesses.CodeChange(poolAddress(t, 30), 1, []byte{byte(vm.STOP)})
-	accesses.StorageWrite(1, poolAddress(t, 30), common.Hash{}, common.HexToHash("0x01"))
-	// The helper is a code-only dependency. Its balance and nonce are irrelevant.
-	accesses.BalanceChange(1, helper, uint256.NewInt(1))
-	accesses.NonceChange(helper, 1, 1)
-	next := chain.extend(old, 101, nil, accesses, func(s *state.StateDB) {
-		s.SetBalance(helper, uint256.NewInt(1), tracing.BalanceChangeUnspecified)
-		s.SetNonce(helper, 1, tracing.NonceChangeUnspecified)
-	})
-	pool.Reset(old, next)
-	assertSimulations(t, pool, 0)
-	assertLive(t, pool, tx, true)
-	accesses = bal.NewConstructionBlockAccessList()
-	accesses.CodeChange(helper, 1, []byte{byte(vm.INVALID)})
-	last := chain.extend(next, 102, nil, accesses, func(s *state.StateDB) {
-		s.SetCode(helper, []byte{byte(vm.INVALID)}, tracing.CodeChangeUnspecified)
-	})
-	pool.Reset(next, last)
-	assertSimulations(t, pool, 1)
-	assertLive(t, pool, tx, false)
-	assertFramePoolConsistent(t, pool)
-}
-
-func TestSelectiveResetCoalescedHeads(t *testing.T) {
-	pool, chain, _ := setupFramePool(t, 10, nil)
-	var txs []*types.Transaction
-	for id := 1; id <= 3; id++ {
-		tx := signedPoolTx(t, id, 0, 0, 20, 2, nil, nil)
-		txs = append(txs, tx)
+func TestResetPayerChanges(t *testing.T) {
+	pool, chain, other := setupFramePool(t, 32, nil)
+	sponsor := poolAddress(t, 20)
+	var sponsored []*types.Transaction
+	// Leave enough fee headroom for all 16 tips to be distinct.
+	for id := 1; id <= 16; id++ {
+		tx := signedPoolTx(t, id, 20, 0, 40, uint64(id), nil, nil)
+		sponsored = append(sponsored, tx)
 		addPoolTx(t, pool, tx, nil)
 	}
-	assertSimulations(t, pool, 3)
-	old, next := chain.CurrentBlock(), chain.CurrentBlock()
-	for id := 1; id <= 2; id++ {
-		accesses := bal.NewConstructionBlockAccessList()
-		accesses.NonceChange(poolAddress(t, id), 1, 1)
-		next = chain.extend(next, 100+uint64(id), nil, accesses, func(s *state.StateDB) {
-			s.SetNonce(poolAddress(t, id), 1, tracing.NonceChangeUnspecified)
-		})
-	}
-	pool.Reset(old, next)
-	assertSimulations(t, pool, 2)
-	for i, tx := range txs {
-		assertLive(t, pool, tx, i == 2)
-	}
-	assertFramePoolConsistent(t, pool)
-}
+	unrelated := signedPoolTx(t, 17, 0, 0, 20, 2, nil, nil)
+	addPoolTx(t, pool, unrelated, nil)
+	assertSimulations(t, pool, 17)
 
-func TestSelectiveResetFallback(t *testing.T) {
-	for _, reason := range []string{"missing-list", "missing-intermediate-list", "missing-block", "fork", "block-fork", "linear-depth"} {
-		t.Run(reason, func(t *testing.T) {
-			pool, chain, other := setupFramePool(t, 10, nil)
-			if reason == "fork" {
-				activation := uint64(101)
-				chain.config.OsakaTime = &activation
+	// First increase the balance by one wei, then leave just enough
+	// for the ten highest priorities, finally install paymaster code.
+	balance := new(uint256.Int)
+	for _, tx := range sponsored[6:] {
+		balance.Add(balance, tx.FrameMaxFee())
+	}
+	old := chain.CurrentBlock()
+	code := approveCode(program.New(), types.ApprovePayment)
+	for _, round := range []struct {
+		balance *uint256.Int
+		keep    int
+	}{
+		{uint256.NewInt(1e18 + 1), 16},
+		{balance, 10},
+		{nil, 1},
+	} {
+		next := chain.extend(old, old.Time+1, nil, nil, func(s *state.StateDB) {
+			if round.balance != nil {
+				s.SetBalance(sponsor, round.balance, tracing.BalanceChangeUnspecified)
+			} else {
+				s.SetCode(sponsor, code, tracing.CodeChangeUnspecified)
 			}
-			if reason == "block-fork" {
-				chain.config.EIP158Block = big.NewInt(2)
-			}
-			var deadline *uint64
-			if reason == "missing-list" {
-				equal := uint64(101) // Still valid at the new head.
-				deadline = &equal
-			}
-			valid := signedPoolTx(t, 1, 0, 0, 20, 2, deadline, nil)
-			invalidated := signedPoolTx(t, 2, 0, 0, 20, 2, nil, nil)
-			addPoolTx(t, pool, valid, nil)
-			addPoolTx(t, pool, invalidated, nil)
-			assertSimulations(t, pool, 2)
-			old := chain.CurrentBlock()
-			accesses := bal.NewConstructionBlockAccessList()
-			if reason == "missing-list" || reason == "missing-intermediate-list" {
-				accesses = nil
-			}
-			next := chain.extend(old, 101, nil, accesses, func(s *state.StateDB) {
-				s.SetNonce(poolAddress(t, 2), 1, tracing.NonceChangeUnspecified)
-			})
-			if reason == "missing-intermediate-list" {
-				next = chain.extend(next, 102, nil, bal.NewConstructionBlockAccessList(), nil)
-			}
-			if reason == "missing-block" {
-				chain.lock.Lock()
-				delete(chain.blocks, next.Hash())
-				chain.lock.Unlock()
-			}
-			if reason == "linear-depth" {
-				for range 64 {
-					next = chain.extend(next, next.Time+1, nil, bal.NewConstructionBlockAccessList(), nil)
-				}
-			}
-			pool.Reset(old, next)
-			assertSimulations(t, pool, 2)
-			assertLive(t, pool, valid, true)
-			assertLive(t, pool, invalidated, false)
-			assertReleased(t, other, *invalidated.FrameSender())
-			if pool.Nonce(*invalidated.FrameSender()) != 1 {
-				t.Fatal("Nonce did not fall back to new head state")
-			}
-			assertFramePoolConsistent(t, pool)
 		})
+		pool.Reset(old, next)
+		assertSimulations(t, pool, uint64(len(sponsored)+1))
+		drop := len(sponsored) - round.keep
+		for i, tx := range sponsored {
+			assertLive(t, pool, tx, i >= drop)
+			if i < drop {
+				assertReleased(t, other, *tx.FrameSender())
+			}
+		}
+		assertLive(t, pool, unrelated, true)
+		assertFramePoolConsistent(t, pool)
+		sponsored = sponsored[drop:]
+		old = next
 	}
 }
 
-// TestSelectiveResetOwnerCode checks that a transaction whose verifier
-// ECRECOVERs an owner depends on the owner's code: with EIP-8151 the precompile
-// answers from it, so an owner that gets an ECDSA-disabled delegation fails the
-// verifier, and the block writing it re-simulates and drops the transaction.
+// EIP-8151: ECRECOVER no longer answers once the owner disables its key.
 func TestSelectiveResetOwnerCode(t *testing.T) {
 	owner, ownerKey := poolAddress(t, 3), poolKey(t, 3)
 	hash := crypto.Keccak256Hash([]byte("owner approves"))
@@ -353,7 +184,7 @@ func TestSelectiveResetOwnerCode(t *testing.T) {
 	addPoolTx(t, pool, tx, nil)
 	assertSimulations(t, pool, 1)
 
-	// A block changing an unrelated account's code leaves it alone.
+	// Even an unrelated change must replay the prefix, not evict it.
 	old := chain.CurrentBlock()
 	accesses := bal.NewConstructionBlockAccessList()
 	accesses.CodeChange(poolAddress(t, 4), 1, types.AddressToEIP7851Delegation(poolAddress(t, 2)))
@@ -361,7 +192,7 @@ func TestSelectiveResetOwnerCode(t *testing.T) {
 		s.SetCode(poolAddress(t, 4), types.AddressToEIP7851Delegation(poolAddress(t, 2)), tracing.CodeChangeUnspecified)
 	})
 	pool.Reset(old, next)
-	assertSimulations(t, pool, 0)
+	assertSimulations(t, pool, 1)
 	assertLive(t, pool, tx, true)
 
 	// The owner disabling its key fails the verifier.
@@ -377,22 +208,18 @@ func TestSelectiveResetOwnerCode(t *testing.T) {
 	assertFramePoolConsistent(t, pool)
 }
 
-func TestSelectiveResetExpiry(t *testing.T) {
+func TestResetExpiry(t *testing.T) {
 	pool, chain, other := setupFramePool(t, 10, nil)
 	deadline := uint64(101)
 	tx := signedPoolTx(t, 1, 0, 0, 20, 2, &deadline, nil)
 	addPoolTx(t, pool, tx, nil)
 	assertSimulations(t, pool, 1)
 	old := chain.CurrentBlock()
-	// Force equality through an affected dependency, not merely the cached path.
-	// The verifier's code is rewritten unchanged, which still requires simulation.
-	accesses := bal.NewConstructionBlockAccessList()
-	accesses.CodeChange(params.FrameTxExpiryVerifier, 1, params.FrameTxExpiryVerifierCode)
-	next := chain.extend(old, deadline, nil, accesses, nil)
+	next := chain.extend(old, deadline, nil, nil, nil)
 	pool.Reset(old, next)
 	assertSimulations(t, pool, 1)
 	assertLive(t, pool, tx, true)
-	last := chain.extend(next, deadline+1, nil, nil, nil) // Full fallback must skip expired prefixes too.
+	last := chain.extend(next, deadline+1, nil, nil, nil)
 	pool.Reset(next, last)
 	assertSimulations(t, pool, 0)
 	assertLive(t, pool, tx, false)
@@ -548,7 +375,10 @@ func TestResetAfterFailedState(t *testing.T) {
 	assertReleased(t, other, poolAddress(t, 3))
 
 	pool.Reset(skipped, next)
-	assertSimulations(t, pool, 1)
+	assertSimulations(t, pool, 2)
+	if pool.Nonce(*invalidated.FrameSender()) != 1 {
+		t.Fatal("Nonce did not fall back to new head state")
+	}
 	assertLive(t, pool, valid, true)
 	assertLive(t, pool, invalidated, false)
 	assertReleased(t, other, poolAddress(t, 2))

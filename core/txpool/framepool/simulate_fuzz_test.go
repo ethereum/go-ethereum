@@ -18,7 +18,6 @@ package framepool
 
 import (
 	"math/big"
-	"reflect"
 	"slices"
 	"testing"
 
@@ -33,8 +32,7 @@ import (
 	"github.com/holiman/uint256"
 )
 
-// FuzzSimulation checks the assumptions behind selective reset and compares
-// accepted prefixes with full execution under different block authors.
+// FuzzSimulation compares accepted prefixes with full execution under different authors.
 func FuzzSimulation(f *testing.F) {
 	config := *params.AllDevChainProtocolChanges
 	config.AmsterdamTime = new(uint64)
@@ -51,7 +49,7 @@ func FuzzSimulation(f *testing.F) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		tx, accounts := fuzzTransaction(t, statedb, head, shape, ops)
+		tx := fuzzTransaction(t, statedb, head, shape, ops)
 		sender := *tx.FrameSender()
 		statedb.Finalise(rules)
 		if err := tx.FrameTxValidateStatic(); err != nil {
@@ -74,47 +72,13 @@ func FuzzSimulation(f *testing.F) {
 		if base.payer != prefix.Payer || !base.payerBalance.Eq(statedb.GetBalance(prefix.Payer)) {
 			t.Fatalf("wrong simulated payer or balance: %+v", base)
 		}
-		// Perturb every field outside the recorded dependencies. Separately
-		// change balances, preserving EIP-161 emptiness and payer solvency.
-		changed, balances := statedb.Copy(), statedb.Copy()
-		for _, addr := range accounts {
-			fields := base.dependencies.accounts[addr]
-			if fields&dependencyCode == 0 {
-				changed.SetCode(addr, []byte{byte(vm.INVALID)}, tracing.CodeChangeUnspecified)
-			}
-			if fields&dependencyNonce == 0 {
-				changed.SetNonce(addr, 1, tracing.NonceChangeUnspecified)
-			}
-			if fields&dependencyBalance == 0 {
-				changed.SetBalance(addr, uint256.NewInt(1), tracing.BalanceChangeUnspecified)
-			}
-			if !statedb.Empty(addr) {
-				balances.SetBalance(addr, uint256.NewInt(1e12), tracing.BalanceChangeUnspecified)
-			}
-		}
-		if prefix.DeployFrame < 0 && len(statedb.GetCode(sender)) > 0 {
-			for slot := range byte(4) {
-				key := common.Hash{31: slot}
-				if _, tracked := base.dependencies.slots[key]; !tracked {
-					changed.SetState(sender, key, common.Hash{31: 1})
-				}
-			}
-		}
-		if got, err := simulate(&config, head, changed, tx, prefix); err != nil || !reflect.DeepEqual(got, base) {
-			t.Fatalf("untracked state changed approval: got %+v (%v), want %+v", got, err, base)
-		}
-		want := *base
-		want.payerBalance = uint256.NewInt(1e12)
-		if got, err := simulate(&config, head, balances, tx, prefix); err != nil || !reflect.DeepEqual(got, &want) {
-			t.Fatalf("balance-only change affected validation: got %+v (%v), want %+v", got, err, &want)
-		}
 		checkSimulationExecution(t, &config, head, statedb, tx, prefix, base.payer, common.Address{}, params.FrameTxExpiryVerifier, simulationHelper)
 	})
 }
 
 // fuzzTransaction varies the sender, sponsor and expiry independently, with
 // two shapes reserved for deploying a fresh sender by CREATE or CREATE2.
-func fuzzTransaction(t *testing.T, statedb *state.StateDB, head *types.Header, shape byte, ops []byte) (*types.Transaction, []common.Address) {
+func fuzzTransaction(t *testing.T, statedb *state.StateDB, head *types.Header, shape byte, ops []byte) *types.Transaction {
 	t.Helper()
 	sender, sponsor := poolAddress(t, 1), poolAddress(t, 2)
 	delegate := common.HexToAddress("0xde1e")
@@ -176,11 +140,10 @@ func fuzzTransaction(t *testing.T, statedb *state.StateDB, head *types.Header, s
 	}
 	statedb.SetBalance(sender, uint256.NewInt(1e18), tracing.BalanceChangeUnspecified)
 	statedb.SetBalance(sponsor, uint256.NewInt(1e18), tracing.BalanceChangeUnspecified)
-	return tx, []common.Address{sender, sponsor, delegate, factory, precompile, simulationHelper, params.FrameTxExpiryVerifier}
+	return tx
 }
 
-// fuzzValidationCode branches on observed values so missing dependencies
-// can turn an approval into a revert. Bound jump offsets for continueIf.
+// fuzzValidationCode branches on observed values. Bound jump offsets for continueIf.
 func fuzzValidationCode(ops []byte, precompile common.Address) *program.Program {
 	code := program.New()
 	for _, op := range ops {

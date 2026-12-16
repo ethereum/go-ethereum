@@ -32,12 +32,12 @@ func numSlots(tx *types.Transaction) uint64 {
 // Equal deadlines and effective tips have equal admission priority.
 func comparePriority(a, b *frameTx) int {
 	switch {
-	case a.expiryDeadline == nil && b.expiryDeadline != nil:
+	case a.prefix.ExpiryFrame < 0 && b.prefix.ExpiryFrame >= 0:
 		return 1
-	case a.expiryDeadline != nil && b.expiryDeadline == nil:
+	case a.prefix.ExpiryFrame >= 0 && b.prefix.ExpiryFrame < 0:
 		return -1
-	case a.expiryDeadline != nil && b.expiryDeadline != nil:
-		if c := cmp.Compare(*a.expiryDeadline, *b.expiryDeadline); c != 0 {
+	case a.prefix.ExpiryFrame >= 0:
+		if c := cmp.Compare(a.prefix.ExpiryDeadline, b.prefix.ExpiryDeadline); c != 0 {
 			return c
 		}
 	}

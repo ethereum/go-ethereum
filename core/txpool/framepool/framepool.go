@@ -77,6 +77,10 @@ type payerUsage struct {
 	coded    int
 }
 
+func (usage *payerUsage) overLimit(balance *uint256.Int) bool {
+	return usage.reserved.Gt(balance) || usage.coded > MaxPendingTxsUsingNonCanonicalPaymaster
+}
+
 // FramePool holds one publicly valid frame transaction per sender. It never
 // queues nonce gaps and does not execute operations after the validation prefix.
 //
@@ -88,8 +92,8 @@ type payerUsage struct {
 // canonical-paymaster exception. Blob-carrying frames are not supported.
 //
 // Capacity eviction prefers the nearest expiry, then the lowest next-block
-// effective tip. Deadline equality remains valid. Reset uses block access lists
-// to revalidate dependencies and recovers displaced transactions on bounded reorgs.
+// effective tip. Deadline equality remains valid. Reset checks every prefix
+// and recovers displaced transactions on bounded reorgs.
 type FramePool struct {
 	config         Config
 	chain          BlockChain
@@ -108,12 +112,11 @@ type FramePool struct {
 	closed       bool
 	simulations  atomic.Uint64 // Counts prefix executions, including rejected ones.
 
-	txs       map[common.Address]*frameTx
-	all       map[common.Hash]*frameTx
-	payers    map[common.Address]*payerUsage
-	slots     uint64
-	evict     evictHeap
-	byAccount map[common.Address]map[common.Hash]accountFields
+	txs    map[common.Address]*frameTx
+	all    map[common.Hash]*frameTx
+	payers map[common.Address]*payerUsage
+	slots  uint64
+	evict  evictHeap
 
 	discoverFeed event.Feed
 	insertFeed   event.Feed
@@ -128,8 +131,7 @@ func New(config Config, chain BlockChain, hasPendingAuth func(common.Address) bo
 		config: config.sanitize(), chain: chain, signer: types.LatestSigner(chain.Config()),
 		hasPendingAuth: hasPendingAuth,
 		txs:            make(map[common.Address]*frameTx), all: make(map[common.Hash]*frameTx),
-		payers:    make(map[common.Address]*payerUsage),
-		byAccount: make(map[common.Address]map[common.Hash]accountFields),
+		payers: make(map[common.Address]*payerUsage),
 	}
 	p.gasTip.Store(new(uint256.Int))
 	return p
@@ -330,7 +332,7 @@ func (p *FramePool) Status(hash common.Hash) txpool.TxStatus {
 	return txpool.TxStatusUnknown
 }
 
-// Clear releases all transactions, dependencies, payer exposure and sender holds.
+// Clear releases all transactions, payer exposure and sender holds.
 func (p *FramePool) Clear() {
 	p.lock.Lock()
 	defer p.lock.Unlock()
@@ -361,7 +363,6 @@ func (p *FramePool) insert(entry *frameTx) {
 	if entry.codedPaymaster {
 		usage.coded++
 	}
-	p.indexDependencies(entry)
 }
 
 func (p *FramePool) remove(entry *frameTx, release bool) {
@@ -370,39 +371,17 @@ func (p *FramePool) remove(entry *frameTx, release bool) {
 	delete(p.all, hash)
 	p.slots -= numSlots(entry.tx)
 	heap.Remove(&p.evict, entry.index)
-	if usage := p.payers[entry.payer]; usage != nil && usage.txs[hash] != nil {
-		usage.reserved.Sub(&usage.reserved, &entry.maxCost)
-		delete(usage.txs, hash)
-		if entry.codedPaymaster {
-			usage.coded--
-		}
-		if len(usage.txs) == 0 {
-			delete(p.payers, entry.payer)
-		}
+	usage := p.payers[entry.payer]
+	usage.reserved.Sub(&usage.reserved, &entry.maxCost)
+	delete(usage.txs, hash)
+	if entry.codedPaymaster {
+		usage.coded--
 	}
-	p.unindexDependencies(entry)
+	if len(usage.txs) == 0 {
+		delete(p.payers, entry.payer)
+	}
 	if release {
 		p.reserver.Release(entry.sender)
-	}
-}
-
-func (p *FramePool) indexDependencies(entry *frameTx) {
-	hash := entry.tx.Hash()
-	for addr, fields := range entry.dependencies.accounts {
-		if p.byAccount[addr] == nil {
-			p.byAccount[addr] = make(map[common.Hash]accountFields)
-		}
-		p.byAccount[addr][hash] = fields
-	}
-}
-
-func (p *FramePool) unindexDependencies(entry *frameTx) {
-	hash := entry.tx.Hash()
-	for addr := range entry.dependencies.accounts {
-		delete(p.byAccount[addr], hash)
-		if len(p.byAccount[addr]) == 0 {
-			delete(p.byAccount, addr)
-		}
 	}
 }
 
