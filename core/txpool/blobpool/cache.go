@@ -314,7 +314,7 @@ func (c *Cache) GetCells(vhashes []common.Hash, mask types.CustodyBitmap) ([][]*
 	return cells, proofs, nil
 }
 
-// EnableCell allows the cache to store only cells without recovering
+// SetCellMode allows the cache to store only cells without recovering
 // blobs. This means we can also cache cells that lack enough blobs to
 // recover. It signals the loop to switch to cell mode and re-select
 // transactions from this wider pool.
@@ -426,7 +426,7 @@ func (c *Cache) update(want []common.Hash) {
 			if loaded {
 				continue
 			}
-			ptx := c.blobpool.getByVhash(vh)
+			ptx := c.blobpool.getByVhash(vh, cellMode)
 			if ptx == nil {
 				continue
 			}

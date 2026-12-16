@@ -19,6 +19,7 @@ package blobpool
 import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 )
 
 type txMetadata struct {
@@ -69,18 +70,16 @@ func (l *lookup) blobHashesOfTx(txhash common.Hash) ([]common.Hash, bool) {
 	return meta.vhashes, true
 }
 
-// storeidOfBlob returns the datastore storage item id of a blob.
-func (l *lookup) storeidOfBlob(vhash common.Hash) (uint64, bool) {
-	// If the blob is unknown, return a miss
-	txs, ok := l.blobIndex[vhash]
-	if !ok {
-		return 0, false
+// storeidOfBlob returns the store ID of a transaction containing the blob.
+// Unless partial custody is allowed, find a copy with enough cells to recover it.
+func (l *lookup) storeidOfBlob(vhash common.Hash, allowPartial bool) (uint64, bool) {
+	for tx := range l.blobIndex[vhash] {
+		meta := l.txIndex[tx]
+		if meta != nil && (allowPartial || meta.custody.OneCount() >= kzg4844.DataPerBlob) {
+			return meta.id, true
+		}
 	}
-	// If the blob is known, return any tx for it
-	for tx := range txs {
-		return l.storeidOfTx(tx)
-	}
-	return 0, false // Weird, don't choke
+	return 0, false
 }
 
 // sizeOfTx returns the RLP-encoded size of transaction

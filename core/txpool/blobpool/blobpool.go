@@ -1374,9 +1374,9 @@ func (p *BlobPool) vhashesByTx() map[common.Hash][]common.Hash {
 
 // getByVhash reads and decodes the blob transaction which has the given
 // versioned hash. Returns nil if unavailable.
-func (p *BlobPool) getByVhash(vhash common.Hash) *BlobTxForPool {
+func (p *BlobPool) getByVhash(vhash common.Hash, allowPartial bool) *BlobTxForPool {
 	p.lock.RLock()
-	txID, exists := p.lookup.storeidOfBlob(vhash)
+	txID, exists := p.lookup.storeidOfBlob(vhash, allowPartial)
 	p.lock.RUnlock()
 	if !exists {
 		return nil
@@ -1944,7 +1944,7 @@ func (p *BlobPool) getBlobs(vhashes []common.Hash, version byte) (_ []*kzg4844.B
 
 		// Retrieve the corresponding blob tx with the vhash.
 		p.lock.RLock()
-		txID, exists := p.lookup.storeidOfBlob(vhash)
+		txID, exists := p.lookup.storeidOfBlob(vhash, false)
 		p.lock.RUnlock()
 		if !exists {
 			continue
@@ -2032,7 +2032,7 @@ func (p *BlobPool) GetBlobCells(vhashes []common.Hash, mask types.CustodyBitmap)
 			continue
 		}
 		p.lock.RLock()
-		txID, exists := p.lookup.storeidOfBlob(vhash)
+		txID, exists := p.lookup.storeidOfBlob(vhash, true)
 		p.lock.RUnlock()
 		if !exists {
 			continue
@@ -2091,7 +2091,7 @@ func (p *BlobPool) availableBlobs(vhashes []common.Hash) []bool {
 	available := make([]bool, len(vhashes))
 	p.lock.RLock()
 	for i, vhash := range vhashes {
-		_, available[i] = p.lookup.storeidOfBlob(vhash)
+		_, available[i] = p.lookup.storeidOfBlob(vhash, true)
 	}
 	p.lock.RUnlock()
 	return available
@@ -2768,7 +2768,7 @@ func (p *BlobPool) Clear() {
 		}
 	}
 	for hash := range p.lookup.blobIndex {
-		id, _ := p.lookup.storeidOfBlob(hash)
+		id, _ := p.lookup.storeidOfBlob(hash, true)
 		if err := p.store.Delete(id); err != nil {
 			log.Warn("failed to delete blob from backing store", "err", err)
 		}
