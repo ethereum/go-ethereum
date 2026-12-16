@@ -66,30 +66,14 @@ type FrameContext struct {
 	// that paid them. Only SetChargeOwner and CreditStateRefund change it.
 	ChargeOwners map[FrameChargeKey]int
 
-	// Journal approvals, receipt edits and ownership changes with the same
-	// rollback scope as state. No call copies the ownership map.
-	journal []frameJournalEntry
+	journal []frameChargeChange
 }
 
-// frameJournalKind names the change a frameJournalEntry undoes.
-type frameJournalKind uint8
-
-const (
-	frameJournalApproval frameJournalKind = iota
-	frameJournalRefund
-	frameJournalOwner
-)
-
-// frameJournalEntry is one undo record of the frame context journal.
-type frameJournalEntry struct {
-	kind frameJournalKind
-
-	approved bool            // frameJournalApproval: previous SenderApproved
-	payer    *common.Address // frameJournalApproval: previous Payer
-
-	owner  int            // frameJournalRefund: edited receipt; frameJournalOwner: previous owner, -1 when the slot had none
-	amount uint64         // frameJournalRefund: state gas to give back
-	key    FrameChargeKey // frameJournalOwner: the slot
+// A refill removes the charge owner and may also reduce its receipt.
+type frameChargeChange struct {
+	key    FrameChargeKey
+	owner  int    // Previous owner, or -1 if the slot wasn't charged.
+	refund uint64 // Amount deducted from the previous owner's receipt.
 }
 
 // CurrentTarget returns the resolved target of the currently executing frame.
@@ -116,8 +100,10 @@ func (fc *FrameContext) ProvesSecp256k1Signature(addr common.Address) bool {
 	return fc.HasClaim(types.AddressClaimKey(params.Secp256k1VerifierAddress), types.AddressClaimKey(addr), fc.SigHash)
 }
 
-// FrameContextSnapshot records a journal position and a receipt count.
+// FrameContextSnapshot captures approvals and the lengths of the two journals.
 type FrameContextSnapshot struct {
+	approved bool
+	payer    *common.Address
 	journal  int
 	receipts int
 }
@@ -127,7 +113,7 @@ func (fc *FrameContext) Snapshot() FrameContextSnapshot {
 	if fc == nil {
 		return FrameContextSnapshot{}
 	}
-	return FrameContextSnapshot{journal: len(fc.journal), receipts: len(fc.Receipts)}
+	return FrameContextSnapshot{fc.SenderApproved, fc.Payer, len(fc.journal), len(fc.Receipts)}
 }
 
 // RestoreSnapshot restores a previously captured frame context: the changes
@@ -137,19 +123,15 @@ func (fc *FrameContext) RestoreSnapshot(s FrameContextSnapshot) {
 	if fc == nil {
 		return
 	}
+	fc.SenderApproved, fc.Payer = s.approved, s.payer
 	for i := len(fc.journal) - 1; i >= s.journal; i-- {
-		e := &fc.journal[i]
-		switch e.kind {
-		case frameJournalApproval:
-			fc.SenderApproved = e.approved
-			fc.Payer = e.payer
-		case frameJournalRefund:
-			fc.Receipts[e.owner].StateGasUsed += e.amount
-		case frameJournalOwner:
-			if e.owner < 0 {
-				delete(fc.ChargeOwners, e.key)
-			} else {
-				fc.ChargeOwners[e.key] = e.owner
+		change := &fc.journal[i]
+		if change.owner < 0 {
+			delete(fc.ChargeOwners, change.key)
+		} else {
+			fc.ChargeOwners[change.key] = change.owner
+			if change.refund != 0 {
+				fc.Receipts[change.owner].StateGasUsed += change.refund
 			}
 		}
 	}
@@ -164,15 +146,8 @@ func (fc *FrameContext) SetChargeOwner(key FrameChargeKey) {
 	if !ok {
 		prev = -1
 	}
-	fc.journal = append(fc.journal, frameJournalEntry{kind: frameJournalOwner, key: key, owner: prev})
+	fc.journal = append(fc.journal, frameChargeChange{key: key, owner: prev})
 	fc.ChargeOwners[key] = fc.CurrentFrame
-}
-
-// setApproval records the approval state, journaling the previous one.
-func (fc *FrameContext) setApproval(approved bool, payer *common.Address) {
-	fc.journal = append(fc.journal, frameJournalEntry{kind: frameJournalApproval, approved: fc.SenderApproved, payer: fc.Payer})
-	fc.SenderApproved = approved
-	fc.Payer = payer
 }
 
 // CreditStateRefund returns the refill for the executing frame's budget.
@@ -181,19 +156,17 @@ func (fc *FrameContext) setApproval(approved bool, payer *common.Address) {
 func (fc *FrameContext) CreditStateRefund(key FrameChargeKey, amount uint64) uint64 {
 	owner, ok := fc.ChargeOwners[key]
 	if !ok {
-		// Unreachable: every frame-transaction creation charge records its
-		// owner. Default to the executing frame.
-		owner = fc.CurrentFrame
-	} else {
-		fc.journal = append(fc.journal, frameJournalEntry{kind: frameJournalOwner, key: key, owner: owner})
-		delete(fc.ChargeOwners, key)
-	}
-	if owner == fc.CurrentFrame {
 		return amount
 	}
-	fc.journal = append(fc.journal, frameJournalEntry{kind: frameJournalRefund, owner: owner, amount: amount})
-	fc.Receipts[owner].StateGasUsed -= amount
-	return 0
+	change := frameChargeChange{key: key, owner: owner}
+	if owner != fc.CurrentFrame {
+		change.refund = amount
+		fc.Receipts[owner].StateGasUsed -= amount
+		amount = 0
+	}
+	delete(fc.ChargeOwners, key)
+	fc.journal = append(fc.journal, change)
+	return amount
 }
 
 // FrameApprove validates and performs an APPROVE of the given scope for the
@@ -230,7 +203,7 @@ func FrameApprove(statedb StateDB, fc *FrameContext, budget *GasBudget, scope ui
 		statedb.SubBalance(target, fc.MaxCost, tracing.BalanceDecreaseGasBuy)
 		payer = &target
 	}
-	fc.setApproval(approved, payer)
+	fc.SenderApproved, fc.Payer = approved, payer
 	return nil
 }
 
@@ -242,9 +215,7 @@ func opApprove(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	if fc == nil {
 		return nil, errNoFrameContext
 	}
-	offset := scope.Stack.pop()
-	length := scope.Stack.pop()
-	scopeArg := scope.Stack.pop()
+	offset, length, scopeArg := scope.Stack.pop3()
 
 	if scope.Contract.Address() != fc.CurrentTarget() {
 		return nil, ErrExecutionReverted
@@ -268,20 +239,18 @@ func frameByIndex(fc *FrameContext, index *uint256.Int) (*types.Frame, error) {
 	return &fc.Frames[i], nil
 }
 
-// readableFrameData forbids reads by or of a proof frame. Only the
-// verifier sees its proof.
-func readableFrameData(fc *FrameContext, index *uint256.Int) ([]byte, error) {
-	if fc.InPureContext() {
-		return nil, errInvalidTxParam
-	}
+// frameData reads with CALLDATACOPY padding, except that a proof frame
+// can neither read nor be read.
+func frameData(fc *FrameContext, index, offset *uint256.Int, size uint64) ([]byte, error) {
 	frame, err := frameByIndex(fc, index)
-	if err != nil {
-		return nil, err
-	}
-	if frame.Mode == types.ModeProof {
+	if err != nil || fc.InPureContext() || frame.Mode == types.ModeProof {
 		return nil, errInvalidTxParam
 	}
-	return frame.Data, nil
+	start, overflow := offset.Uint64WithOverflow()
+	if overflow {
+		start = stdmath.MaxUint64
+	}
+	return getData(frame.Data, start, size), nil
 }
 
 // opTxParam implements the TXPARAM instruction (EIP-8141), giving access to
@@ -331,18 +300,12 @@ func opFrameDataLoad(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) 
 	if fc == nil {
 		return nil, errNoFrameContext
 	}
-	offset := scope.Stack.pop()
-	frameIndex := scope.Stack.pop()
-
-	data, err := readableFrameData(fc, &frameIndex)
+	offset, frameIndex := scope.Stack.pop2()
+	data, err := frameData(fc, frameIndex, offset, 32)
 	if err != nil {
 		return nil, err
 	}
-	off, overflow := offset.Uint64WithOverflow()
-	if overflow {
-		off = stdmath.MaxUint64
-	}
-	scope.Stack.get().SetBytes(getData(data, off, 32))
+	scope.Stack.get().SetBytes(data)
 	return nil, nil
 }
 
@@ -353,20 +316,12 @@ func opFrameDataCopy(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) 
 	if fc == nil {
 		return nil, errNoFrameContext
 	}
-	memOffset := scope.Stack.pop()
-	dataOffset := scope.Stack.pop()
-	length := scope.Stack.pop()
-	frameIndex := scope.Stack.pop()
-
-	data, err := readableFrameData(fc, &frameIndex)
+	memOffset, dataOffset, length, frameIndex := scope.Stack.pop4()
+	data, err := frameData(fc, frameIndex, dataOffset, length.Uint64())
 	if err != nil {
 		return nil, err
 	}
-	off, overflow := dataOffset.Uint64WithOverflow()
-	if overflow {
-		off = stdmath.MaxUint64
-	}
-	scope.Memory.Set(memOffset.Uint64(), length.Uint64(), getData(data, off, length.Uint64()))
+	scope.Memory.Set(memOffset.Uint64(), length.Uint64(), data)
 	return nil, nil
 }
 
@@ -376,10 +331,9 @@ func opFrameParam(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	if fc == nil {
 		return nil, errNoFrameContext
 	}
-	frameIndex := scope.Stack.pop()
-	param := scope.Stack.pop()
+	frameIndex, param := scope.Stack.pop2()
 
-	frame, err := frameByIndex(fc, &frameIndex)
+	frame, err := frameByIndex(fc, frameIndex)
 	if err != nil {
 		return nil, err
 	}
@@ -440,9 +394,7 @@ func opHasClaim(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	if fc == nil {
 		return nil, errNoFrameContext
 	}
-	verifier := scope.Stack.pop()
-	key := scope.Stack.pop()
-	msg := scope.Stack.pop()
+	verifier, key, msg := scope.Stack.pop3()
 	if fc.HasClaim(verifier.Bytes32(), key.Bytes32(), msg.Bytes32()) {
 		scope.Stack.get().SetOne()
 	} else {

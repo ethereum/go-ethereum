@@ -29,9 +29,8 @@ func frameChargeKey(i int) FrameChargeKey {
 	return FrameChargeKey{Address: common.BytesToAddress([]byte("owned")), Slot: common.BigToHash(big.NewInt(int64(i)))}
 }
 
-// TestFrameContextRestore checks that restoring a snapshot undoes every change
-// journaled since it, newest first, and nothing before it: approvals, charge
-// owners recorded and cleared, and the receipt edits of cross-frame refills.
+// TestFrameContextRestore checks approval rollback, charge owners recorded
+// and cleared, and the receipt edits of cross-frame refills.
 func TestFrameContextRestore(t *testing.T) {
 	payer := common.BytesToAddress([]byte("payer"))
 	fc := &FrameContext{
@@ -40,13 +39,13 @@ func TestFrameContextRestore(t *testing.T) {
 		ChargeOwners: map[FrameChargeKey]int{frameChargeKey(0): 0, frameChargeKey(1): 1},
 	}
 	// Changes before the snapshot stay.
-	fc.setApproval(true, nil)
+	fc.SenderApproved = true
 	if got := fc.CreditStateRefund(frameChargeKey(0), 300); got != 0 {
 		t.Fatalf("refund of another frame's charge refilled %d, want 0", got)
 	}
 	snapshot := fc.Snapshot()
 
-	fc.setApproval(true, &payer)
+	fc.Payer = &payer
 	fc.SetChargeOwner(frameChargeKey(2))
 	fc.SetChargeOwner(frameChargeKey(0)) // the slot's charge is outstanding again
 	if got := fc.CreditStateRefund(frameChargeKey(1), 500); got != 0 {
