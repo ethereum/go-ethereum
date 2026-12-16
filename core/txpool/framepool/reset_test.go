@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"slices"
 	"sync"
 	"testing"
 
@@ -227,121 +226,25 @@ func TestResetExpiry(t *testing.T) {
 	assertFramePoolConsistent(t, pool)
 }
 
-func TestResetReorgPublicReinjection(t *testing.T) {
-	pool, chain, other := setupFramePool(t, 10, func(s *state.StateDB) {
-		s.SetCode(poolAddress(t, 2), approveCode(program.New().Op(vm.NUMBER, vm.POP), types.ApproveExecutionAndPayment), tracing.CodeChangeUnspecified)
-	})
-	good := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
-	private := signedPoolTx(t, 2, 0, 0, 20, 2, nil, nil)
-	included := signedPoolTx(t, 3, 0, 0, 20, 2, nil, nil)
-	forged := forgeProof(signedPoolTx(t, 4, 0, 0, 20, 2, nil, nil))
-	overbudget := signedPoolTx(t, 5, 0, 0, 20, 2, nil, func(tx *types.FrameTx) { tx.Frames[1].GasLimits.Execution = MaxVerifyGas + 1 })
-	// Neither a replaced transaction nor a cleared transaction is recoverable
-	// without a displaced block containing it.
-	replaced := signedPoolTx(t, 6, 0, 0, 20, 2, nil, nil)
-	addPoolTx(t, pool, replaced, nil)
-	addPoolTx(t, pool, signedPoolTx(t, 6, 0, 0, 30, 3, nil, nil), nil)
-	cleared := signedPoolTx(t, 7, 0, 0, 20, 2, nil, nil)
-	addPoolTx(t, pool, cleared, nil)
-	pool.Clear()
-	addPoolTx(t, pool, good, nil)
+// A reorg changes the head nonce, but does not submit a displaced transaction.
+func TestResetReorg(t *testing.T) {
+	pool, chain, other := setupFramePool(t, 10, nil)
+	tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
+	addPoolTx(t, pool, tx, nil)
 	ancestor := chain.CurrentBlock()
-	old := chain.extend(ancestor, 101, []*types.Transaction{good, private, included, forged, overbudget}, nil, func(s *state.StateDB) {
+	old := chain.extend(ancestor, 101, []*types.Transaction{tx}, nil, func(s *state.StateDB) {
 		s.SetNonce(poolAddress(t, 1), 1, tracing.NonceChangeUnspecified)
 	})
 	pool.Reset(ancestor, old)
-	assertLive(t, pool, good, false)
+	assertLive(t, pool, tx, false)
 	assertReleased(t, other, poolAddress(t, 1))
-	newHead := chain.extend(ancestor, 102, []*types.Transaction{included}, bal.NewConstructionBlockAccessList(), nil)
-	discover, insert := subscribeEvents(t, pool, 10)
-	pool.Reset(old, newHead)
-	assertLive(t, pool, good, true)
-	for _, tx := range []*types.Transaction{private, included, forged, overbudget, replaced, cleared} {
-		assertLive(t, pool, tx, false)
-	}
-	select {
-	case event := <-insert:
-		if len(event.Txs) != 1 || event.Txs[0].Hash() != good.Hash() {
-			t.Fatalf("unexpected reinjection event: %v", event.Txs)
-		}
-	default:
-		t.Fatal("missing reorg-inclusive event")
-	}
-	assertNoEvent(t, insert, "unexpected extra reinjection event")
-	assertNoEvent(t, discover, "recovered tx announced as discovery")
+	discover, insert := subscribeEvents(t, pool, 1)
+	pool.Reset(old, chain.extend(ancestor, 102, nil, nil, nil))
+	assertNoEvent(t, discover, "unexpected discovery")
+	assertNoEvent(t, insert, "unexpected re-insertion")
+	assertLive(t, pool, tx, false)
+	addPoolTx(t, pool, tx, nil)
 	assertFramePoolConsistent(t, pool)
-}
-
-func TestResetReorgRecoveryBound(t *testing.T) {
-	for _, depth := range []int{64, 65} {
-		for _, longOld := range []bool{false, true} {
-			t.Run(fmt.Sprintf("depth=%d/old=%v", depth, longOld), func(t *testing.T) {
-				pool, chain, _ := setupFramePool(t, 10, nil)
-				ancestor := chain.CurrentBlock()
-				recoverable := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
-				old := chain.extend(ancestor, 101, []*types.Transaction{recoverable}, nil, nil)
-				if longOld {
-					for range depth - 1 {
-						old = chain.extend(old, old.Time+1, nil, nil, nil)
-					}
-				}
-				pool.Reset(ancestor, old)
-				invalidated := signedPoolTx(t, 2, 0, 0, 20, 2, nil, nil)
-				valid := signedPoolTx(t, 3, 0, 0, 20, 2, nil, nil)
-				addPoolTx(t, pool, invalidated, nil)
-				addPoolTx(t, pool, valid, nil)
-				assertSimulations(t, pool, 2)
-				newHead := chain.extend(ancestor, 102, nil, nil, func(s *state.StateDB) {
-					s.SetNonce(poolAddress(t, 2), 1, tracing.NonceChangeUnspecified)
-				})
-				if !longOld {
-					for range depth - 1 {
-						newHead = chain.extend(newHead, newHead.Time+1, nil, nil, nil)
-					}
-				}
-				pool.Reset(old, newHead)
-				want := uint64(2)
-				if depth == 64 {
-					want++
-				}
-				assertSimulations(t, pool, want)
-				assertLive(t, pool, recoverable, depth == 64)
-				assertLive(t, pool, invalidated, false)
-				assertLive(t, pool, valid, true)
-				assertFramePoolConsistent(t, pool)
-			})
-		}
-	}
-}
-
-// Recovery tries at most GlobalSlots candidates, oldest first, one per sender.
-// Even a replacement-priced repeat of nonce zero (possible with EIP-6780)
-// must not starve the next sender.
-func TestResetReorgRecoveryCap(t *testing.T) {
-	for _, nonces := range [][]uint64{{0, 1, 2}, {0, 0, 0}} {
-		t.Run(fmt.Sprint(nonces), func(t *testing.T) {
-			pool, chain, _ := setupFramePool(t, 2, nil)
-			ancestor := chain.CurrentBlock()
-			var repeated []*types.Transaction
-			for i, nonce := range nonces {
-				repeated = append(repeated, signedPoolTx(t, 1, 0, nonce, uint64(20+10*i), uint64(2+i), nil, nil))
-			}
-			second := signedPoolTx(t, 2, 0, 0, 20, 6, nil, nil)
-			third := signedPoolTx(t, 3, 0, 0, 20, 7, nil, nil)
-			old := chain.extend(ancestor, 101, append(slices.Clone(repeated), second), nil, nil)
-			old = chain.extend(old, 102, []*types.Transaction{third}, nil, nil)
-			pool.Reset(ancestor, old)
-			assertSimulations(t, pool, 0)
-			pool.Reset(old, chain.extend(ancestor, 103, nil, bal.NewConstructionBlockAccessList(), nil))
-			assertSimulations(t, pool, 2)
-			for i, tx := range repeated {
-				assertLive(t, pool, tx, i == 0)
-			}
-			assertLive(t, pool, second, true)
-			assertLive(t, pool, third, false)
-			assertFramePoolConsistent(t, pool)
-		})
-	}
 }
 
 // A Reset that cannot open the new head state leaves the pool at its last
@@ -448,55 +351,6 @@ func TestResetRemovalDuringRevalidation(t *testing.T) {
 			<-done
 			assertLive(t, pool, tx, false)
 			assertReleased(t, other, poolAddress(t, 1))
-			assertFramePoolConsistent(t, pool)
-		})
-	}
-}
-
-func TestResetReorgAdmissionLimits(t *testing.T) {
-	for _, limit := range []string{"payer-exposure", "coded-cap", "replacement", "capacity", "sender-hold", "missing-history"} {
-		t.Run(limit, func(t *testing.T) {
-			payerID := 0
-			if limit == "payer-exposure" || limit == "coded-cap" {
-				payerID = 20
-			}
-			recovered := signedPoolTx(t, 1, payerID, 0, 20, 2, nil, nil)
-			slots := uint64(10)
-			if limit == "capacity" {
-				slots = 1
-			}
-			pool, chain, other := setupFramePool(t, slots, func(s *state.StateDB) {
-				if limit == "payer-exposure" {
-					s.SetBalance(poolAddress(t, 20), recovered.FrameMaxFee(), tracing.BalanceChangeUnspecified)
-				}
-				if limit == "coded-cap" {
-					s.SetCode(poolAddress(t, 20), approveCode(program.New(), types.ApprovePayment), tracing.CodeChangeUnspecified)
-				}
-			})
-			ancestor := chain.CurrentBlock()
-			old := chain.extend(ancestor, 101, []*types.Transaction{recovered}, nil, nil)
-			pool.Reset(ancestor, old)
-			senderID := 2
-			if limit == "replacement" {
-				senderID = 1
-			}
-			current := signedPoolTx(t, senderID, payerID, 0, 20, 3, nil, nil)
-			addPoolTx(t, pool, current, nil)
-			if limit == "sender-hold" {
-				if err := other.Hold(poolAddress(t, 1)); err != nil {
-					t.Fatal(err)
-				}
-				defer other.Release(poolAddress(t, 1))
-			}
-			if limit == "missing-history" {
-				chain.lock.Lock()
-				delete(chain.blocks, old.Hash())
-				chain.lock.Unlock()
-			}
-			next := chain.extend(ancestor, 102, nil, bal.NewConstructionBlockAccessList(), nil)
-			pool.Reset(old, next)
-			assertLive(t, pool, recovered, false)
-			assertLive(t, pool, current, true)
 			assertFramePoolConsistent(t, pool)
 		})
 	}

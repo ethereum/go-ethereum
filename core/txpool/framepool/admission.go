@@ -95,22 +95,18 @@ func verifyProtocolClaims(proofs []types.Frame, sender common.Address, sigHash c
 func (p *FramePool) Add(txs []*types.Transaction, _ bool) []error {
 	errs := make([]error, len(txs))
 	for i, tx := range txs {
-		errs[i] = p.add(tx, false)
+		errs[i] = p.add(tx)
 		if errs[i] != nil {
 			rejectedMeter.Mark(1)
 			continue
 		}
-		event := core.NewTxsEvent{Txs: []*types.Transaction{tx}}
-		p.discoverFeed.Send(event)
-		p.insertFeed.Send(event)
+		p.txFeed.Send(core.NewTxsEvent{Txs: []*types.Transaction{tx}})
 	}
 	return errs
 }
 
-// add validates and inserts one transaction. Reorg reinjection runs inside
-// Reset, which already holds the simulation lock. See rejected for execution
-// accounting.
-func (p *FramePool) add(tx *types.Transaction, reorg bool) error {
+// add validates and inserts one transaction. See rejected for execution accounting.
+func (p *FramePool) add(tx *types.Transaction) error {
 	validatedHead := p.head.Load()
 	prefix, err := p.classify(tx, validatedHead)
 	if err != nil {
@@ -128,10 +124,8 @@ func (p *FramePool) add(tx *types.Transaction, reorg bool) error {
 	}
 	// Simulations run without the pool lock, serialized with each other and
 	// with Reset, so the head cannot move under one.
-	if !reorg {
-		p.simLock.Lock()
-		defer p.simLock.Unlock()
-	}
+	p.simLock.Lock()
+	defer p.simLock.Unlock()
 	// Read-state checks populate StateDB caches, so take a write lock.
 	p.lock.Lock()
 	if p.closed {

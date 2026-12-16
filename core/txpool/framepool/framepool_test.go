@@ -29,7 +29,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
-	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
@@ -37,7 +36,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/core/vm/program"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -234,9 +232,7 @@ func addPoolTx(t *testing.T, pool *FramePool, tx *types.Transaction, want error)
 	}
 }
 
-// subscribeEvents subscribes to the pool's acceptance events over channels of
-// the given capacity: discover excludes transactions recovered by a reorg,
-// insert includes them. The subscriptions end before the pool is closed.
+// subscribeEvents listens with both subscription modes until test cleanup.
 func subscribeEvents(t *testing.T, pool *FramePool, capacity int) (discover, insert chan core.NewTxsEvent) {
 	t.Helper()
 	discover, insert = make(chan core.NewTxsEvent, capacity), make(chan core.NewTxsEvent, capacity)
@@ -603,62 +599,25 @@ func TestAcceptedEventsAndRemoval(t *testing.T) {
 // lock: subscribers read the pool, and may submit to it, before draining
 // their channel.
 func TestAcceptedEventsSubscriberReadsPool(t *testing.T) {
-	for _, reorg := range []bool{false, true} {
-		t.Run(fmt.Sprintf("reorg=%v", reorg), func(t *testing.T) {
-			pool, chain, _ := setupFramePool(t, 10, nil)
-			tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
-			gapped := signedPoolTx(t, 2, 0, 1, 20, 2, nil, nil)
-			ancestor := chain.CurrentBlock()
-			var old *types.Header
-			if reorg {
-				old = chain.extend(ancestor, 101, []*types.Transaction{tx}, nil, nil)
-				pool.Reset(ancestor, old)
+	synctest.Test(t, func(t *testing.T) {
+		pool, _, _ := setupFramePool(t, 10, nil)
+		tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
+		discover, insert := subscribeEvents(t, pool, 0)
+		done := make(chan error, 1)
+		go func() { done <- pool.Add([]*types.Transaction{tx}, true)[0] }()
+		synctest.Wait()
+		assertLive(t, pool, tx, true)
+		addPoolTx(t, pool, signedPoolTx(t, 2, 0, 1, 20, 2, nil, nil), core.ErrNonceTooHigh)
+		for _, events := range []chan core.NewTxsEvent{discover, insert} {
+			if got := <-events; !slices.Equal(got.Txs, []*types.Transaction{tx}) {
+				t.Fatalf("acceptance events: got %v, want %v", got.Txs, tx)
 			}
-			discover, insert := subscribeEvents(t, pool, 0)
-
-			// The transaction becomes visible only after its commit, so every
-			// event is sent after the subscriber has read the pool.
-			received := make(chan []*types.Transaction, 1)
-			go func() {
-				for pool.Get(tx.Hash()) == nil {
-					time.Sleep(time.Millisecond)
-				}
-				if err := pool.Add([]*types.Transaction{gapped}, true)[0]; !errors.Is(err, core.ErrNonceTooHigh) {
-					t.Errorf("submission before draining: %v", err)
-				}
-				var got []*types.Transaction
-				if !reorg {
-					got = append(got, (<-discover).Txs...)
-				}
-				received <- append(got, (<-insert).Txs...)
-			}()
-			done := make(chan error, 1)
-			go func() {
-				if reorg {
-					pool.Reset(old, chain.extend(ancestor, 102, nil, bal.NewConstructionBlockAccessList(), nil))
-					done <- nil
-				} else {
-					done <- pool.Add([]*types.Transaction{tx}, true)[0]
-				}
-			}()
-			select {
-			case err := <-done:
-				if err != nil {
-					t.Fatal(err)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("admission deadlocked with a subscriber reading the pool")
-			}
-			want := []*types.Transaction{tx, tx}
-			if reorg {
-				want = want[:1]
-			}
-			if got := <-received; !slices.Equal(got, want) {
-				t.Fatalf("acceptance events: got %v, want %v", got, want)
-			}
-			assertFramePoolConsistent(t, pool)
-		})
-	}
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		assertFramePoolConsistent(t, pool)
+	})
 }
 
 // An undrained subscription can delay publication, but it must neither

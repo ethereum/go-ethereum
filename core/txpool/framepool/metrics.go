@@ -29,6 +29,5 @@ var (
 	evictedMeter  = metrics.NewRegisteredMeter("framepool/evicted", nil)
 
 	resetresimulatedMeter = metrics.NewRegisteredMeter("framepool/reset/resimulated", nil)
-	resetreinjectedMeter  = metrics.NewRegisteredMeter("framepool/reset/reinjected", nil)
 	resettimeHist         = metrics.NewRegisteredHistogram("framepool/reset/time", nil, metrics.NewExpDecaySample(1028, 0.015))
 )

@@ -22,25 +22,14 @@ import (
 	"slices"
 	"time"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
-	"github.com/ethereum/go-ethereum/core"
-	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
 )
 
-// Reset revalidates all pending prefixes against the new head, then tries
-// displaced transactions in block order. Admissions wait; readers don't.
+// Reset revalidates every pending prefix against the new head. Transactions
+// from displaced blocks must be resubmitted. Admissions wait; readers don't.
 func (p *FramePool) Reset(_, newHead *types.Header) {
-	// Subscribers may read the pool or submit transactions, so notify them
-	// only after releasing both locks.
-	var inserted []*types.Transaction
-	defer func() {
-		if len(inserted) > 0 {
-			p.insertFeed.Send(core.NewTxsEvent{Txs: inserted})
-		}
-	}()
 	p.simLock.Lock()
 	defer p.simLock.Unlock()
 	start := time.Now()
@@ -65,7 +54,6 @@ func (p *FramePool) Reset(_, newHead *types.Header) {
 		p.lock.Unlock()
 		return
 	}
-	reinject := p.recoverable(p.head.Load(), newHead, statedb)
 	var resimulated int64
 	results := make([]*simResult, len(snapshot))
 	for i, entry := range snapshot {
@@ -130,79 +118,4 @@ func (p *FramePool) Reset(_, newHead *types.Header) {
 	p.lock.Unlock()
 	evictedMeter.Mark(int64(removed))
 	log.Debug("Reset framepool", "head", newHead.Number, "resimulated", resimulated, "removed", removed)
-
-	// These transactions came from displaced blocks, not an eviction history.
-	// Reset still holds the simulation lock for the shared admission path.
-	inserted = reinject[:0]
-	for _, tx := range reinject {
-		if err := p.add(tx, true); err != nil {
-			rejectedMeter.Mark(1)
-		} else {
-			inserted = append(inserted, tx)
-		}
-	}
-	resetreinjectedMeter.Mark(int64(len(inserted)))
-}
-
-// recoverable returns displaced transactions in block order. Stop at 64
-// blocks on either branch and skip recovery if history is missing.
-func (p *FramePool) recoverable(oldHead, newHead *types.Header, statedb *state.StateDB) []*types.Transaction {
-	if oldHead == nil || oldHead.Hash() == newHead.ParentHash {
-		return nil
-	}
-	type branch struct {
-		hash   common.Hash
-		number uint64
-		blocks []*types.Block
-	}
-	old := branch{hash: oldHead.Hash(), number: oldHead.Number.Uint64()}
-	next := branch{hash: newHead.Hash(), number: newHead.Number.Uint64()}
-	for old.hash != next.hash {
-		side := &next
-		if old.number > next.number {
-			side = &old
-		}
-		if len(side.blocks) == 64 || side.number == 0 {
-			return nil
-		}
-		block := p.chain.GetBlock(side.hash, side.number)
-		if block == nil {
-			return nil
-		}
-		side.blocks = append(side.blocks, block)
-		side.hash = block.ParentHash()
-		side.number--
-	}
-	if len(old.blocks) == 0 {
-		return nil
-	}
-	included := make(map[common.Hash]bool)
-	for _, block := range next.blocks {
-		for _, tx := range block.Transactions() {
-			if tx.Type() == types.FrameTxType {
-				included[tx.Hash()] = true
-			}
-		}
-	}
-	// Only retry the oldest eligible transaction per sender. EIP-6780
-	// allows a sender to repeat nonce zero. Bound work under simLock.
-	var selected []*types.Transaction
-	seen := make(map[common.Address]bool)
-	for _, block := range slices.Backward(old.blocks) {
-		for _, tx := range block.Transactions() {
-			if tx.Type() != types.FrameTxType || included[tx.Hash()] {
-				continue
-			}
-			sender := *tx.FrameSender()
-			if seen[sender] || tx.Nonce() != statedb.GetNonce(sender) {
-				continue
-			}
-			seen[sender] = true
-			selected = append(selected, tx)
-			if uint64(len(selected)) == p.config.GlobalSlots {
-				return selected
-			}
-		}
-	}
-	return selected
 }

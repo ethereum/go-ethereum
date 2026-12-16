@@ -53,7 +53,6 @@ var (
 type BlockChain interface {
 	Config() *params.ChainConfig
 	CurrentBlock() *types.Header
-	GetBlock(hash common.Hash, number uint64) *types.Block
 	StateAt(root common.Hash, number *big.Int, time uint64) (*state.StateDB, error)
 }
 
@@ -92,8 +91,7 @@ func (usage *payerUsage) overLimit(balance *uint256.Int) bool {
 // canonical-paymaster exception. Blob-carrying frames are not supported.
 //
 // Capacity eviction prefers the nearest expiry, then the lowest next-block
-// effective tip. Deadline equality remains valid. Reset checks every prefix
-// and recovers displaced transactions on bounded reorgs.
+// effective tip. Deadline equality remains valid. Reset checks every prefix.
 type FramePool struct {
 	config         Config
 	chain          BlockChain
@@ -118,9 +116,8 @@ type FramePool struct {
 	slots  uint64
 	evict  evictHeap
 
-	discoverFeed event.Feed
-	insertFeed   event.Feed
-	scope        event.SubscriptionScope
+	txFeed event.Feed
+	scope  event.SubscriptionScope
 }
 
 var _ txpool.SubPool = (*FramePool)(nil)
@@ -268,15 +265,10 @@ func (p *FramePool) Pending(filter txpool.PendingFilter) (map[common.Address][]*
 	return pending, len(pending)
 }
 
-// SubscribeTransactions separates first discovery from reorg-inclusive insertion
-// notifications, as in the blob pool. Recovered reorg transactions are inserted
-// but not rediscovered. Subscribers must drain their channels.
-func (p *FramePool) SubscribeTransactions(ch chan<- core.NewTxsEvent, reorgs bool) event.Subscription {
-	feed := &p.discoverFeed
-	if reorgs {
-		feed = &p.insertFeed
-	}
-	sub := feed.Subscribe(ch)
+// SubscribeTransactions notifies subscribers of admissions. This pool doesn't
+// reinject on reorgs, so both kinds of subscribers get the same events.
+func (p *FramePool) SubscribeTransactions(ch chan<- core.NewTxsEvent, _ bool) event.Subscription {
+	sub := p.txFeed.Subscribe(ch)
 	tracked := p.scope.Track(sub)
 	if tracked == nil {
 		// An untracked subscription could block a concurrent publisher.
