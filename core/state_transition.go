@@ -659,11 +659,8 @@ func (st *stateTransition) preCheck(rules params.Rules) error {
 		}
 	}
 	if !msg.skipGasLimitCapCheck && msg.Frames == nil {
-		// Verify tx gas limit does not exceed the EIP-8037 total cap, or the
-		// EIP-7825 cap before it. A frame transaction's max_gas is not
-		// capped: EIP-7825 bounds its execution dimension alone, which
-		// FrameTxValidateStatic checks, and its state budget is bounded by
-		// the encoding limit and the block's state gas capacity.
+		// FrameTxValidateStatic checks the execution dimension alone.
+		// The total gas cap doesn't apply to frame transactions.
 		if err := CheckGasLimitCap(msg.GasLimit, rules); err != nil {
 			return err
 		}
@@ -684,8 +681,7 @@ func (st *stateTransition) preCheck(rules params.Rules) error {
 		// Skip the checks if gas fields are zero and baseFee was explicitly disabled (eth_call)
 		skipCheck := st.evm.Config.NoBaseFee && msg.GasFeeCap.BitLen() == 0 && msg.GasTipCap.BitLen() == 0
 		if msg.Frames != nil {
-			// Frame transactions cap their total fee, not their price per
-			// gas.
+			// Frame transactions cap their total fee, not their price per gas.
 			if err := st.checkFrameFeeBudget(); err != nil {
 				return err
 			}
@@ -913,13 +909,10 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 }
 
 // executeFrameTx is the execute counterpart of an EIP-8141 frame transaction:
-// the frames run in order, each against its own declared per-dimension
-// budgets, with no transaction-level budget, and the gas settles from the
-// frame receipts. A frame transaction has no top-level value to transfer:
-// TransactionToMessage leaves Message.Value zero, and it is not read here.
+// the frames run against their own budgets and the gas settles from the receipts.
 func (st *stateTransition) executeFrameTx(rules params.Rules) (*ExecutionResult, error) {
 	msg := st.msg
-	_, floorDataGas, err := CheckFrameTxIntrinsicGas(msg.Frames, msg.From, msg.GasLimit, rules)
+	intrinsicGas, floorDataGas, err := CheckFrameTxIntrinsicGas(msg.Frames, msg.From, msg.GasLimit, rules)
 	if err != nil {
 		return nil, err
 	}
@@ -940,7 +933,7 @@ func (st *stateTransition) executeFrameTx(rules params.Rules) (*ExecutionResult,
 	if st.prefixOnly {
 		return nil, nil
 	}
-	gasUsed, peakUsed, priorityFee, gasUsage, err := st.settleFrameGas(receipts, floorDataGas)
+	gasUsed, peakUsed, priorityFee, gasUsage, err := st.settleFrameGas(receipts, intrinsicGas, floorDataGas)
 	if err != nil {
 		return nil, err
 	}
@@ -991,11 +984,8 @@ func CheckIntrinsicGas(data []byte, accessList types.AccessList, authList []type
 	return intrinsicGas, floorDataGas, nil
 }
 
-// CheckFrameTxIntrinsicGas is the frame transaction counterpart of
-// CheckIntrinsicGas: it computes the intrinsic gas and calldata floor of the
-// frames and checks them against the derived gas limit. The execution
-// dimension alone is capped by params.MaxTxGas; the frames' state budgets
-// are bounded by the encoding limit and the block capacity.
+// CheckFrameTxIntrinsicGas checks the frames' intrinsic gas and calldata
+// floor against the derived gas limit and the execution gas cap.
 func CheckFrameTxIntrinsicGas(frames []types.Frame, from common.Address, gasLimit uint64, rules params.Rules) (uint64, uint64, error) {
 	intrinsicGas, err := types.FrameTxIntrinsicGas(frames, from)
 	if err != nil {
@@ -1302,18 +1292,13 @@ func (st *stateTransition) settleGas(rules params.Rules, floorDataGas uint64) (g
 	return gasUsed, peakUsed, usage, nil
 }
 
-// settleFrameGas finalizes the gas accounting of an EIP-8141 frame
-// transaction after all frames have executed. Both gas dimensions settle
-// from the final receipts: each frame's unused gas is its budget less its
-// receipt's usage, so gas a rollback or a later frame's refill removed from
-// a receipt counts as unused without further accounting. The payer, who
-// escrowed the transaction's maximum cost at APPROVE, receives back
-// everything beyond the burned base fee and the returned priority fee,
-// which the caller credits to the coinbase.
-func (st *stateTransition) settleFrameGas(receipts []types.FrameReceipt, floorDataGas uint64) (gasUsed, peakUsed uint64, priorityFee *uint256.Int, usage *tracing.TxGasUsage, err error) {
+// settleFrameGas settles both dimensions from the final receipts, which
+// already reflect batch rollbacks and cross-frame refills. The payer gets
+// the unused escrow back and the caller credits the tip to the coinbase.
+func (st *stateTransition) settleFrameGas(receipts []types.FrameReceipt, intrinsicGas, floorDataGas uint64) (gasUsed, peakUsed uint64, priorityFee *uint256.Int, usage *tracing.TxGasUsage, err error) {
 	msg := st.msg
-	standardGasLimit, err := types.FrameTxStandardGasLimit(msg.Frames, msg.From)
-	if err != nil {
+	executionGas, stateGas := types.FrameTxBudgetTotals(msg.Frames)
+	if math.MaxUint64-intrinsicGas < executionGas || math.MaxUint64-intrinsicGas-executionGas < stateGas {
 		return 0, 0, nil, nil, ErrGasUintOverflow
 	}
 	var unusedGas, txStateGas uint64
@@ -1326,19 +1311,15 @@ func (st *stateTransition) settleFrameGas(receipts []types.FrameReceipt, floorDa
 		unusedGas += limits.State - receipts[i].StateGasUsed
 		txStateGas += receipts[i].StateGasUsed
 	}
-	// The settlement anchor less the gas not charged at settlement, then
-	// the EIP-3529 refund capped at a fifth of the pre-refund usage.
-	gasUsedBeforeRefund := standardGasLimit - unusedGas
+	// The intrinsic gas and the frames' budgets less the gas not charged at
+	// settlement, then the EIP-3529 refund capped at a fifth of that usage.
+	gasUsedBeforeRefund := intrinsicGas + executionGas + stateGas - unusedGas
 	refund := st.calcRefund(gasUsedBeforeRefund)
 	gasUsedAfterRefund := gasUsedBeforeRefund - refund
 
-	// The EIP-7623 calldata floor binds the execution dimension alone: the
-	// payer pays the post-refund usage less the final attributed state
-	// gas, held to the floor, while the block accounts the pre-refund
-	// usage under the same floor — storage refunds reduce what the payer
-	// pays without reducing block execution gas (EIP-7778). A
-	// state-dominated refund can drive the payer-facing subtraction
-	// negative, which the floor clamps.
+	// The floor applies to execution alone, before refunds for the block
+	// (EIP-7778) and after refunds for the payer. A large state refund
+	// can make the latter subtraction negative.
 	payerExecutionGas := floorDataGas
 	if gasUsedAfterRefund > txStateGas && gasUsedAfterRefund-txStateGas > floorDataGas {
 		payerExecutionGas = gasUsedAfterRefund - txStateGas
@@ -1363,9 +1344,6 @@ func (st *stateTransition) settleFrameGas(receipts []types.FrameReceipt, floorDa
 	// receives the priority fee per gas on the gas used, capped by what the
 	// escrow holds after the burn, and the payer gets back the rest.
 	fc := st.evm.TxContext.FrameContext
-	if fc.Payer == nil {
-		return 0, 0, nil, nil, fmt.Errorf("%w: no frame approved gas payment", ErrFrameTxInvalidExecution)
-	}
 	baseFee, overflow := uint256.FromBig(st.evm.Context.BaseFee)
 	if overflow {
 		return 0, 0, nil, nil, fmt.Errorf("invalid baseFee: %v", st.evm.Context.BaseFee)
@@ -1548,13 +1526,9 @@ func (st *stateTransition) blobGasUsed() uint64 {
 	return uint64(len(st.msg.BlobHashes) * params.BlobTxBlobGasPerBlob)
 }
 
-// checkFrameFeeBudget checks a frame transaction's max_fee budget against the
-// block's base fees (EIP-8141): it must cover the worst-case charge, max_gas
-// at the base fee plus the blob gas at the blob base fee. It derives the
-// escrow the payer pays on payment approval and installs the price GASPRICE
-// reports. Prefix simulation, which is not tied to the base fees of the
-// including block, escrows the whole budget, the upper bound of the escrow
-// at any base fees.
+// checkFrameFeeBudget sets the escrow for APPROVE and the price reported by
+// GASPRICE. Prefix simulation doesn't know the including block's base fees,
+// so it reserves the entire budget.
 func (st *stateTransition) checkFrameFeeBudget() error {
 	msg := st.msg
 	maxFee := msg.FrameMaxFee
@@ -1597,20 +1571,9 @@ const (
 	frameStatusSkipped uint64 = 2
 )
 
-// frameLogRange records a frame's slice of the transaction's log journal.
-// Log positions are indexes into the transaction's log list so that atomic
-// batch rollbacks, which truncate the log journal, keep the recorded ranges
-// consistent.
-type frameLogRange struct {
-	start, end int
-}
-
 // applyFrames executes the frames of an EIP-8141 frame transaction in order,
-// each as a top-level call against its own declared per-dimension budgets;
-// unused gas is not available to later frames. Approvals accumulate in the
-// transaction-scoped frame context; after the last frame a payer must have
-// been set. The frame context is left installed on the EVM for settlement;
-// the caller restores it.
+// each as a top-level call against its own budgets. After the last frame a payer
+// must be set. The frame context stays installed for settlement.
 func (st *stateTransition) applyFrames(rules params.Rules) (*common.Address, []types.FrameReceipt, error) {
 	msg := st.msg
 
@@ -1636,54 +1599,40 @@ func (st *stateTransition) applyFrames(rules params.Rules) (*common.Address, []t
 		precompiles[addr] = struct{}{}
 	}
 
-	countLogs := func() int {
-		if st.prefixOnly {
-			return 0 // Prefix simulation never materializes receipt logs.
-		}
-		return len(st.state.GetLogs(msg.TxHash, 0, common.Hash{}, 0))
-	}
 	frameCount := len(msg.Frames)
 	if st.prefixOnly {
 		frameCount = st.prefixEnd + 1
 	}
+	// Adjacent offsets delimit each frame's logs in the transaction's final
+	// log list. Prefix simulation never materializes logs.
+	logOffsets := make([]int, frameCount+1)
+	if !st.prefixOnly {
+		logOffsets[0] = len(st.state.GetLogs(msg.TxHash, 0, common.Hash{}, 0))
+	}
 
 	var (
-		logRanges = make([]frameLogRange, 0, frameCount)
-
-		inBatch       bool
 		skipBatch     bool
-		batchStart    int
+		batchStart    = -1
 		batchSnapshot int
 		batchCtx      vm.FrameContextSnapshot
-		batchLogCount int
 	)
 	for i := range msg.Frames[:frameCount] {
 		frame := &msg.Frames[i]
 		frameCtx.CurrentFrame = i
 		hasBatchFlag := frame.Flags&types.AtomicBatchFlag != 0
 
-		// A frame with the atomic batch flag opens a batch that runs up to
-		// and including the next frame without the flag.
-		if hasBatchFlag && !inBatch {
-			inBatch = true
+		logOffsets[i+1] = logOffsets[i] // Skipped frames and proofs emit no logs.
+		if skipBatch {
+			// A frame of a failed batch never executes and uses no gas.
+			frameCtx.Receipts = append(frameCtx.Receipts, types.FrameReceipt{Status: frameStatusSkipped})
+			skipBatch = hasBatchFlag
+			continue
+		}
+		// A batch includes the first frame without the flag.
+		if hasBatchFlag && batchStart < 0 {
 			batchStart = i
 			batchSnapshot = st.state.Snapshot()
 			batchCtx = frameCtx.Snapshot()
-			batchLogCount = countLogs()
-		}
-		terminatesBatch := inBatch && !hasBatchFlag
-
-		if skipBatch {
-			// A frame of a failed atomic batch never executes; its
-			// zero-usage receipt makes its allotted gas — in both
-			// dimensions — count as unused.
-			logCount := countLogs()
-			frameCtx.Receipts = append(frameCtx.Receipts, types.FrameReceipt{Status: frameStatusSkipped})
-			logRanges = append(logRanges, frameLogRange{logCount, logCount})
-			if terminatesBatch {
-				inBatch, skipBatch = false, false
-			}
-			continue
 		}
 
 		var caller common.Address
@@ -1708,20 +1657,15 @@ func (st *stateTransition) applyFrames(rules params.Rules) (*common.Address, []t
 			if !st.verifyClaim(frameCtx, frame, precompiles) {
 				return nil, nil, fmt.Errorf("%w: proof frame claim does not hold", ErrFrameTxInvalidExecution)
 			}
-			logCount := countLogs()
 			frameCtx.Receipts = append(frameCtx.Receipts, types.FrameReceipt{Status: frameStatusSuccess, GasUsed: frame.GasLimits.Execution})
-			logRanges = append(logRanges, frameLogRange{logCount, logCount})
 			continue
 		}
 
 		// Checkpoint at frame entry, before any charge: a failing frame's
 		// context — its state gas, plus any edits it made to earlier
 		// receipts and the ownership map — restores to here.
-		var (
-			entryCtx      = frameCtx.Snapshot()
-			frameSnapshot = st.state.Snapshot()
-			logStart      = countLogs()
-		)
+		entryCtx := frameCtx.Snapshot()
+		frameSnapshot := st.state.Snapshot()
 		receipt, vmerr := st.executeFrame(frameCtx, frame, caller, precompiles)
 		if vmerr != nil {
 			// Discard the frame's effects, including the pre-warming of the
@@ -1746,34 +1690,26 @@ func (st *stateTransition) applyFrames(rules params.Rules) (*common.Address, []t
 			st.state.ApplyPendingDelegations()
 		}
 		frameCtx.Receipts = append(frameCtx.Receipts, receipt)
-		logRanges = append(logRanges, frameLogRange{logStart, countLogs()})
+		if !st.prefixOnly {
+			logOffsets[i+1] = len(st.state.GetLogs(msg.TxHash, 0, common.Hash{}, 0))
+		}
 
-		if receipt.Status == frameStatusFailed && inBatch {
-			// Unroll the atomic batch: restore the state and the frame
-			// context to the condition immediately before the batch began —
-			// undoing, with the batch's state changes, the refills its
-			// frames applied to pre-batch receipts — and re-append the
-			// receipts of the executed batch frames keeping their status
-			// and execution gas, with their logs emptied and their state
-			// gas zeroed. The gas the batch frames consumed remains
-			// charged, since their receipts keep it.
+		if receipt.Status == frameStatusFailed && batchStart >= 0 {
+			// Unroll the batch: restore the state and the frame context,
+			// which also undoes the batch's refills to earlier receipts. Its
+			// frames keep their status and execution gas, which stays
+			// charged, but lose their state charges and logs.
 			st.state.RevertToSnapshot(batchSnapshot)
 			executed := append([]types.FrameReceipt{}, frameCtx.Receipts[batchStart:]...)
 			frameCtx.RestoreSnapshot(batchCtx)
 			for j, r := range executed {
-				frameCtx.Receipts = append(frameCtx.Receipts, types.FrameReceipt{
-					Status:  r.Status,
-					GasUsed: r.GasUsed,
-				})
-				logRanges[batchStart+j] = frameLogRange{batchLogCount, batchLogCount}
+				frameCtx.Receipts = append(frameCtx.Receipts, types.FrameReceipt{Status: r.Status, GasUsed: r.GasUsed})
+				logOffsets[batchStart+j+1] = logOffsets[batchStart]
 			}
-			if terminatesBatch {
-				inBatch = false
-			} else {
-				skipBatch = true
-			}
-		} else if terminatesBatch {
-			inBatch = false
+			skipBatch = hasBatchFlag
+		}
+		if skipBatch || !hasBatchFlag {
+			batchStart = -1
 		}
 		if st.prefixOnly {
 			// Check only after failure handling has restored any reverted
@@ -1797,54 +1733,51 @@ func (st *stateTransition) applyFrames(rules params.Rules) (*common.Address, []t
 	logs := st.state.GetLogs(msg.TxHash, 0, common.Hash{}, 0)
 	for i := range frameCtx.Receipts {
 		frameLogs := []*types.Log{}
-		if r := logRanges[i]; r.end > r.start && r.end <= len(logs) {
-			frameLogs = logs[r.start:r.end]
+		if start, end := logOffsets[i], logOffsets[i+1]; end > start && end <= len(logs) {
+			frameLogs = logs[start:end]
 		}
 		frameCtx.Receipts[i].Logs = frameLogs
 	}
 	return frameCtx.Payer, frameCtx.Receipts, nil
 }
 
-// executeFrame runs a single frame as a top-level call and reduces its
-// outcome to a receipt. A protocol verifier target halts the frame in every
-// mode: only a proof frame, which verifyClaim evaluates instead, may target
-// one. A failing frame reports zero state gas; the caller extends the
-// rollback over the frame-entry charges by restoring the entry snapshots.
+// executeFrame runs a non-proof frame as a top-level call.
+// The caller rolls back failed frames, including their entry charges.
 func (st *stateTransition) executeFrame(frameCtx *vm.FrameContext, frame *types.Frame, caller common.Address, precompiles map[common.Address]struct{}) (types.FrameReceipt, error) {
 	var (
 		target = frame.ResolvedTarget(frameCtx.Sender)
 		budget = vm.NewFrameGasBudget(frame.GasLimits.Execution, frame.GasLimits.State)
 	)
-	// Charge the resolved target's access before it is warmed: under
-	// EIP-7928 every account load is recorded in the block access list, so
-	// an access the budget cannot cover must not happen at all.
-	accessCost := params.ColdAccountAccessAmsterdam
-	if st.state.AddressInAccessList(target) {
-		accessCost = params.WarmAccountAccessAmsterdam
+	// Charge before warming or reading either account. An unaffordable
+	// access must not appear in the block access list (EIP-7928).
+	loadCode := func(addr common.Address) ([]byte, bool) {
+		cost := params.ColdAccountAccessAmsterdam
+		if st.state.AddressInAccessList(addr) {
+			cost = params.WarmAccountAccessAmsterdam
+		}
+		if !budget.ChargeExecutionOnly(cost) {
+			return nil, false
+		}
+		st.state.AddAddressToAccessList(addr)
+		return st.state.GetCode(addr), true
 	}
-	if !budget.ChargeExecutionOnly(accessCost) {
+	code, ok := loadCode(target)
+	if !ok {
 		return types.FrameReceipt{Status: frameStatusFailed, GasUsed: frame.GasLimits.Execution}, vm.ErrOutOfGas
 	}
-	st.state.AddAddressToAccessList(target)
 
-	// Resolving the target's code is how the protocol dispatches the frame;
-	// the account read lands in the block access list even when a later
-	// entry check fails the frame.
-	code := st.state.GetCode(target)
-
-	// Codeless, non-precompile targets of VERIFY frames execute the
-	// protocol default code, which draws no execution gas of its own.
+	// Native default code, like an EVM call, spends its entire execution
+	// budget on an exceptional halt but not on REVERT.
+	defaultResult := func(err error) (types.FrameReceipt, error) {
+		if err != nil && err != vm.ErrExecutionReverted {
+			budget.ExecutionGas = 0
+		}
+		return frameReceipt(frame, budget, err), err
+	}
 	_, isPrecompile := precompiles[target]
 	isProtocolVerifier := st.evm.IsProtocolVerifier(target)
 	if frame.Mode == types.ModeVerify && !isPrecompile && !isProtocolVerifier && len(code) == 0 {
-		vmerr := st.runDefaultVerifyFrame(frameCtx, frame, target, &budget)
-		if vmerr != nil && vmerr != vm.ErrExecutionReverted {
-			// The APPROVE could not cover the sender-creation state
-			// charge: the frame halts exceptionally, consuming its
-			// execution budget.
-			return types.FrameReceipt{Status: frameStatusFailed, GasUsed: frame.GasLimits.Execution}, vmerr
-		}
-		return frameReceipt(frame, budget, vmerr), vmerr
+		return defaultResult(st.runDefaultVerifyFrame(frameCtx, frame, target, &budget))
 	}
 
 	// As with an ordinary CALL, a caller that cannot cover the transferred
@@ -1854,22 +1787,11 @@ func (st *stateTransition) executeFrame(frameCtx *vm.FrameContext, frame *types.
 		value = new(uint256.Int)
 	}
 	if !value.IsZero() && st.state.GetBalance(caller).Cmp(value) < 0 {
-		return types.FrameReceipt{
-			Status:  frameStatusFailed,
-			GasUsed: frame.GasLimits.Execution - budget.ExecutionGas,
-		}, vm.ErrInsufficientBalance
+		return frameReceipt(frame, budget, vm.ErrInsufficientBalance), vm.ErrInsufficientBalance
 	}
-	// A SENDER frame at a codeless sender whose data starts with the
-	// set-delegate selector runs the set-delegate operation of the protocol
-	// default code (EIP-7851).
+	// A codeless sender can install a delegation using default code (EIP-7851).
 	if frame.Mode == types.ModeSender && target == frameCtx.Sender && len(code) == 0 && bytes.HasPrefix(frame.Data, types.FrameTxSetDelegateSelector) {
-		vmerr := st.runDefaultSetDelegateFrame(frameCtx, frame, &budget)
-		if vmerr != nil && vmerr != vm.ErrExecutionReverted {
-			// A charge its pool could not cover: the frame halts
-			// exceptionally, consuming its execution budget.
-			return types.FrameReceipt{Status: frameStatusFailed, GasUsed: frame.GasLimits.Execution}, vmerr
-		}
-		return frameReceipt(frame, budget, vmerr), vmerr
+		return defaultResult(st.runDefaultSetDelegateFrame(frameCtx, frame, &budget))
 	}
 	// A value transfer reviving a dead account is permanent state growth,
 	// charged from the frame's state gas pool before its code executes.
@@ -1878,20 +1800,11 @@ func (st *stateTransition) executeFrame(frameCtx *vm.FrameContext, frame *types.
 			return types.FrameReceipt{Status: frameStatusFailed, GasUsed: frame.GasLimits.Execution}, vm.ErrOutOfGas
 		}
 	}
-	// Resolving an EIP-7702 delegation loads the delegated code: a warm or
-	// cold account access from the frame's execution budget. A delegation at
-	// a protocol verifier's address is not followed: the call halts anyway.
+	// Calls to protocol verifiers halt without following delegations.
 	if addr, ok := types.ParseDelegation(code); ok && !isProtocolVerifier {
-		delegationCost := params.ColdAccountAccessAmsterdam
-		if st.state.AddressInAccessList(addr) {
-			delegationCost = params.WarmAccountAccessAmsterdam
-		}
-		if !budget.ChargeExecutionOnly(delegationCost) {
+		if _, ok := loadCode(addr); !ok {
 			return types.FrameReceipt{Status: frameStatusFailed, GasUsed: frame.GasLimits.Execution}, vm.ErrOutOfGas
 		}
-		st.state.AddAddressToAccessList(addr)
-		// Record the delegated code load in the block level access list.
-		st.state.GetCode(addr)
 	}
 
 	var (
@@ -1923,103 +1836,44 @@ func frameReceipt(frame *types.Frame, leftover vm.GasBudget, err error) types.Fr
 	return receipt
 }
 
-// runDefaultVerifyFrame executes the EIP-8141 default code for a VERIFY
-// frame whose resolved target has no code: the frame approves the scope
-// allowed by its flags, provided its data is empty and the transaction
-// proves the claim of the secp256k1 protocol verifier for the resolved
-// target as key and the canonical signature hash as msg, as HASCLAIM tests
-// it. The default code draws no execution gas of its own; it can consume
-// state gas through APPROVE, when incrementing the nonce creates the sender
-// account.
+// runDefaultVerifyFrame approves the requested scope for a codeless signer.
+// Only APPROVE can charge gas here, for creating the sender account.
 func (st *stateTransition) runDefaultVerifyFrame(frameCtx *vm.FrameContext, frame *types.Frame, target common.Address, budget *vm.GasBudget) error {
 	allowedScope := frame.Flags & types.ApproveScopeMask
-	if allowedScope == types.ApproveNone {
-		return vm.ErrExecutionReverted
-	}
-	if len(frame.Data) != 0 {
-		return vm.ErrExecutionReverted
-	}
-	if !frameCtx.ProvesSecp256k1Signature(target) {
+	if allowedScope == types.ApproveNone || len(frame.Data) != 0 || !frameCtx.ProvesSecp256k1Signature(target) {
 		return vm.ErrExecutionReverted
 	}
 	return vm.FrameApprove(st.state, frameCtx, budget, allowedScope)
 }
 
-// verifyClaim evaluates a proof frame's verifier, returning whether its
-// claim holds.
-//
-// The input is key || msg || proof, the signature hash standing in for a
-// zero msg. A protocol verifier is evaluated natively: its claim holds if
-// the proof is valid and the frame's gas covers the verifier's cost, and it
-// reads no state. Any other verifier is called in the pure context; its
-// claim holds if the call succeeds, whatever it returns. A prefix simulation
-// takes a protocol verifier's claim as holding, see ApplyFramePrefix.
-//
-// The frame has its own access sets, holding only the precompiles and the
-// protocol verifiers, so a contract verifier is always charged cold and
-// nothing it touches stays warm for later frames: its state effects, the
-// warming included, are rolled back when the frame exits. A verifier that is
-// a precompile, has no code, or has a delegation indicator, fails.
+// verifyClaim evaluates a proof frame. Prefix simulation has already
+// verified protocol claims, but must still check the budget.
 func (st *stateTransition) verifyClaim(frameCtx *vm.FrameContext, frame *types.Frame, precompiles map[common.Address]struct{}) bool {
-	var (
-		verifier      = frame.ResolvedTarget(frameCtx.Sender)
-		budget        = vm.NewFrameGasBudget(frame.GasLimits.Execution, 0)
-		_, precompile = precompiles[verifier]
-		rules         = st.evm.GetRules()
-	)
-	protocolVerifier, isProtocolVerifier := vm.LookupProtocolVerifier(rules, verifier)
-	accessCost := params.ColdAccountAccessAmsterdam
-	if precompile || isProtocolVerifier {
-		accessCost = params.WarmAccountAccessAmsterdam
-	}
-	if !budget.ChargeExecutionOnly(accessCost) {
-		return false
-	}
-	key, msg, proof := frame.ResolveClaim(frameCtx.SigHash)
-	if isProtocolVerifier {
-		if !budget.ChargeExecutionOnly(protocolVerifier.Gas) {
+	verifier := frame.ResolvedTarget(frameCtx.Sender)
+	if protocol, ok := vm.LookupProtocolVerifier(st.evm.GetRules(), verifier); ok {
+		if frame.GasLimits.Execution < params.WarmAccountAccessAmsterdam+protocol.Gas {
 			return false
 		}
-		if st.prefixOnly {
-			return true
-		}
-		input := make([]byte, 0, params.FrameTxClaimLength+len(proof))
-		input = append(append(append(input, key[:]...), msg[:]...), proof...)
-		return protocolVerifier.Verify(input)
+		return st.prefixOnly || protocol.Verify(frame.VerifierInput(frameCtx.SigHash))
 	}
-	if precompile {
+	// Only precompiles and protocol verifiers start warm. Charge a contract
+	// verifier cold and discard all its effects, including warming.
+	budget := vm.NewFrameGasBudget(frame.GasLimits.Execution, 0)
+	if _, precompile := precompiles[verifier]; precompile || !budget.ChargeExecutionOnly(params.ColdAccountAccessAmsterdam) {
 		return false
 	}
 	code := st.state.GetCode(verifier)
-	if len(code) == 0 {
+	if _, delegated := types.ParseDelegation(code); delegated || len(code) == 0 {
 		return false
-	}
-	if _, delegated := types.ParseDelegation(code); delegated {
-		return false
-	}
-	// The verifier takes frame.Data with the signature hash in place of a
-	// zero msg; the proof is left in place.
-	input := frame.Data
-	if msg != common.Hash(frame.Data[common.HashLength:params.FrameTxClaimLength]) {
-		input = bytes.Clone(frame.Data)
-		copy(input[common.HashLength:], msg[:])
 	}
 	snapshot := st.state.Snapshot()
-	_, _, err := st.evm.StaticCall(params.FrameTxEntryPoint, verifier, input, budget)
+	_, _, err := st.evm.StaticCall(params.FrameTxEntryPoint, verifier, frame.VerifierInput(frameCtx.SigHash), budget)
 	st.state.RevertToSnapshot(snapshot)
 	return err == nil
 }
 
-// runDefaultSetDelegateFrame executes the set-delegate operation of the
-// EIP-8141 default code: a sender without code receives an EIP-7851
-// ECDSA-disabled delegation to the address in the frame's data.
-//
-// Malformed data, a zero delegate, or a transaction that does not prove the
-// sender's secp256k1 signature over the canonical signature hash reverts the
-// frame. Otherwise the operation records the indicator for the sender at the
-// write cost of SETSELFDELEGATE, and pays, as state gas, for the new
-// indicator and for the sender's account if it does not exist yet. The
-// delegate is not accessed, and no check beyond the zero address is made.
+// runDefaultSetDelegateFrame records an EIP-7851 delegation for a codeless
+// sender at the cost of SETSELFDELEGATE. The delegate isn't accessed.
 func (st *stateTransition) runDefaultSetDelegateFrame(frameCtx *vm.FrameContext, frame *types.Frame, budget *vm.GasBudget) error {
 	// The selector, then the address.
 	data := frame.Data
@@ -2027,10 +1881,7 @@ func (st *stateTransition) runDefaultSetDelegateFrame(frameCtx *vm.FrameContext,
 		return vm.ErrExecutionReverted
 	}
 	delegate := common.BytesToAddress(data[len(types.FrameTxSetDelegateSelector):])
-	if delegate == (common.Address{}) {
-		return vm.ErrExecutionReverted
-	}
-	if !frameCtx.ProvesSecp256k1Signature(frameCtx.Sender) {
+	if delegate == (common.Address{}) || !frameCtx.ProvesSecp256k1Signature(frameCtx.Sender) {
 		return vm.ErrExecutionReverted
 	}
 	stateCost := uint64(params.AuthorizationCreationSize) * st.evm.Context.CostPerStateByte
