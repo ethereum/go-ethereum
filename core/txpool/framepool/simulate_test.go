@@ -258,15 +258,18 @@ func TestSimulationAuthorIndependence(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			world := make(fuzzWorld)
-			world.account(simulationSender).code = tc.sender
-			world.account(simulationSender).balance.SetUint64(1e18)
-			world.account(simulationHelper).code = helper
-			world.account(author).code = []byte{byte(vm.STOP)}
+			statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+			if err != nil {
+				t.Fatal(err)
+			}
+			statedb.SetCode(simulationSender, tc.sender, tracing.CodeChangeUnspecified)
+			statedb.SetBalance(simulationSender, uint256.NewInt(1e18), tracing.BalanceChangeUnspecified)
+			statedb.SetCode(simulationHelper, helper, tracing.CodeChangeUnspecified)
+			statedb.SetCode(author, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified)
 			frames := []types.Frame{verifyFrame(types.ApproveExecutionAndPayment)}
 			if tc.paymaster != nil {
-				world.account(paymaster).code = tc.paymaster
-				world.account(paymaster).balance.SetUint64(1e18)
+				statedb.SetCode(paymaster, tc.paymaster, tracing.CodeChangeUnspecified)
+				statedb.SetBalance(paymaster, uint256.NewInt(1e18), tracing.BalanceChangeUnspecified)
 				pay := verifyFrame(types.ApprovePayment)
 				pay.Target = &paymaster
 				frames = []types.Frame{verifyFrame(types.ApproveExecution), pay}
@@ -276,24 +279,41 @@ func TestSimulationAuthorIndependence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			result, err := simulate(&config, head, world.state(t, rules), tx, prefix)
+			statedb.Finalise(rules)
+			result, err := simulate(&config, head, statedb.Copy(), tx, prefix)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("got %v, want %v", err, tc.want)
 			}
 			if err != nil {
 				return
 			}
-			for _, coinbase := range []common.Address{{}, author} {
-				msg, err := core.TransactionToMessage(tx, types.MakeSigner(&config, head.Number, head.Time), head.BaseFee)
-				if err != nil {
-					t.Fatal(err)
-				}
-				evm := vm.NewEVM(core.NewEVMBlockContext(head, fuzzChain{&config}, &coinbase), world.state(t, rules), &config, vm.Config{})
-				if res, err := core.ApplyMessage(evm, msg, nil); err != nil || res.FramePayer == nil || *res.FramePayer != result.payer {
-					t.Fatalf("execution by %v: %v", coinbase, err)
-				}
-			}
+			checkSimulationExecution(t, &config, head, statedb, tx, prefix, result.payer, common.Address{}, author)
 		})
+	}
+}
+
+// checkSimulationExecution checks an accepted prefix against full transaction
+// execution with each of the given block authors.
+func checkSimulationExecution(t *testing.T, config *params.ChainConfig, head *types.Header, statedb *state.StateDB, tx *types.Transaction, prefix Prefix, payer common.Address, authors ...common.Address) {
+	t.Helper()
+	signer := types.MakeSigner(config, head.Number, head.Time)
+	for _, author := range authors {
+		msg, err := core.TransactionToMessage(tx, signer, head.BaseFee)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The chain is only read for an absent author, a blob fee or ancestors
+		// beyond the parent, none of which a head at block 1 here needs.
+		evm := vm.NewEVM(core.NewEVMBlockContext(head, nil, &author), statedb.Copy(), config, vm.Config{})
+		result, err := core.ApplyMessage(evm, msg, nil)
+		if err != nil || result.FramePayer == nil || *result.FramePayer != payer {
+			t.Fatalf("execution by %v disagrees with simulated payer %v: %+v, %v", author, payer, result, err)
+		}
+		for i, receipt := range result.FrameReceipts[:prefix.End+1] {
+			if receipt.Status != types.ReceiptStatusSuccessful {
+				t.Fatalf("execution by %v: prefix frame %d status %d", author, i, receipt.Status)
+			}
+		}
 	}
 }
 
