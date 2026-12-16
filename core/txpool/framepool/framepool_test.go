@@ -28,6 +28,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -233,23 +234,6 @@ func addPoolTx(t *testing.T, pool *FramePool, tx *types.Transaction, want error)
 	}
 }
 
-// waitAnnounced waits until the dispatcher has published every acceptance
-// queued so far, after which buffered subscriptions hold all their events.
-func waitAnnounced(t *testing.T, p *FramePool) {
-	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
-		p.lock.RLock()
-		queued := p.enqueued
-		p.lock.RUnlock()
-		if p.published.Load() == queued {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("dispatcher published %d of %d acceptances", p.published.Load(), queued)
-		}
-	}
-}
-
 // subscribeEvents subscribes to the pool's acceptance events over channels of
 // the given capacity: discover excludes transactions recovered by a reorg,
 // insert includes them. The subscriptions end before the pool is closed.
@@ -266,7 +250,6 @@ func subscribeEvents(t *testing.T, pool *FramePool, capacity int) (discover, ins
 }
 
 // assertNoEvent fails with reason if a buffered subscription holds an event.
-// Callers run waitAnnounced first, after which none is in flight either.
 func assertNoEvent(t *testing.T, events chan core.NewTxsEvent, reason string) {
 	t.Helper()
 	select {
@@ -516,7 +499,6 @@ func TestCapacityEffectiveTipAndFailedHold(t *testing.T) {
 	otherTx := signedPoolTx(t, 2, 0, 0, 100, 2, nil, nil)
 	addPoolTx(t, pool, lowEffective, nil)
 	addPoolTx(t, pool, otherTx, nil)
-	waitAnnounced(t, pool)
 	discover, insert := subscribeEvents(t, pool, 1)
 	if err := other.Hold(poolAddress(t, 3)); err != nil {
 		t.Fatal(err)
@@ -526,7 +508,6 @@ func TestCapacityEffectiveTipAndFailedHold(t *testing.T) {
 	assertLive(t, pool, lowEffective, true)
 	assertLive(t, pool, otherTx, true)
 	assertFramePoolConsistent(t, pool)
-	waitAnnounced(t, pool)
 	for _, events := range []chan core.NewTxsEvent{discover, insert} {
 		assertNoEvent(t, events, "failed sender hold emitted an acceptance event")
 	}
@@ -733,15 +714,17 @@ func TestAcceptedEventsAndRemoval(t *testing.T) {
 	pool, _, other := setupFramePool(t, 1, nil)
 	discover, insert := subscribeEvents(t, pool, 10)
 	first := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
-	addPoolTx(t, pool, first, nil)
-	addPoolTx(t, pool, signedPoolTx(t, 2, 0, 0, 20, 1, nil, nil), txpool.ErrUnderpriced)
-	addPoolTx(t, pool, signedPoolTx(t, 1, 0, 0, 22, 2, nil, nil), txpool.ErrReplaceUnderpriced)
+	low := signedPoolTx(t, 2, 0, 0, 20, 1, nil, nil)
+	lowBump := signedPoolTx(t, 1, 0, 0, 22, 2, nil, nil)
 	forged := forgeProof(signedPoolTx(t, 1, 0, 0, 40, 4, nil, nil))
-	addPoolTx(t, pool, forged, core.ErrFrameTxInvalidExecution)
 	replacement := signedPoolTx(t, 1, 0, 0, 22, 3, nil, nil)
-	addPoolTx(t, pool, replacement, nil)
+	errs := pool.Add([]*types.Transaction{first, low, lowBump, forged, replacement}, true)
+	for i, want := range []error{nil, txpool.ErrUnderpriced, txpool.ErrReplaceUnderpriced, core.ErrFrameTxInvalidExecution, nil} {
+		if !errors.Is(errs[i], want) {
+			t.Fatalf("Add %d: got %v, want %v", i, errs[i], want)
+		}
+	}
 	pool.SetGasTip(big.NewInt(4))
-	waitAnnounced(t, pool)
 	assertLive(t, pool, replacement, false)
 	assertReleased(t, other, poolAddress(t, 1))
 	for _, events := range []chan core.NewTxsEvent{discover, insert} {
@@ -822,125 +805,30 @@ func TestAcceptedEventsSubscriberReadsPool(t *testing.T) {
 	}
 }
 
-// Admissions never wait on subscribers, and events are published in commit
-// order: a replaced transaction is never announced after its replacement.
-func TestAcceptedEventsCommitOrder(t *testing.T) {
-	pool, _, _ := setupFramePool(t, 10, nil)
-	discover, insert := subscribeEvents(t, pool, 0)
-
-	txs := []*types.Transaction{
-		signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil),
-		signedPoolTx(t, 1, 0, 0, 22, 3, nil, nil), // Replaces the first.
-		signedPoolTx(t, 2, 0, 0, 20, 2, nil, nil),
-	}
-	added := make(chan []error, 1)
-	go func() { added <- pool.Add(txs, true) }() // Subscribers are not reading.
-	select {
-	case errs := <-added:
-		for i, err := range errs {
-			if err != nil {
-				t.Fatalf("Add %d: %v", i, err)
-			}
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("admission waited on a subscriber")
-	}
-	receive := func(events chan core.NewTxsEvent) *types.Transaction {
-		select {
-		case event := <-events:
-			return event.Txs[0]
-		case <-time.After(5 * time.Second):
-			t.Fatal("missing acceptance event")
-			return nil
-		}
-	}
-	for i, want := range txs {
-		if got := receive(discover); got != want {
-			t.Fatalf("discovery %d: got %v, want %v", i, got.Hash(), want.Hash())
-		}
-		if got := receive(insert); got != want {
-			t.Fatalf("insertion %d: got %v, want %v", i, got.Hash(), want.Hash())
-		}
-	}
-}
-
-// A huge configured capacity must not wrap the announcement bound to zero,
-// which would drop or index an empty queue on the first acceptance.
-func TestAcceptedEventsHugeCapacity(t *testing.T) {
-	pool, _, _ := setupFramePool(t, 1<<62, nil)
-	discover := make(chan core.NewTxsEvent, 1)
-	sub := pool.SubscribeTransactions(discover, false)
-	defer sub.Unsubscribe()
-	tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
-	addPoolTx(t, pool, tx, nil)
-	select {
-	case ev := <-discover:
-		if len(ev.Txs) != 1 || ev.Txs[0].Hash() != tx.Hash() {
-			t.Fatalf("unexpected event %v", ev.Txs)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("accepted transaction was not announced")
-	}
-}
-
-// A stalled subscriber never blocks admission. The announcement queue keeps
-// only the newest 4*GlobalSlots acceptances, and what is published once the
-// subscriber resumes is still in commit order, ending with the latest.
+// An undrained subscription can delay publication, but it must neither
+// block pool reads nor prevent shutdown from releasing the publisher.
 func TestAcceptedEventsStalledSubscriber(t *testing.T) {
-	pool, _, _ := setupFramePool(t, 2, nil)
-	limit := pool.announceLimit()
-	discover := make(chan core.NewTxsEvent)
-	sub := pool.SubscribeTransactions(discover, false)
-	defer sub.Unsubscribe()
-
-	// Successive replacements, each accepted and announced.
-	txs := make([]*types.Transaction, 3*limit)
-	for i := range txs {
-		txs[i] = signedPoolTx(t, 1, 0, 0, 20<<i, 2<<i, nil, nil)
-	}
-	added := make(chan struct{})
-	go func() {
-		defer close(added)
-		for _, tx := range txs {
-			if err := pool.Add([]*types.Transaction{tx}, true)[0]; err != nil {
-				t.Error(err)
-			}
-		}
-	}()
-	select {
-	case <-added:
-	case <-time.After(5 * time.Second):
-		t.Fatal("admission blocked on a stalled subscriber")
-	}
-	pool.lock.RLock()
-	queued := len(pool.announces)
-	pool.lock.RUnlock()
-	if queued > limit {
-		t.Fatalf("%d acceptances queued, bound %d", queued, limit)
-	}
-	order := make(map[*types.Transaction]int, len(txs))
-	for i, tx := range txs {
-		order[tx] = i
-	}
-	last, received := -1, 0
-	for last != len(txs)-1 {
+	synctest.Test(t, func(t *testing.T) {
+		pool, _, _ := setupFramePool(t, 2, nil)
+		sub := pool.SubscribeTransactions(make(chan core.NewTxsEvent), true)
+		defer sub.Unsubscribe()
+		tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
+		done := make(chan error, 1)
+		go func() { done <- pool.Add([]*types.Transaction{tx}, true)[0] }()
+		synctest.Wait()
+		assertLive(t, pool, tx, true)
 		select {
-		case event := <-discover:
-			i := order[event.Txs[0]]
-			if i <= last {
-				t.Fatalf("acceptance %d published after %d", i, last)
-			}
-			last = i
-			received++
-		case <-time.After(5 * time.Second):
-			t.Fatalf("latest acceptance not published, last %d", last)
+		case <-done:
+			t.Fatal("admission did not wait for publication")
+		default:
 		}
-	}
-	// At most one acceptance was taken by the dispatcher before it stalled.
-	if received > limit+1 {
-		t.Fatalf("published %d of %d acceptances, bound %d", received, len(txs), limit+1)
-	}
-	waitAnnounced(t, pool)
+		if err := pool.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // Close drops the contents with their sender reservations, after which the
@@ -1127,7 +1015,6 @@ func TestAdmissionCheapPoolRejections(t *testing.T) {
 			pool, chain, other := setupFramePool(t, 1, nil)
 			victim := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
 			addPoolTx(t, pool, victim, nil)
-			waitAnnounced(t, pool)
 			tx := victim // The known case resubmits the victim itself.
 			if tc.want != txpool.ErrAlreadyKnown {
 				tx = forgeProof(signedPoolTx(t, tc.sender, 0, tc.nonce, tc.fee, tc.tip, tc.deadline, nil))
@@ -1143,7 +1030,6 @@ func TestAdmissionCheapPoolRejections(t *testing.T) {
 			sub := pool.SubscribeTransactions(events, false)
 			defer sub.Unsubscribe()
 			addPoolTx(t, pool, tx, tc.want)
-			waitAnnounced(t, pool)
 			if statesOpened != 0 {
 				t.Fatalf("cheap rejection opened %d simulation states", statesOpened)
 			}

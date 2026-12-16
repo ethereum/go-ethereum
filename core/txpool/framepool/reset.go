@@ -23,6 +23,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
+	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
@@ -40,6 +41,14 @@ import (
 // head the pool reconciled, which a failed Reset does not advance. Until a later
 // Reset succeeds, admissions are rejected as stale.
 func (p *FramePool) Reset(_, newHead *types.Header) {
+	// Subscribers may read the pool or submit transactions, so notify them
+	// only after releasing the reset gate and both locks.
+	var inserted []*types.Transaction
+	defer func() {
+		if len(inserted) > 0 {
+			p.insertFeed.Send(core.NewTxsEvent{Txs: inserted})
+		}
+	}()
 	p.resetLock.Lock()
 	defer p.resetLock.Unlock()
 	start := time.Now()
@@ -194,11 +203,13 @@ func (p *FramePool) Reset(_, newHead *types.Header) {
 	// These transactions came from displaced blocks, not an eviction history.
 	// Reset still owns the generation, so recovery uses the shared admission
 	// path without waiting on its own resetDone channel.
+	inserted = reinject[:0]
 	for _, tx := range reinject {
 		if err := p.add(tx, true); err != nil {
 			rejectedMeter.Mark(1)
 		} else {
 			recovered++
+			inserted = append(inserted, tx)
 		}
 	}
 }

@@ -447,10 +447,8 @@ func TestResetReorgPublicReinjection(t *testing.T) {
 	assertLive(t, pool, good, false)
 	assertReleased(t, other, poolAddress(t, 1))
 	newHead := chain.extend(ancestor, 102, []*types.Transaction{included}, bal.NewConstructionBlockAccessList(), nil)
-	waitAnnounced(t, pool)
 	discover, insert := subscribeEvents(t, pool, 10)
 	pool.Reset(old, newHead)
-	waitAnnounced(t, pool)
 	assertLive(t, pool, good, true)
 	for _, tx := range []*types.Transaction{private, included, forged, overbudget, replaced, cleared} {
 		assertLive(t, pool, tx, false)

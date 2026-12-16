@@ -100,7 +100,11 @@ func (p *FramePool) Add(txs []*types.Transaction, _ bool) []error {
 		errs[i] = p.add(tx, false)
 		if errs[i] != nil {
 			rejectedMeter.Mark(1)
+			continue
 		}
+		event := core.NewTxsEvent{Txs: []*types.Transaction{tx}}
+		p.discoverFeed.Send(event)
+		p.insertFeed.Send(event)
 	}
 	return errs
 }
@@ -190,9 +194,6 @@ func (p *FramePool) add(tx *types.Transaction, reorg bool) error {
 		}
 		if err == nil {
 			err = p.commit(entry)
-		}
-		if err == nil {
-			p.announce(tx, reorg)
 		}
 		p.lock.Unlock()
 		return rejected(err, executed)
@@ -301,7 +302,6 @@ func (p *FramePool) checkReplacement(entry *frameTx) (*frameTx, error) {
 
 // commit computes all policy decisions before taking a new sender hold, then
 // performs only infallible mutations. A replacement retains its existing hold.
-// The caller queues the acceptance announcement under the same lock.
 func (p *FramePool) commit(entry *frameTx) error {
 	if p.all[entry.tx.Hash()] != nil {
 		return txpool.ErrAlreadyKnown
