@@ -602,19 +602,25 @@ func (srv *Server) setupQUIC() error {
 		return err
 	}
 
-	pending := defaultMaxPendingPeers
-	if srv.MaxPendingPeers > 0 {
-		pending = srv.MaxPendingPeers
-	}
-	check := func(ip netip.Addr) error { return srv.checkInboundConn(ip, false) }
-
+	// Configuring the handshake limits.
 	// The remote address is not verified before the TLS handshake.
 	//   - check does not record the result, so fake address cannot be used
 	//     to block its owner. If it was not fake, it is recorded after
 	//     the handshake.
 	//   - Fake address requests are stopped by requiring address verification
 	//     once all peer slots are in use.
-	listener, err := newQUICListener(srv.ListenQUICAddr, quic.NewTLSConfig(rot), check, srv.MaxBrowserPeers, pending, srv.MaxBrowserPeersPerIP)
+	pending := defaultMaxPendingPeers
+	if srv.MaxPendingPeers > 0 {
+		pending = srv.MaxPendingPeers
+	}
+	limits := quicListenerLimits{
+		check:      func(ip netip.Addr) error { return srv.checkInboundConn(ip, false) },
+		maxPeers:   srv.MaxBrowserPeers,
+		maxPending: pending,
+		maxPerIP:   srv.MaxBrowserPeersPerIP,
+	}
+
+	listener, err := newQUICListener(srv.ListenQUICAddr, quic.NewTLSConfig(rot), limits)
 	if err != nil {
 		return err
 	}

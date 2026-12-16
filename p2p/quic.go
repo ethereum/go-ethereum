@@ -47,10 +47,6 @@ const quicWTPath = "/devp2p"
 // the QUIC connection is established.
 const quicConnectTimeout = 2 * time.Second
 
-// quicUnverifiedRate is the number of connection attempts per second which are
-// accepted without source address verification.
-const quicUnverifiedRate = 10
-
 // quicConfig is the QUIC config shared by the listener and dialer.
 // Both are required by WebTransport.
 var quicConfig = &quic.Config{
@@ -73,7 +69,30 @@ type quicListener struct {
 	ipConns map[netip.Addr]int // number of connections per verified address
 }
 
-func newQUICListener(addr string, tlsConf *tls.Config, check func(netip.Addr) error, maxPeers, maxPending, maxPerIP int) (*quicListener, error) {
+type quicListenerLimits struct {
+	check             func(netip.Addr) error // IP address validation function
+	maxPeers          int                    // limit number of active peers
+	maxPending        int                    // limit number of peers in handshake
+	maxPerIP          int                    // limit connections from a single IP
+	maxUnverifiedRate int                    // limit new unverified connections per second
+}
+
+func (l quicListenerLimits) withDefaults() quicListenerLimits {
+	if l.check == nil {
+		l.check = func(netip.Addr) error { return nil }
+	}
+	if l.maxUnverifiedRate == 0 {
+		l.maxUnverifiedRate = 10
+	}
+	return l
+}
+
+func (l quicListenerLimits) maxTotalConns() int {
+	return l.maxPeers + l.maxPending
+}
+
+func newQUICListener(addr string, tlsConf *tls.Config, limit quicListenerLimits) (*quicListener, error) {
+	limit = limit.withDefaults()
 	udpAddr, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return nil, err
@@ -84,23 +103,25 @@ func newQUICListener(addr string, tlsConf *tls.Config, check func(netip.Addr) er
 	}
 	l := &quicListener{conn: udp, ipConns: make(map[netip.Addr]int)}
 	l.ctx, l.cancel = context.WithCancel(context.Background())
-	unverified := rate.NewLimiter(quicUnverifiedRate, quicUnverifiedRate)
+	unverified := rate.NewLimiter(rate.Limit(limit.maxUnverifiedRate), limit.maxUnverifiedRate)
 	l.tr = &quic.Transport{
 		Conn: udp,
 		// Source addresses are verified when all peer slots are in use,
 		// or when connection requests arrive faster than the rate limit.
 		VerifySourceAddress: func(net.Addr) bool {
-			return int(l.conns.Load()) >= maxPeers || !unverified.Allow()
+			return int(l.conns.Load()) >= limit.maxPeers || !unverified.Allow()
 		},
 		ConnContext: func(ctx context.Context, info *quic.ClientInfo) (context.Context, error) {
 			// address check
 			ip := netutil.AddrAddr(info.RemoteAddr)
-			if err := check(ip); err != nil {
-				return nil, err
+			if limit.check != nil {
+				if err := limit.check(ip); err != nil {
+					return nil, err
+				}
 			}
 			// maximum connections, including the ones which
 			// are in handshake step
-			if int(l.conns.Add(1)) > maxPeers+maxPending {
+			if int(l.conns.Add(1)) > limit.maxTotalConns() {
 				l.conns.Add(-1)
 				return nil, errors.New("too many connections")
 			}
@@ -111,7 +132,7 @@ func newQUICListener(addr string, tlsConf *tls.Config, check func(netip.Addr) er
 			// unverified plus `maxPerIP` verified connections,
 			// and the rest slots can be used for honest peers.
 			perIP := info.AddrVerified && !netutil.AddrIsLAN(ip)
-			if perIP && !l.addIP(ip, maxPerIP) {
+			if perIP && !l.addIP(ip, limit.maxPerIP) {
 				l.conns.Add(-1)
 				return nil, errors.New("too many connections from address")
 			}
