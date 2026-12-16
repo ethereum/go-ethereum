@@ -346,6 +346,12 @@ func TestValidateTxBasics(t *testing.T) {
 	if err := pool.ValidateTxBasics(valid); err != nil {
 		t.Fatal(err)
 	}
+	underfunded := signedPoolTx(t, 1, 0, 0, 20, 2, nil, func(tx *types.FrameTx) {
+		tx.Frames[0].GasLimits.Execution--
+	})
+	if err := pool.ValidateTxBasics(underfunded); !errors.Is(err, core.ErrFrameTxInvalidExecution) {
+		t.Fatalf("valid proof one gas short: %v", err)
+	}
 	pool.hasPendingAuth = func(addr common.Address) bool { return addr == poolAddress(t, 1) }
 	if err := pool.ValidateTxBasics(valid); err != nil {
 		t.Fatalf("stateless validation consulted pending authorizations: %v", err)
@@ -429,42 +435,6 @@ func TestPayerReplacementAccounting(t *testing.T) {
 	assertFramePoolConsistent(t, pool)
 }
 
-func TestAggregateExposureAndPaymasterCap(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		coded   bool
-		fundOne bool
-		want    error
-	}{
-		{"aggregate balance", false, true, core.ErrInsufficientFunds},
-		{"coded paymaster", true, false, txpool.ErrInflightTxLimitReached},
-		{"default sponsor", false, false, nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			first := signedPoolTx(t, 1, 20, 0, 20, 2, nil, nil)
-			pool, _, other := setupFramePool(t, 10, func(s *state.StateDB) {
-				if tc.fundOne {
-					s.SetBalance(poolAddress(t, 20), first.FrameMaxFee(), tracing.BalanceChangeUnspecified)
-				}
-				if tc.coded {
-					s.SetCode(poolAddress(t, 20), approveCode(program.New(), types.ApprovePayment), tracing.CodeChangeUnspecified)
-				}
-			})
-			addPoolTx(t, pool, first, nil)
-			second := signedPoolTx(t, 2, 20, 0, 20, 2, nil, nil)
-			addPoolTx(t, pool, second, tc.want)
-			if tc.want != nil {
-				assertReleased(t, other, poolAddress(t, 2))
-			}
-			if tc.coded {
-				// A same-payer replacement must credit its coded count, too.
-				addPoolTx(t, pool, signedPoolTx(t, 1, 20, 0, 22, 3, nil, nil), nil)
-			}
-			assertFramePoolConsistent(t, pool)
-		})
-	}
-}
-
 func TestCapacityEvictionOrder(t *testing.T) {
 	pool, _, other := setupFramePool(t, 2, nil)
 	near, far := uint64(101), uint64(102)
@@ -540,66 +510,6 @@ func TestCapacityAllVictimsAndReplacementCredit(t *testing.T) {
 	assertLive(t, pool, high, false)
 	assertLive(t, pool, replacement, true)
 	assertFramePoolConsistent(t, pool)
-}
-
-func TestResetNonceAndExpiry(t *testing.T) {
-	pool, chain, other := setupFramePool(t, 10, nil)
-	deadline := uint64(101)
-	expiring := signedPoolTx(t, 1, 0, 0, 20, 2, &deadline, nil)
-	included := signedPoolTx(t, 2, 0, 0, 20, 2, nil, nil)
-	addPoolTx(t, pool, expiring, nil)
-	addPoolTx(t, pool, included, nil)
-	old := chain.CurrentBlock()
-	equal := chain.extend(old, 101, nil, nil, func(s *state.StateDB) { s.SetNonce(poolAddress(t, 2), 1, tracing.NonceChangeUnspecified) })
-	pool.Reset(old, equal)
-	assertLive(t, pool, expiring, true)
-	assertLive(t, pool, included, false)
-	assertReleased(t, other, poolAddress(t, 2))
-	if pool.Nonce(poolAddress(t, 2)) != 1 {
-		t.Fatal("Nonce did not fall back to new head state")
-	}
-	pool.Reset(equal, chain.extend(equal, 102, nil, nil, nil))
-	assertLive(t, pool, expiring, false)
-	assertReleased(t, other, poolAddress(t, 1))
-	assertFramePoolConsistent(t, pool)
-}
-
-func TestResetPayerShortfallAndCode(t *testing.T) {
-	for _, coded := range []bool{false, true} {
-		t.Run(fmt.Sprintf("coded=%v", coded), func(t *testing.T) {
-			pool, chain, other := setupFramePool(t, 10, nil)
-			var sponsored []*types.Transaction
-			for i := range 3 {
-				tx := signedPoolTx(t, i+1, 20, 0, 20, uint64(i+1), nil, nil)
-				sponsored = append(sponsored, tx)
-				addPoolTx(t, pool, tx, nil)
-			}
-			unrelated := signedPoolTx(t, 4, 0, 0, 20, 1, nil, nil)
-			addPoolTx(t, pool, unrelated, nil)
-			old := chain.CurrentBlock()
-			next := chain.extend(old, 101, nil, nil, func(s *state.StateDB) {
-				if coded {
-					s.SetCode(poolAddress(t, 20), approveCode(program.New(), types.ApprovePayment), tracing.CodeChangeUnspecified)
-				} else {
-					balance := new(uint256.Int).Add(sponsored[1].FrameMaxFee(), sponsored[2].FrameMaxFee())
-					s.SetBalance(poolAddress(t, 20), balance, tracing.BalanceChangeUnspecified)
-				}
-			})
-			pool.Reset(old, next)
-			for i, tx := range sponsored {
-				want := i >= 1
-				if coded {
-					want = i == 2
-				}
-				assertLive(t, pool, tx, want)
-				if !want {
-					assertReleased(t, other, poolAddress(t, i+1))
-				}
-			}
-			assertLive(t, pool, unrelated, true)
-			assertFramePoolConsistent(t, pool)
-		})
-	}
 }
 
 func TestResetRefreshesEffectiveTips(t *testing.T) {
@@ -1099,6 +1009,7 @@ func TestAdmissionExecutionMarker(t *testing.T) {
 		executed bool
 	}{
 		{"nonce", 0, nil, 1, core.ErrNonceTooHigh, false},
+		{"default sponsor", 20, nil, 0, nil, false},
 		{"payer exposure", 20, func(s *state.StateDB) {
 			s.SetBalance(poolAddress(t, 20), signedPoolTx(t, 1, 20, 0, 20, 2, nil, nil).FrameMaxFee(), tracing.BalanceChangeUnspecified)
 		}, 0, core.ErrInsufficientFunds, false},
@@ -1113,9 +1024,8 @@ func TestAdmissionExecutionMarker(t *testing.T) {
 		}, 0, core.ErrFrameTxInvalidExecution, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pool, _, _ := setupFramePool(t, 10, tc.setup)
+			pool, _, other := setupFramePool(t, 10, tc.setup)
 			if tc.payer != 0 {
-				// Occupies the coded paymaster's single slot.
 				addPoolTx(t, pool, signedPoolTx(t, 1, tc.payer, 0, 20, 2, nil, nil), nil)
 			}
 			pool.simulations.Store(0)
@@ -1124,10 +1034,17 @@ func TestAdmissionExecutionMarker(t *testing.T) {
 				t.Fatalf("got %v, want %v with execution marker %v", err, tc.want, tc.executed)
 			}
 			want := uint64(0)
-			if tc.executed {
+			if tc.executed || tc.want == nil {
 				want = 1
 			}
 			assertSimulations(t, pool, want)
+			if tc.want != nil {
+				assertReleased(t, other, poolAddress(t, 2))
+			}
+			if tc.want == txpool.ErrInflightTxLimitReached {
+				// Replacement gets credit for its own coded paymaster slot.
+				addPoolTx(t, pool, signedPoolTx(t, 1, tc.payer, 0, 22, 3, nil, nil), nil)
+			}
 			assertFramePoolConsistent(t, pool)
 		})
 	}
