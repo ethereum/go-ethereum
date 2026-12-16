@@ -38,7 +38,8 @@ func TestFrameContextRestore(t *testing.T) {
 		Receipts:     []types.FrameReceipt{{StateGasUsed: 1000}, {StateGasUsed: 2000}},
 		ChargeOwners: map[FrameChargeKey]int{frameChargeKey(0): 0, frameChargeKey(1): 1},
 	}
-	// Changes before the snapshot stay.
+	beforeApproval := fc.Snapshot()
+	// Changes before the inner snapshot stay.
 	fc.SenderApproved = true
 	if got := fc.CreditStateRefund(frameChargeKey(0), 300); got != 0 {
 		t.Fatalf("refund of another frame's charge refilled %d, want 0", got)
@@ -69,6 +70,10 @@ func TestFrameContextRestore(t *testing.T) {
 	}
 	if len(fc.journal) != snapshot.journal {
 		t.Errorf("journal has %d entries, want %d", len(fc.journal), snapshot.journal)
+	}
+	fc.RestoreSnapshot(beforeApproval)
+	if fc.SenderApproved || fc.Payer != nil || fc.Receipts[0].StateGasUsed != 1000 {
+		t.Fatal("approval or refund survived the outer rollback")
 	}
 }
 
