@@ -38,7 +38,7 @@ import (
 	"github.com/ethereum/go-ethereum/p2p/enode"
 	"github.com/ethereum/go-ethereum/p2p/enr"
 	"github.com/ethereum/go-ethereum/p2p/netutil"
-	"github.com/ethereum/go-ethereum/p2p/quic"
+	p2pquic "github.com/ethereum/go-ethereum/p2p/quic"
 )
 
 const (
@@ -89,7 +89,7 @@ type Server struct {
 
 	listener     net.Listener
 	quicListener *quicListener
-	quicRotator  *quic.CertRotator
+	quicRotator  *p2pquic.CertRotator
 	ourHandshake *devp2pProtocolHandshake
 	loopWG       sync.WaitGroup // loop, listenLoop
 	peerFeed     event.Feed
@@ -597,7 +597,7 @@ func (srv *Server) setupTCP() error {
 }
 
 func (srv *Server) setupQUIC() error {
-	rot, err := quic.NewCertRotator(srv.Logger)
+	rot, err := p2pquic.NewCertRotator(srv.Logger)
 	if err != nil {
 		return err
 	}
@@ -620,7 +620,7 @@ func (srv *Server) setupQUIC() error {
 		maxPerIP:   srv.MaxBrowserPeersPerIP,
 	}
 
-	listener, err := newQUICListener(srv.ListenQUICAddr, quic.NewTLSConfig(rot), limits)
+	listener, err := newQUICListener(srv.ListenQUICAddr, p2pquic.NewTLSConfig(rot), limits)
 	if err != nil {
 		return err
 	}
@@ -942,7 +942,7 @@ func (srv *Server) listenLoop(protocol string, ln net.Listener) {
 		}
 		if remoteIP.IsValid() {
 			// QUIC connections are not metered yet
-			if _, isQUIC := fd.(*quic.Conn); !isQUIC {
+			if _, isQUIC := fd.(*p2pquic.Conn); !isQUIC {
 				fd = newMeteredConn(fd)
 			}
 			serveMeter.Mark(1)
@@ -1014,7 +1014,7 @@ func (srv *Server) SetupConn(fd net.Conn, flags connFlag, dialDest *enode.Node) 
 	if dialDest != nil {
 		dialPub = dialDest.Pubkey()
 	}
-	if qc, ok := fd.(*quic.Conn); ok {
+	if qc, ok := fd.(*p2pquic.Conn); ok {
 		c.transport = newQUICTransport(qc, filterProtocols(srv.Protocols, true))
 	} else {
 		c.transport = srv.newTransport(fd, dialPub)

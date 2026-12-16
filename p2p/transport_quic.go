@@ -29,7 +29,7 @@ import (
 	"github.com/ethereum/go-ethereum/p2p/enode"
 	"github.com/ethereum/go-ethereum/p2p/enr"
 	"github.com/ethereum/go-ethereum/p2p/netutil"
-	"github.com/ethereum/go-ethereum/p2p/quic"
+	p2pquic "github.com/ethereum/go-ethereum/p2p/quic"
 	"github.com/ethereum/go-ethereum/rlp"
 )
 
@@ -38,11 +38,11 @@ import (
 type quicTransport struct {
 	rmu, wmu sync.Mutex
 	wbuf     bytes.Buffer
-	conn     *quic.Conn
+	conn     *p2pquic.Conn
 	protos   []Protocol // protocols this connection may run
 }
 
-func newQUICTransport(conn *quic.Conn, protos []Protocol) transport {
+func newQUICTransport(conn *p2pquic.Conn, protos []Protocol) transport {
 	return &quicTransport{conn: conn, protos: protos}
 }
 
@@ -174,7 +174,7 @@ func signBrowser(r *enr.Record, id enode.ID) (*enode.Node, error) {
 
 // browserNodeFromConn creates the node of a browser peer from its random ID
 // and remote IP.
-func browserNodeFromConn(conn *quic.Conn) (*enode.Node, error) {
+func browserNodeFromConn(conn *p2pquic.Conn) (*enode.Node, error) {
 	var r enr.Record
 	if ip := netutil.AddrAddr(conn.RemoteAddr()); ip.Is4() {
 		r.Set(enr.IPv4Addr(ip))
