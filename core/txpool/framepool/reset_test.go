@@ -243,7 +243,10 @@ func TestResetAfterFailedState(t *testing.T) {
 	invalidated := signedPoolTx(t, 2, 0, 0, 20, 2, nil, nil)
 	addPoolTx(t, pool, valid, nil)
 	addPoolTx(t, pool, invalidated, nil)
-	assertSimulations(t, pool, 2)
+	deadline := uint64(100)
+	expiring := signedPoolTx(t, 4, 0, 0, 20, 2, &deadline, nil)
+	addPoolTx(t, pool, expiring, nil)
+	assertSimulations(t, pool, 3)
 	old := chain.CurrentBlock()
 	skipped := chain.extend(old, 101, func(s *state.StateDB) {
 		s.SetNonce(poolAddress(t, 2), 1, tracing.NonceChangeUnspecified)
@@ -254,6 +257,8 @@ func TestResetAfterFailedState(t *testing.T) {
 	chain.lock.Unlock()
 	pool.Reset(old, skipped)
 	assertSimulations(t, pool, 0)
+	assertLive(t, pool, expiring, false)
+	assertReleased(t, other, poolAddress(t, 4))
 	if head := pool.head.Load(); head != old {
 		t.Fatalf("failed reset advanced the pool head to %d", head.Number)
 	}

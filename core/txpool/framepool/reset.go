@@ -51,6 +51,14 @@ func (p *FramePool) Reset(_, newHead *types.Header) {
 		log.Error("Failed to reset framepool state", "err", err)
 		p.lock.Lock()
 		p.unreconciled = true
+		// Expiry depends on the observed timestamp alone, even across a reorg.
+		for _, entry := range p.txs {
+			if entry.prefix.ExpiryFrame >= 0 && entry.prefix.ExpiryDeadline < newHead.Time {
+				p.remove(entry, true)
+				evictedMeter.Mark(1)
+			}
+		}
+		p.updateMetrics()
 		p.lock.Unlock()
 		return
 	}
