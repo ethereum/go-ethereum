@@ -2341,7 +2341,7 @@ func TestGetBlobsPartialCustody(t *testing.T) {
 
 	add := func(offset, count, cells int) {
 		t.Helper()
-	
+
 		id := uint64(len(store.data))
 		tx := makeMultiBlobTx(id, 1, 1, 1, count, offset, key)
 		indices := types.CustodyBitmapData.Indices()[:cells]

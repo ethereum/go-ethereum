@@ -32,7 +32,9 @@ import (
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/billy"
 	"github.com/holiman/uint256"
 )
@@ -310,6 +312,107 @@ func TestCacheGetCellsBlobModeFallback(t *testing.T) {
 				t.Errorf("proof %d of blob %d missing in GetCells response", j, i)
 			}
 		}
+	}
+}
+
+// addCells stores another transaction referencing the same test blob, with
+// only the indicated columns in custody.
+func (s *blobReadStore) addCells(t *testing.T, pool *BlobPool, indices []uint64) *blobTxMeta {
+	t.Helper()
+	id := uint64(len(s.data))
+	tx := types.NewTx(makeUnsignedTxWithTestBlob(id, 1, 1, 1, 1))
+	ptx := &BlobTxForPool{
+		Tx: tx.WithoutBlobTxSidecar(),
+		CellSidecar: &types.BlobTxCellSidecar{
+			Version:     types.BlobSidecarVersion1,
+			Commitments: tx.BlobTxSidecar().Commitments,
+			Proofs:      tx.BlobTxSidecar().Proofs,
+			Custody:     types.NewCustodyBitmap(indices),
+			Cells:       makePeerDelivery(t, 1, 1, indices).Cells,
+		},
+	}
+	data, err := rlp.EncodeToBytes(ptx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.data = append(s.data, data)
+	meta := newBlobTxMeta(id, uint32(len(data)), ptx)
+	pool.lookup.track(meta)
+	return meta
+}
+
+// TestCacheGetCellsPartialCustody checks that sparse cache entries don't
+// hide cells held by other transactions referencing the same blob.
+func TestCacheGetCellsPartialCustody(t *testing.T) {
+	store := new(blobReadStore)
+	pool := &BlobPool{lookup: newLookup(), store: store}
+	cache := &Cache{blobpool: pool, entries: make(map[common.Hash]*cachedBlob), needCell: true}
+	defer cache.cancelUpdate()
+
+	hash := common.Hash(testBlobVHashes[1])
+	want := map[common.Hash]struct{}{hash: {}}
+	first := store.addCells(t, pool, []uint64{0, 65})
+	cache.update(want)
+	cache.inflight.Wait()
+	pool.lookup.untrack(first)
+
+	// Column 0 is now only cached. One transaction overlaps the cache at
+	// 65, the other is disjoint. Column 125 is unavailable everywhere.
+	store.addCells(t, pool, []uint64{65, 87})
+	store.addCells(t, pool, []uint64{127})
+	hashes := []common.Hash{hash, {}, hash}
+	requested := []uint64{0, 65, 87, 125, 127}
+	cells := makePeerDelivery(t, 1, 1, requested).Cells
+	proofs := testBlobCellProofs[1]
+	wantCells := []*kzg4844.Cell{&cells[0], &cells[1], &cells[2], nil, &cells[4]}
+	wantProofs := []*kzg4844.Proof{&proofs[0], &proofs[65], &proofs[87], nil, &proofs[127]}
+	check := func(reads int) {
+		t.Helper()
+		store.reads = nil
+		gotCells, gotProofs, err := cache.GetCells(hashes, types.NewCustodyBitmap(requested))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(gotCells, [][]*kzg4844.Cell{wantCells, nil, wantCells}) {
+			t.Fatal("wrong cells for repeated blob with partial custody")
+		}
+		if !reflect.DeepEqual(gotProofs, [][]*kzg4844.Proof{wantProofs, nil, wantProofs}) {
+			t.Fatal("wrong proofs for repeated blob with partial custody")
+		}
+		if len(store.reads) != reads {
+			t.Fatalf("read transactions %v, want %d reads", store.reads, reads)
+		}
+		// A caller must not be able to modify the cached data.
+		gotCells[0][0][0]++
+		gotProofs[0][0][0]++
+	}
+	check(2)
+	cache.update(want)
+	cache.inflight.Wait()
+	check(0)
+}
+
+// TestCellSources checks that a single covering transaction is preferred
+// over multiple sparse copies, and disjoint queries avoid disk altogether.
+func TestCellSources(t *testing.T) {
+	store := new(blobReadStore)
+	pool := &BlobPool{lookup: newLookup(), store: store}
+
+	hashes := []common.Hash{testBlobVHashes[1]}
+	store.addCells(t, pool, []uint64{0})
+	store.addCells(t, pool, []uint64{65})
+	both := store.addCells(t, pool, []uint64{0, 65})
+
+	cells, _, err := pool.GetBlobCells(hashes, types.NewCustodyBitmap([]uint64{127}))
+	if err != nil || len(cells[0]) != 1 || cells[0][0] != nil {
+		t.Fatalf("expected a missing cell for a known blob: %v", err)
+	}
+	cells, _, err = pool.GetBlobCells(hashes, types.NewCustodyBitmap([]uint64{0, 65}))
+	if err != nil || len(cells[0]) != 2 || cells[0][0] == nil || cells[0][1] == nil {
+		t.Fatalf("expected both cells: %v", err)
+	}
+	if !reflect.DeepEqual(store.reads, []uint64{both.id}) {
+		t.Fatalf("read transactions %v, want only %d", store.reads, both.id)
 	}
 }
 
