@@ -534,10 +534,14 @@ func (tx *stTransaction) toMessage(ps stPostState, baseFee *big.Int, signer type
 					return nil, fmt.Errorf("frame %d: value exceeds 256 bits", i)
 				}
 			}
+			target := frame.Target
+			if target != nil && *target == (common.Address{}) {
+				target = nil // the zero address means no target
+			}
 			frames[i] = types.Frame{
 				Mode:      uint64(frame.Mode),
 				Flags:     uint64(frame.Flags),
-				Target:    frame.Target,
+				Target:    target,
 				GasLimits: types.Limits{Execution: execution, State: state},
 				Value:     value,
 				Data:      frame.Data,
