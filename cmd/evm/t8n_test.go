@@ -32,7 +32,6 @@ import (
 	"github.com/ethereum/go-ethereum/cmd/evm/internal/t8ntool"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
-	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/internal/cmdtest"
 	"github.com/ethereum/go-ethereum/internal/reexec"
 	"github.com/ethereum/go-ethereum/tests"
@@ -1104,14 +1103,14 @@ func TestRunnersDisablePrecompileCache(t *testing.T) {
 		var blockTests map[string]*tests.BlockTest
 		load("./testdata/blocktest_bal.json", &blockTests)
 		for name, test := range blockTests {
-			if err := test.Run(false, rawdb.PathScheme, false, nil, tests.RunConfig{NoPrecompileCache: noPrecompileCache}, record); err != nil {
+			if err := test.Run(false, nil, tests.RunConfig{NoPrecompileCache: noPrecompileCache}, record); err != nil {
 				t.Fatalf("blocktest %s: %v", name, err)
 			}
 		}
 		var engineTests map[string]*tests.EngineTest
 		load("./testdata/enginetest_bal.json", &engineTests)
 		for name, test := range engineTests {
-			if err := test.Run(rawdb.PathScheme, nil, tests.RunConfig{NoPrecompileCache: noPrecompileCache}, attachEngineAPI, record); err != nil {
+			if err := test.Run(nil, tests.RunConfig{NoPrecompileCache: noPrecompileCache}, attachEngineAPI, record); err != nil {
 				t.Fatalf("enginetest %s: %v", name, err)
 			}
 		}

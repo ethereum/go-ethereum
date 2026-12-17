@@ -32,7 +32,7 @@ import (
 )
 
 func TestEmptyIterator(t *testing.T) {
-	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase()))
 	iter := trie.MustNodeIterator(nil)
 
 	seen := make(map[string]struct{})
@@ -45,7 +45,7 @@ func TestEmptyIterator(t *testing.T) {
 }
 
 func TestIterator(t *testing.T) {
-	db := newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
+	db := newTestDatabase(rawdb.NewMemoryDatabase())
 	trie := NewEmpty(db)
 	vals := []struct{ k, v string }{
 		{"do", "verb"},
@@ -61,7 +61,7 @@ func TestIterator(t *testing.T) {
 		all[val.k] = val.v
 		trie.MustUpdate([]byte(val.k), []byte(val.v))
 	}
-	root, nodes := trie.Commit(false)
+	root, nodes := trie.Commit()
 	db.Update(root, types.EmptyRootHash, trienode.NewWithNodeSet(nodes))
 
 	trie, _ = New(TrieID(root), db)
@@ -88,7 +88,7 @@ func (k *kv) cmp(other *kv) int {
 }
 
 func TestIteratorLargeData(t *testing.T) {
-	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase()))
 	vals := make(map[string]*kv)
 
 	for i := byte(0); i < 255; i++ {
@@ -128,13 +128,8 @@ type iterationElement struct {
 
 // Tests that the node iterator indeed walks over the entire database contents.
 func TestNodeIteratorCoverage(t *testing.T) {
-	testNodeIteratorCoverage(t, rawdb.HashScheme)
-	testNodeIteratorCoverage(t, rawdb.PathScheme)
-}
-
-func testNodeIteratorCoverage(t *testing.T, scheme string) {
 	// Create some arbitrary test trie to iterate
-	db, nodeDb, trie, _ := makeTestTrie(scheme)
+	db, nodeDb, trie, _ := makeTestTrie()
 
 	// Gather all the node hashes found by the iterator
 	var elements = make(map[common.Hash]iterationElement)
@@ -164,7 +159,7 @@ func testNodeIteratorCoverage(t *testing.T, scheme string) {
 		it    = db.NewIterator(nil, nil)
 	)
 	for it.Next() {
-		res, _, _ := isTrieNode(nodeDb.Scheme(), it.Key(), it.Value())
+		res, _, _ := isTrieNode(it.Key(), it.Value())
 		if !res {
 			continue
 		}
@@ -207,7 +202,7 @@ var testdata2 = []kvs{
 }
 
 func TestIteratorSeek(t *testing.T) {
-	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase()))
 	for _, val := range testdata1 {
 		trie.MustUpdate([]byte(val.k), []byte(val.v))
 	}
@@ -254,21 +249,21 @@ func checkIteratorOrder(want []kvs, it *Iterator) error {
 }
 
 func TestDifferenceIterator(t *testing.T) {
-	dba := newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
+	dba := newTestDatabase(rawdb.NewMemoryDatabase())
 	triea := NewEmpty(dba)
 	for _, val := range testdata1 {
 		triea.MustUpdate([]byte(val.k), []byte(val.v))
 	}
-	rootA, nodesA := triea.Commit(false)
+	rootA, nodesA := triea.Commit()
 	dba.Update(rootA, types.EmptyRootHash, trienode.NewWithNodeSet(nodesA))
 	triea, _ = New(TrieID(rootA), dba)
 
-	dbb := newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
+	dbb := newTestDatabase(rawdb.NewMemoryDatabase())
 	trieb := NewEmpty(dbb)
 	for _, val := range testdata2 {
 		trieb.MustUpdate([]byte(val.k), []byte(val.v))
 	}
-	rootB, nodesB := trieb.Commit(false)
+	rootB, nodesB := trieb.Commit()
 	dbb.Update(rootB, types.EmptyRootHash, trienode.NewWithNodeSet(nodesB))
 	trieb, _ = New(TrieID(rootB), dbb)
 
@@ -296,21 +291,21 @@ func TestDifferenceIterator(t *testing.T) {
 }
 
 func TestUnionIterator(t *testing.T) {
-	dba := newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
+	dba := newTestDatabase(rawdb.NewMemoryDatabase())
 	triea := NewEmpty(dba)
 	for _, val := range testdata1 {
 		triea.MustUpdate([]byte(val.k), []byte(val.v))
 	}
-	rootA, nodesA := triea.Commit(false)
+	rootA, nodesA := triea.Commit()
 	dba.Update(rootA, types.EmptyRootHash, trienode.NewWithNodeSet(nodesA))
 	triea, _ = New(TrieID(rootA), dba)
 
-	dbb := newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
+	dbb := newTestDatabase(rawdb.NewMemoryDatabase())
 	trieb := NewEmpty(dbb)
 	for _, val := range testdata2 {
 		trieb.MustUpdate([]byte(val.k), []byte(val.v))
 	}
-	rootB, nodesB := trieb.Commit(false)
+	rootB, nodesB := trieb.Commit()
 	dbb.Update(rootB, types.EmptyRootHash, trienode.NewWithNodeSet(nodesB))
 	trieb, _ = New(TrieID(rootB), dbb)
 
@@ -349,7 +344,7 @@ func TestUnionIterator(t *testing.T) {
 }
 
 func TestIteratorNoDups(t *testing.T) {
-	db := newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
+	db := newTestDatabase(rawdb.NewMemoryDatabase())
 	tr := NewEmpty(db)
 	for _, val := range testdata1 {
 		tr.MustUpdate([]byte(val.k), []byte(val.v))
@@ -359,21 +354,19 @@ func TestIteratorNoDups(t *testing.T) {
 
 // This test checks that nodeIterator.Next can be retried after inserting missing trie nodes.
 func TestIteratorContinueAfterError(t *testing.T) {
-	testIteratorContinueAfterError(t, false, rawdb.HashScheme)
-	testIteratorContinueAfterError(t, true, rawdb.HashScheme)
-	testIteratorContinueAfterError(t, false, rawdb.PathScheme)
-	testIteratorContinueAfterError(t, true, rawdb.PathScheme)
+	testIteratorContinueAfterError(t, false)
+	testIteratorContinueAfterError(t, true)
 }
 
-func testIteratorContinueAfterError(t *testing.T, memonly bool, scheme string) {
+func testIteratorContinueAfterError(t *testing.T, memonly bool) {
 	diskdb := rawdb.NewMemoryDatabase()
-	tdb := newTestDatabase(diskdb, scheme)
+	tdb := newTestDatabase(diskdb)
 
 	tr := NewEmpty(tdb)
 	for _, val := range testdata1 {
 		tr.MustUpdate([]byte(val.k), []byte(val.v))
 	}
-	root, nodes := tr.Commit(false)
+	root, nodes := tr.Commit()
 	tdb.Update(root, types.EmptyRootHash, trienode.NewWithNodeSet(nodes))
 	if !memonly {
 		tdb.Commit(root)
@@ -393,7 +386,7 @@ func testIteratorContinueAfterError(t *testing.T, memonly bool, scheme string) {
 	} else {
 		it := diskdb.NewIterator(nil, nil)
 		for it.Next() {
-			ok, path, hash := isTrieNode(tdb.Scheme(), it.Key(), it.Value())
+			ok, path, hash := isTrieNode(it.Key(), it.Value())
 			if !ok {
 				continue
 			}
@@ -433,8 +426,8 @@ func testIteratorContinueAfterError(t *testing.T, memonly bool, scheme string) {
 		if memonly {
 			tr.reader.banned = map[string]struct{}{string(rpath): {}}
 		} else {
-			rval = rawdb.ReadTrieNode(diskdb, common.Hash{}, rpath, rhash, tdb.Scheme())
-			rawdb.DeleteTrieNode(diskdb, common.Hash{}, rpath, rhash, tdb.Scheme())
+			rval = rawdb.ReadTrieNode(diskdb, common.Hash{}, rpath, rhash)
+			rawdb.DeleteTrieNode(diskdb, common.Hash{}, rpath)
 		}
 		// Iterate until the error is hit.
 		seen := make(map[string]bool)
@@ -449,7 +442,7 @@ func testIteratorContinueAfterError(t *testing.T, memonly bool, scheme string) {
 		if memonly {
 			delete(tr.reader.banned, string(rpath))
 		} else {
-			rawdb.WriteTrieNode(diskdb, common.Hash{}, rpath, rhash, rval, tdb.Scheme())
+			rawdb.WriteTrieNode(diskdb, common.Hash{}, rpath, rval)
 		}
 		checkIteratorNoDups(t, it, seen)
 		if it.Error() != nil {
@@ -465,25 +458,23 @@ func testIteratorContinueAfterError(t *testing.T, memonly bool, scheme string) {
 // certain key prefix behaves correctly when Next is called. The expectation is that Next
 // should retry seeking before returning true for the first time.
 func TestIteratorContinueAfterSeekError(t *testing.T) {
-	testIteratorContinueAfterSeekError(t, false, rawdb.HashScheme)
-	testIteratorContinueAfterSeekError(t, true, rawdb.HashScheme)
-	testIteratorContinueAfterSeekError(t, false, rawdb.PathScheme)
-	testIteratorContinueAfterSeekError(t, true, rawdb.PathScheme)
+	testIteratorContinueAfterSeekError(t, false)
+	testIteratorContinueAfterSeekError(t, true)
 }
 
-func testIteratorContinueAfterSeekError(t *testing.T, memonly bool, scheme string) {
+func testIteratorContinueAfterSeekError(t *testing.T, memonly bool) {
 	// Commit test trie to db, then remove the node containing "bars".
 	var (
 		barNodePath []byte
 		barNodeHash = common.HexToHash("05041990364eb72fcb1127652ce40d8bab765f2bfe53225b1170d276cc101c2e")
 	)
 	diskdb := rawdb.NewMemoryDatabase()
-	triedb := newTestDatabase(diskdb, scheme)
+	triedb := newTestDatabase(diskdb)
 	ctr := NewEmpty(triedb)
 	for _, val := range testdata1 {
 		ctr.MustUpdate([]byte(val.k), []byte(val.v))
 	}
-	root, nodes := ctr.Commit(false)
+	root, nodes := ctr.Commit()
 	for path, n := range nodes.Nodes {
 		if n.Hash == barNodeHash {
 			barNodePath = []byte(path)
@@ -501,8 +492,8 @@ func testIteratorContinueAfterSeekError(t *testing.T, memonly bool, scheme strin
 	if memonly {
 		tr.reader.banned = map[string]struct{}{string(barNodePath): {}}
 	} else {
-		barNodeBlob = rawdb.ReadTrieNode(diskdb, common.Hash{}, barNodePath, barNodeHash, triedb.Scheme())
-		rawdb.DeleteTrieNode(diskdb, common.Hash{}, barNodePath, barNodeHash, triedb.Scheme())
+		barNodeBlob = rawdb.ReadTrieNode(diskdb, common.Hash{}, barNodePath, barNodeHash)
+		rawdb.DeleteTrieNode(diskdb, common.Hash{}, barNodePath)
 	}
 	// Create a new iterator that seeks to "bars". Seeking can't proceed because
 	// the node is missing.
@@ -517,7 +508,7 @@ func testIteratorContinueAfterSeekError(t *testing.T, memonly bool, scheme strin
 	if memonly {
 		delete(tr.reader.banned, string(barNodePath))
 	} else {
-		rawdb.WriteTrieNode(diskdb, common.Hash{}, barNodePath, barNodeHash, barNodeBlob, triedb.Scheme())
+		rawdb.WriteTrieNode(diskdb, common.Hash{}, barNodePath, barNodeBlob)
 	}
 	// Check that iteration produces the right set of values.
 	if err := checkIteratorOrder(testdata1[3:], NewIterator(it)); err != nil {
@@ -539,14 +530,9 @@ func checkIteratorNoDups(t *testing.T, it NodeIterator, seen map[string]bool) in
 }
 
 func TestIteratorNodeBlob(t *testing.T) {
-	testIteratorNodeBlob(t, rawdb.HashScheme)
-	testIteratorNodeBlob(t, rawdb.PathScheme)
-}
-
-func testIteratorNodeBlob(t *testing.T, scheme string) {
 	var (
 		db     = rawdb.NewMemoryDatabase()
-		triedb = newTestDatabase(db, scheme)
+		triedb = newTestDatabase(db)
 		trie   = NewEmpty(triedb)
 	)
 	vals := []struct{ k, v string }{
@@ -563,7 +549,7 @@ func testIteratorNodeBlob(t *testing.T, scheme string) {
 		all[val.k] = val.v
 		trie.MustUpdate([]byte(val.k), []byte(val.v))
 	}
-	root, nodes := trie.Commit(false)
+	root, nodes := trie.Commit()
 	triedb.Update(root, types.EmptyRootHash, trienode.NewWithNodeSet(nodes))
 	triedb.Commit(root)
 
@@ -582,7 +568,7 @@ func testIteratorNodeBlob(t *testing.T, scheme string) {
 
 	var count int
 	for dbIter.Next() {
-		ok, _, _ := isTrieNode(triedb.Scheme(), dbIter.Key(), dbIter.Value())
+		ok, _, _ := isTrieNode(dbIter.Key(), dbIter.Value())
 		if !ok {
 			continue
 		}
@@ -604,31 +590,17 @@ func testIteratorNodeBlob(t *testing.T, scheme string) {
 // database entry belongs to a trie node or not. Note in tests
 // only single layer trie is used, namely storage trie is not
 // considered at all.
-func isTrieNode(scheme string, key, val []byte) (bool, []byte, common.Hash) {
-	var (
-		path []byte
-		hash common.Hash
-	)
-	if scheme == rawdb.HashScheme {
-		ok := rawdb.IsLegacyTrieNode(key, val)
-		if !ok {
-			return false, nil, common.Hash{}
-		}
-		hash = common.BytesToHash(key)
-	} else {
-		ok, remain := rawdb.ResolveAccountTrieNodeKey(key)
-		if !ok {
-			return false, nil, common.Hash{}
-		}
-		path = common.CopyBytes(remain)
-		hash = crypto.Keccak256Hash(val)
+func isTrieNode(key, val []byte) (bool, []byte, common.Hash) {
+	ok, path := rawdb.ResolveAccountTrieNodeKey(key)
+	if !ok {
+		return false, nil, common.Hash{}
 	}
-	return true, path, hash
+	return true, common.CopyBytes(path), crypto.Keccak256Hash(val)
 }
 
 func TestSubtreeIterator(t *testing.T) {
 	var (
-		db = newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
+		db = newTestDatabase(rawdb.NewMemoryDatabase())
 		tr = NewEmpty(db)
 	)
 	vals := []struct{ k, v string }{
@@ -649,7 +621,7 @@ func TestSubtreeIterator(t *testing.T) {
 		all[val.k] = val.v
 		tr.MustUpdate([]byte(val.k), []byte(val.v))
 	}
-	root, nodes := tr.Commit(false)
+	root, nodes := tr.Commit()
 	db.Update(root, types.EmptyRootHash, trienode.NewWithNodeSet(nodes))
 
 	allNodes := make(map[string][]byte)
@@ -808,7 +780,7 @@ func TestSubtreeIterator(t *testing.T) {
 
 func TestPrefixIterator(t *testing.T) {
 	// Create a new trie
-	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase()))
 
 	// Insert test data
 	testData := map[string]string{
@@ -857,7 +829,7 @@ func TestPrefixIterator(t *testing.T) {
 
 func TestPrefixIteratorVsFullIterator(t *testing.T) {
 	// Create a new trie with more structured data
-	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase()))
 
 	// Insert structured test data
 	testData := map[string]string{
@@ -900,7 +872,7 @@ func TestPrefixIteratorVsFullIterator(t *testing.T) {
 
 func TestEmptyPrefixIterator(t *testing.T) {
 	// Test with empty trie
-	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase()))
 
 	iter, err := trie.NodeIteratorWithPrefix([]byte("nonexistent"))
 	if err != nil {
@@ -915,7 +887,7 @@ func TestEmptyPrefixIterator(t *testing.T) {
 // TestPrefixIteratorEdgeCases tests various edge cases for prefix iteration
 func TestPrefixIteratorEdgeCases(t *testing.T) {
 	// Create a trie with test data
-	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase()))
 	testData := map[string]string{
 		"abc":         "value1",
 		"abcd":        "value2",
@@ -1034,7 +1006,7 @@ func TestPrefixIteratorEdgeCases(t *testing.T) {
 // TestGeneralRangeIteration tests NewSubtreeIterator with arbitrary start/stop ranges
 func TestGeneralRangeIteration(t *testing.T) {
 	// Create a trie with test data
-	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase()))
 	testData := map[string]string{
 		"apple":   "fruit1",
 		"apricot": "fruit2",
@@ -1106,7 +1078,7 @@ func TestGeneralRangeIteration(t *testing.T) {
 // TestPrefixIteratorWithDescend tests prefix iteration with descend=false
 func TestPrefixIteratorWithDescend(t *testing.T) {
 	// Create a trie with nested structure
-	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase()))
 	testData := map[string]string{
 		"a":     "value_a",
 		"a/b":   "value_ab",
@@ -1161,12 +1133,12 @@ func TestPrefixIteratorWithDescend(t *testing.T) {
 }
 
 func BenchmarkIterator(b *testing.B) {
-	diskDb, srcDb, tr, _ := makeTestTrie(rawdb.HashScheme)
+	diskDb, _, tr, _ := makeTestTrie()
 	root := tr.Hash()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if err := checkTrieConsistency(diskDb, srcDb.Scheme(), root, false); err != nil {
+		if err := checkTrieConsistency(diskDb, root, false); err != nil {
 			b.Fatal(err)
 		}
 	}

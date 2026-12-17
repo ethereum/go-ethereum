@@ -48,7 +48,7 @@ func TestGenerateTrieRootCancel(t *testing.T) {
 	it := &fakeStorageIterator{count: 10_000}
 	cancel := make(chan struct{})
 	close(cancel)
-	_, err := GenerateTrieRoot(nil, "", it, common.HexToHash("0xaa"), StackTrieGenerate, nil, nil, false, cancel)
+	_, err := GenerateTrieRoot(nil, it, common.HexToHash("0xaa"), StackTrieGenerate, nil, nil, false, cancel)
 	if !errors.Is(err, ErrCancelled) {
 		t.Fatalf("expected ErrCancelled, got %v", err)
 	}

@@ -29,6 +29,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
+	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -39,6 +40,7 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/tests"
+	"github.com/ethereum/go-ethereum/triedb"
 	"github.com/urfave/cli/v2"
 )
 
@@ -191,8 +193,16 @@ func Transition(ctx *cli.Context) error {
 	} else if tracer != nil {
 		vmConfig.Tracer = tracer.Hooks
 	}
+
+	// Keep the trie database open through the post-state dump.
+	tdb := triedb.NewDatabase(rawdb.NewMemoryDatabase(), &triedb.Config{
+		Preimages: true,
+		IsPBT:     chainConfig.IsPBT(new(big.Int).SetUint64(prestate.Env.Number), prestate.Env.Timestamp),
+	})
+	defer tdb.Close()
+
 	// Run the test and aggregate the result
-	s, result, body, err := prestate.Apply(vmConfig, chainConfig, txIt, ctx.Int64(RewardFlag.Name))
+	s, result, body, err := prestate.Apply(tdb, vmConfig, chainConfig, txIt, ctx.Int64(RewardFlag.Name))
 	if err != nil {
 		return err
 	}

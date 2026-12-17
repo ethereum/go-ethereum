@@ -21,7 +21,6 @@ import (
 	"crypto/rand"
 	"maps"
 	"reflect"
-	"slices"
 	"testing"
 
 	"github.com/davecgh/go-spew/spew"
@@ -55,7 +54,6 @@ func makeTestSet(owner common.Hash, n int, paths [][]byte) *NodeSet {
 func copyNodeSet(set *NodeSet) *NodeSet {
 	cpy := &NodeSet{
 		Owner:   set.Owner,
-		Leaves:  slices.Clone(set.Leaves),
 		updates: set.updates,
 		deletes: set.deletes,
 		Nodes:   maps.Clone(set.Nodes),

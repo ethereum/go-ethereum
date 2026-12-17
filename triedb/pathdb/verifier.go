@@ -37,7 +37,7 @@ func (db *Database) VerifyState(root common.Hash) error {
 	}
 	defer acctIt.Release()
 
-	got, err := internal.GenerateTrieRoot(nil, "", acctIt, common.Hash{}, stackTrieHasher, func(_ ethdb.KeyValueWriter, accountHash, codeHash common.Hash, stat *internal.GenerateStats) (common.Hash, error) {
+	got, err := internal.GenerateTrieRoot(nil, acctIt, common.Hash{}, stackTrieHasher, func(_ ethdb.KeyValueWriter, accountHash, codeHash common.Hash, stat *internal.GenerateStats) (common.Hash, error) {
 		// Migrate the code first, commit the contract code into the tmp db.
 		if codeHash != types.EmptyCodeHash {
 			code := rawdb.ReadCode(db.diskdb, codeHash)
@@ -52,7 +52,7 @@ func (db *Database) VerifyState(root common.Hash) error {
 		}
 		defer storageIt.Release()
 
-		hash, err := internal.GenerateTrieRoot(nil, "", storageIt, accountHash, stackTrieHasher, nil, stat, false, nil)
+		hash, err := internal.GenerateTrieRoot(nil, storageIt, accountHash, stackTrieHasher, nil, stat, false, nil)
 		if err != nil {
 			return common.Hash{}, err
 		}
@@ -68,7 +68,7 @@ func (db *Database) VerifyState(root common.Hash) error {
 	return nil
 }
 
-func stackTrieHasher(_ ethdb.KeyValueWriter, _ string, _ common.Hash, in chan internal.TrieKV, out chan common.Hash) {
+func stackTrieHasher(_ ethdb.KeyValueWriter, _ common.Hash, in chan internal.TrieKV, out chan common.Hash) {
 	t := trie.NewStackTrie(nil)
 	for leaf := range in {
 		t.Update(leaf.Key[:], leaf.Value)

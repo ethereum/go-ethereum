@@ -149,6 +149,7 @@ func createMiner(t *testing.T) *Miner {
 	triedb := triedb.NewDatabase(chainDB, nil)
 	genesis := minerTestGenesisBlock(15, 11_500_000, common.HexToAddress("12345"))
 	chainConfig, _, _, err := core.SetupGenesisBlock(chainDB, triedb, genesis)
+	triedb.Close()
 	if err != nil {
 		t.Fatalf("can't create new chain config: %v", err)
 	}

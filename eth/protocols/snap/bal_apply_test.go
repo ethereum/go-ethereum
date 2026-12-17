@@ -103,7 +103,7 @@ func TestAccessListVerification(t *testing.T) {
 func TestAccessListApplication(t *testing.T) {
 	t.Parallel()
 	db := rawdb.NewMemoryDatabase()
-	syncer := newSyncerV2(db, rawdb.HashScheme)
+	syncer := newSyncerV2(db)
 	addr := common.HexToAddress("0x01")
 	accountHash := crypto.Keccak256Hash(addr[:])
 
@@ -177,7 +177,7 @@ func TestAccessListApplication(t *testing.T) {
 func TestAccessListApplicationMultiTx(t *testing.T) {
 	t.Parallel()
 	db := rawdb.NewMemoryDatabase()
-	syncer := newSyncerV2(db, rawdb.HashScheme)
+	syncer := newSyncerV2(db)
 	addr := common.HexToAddress("0x02")
 	accountHash := crypto.Keccak256Hash(addr[:])
 
@@ -221,7 +221,7 @@ func TestAccessListApplicationMultiTx(t *testing.T) {
 func TestAccessListApplicationZeroStorage(t *testing.T) {
 	t.Parallel()
 	db := rawdb.NewMemoryDatabase()
-	syncer := newSyncerV2(db, rawdb.HashScheme)
+	syncer := newSyncerV2(db)
 	addr := common.HexToAddress("0x06")
 	accountHash := crypto.Keccak256Hash(addr[:])
 
@@ -254,7 +254,7 @@ func TestAccessListApplicationNewAccount(t *testing.T) {
 	t.Parallel()
 
 	db := rawdb.NewMemoryDatabase()
-	syncer := newSyncerV2(db, rawdb.HashScheme)
+	syncer := newSyncerV2(db)
 
 	addr := common.HexToAddress("0x03")
 	accountHash := crypto.Keccak256Hash(addr[:])
@@ -308,7 +308,7 @@ func TestAccessListApplicationNewAccount(t *testing.T) {
 func TestAccessListApplicationSkipsUnfetched(t *testing.T) {
 	t.Parallel()
 	db := rawdb.NewMemoryDatabase()
-	syncer := newSyncerV2(db, rawdb.HashScheme)
+	syncer := newSyncerV2(db)
 
 	// Pick two addresses and order them by hash.
 	addrA := common.HexToAddress("0x01")
@@ -353,7 +353,7 @@ func TestAccessListApplicationSkipsUnfetched(t *testing.T) {
 func TestAccessListApplicationSkipsUnfetchedStorage(t *testing.T) {
 	t.Parallel()
 	db := rawdb.NewMemoryDatabase()
-	syncer := newSyncerV2(db, rawdb.HashScheme)
+	syncer := newSyncerV2(db)
 
 	addrA := common.HexToAddress("0x01")
 	addrB := common.HexToAddress("0x02")
@@ -397,7 +397,7 @@ func TestAccessListApplicationSkipsUnfetchedStorage(t *testing.T) {
 func TestAccessListApplicationPartialStorage(t *testing.T) {
 	t.Parallel()
 	db := rawdb.NewMemoryDatabase()
-	syncer := newSyncerV2(db, rawdb.HashScheme)
+	syncer := newSyncerV2(db)
 
 	addr := common.HexToAddress("0xc0")
 	accountHash := crypto.Keccak256Hash(addr[:])
@@ -452,7 +452,7 @@ func TestAccessListApplicationPartialStorage(t *testing.T) {
 func TestIsStorageFetched(t *testing.T) {
 	t.Parallel()
 	db := rawdb.NewMemoryDatabase()
-	syncer := newSyncerV2(db, rawdb.HashScheme)
+	syncer := newSyncerV2(db)
 
 	var (
 		fetchedAcct = common.HexToHash("0x10") // below Next
@@ -523,7 +523,7 @@ func TestIsStorageFetched(t *testing.T) {
 func TestAccessListApplicationSameTxCreateDestroy(t *testing.T) {
 	t.Parallel()
 	db := rawdb.NewMemoryDatabase()
-	syncer := newSyncerV2(db, rawdb.HashScheme)
+	syncer := newSyncerV2(db)
 	addr := common.HexToAddress("0x04")
 	accountHash := crypto.Keccak256Hash(addr[:])
 
@@ -560,7 +560,7 @@ func TestAccessListApplicationSameTxCreateDestroy(t *testing.T) {
 func TestAccessListApplicationDestroyExisting(t *testing.T) {
 	t.Parallel()
 	db := rawdb.NewMemoryDatabase()
-	syncer := newSyncerV2(db, rawdb.HashScheme)
+	syncer := newSyncerV2(db)
 	addr := common.HexToAddress("0x05")
 	accountHash := crypto.Keccak256Hash(addr[:])
 

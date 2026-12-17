@@ -52,20 +52,11 @@ var (
 	// fastTrieProgressKey tracks the number of trie entries imported during fast sync.
 	fastTrieProgressKey = []byte("TrieSync")
 
-	// snapshotDisabledKey flags that the snapshot should not be maintained due to initial sync.
-	snapshotDisabledKey = []byte("SnapshotDisabled")
-
 	// SnapshotRootKey tracks the hash of the last snapshot.
 	SnapshotRootKey = []byte("SnapshotRoot")
 
-	// snapshotJournalKey tracks the in-memory diff layers across restarts.
-	snapshotJournalKey = []byte("SnapshotJournal")
-
 	// snapshotGeneratorKey tracks the snapshot generation marker across restarts.
 	snapshotGeneratorKey = []byte("SnapshotGenerator")
-
-	// snapshotRecoveryKey tracks the snapshot recovery marker across restarts.
-	snapshotRecoveryKey = []byte("SnapshotRecovery")
 
 	// snapshotSyncStatusKey tracks the snapshot sync status across restarts.
 	snapshotSyncStatusKey = []byte("SnapshotSyncStatus")

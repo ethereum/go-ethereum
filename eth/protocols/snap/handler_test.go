@@ -21,7 +21,6 @@ import (
 	"encoding/binary"
 	"reflect"
 	"testing"
-	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/beacon"
@@ -64,9 +63,7 @@ func getChainWithBALs(nBlocks int, balSize int) (*core.BlockChain, []common.Hash
 	engine := beacon.New(ethash.NewFaker())
 	_, blocks, _ := core.GenerateChainWithGenesis(gspec, engine, nBlocks, func(i int, gen *core.BlockGen) {})
 	options := &core.BlockChainConfig{
-		StateScheme:   rawdb.PathScheme,
-		TrieTimeLimit: 5 * time.Minute,
-		NoPrefetch:    true,
+		NoPrefetch: true,
 	}
 	bc, err := core.NewBlockChain(db, gspec, engine, options)
 	if err != nil {

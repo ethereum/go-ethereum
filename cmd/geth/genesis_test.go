@@ -97,6 +97,37 @@ func TestCustomGenesis(t *testing.T) {
 	}
 }
 
+func TestStateScheme(t *testing.T) {
+	t.Parallel()
+
+	// Existing startup scripts can still request path storage explicitly.
+	geth := runGeth(t, "--state.scheme=path", "init", "./testdata/clique.json")
+	geth.ExpectExit()
+	if geth.ExitStatus() != 0 {
+		t.Fatal(geth.StderrText())
+	}
+
+	// Refuse hash mode before writing a genesis block.
+	geth = runGeth(t, "init", "--state.scheme=hash", "./testdata/clique.json")
+	geth.ExpectRegexp("Fatal: hash state scheme is no longer supported")
+	geth.WaitExit()
+	if geth.ExitStatus() == 0 {
+		t.Fatal("accepted hash scheme")
+	}
+
+	// Reject the same option when it is supplied through the config file.
+	config := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(config, []byte("[Eth]\nStateScheme = \"hash\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	geth = runGeth(t, "--config", config, "dumpconfig")
+	geth.ExpectRegexp("Fatal: hash state scheme is no longer supported")
+	geth.WaitExit()
+	if geth.ExitStatus() == 0 {
+		t.Fatal("accepted hash scheme from config file")
+	}
+}
+
 // TestCustomBackend that the backend selection and detection (leveldb vs pebble) works properly.
 func TestCustomBackend(t *testing.T) {
 	t.Parallel()

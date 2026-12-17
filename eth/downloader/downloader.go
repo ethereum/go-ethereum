@@ -28,7 +28,6 @@ import (
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
-	"github.com/ethereum/go-ethereum/core/state/snapshot"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/eth/protocols/snap"
@@ -37,7 +36,6 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
-	"github.com/ethereum/go-ethereum/triedb"
 )
 
 var (
@@ -233,13 +231,6 @@ type BlockChain interface {
 	// in the live key-value store.
 	InsertReceiptChain(types.Blocks, []rlp.RawValue, uint64) (int, error)
 
-	// Snapshots returns the blockchain snapshot tree to paused it during sync.
-	Snapshots() *snapshot.Tree
-
-	// TrieDB retrieves the low level trie database used for interacting
-	// with trie nodes.
-	TrieDB() *triedb.Database
-
 	// HistoryPruningCutoff returns the configured history pruning point.
 	// Block bodies along with the receipts will be skipped for synchronization.
 	HistoryPruningCutoff() (uint64, common.Hash)
@@ -264,9 +255,9 @@ func New(stateDb ethdb.Database, mode ethconfig.SyncMode, chain BlockChain, drop
 	}
 	// Select the snap/1 or snap/2 state syncer based on the feature flag.
 	if snapV2 {
-		dl.snapSyncer = snap.NewV2Syncer(stateDb, chain.TrieDB().Scheme())
+		dl.snapSyncer = snap.NewV2Syncer(stateDb)
 	} else {
-		dl.snapSyncer = snap.NewV1Syncer(stateDb, chain.TrieDB().Scheme())
+		dl.snapSyncer = snap.NewV1Syncer(stateDb)
 	}
 	// Create the post-merge skeleton syncer and start the process
 	dl.skeleton = newSkeleton(stateDb, dl.peers, dropPeer, newBeaconBackfiller(dl, success), chain)

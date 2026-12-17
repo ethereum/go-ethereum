@@ -26,13 +26,8 @@ import (
 
 // Tests that the node iterator indeed walks over the entire database contents.
 func TestNodeIteratorCoverage(t *testing.T) {
-	testNodeIteratorCoverage(t, rawdb.HashScheme)
-	testNodeIteratorCoverage(t, rawdb.PathScheme)
-}
-
-func testNodeIteratorCoverage(t *testing.T, scheme string) {
 	// Create some arbitrary test state to iterate
-	db, sdb, ndb, root, _ := makeTestState(scheme)
+	db, sdb, ndb, root, _ := makeTestState(t)
 	ndb.Commit(root, false)
 
 	state, err := New(root, sdb)
@@ -53,11 +48,9 @@ func testNodeIteratorCoverage(t *testing.T, scheme string) {
 	)
 	it := db.NewIterator(nil, nil)
 	for it.Next() {
-		ok, hash := isTrieNode(scheme, it.Key(), it.Value())
-		if !ok {
-			continue
+		if rawdb.IsAccountTrieNode(it.Key()) || rawdb.IsStorageTrieNode(it.Key()) {
+			seenNodes[crypto.Keccak256Hash(it.Value())] = struct{}{}
 		}
-		seenNodes[hash] = struct{}{}
 	}
 	it.Release()
 
@@ -85,24 +78,4 @@ func testNodeIteratorCoverage(t *testing.T, scheme string) {
 			t.Errorf("failed to retrieve reported node %x", hash)
 		}
 	}
-}
-
-// isTrieNode is a helper function which reports if the provided
-// database entry belongs to a trie node or not.
-func isTrieNode(scheme string, key, val []byte) (bool, common.Hash) {
-	if scheme == rawdb.HashScheme {
-		if rawdb.IsLegacyTrieNode(key, val) {
-			return true, common.BytesToHash(key)
-		}
-	} else {
-		ok := rawdb.IsAccountTrieNode(key)
-		if ok {
-			return true, crypto.Keccak256Hash(val)
-		}
-		ok = rawdb.IsStorageTrieNode(key)
-		if ok {
-			return true, crypto.Keccak256Hash(val)
-		}
-	}
-	return false, common.Hash{}
 }

@@ -22,18 +22,13 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
-	"github.com/ethereum/go-ethereum/triedb/hashdb"
 )
 
 // TestDatabasePreimages tests the preimage functionality of the trie database.
 func TestDatabasePreimages(t *testing.T) {
 	// Create a database with preimages enabled
 	memDB := rawdb.NewMemoryDatabase()
-	config := &Config{
-		Preimages: true,
-		HashDB:    hashdb.Defaults,
-	}
-	db := NewDatabase(memDB, config)
+	db := NewDatabase(memDB, &Config{Preimages: true})
 	defer db.Close()
 
 	// Test inserting and retrieving preimages

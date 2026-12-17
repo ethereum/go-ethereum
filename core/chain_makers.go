@@ -347,7 +347,7 @@ func GenerateChain(config *params.ChainConfig, parent *types.Block, engine conse
 		panic("nil consensus engine")
 	}
 	cm := newChainMaker(parent, config, engine)
-	sdb := newChainMakerDB(db, config.IsPBT(parent.Number(), parent.Time()))
+	sdb := state.NewHashDatabase(db, config.IsPBT(parent.Number(), parent.Time()))
 
 	genblock := func(i int, parent *types.Block, statedb *state.StateDB) (*types.Block, types.Receipts) {
 		b := &BlockGen{i: i, cm: cm, parent: parent, statedb: statedb, engine: engine}
@@ -485,20 +485,27 @@ func GenerateChain(config *params.ChainConfig, parent *types.Block, engine conse
 // then generate chain on top.
 func GenerateChainWithGenesis(genesis *Genesis, engine consensus.Engine, n int, gen func(int, *BlockGen)) (ethdb.Database, []*types.Block, []types.Receipts) {
 	db := rawdb.NewMemoryDatabase()
+	block := genesis.MustCommitForTesting(db)
+	blocks, receipts := GenerateChain(genesis.Config, block, engine, db, n, gen)
+	return db, blocks, receipts
+}
+
+// MustCommitForTesting writes a genesis block and its hash-keyed state for
+// GenerateChain. Use a separate database for importing the generated blocks.
+func (genesis *Genesis) MustCommitForTesting(db ethdb.Database) *types.Block {
 	isPBT := genesis.IsPBT()
 	emptyRoot := types.EmptyRootHash
 	if isPBT {
 		emptyRoot = types.EmptyBinaryHash
 	}
-	sdb := newChainMakerDB(db, isPBT)
+	sdb := state.NewHashDatabase(db, isPBT)
 	block, err := genesis.commit(db, func() (common.Hash, error) {
 		return commitGenesisAlloc(&genesis.Alloc, emptyRoot, sdb, nil)
 	})
 	if err != nil {
 		panic(err)
 	}
-	blocks, receipts := GenerateChain(genesis.Config, block, engine, db, n, gen)
-	return db, blocks, receipts
+	return block
 }
 
 func (cm *chainMaker) makeHeader(parent *types.Block, engine consensus.Engine) *types.Header {

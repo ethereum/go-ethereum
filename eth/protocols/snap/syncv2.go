@@ -382,7 +382,6 @@ type SyncPeerV2 interface {
 // therefore not supported.
 type syncerV2 struct {
 	db     ethdb.Database   // Database to store the trie nodes into (and dedup)
-	scheme string           // Node scheme used in node database
 	pivot  *types.Header    // Current pivot header being synced (lock needed)
 	phase  atomic.Uint32    // Current syncPhase; atomic so phase transitions are visible across goroutines
 	tasks  []*accountTaskV2 // Current account task set being synced
@@ -434,10 +433,9 @@ type syncerV2 struct {
 
 // newSyncerV2 creates a new snapshot syncer to download the Ethereum state over the
 // snap protocol.
-func newSyncerV2(db ethdb.Database, scheme string) *syncerV2 {
+func newSyncerV2(db ethdb.Database) *syncerV2 {
 	s := &syncerV2{
-		db:     db,
-		scheme: scheme,
+		db: db,
 
 		peers:    make(map[string]SyncPeerV2),
 		peerJoin: new(event.Feed),
@@ -691,7 +689,7 @@ func (s *syncerV2) Sync(target *types.Header, cancel chan struct{}) error {
 			}
 		}
 	}()
-	_, genErr := triedb.GenerateTrieWithProgress(s.db, s.scheme, root, cancel, &s.genProgress)
+	_, genErr := triedb.GenerateTrieWithProgress(s.db, root, cancel, &s.genProgress)
 	close(stop)
 	genProgressGauge.Update(int64(s.genProgress.Load()))
 	if genErr != nil {
@@ -1307,14 +1305,10 @@ func deleteKeyRange(batch ethdb.Batch, start, limit []byte) {
 	}
 }
 
-// resetTrienodes wipes all persisted trienodes if the path scheme is used.
-// It's a defensive operation, ensuring all the leftover trie nodes are cleared
-// before the new generation cycle.
+// resetTrienodes clears leftover trie nodes before a new generation cycle.
 func (s *syncerV2) resetTrienodes(batch ethdb.Batch) {
-	if s.scheme == rawdb.PathScheme {
-		deleteRange(batch, rawdb.TrieNodeAccountPrefix)
-		deleteRange(batch, rawdb.TrieNodeStoragePrefix)
-	}
+	deleteRange(batch, rawdb.TrieNodeAccountPrefix)
+	deleteRange(batch, rawdb.TrieNodeStoragePrefix)
 }
 
 // pruneStaleState removes any flat state the persisted journal does not cover.

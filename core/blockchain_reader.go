@@ -26,7 +26,6 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
-	"github.com/ethereum/go-ethereum/core/state/snapshot"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/event"
@@ -400,11 +399,7 @@ func (bc *BlockChain) HasBlockAndState(hash common.Hash, number uint64) bool {
 // state is not treated as recoverable if it's available, thus
 // false will be returned in this case.
 func (bc *BlockChain) StateRecoverable(root common.Hash) bool {
-	if bc.triedb.Scheme() == rawdb.HashScheme {
-		return false
-	}
-	result, _ := bc.triedb.Recoverable(root)
-	return result
+	return bc.triedb.Recoverable(root)
 }
 
 // ContractCodeWithPrefix retrieves a blob of data associated with a contract
@@ -427,7 +422,7 @@ func (bc *BlockChain) StateAt(root common.Hash, number *big.Int, time uint64) (*
 	if bc.chainConfig.IsPBT(number, time) {
 		return state.New(root, state.NewPBTDatabase(bc.triedb, bc.codedb))
 	}
-	return state.New(root, state.NewMPTDatabase(bc.triedb, bc.codedb).WithSnapshot(bc.snaps))
+	return state.New(root, state.NewMPTDatabase(bc.triedb, bc.codedb))
 }
 
 // StateAtForkBoundary returns a new mutable state based on the parent state
@@ -438,7 +433,7 @@ func (bc *BlockChain) StateAtForkBoundary(parent *types.Header, header *types.He
 		return state.New(parent.Root, state.NewPBTDatabase(bc.triedb, bc.codedb))
 	}
 	// Otherwise the state is stored in the merkle patricia trie.
-	return state.New(parent.Root, state.NewMPTDatabase(bc.triedb, bc.codedb).WithSnapshot(bc.snaps))
+	return state.New(parent.Root, state.NewMPTDatabase(bc.triedb, bc.codedb))
 }
 
 // HistoricState returns a historic state with the given root, at the block with
@@ -456,11 +451,6 @@ func (bc *BlockChain) Config() *params.ChainConfig { return bc.chainConfig }
 
 // Engine retrieves the blockchain's consensus engine.
 func (bc *BlockChain) Engine() consensus.Engine { return bc.engine }
-
-// Snapshots returns the blockchain snapshot tree.
-func (bc *BlockChain) Snapshots() *snapshot.Tree {
-	return bc.snaps
-}
 
 // Validator returns the current validator.
 func (bc *BlockChain) Validator() Validator {

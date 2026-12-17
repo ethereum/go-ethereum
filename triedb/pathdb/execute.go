@@ -92,7 +92,7 @@ func apply(db database.NodeDatabase, prevRoot common.Hash, postRoot common.Hash,
 			return nil, fmt.Errorf("failed to revert state, err: %w", err)
 		}
 	}
-	root, result := tr.Commit(false)
+	root, result := tr.Commit()
 	if root != prevRoot {
 		return nil, fmt.Errorf("failed to revert state, want %#x, got %#x", prevRoot, root)
 	}
@@ -208,7 +208,7 @@ func revertStorage(ctx *context, db database.NodeDatabase, r *accountRevert, pos
 			return err
 		}
 	}
-	r.root, r.nodes = st.Commit(false)
+	r.root, r.nodes = st.Commit()
 	return nil
 }
 

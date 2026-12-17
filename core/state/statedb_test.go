@@ -33,7 +33,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
-	"github.com/ethereum/go-ethereum/core/state/snapshot"
 	"github.com/ethereum/go-ethereum/core/stateless"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -44,7 +43,6 @@ import (
 	"github.com/ethereum/go-ethereum/trie/trienode"
 	"github.com/ethereum/go-ethereum/triedb"
 	"github.com/ethereum/go-ethereum/triedb/database"
-	"github.com/ethereum/go-ethereum/triedb/hashdb"
 	"github.com/ethereum/go-ethereum/triedb/pathdb"
 	"github.com/holiman/uint256"
 )
@@ -55,9 +53,10 @@ func TestUpdateLeaks(t *testing.T) {
 	// Create an empty state database
 	var (
 		db  = rawdb.NewMemoryDatabase()
-		tdb = triedb.NewDatabase(db, nil)
+		tdb = triedb.NewDatabase(db, &triedb.Config{PathDB: &pathdb.Config{SnapshotNoBuild: true}})
 		sdb = NewDatabase(tdb, nil)
 	)
+	defer tdb.Close()
 	state, _ := New(types.EmptyRootHash, sdb)
 
 	// Update it with some accounts
@@ -74,8 +73,8 @@ func TestUpdateLeaks(t *testing.T) {
 	}
 
 	root := state.IntermediateRoot(params.Rules{})
-	if err := tdb.Commit(root, false); err != nil {
-		t.Errorf("can not commit trie %v to persistent database", root.Hex())
+	if _, err := tdb.NodeReader(root); err == nil {
+		t.Fatal("uncommitted state is available")
 	}
 
 	// Ensure that no data was leaked into the database
@@ -90,12 +89,19 @@ func TestUpdateLeaks(t *testing.T) {
 // only the one right before the commit.
 func TestIntermediateLeaks(t *testing.T) {
 	// Create two state databases, one transitioning to the final state, the other final from the beginning
-	transDb := rawdb.NewMemoryDatabase()
-	finalDb := rawdb.NewMemoryDatabase()
-	transNdb := triedb.NewDatabase(transDb, nil)
-	finalNdb := triedb.NewDatabase(finalDb, nil)
-	transState, _ := New(types.EmptyRootHash, NewDatabase(transNdb, nil))
-	finalState, _ := New(types.EmptyRootHash, NewDatabase(finalNdb, nil))
+	config := *pathdb.Defaults
+	config.NoAsyncFlush = true
+	config.NoAsyncGeneration = true
+	var (
+		transDb       = rawdb.NewMemoryDatabase()
+		finalDb       = rawdb.NewMemoryDatabase()
+		transNdb      = triedb.NewDatabase(transDb, &triedb.Config{PathDB: &config})
+		finalNdb      = triedb.NewDatabase(finalDb, &triedb.Config{PathDB: &config})
+		transState, _ = New(types.EmptyRootHash, NewDatabase(transNdb, nil))
+		finalState, _ = New(types.EmptyRootHash, NewDatabase(finalNdb, nil))
+	)
+	defer transNdb.Close()
+	defer finalNdb.Close()
 
 	modify := func(state *StateDB, addr common.Address, i, tweak byte) {
 		state.SetBalance(addr, uint256.NewInt(uint64(11*i)+uint64(tweak)), tracing.BalanceChangeUnspecified)
@@ -1045,28 +1051,15 @@ func TestWitnessIncludesAbsentAccountReads(t *testing.T) {
 // the Commit operation fails with an error
 // If we are missing trie nodes, we should not continue writing to the trie
 func TestMissingTrieNodes(t *testing.T) {
-	testMissingTrieNodes(t, rawdb.HashScheme)
-	testMissingTrieNodes(t, rawdb.PathScheme)
-}
-
-func testMissingTrieNodes(t *testing.T, scheme string) {
-	// Create an initial state with a few accounts
+	// Disable caching and flat state generation so the missing nodes are read from disk.
 	var (
-		tdb   *triedb.Database
 		memDb = rawdb.NewMemoryDatabase()
-	)
-	if scheme == rawdb.PathScheme {
-		tdb = triedb.NewDatabase(memDb, &triedb.Config{PathDB: &pathdb.Config{
-			TrieCleanSize:   0,
-			StateCleanSize:  0,
-			WriteBufferSize: 0,
+		tdb   = triedb.NewDatabase(memDb, &triedb.Config{PathDB: &pathdb.Config{
+			SnapshotNoBuild: true,
 			NoAsyncFlush:    true,
-		}}) // disable caching
-	} else {
-		tdb = triedb.NewDatabase(memDb, &triedb.Config{HashDB: &hashdb.Config{
-			CleanCacheSize: 0,
-		}}) // disable caching
-	}
+		}})
+	)
+	defer tdb.Close()
 	db := NewDatabase(tdb, nil)
 
 	var root common.Hash
@@ -1083,24 +1076,14 @@ func testMissingTrieNodes(t *testing.T, scheme string) {
 		// force-flush
 		tdb.Commit(root, false)
 	}
-	// Now we clear out the memdb
-	it := memDb.NewIterator(nil, nil)
+	// Remove all account trie nodes except the root.
+	it := memDb.NewIterator(rawdb.TrieNodeAccountPrefix, nil)
 	for it.Next() {
-		k := it.Key()
-		if scheme == rawdb.HashScheme {
-			if !bytes.Equal(k, root[:]) {
-				t.Logf("key: %x", k)
-				memDb.Delete(k)
-			}
-		}
-		if scheme == rawdb.PathScheme {
-			rk := k[len(rawdb.TrieNodeAccountPrefix):]
-			if len(rk) != 0 {
-				t.Logf("key: %x", k)
-				memDb.Delete(k)
-			}
+		if len(it.Key()) > len(rawdb.TrieNodeAccountPrefix) {
+			memDb.Delete(it.Key())
 		}
 	}
+	it.Release()
 	state, _ = New(root, db)
 	balance := state.GetBalance(addr)
 	// The removed elem should lead to it returning zero balance
@@ -1290,7 +1273,7 @@ func TestFlushOrderDataLoss(t *testing.T) {
 	// Create a state trie with many accounts and slots
 	var (
 		memdb    = rawdb.NewMemoryDatabase()
-		tdb      = triedb.NewDatabase(memdb, triedb.HashDefaults)
+		tdb      = triedb.NewDatabase(memdb, nil)
 		statedb  = NewDatabase(tdb, nil)
 		state, _ = New(types.EmptyRootHash, statedb)
 	)
@@ -1304,15 +1287,16 @@ func TestFlushOrderDataLoss(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to commit state trie: %v", err)
 	}
-	tdb.Reference(root, common.Hash{})
-	if err := tdb.Cap(1024); err != nil {
-		t.Fatalf("failed to cap trie dirty cache: %v", err)
-	}
 	if err := tdb.Commit(root, false); err != nil {
 		t.Fatalf("failed to commit state trie: %v", err)
 	}
-	// Reopen the state trie from flushed disk and verify it
-	state, err = New(root, NewDatabase(triedb.NewDatabase(memdb, triedb.HashDefaults), nil))
+	if err := tdb.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Reopen the state trie from flushed disk and verify it.
+	tdb = triedb.NewDatabase(memdb, nil)
+	defer tdb.Close()
+	state, err = New(root, NewDatabase(tdb, nil))
 	if err != nil {
 		t.Fatalf("failed to reopen state trie: %v", err)
 	}
@@ -1358,15 +1342,26 @@ func TestStateDBTransientStorage(t *testing.T) {
 	}
 }
 
+// trieOnlyDatabase forces storage traversal through the trie.
+type trieOnlyDatabase struct {
+	*MPTDatabase
+}
+
+func (db trieOnlyDatabase) Iteratee(root common.Hash) (Iteratee, error) {
+	return NewMPTTrieIteratee(root, db.TrieDB()), nil
+}
+
 func TestDeleteStorage(t *testing.T) {
+	config := *pathdb.Defaults
+	config.NoAsyncGeneration = true
 	var (
 		disk     = rawdb.NewMemoryDatabase()
-		tdb      = triedb.NewDatabase(disk, nil)
-		snaps, _ = snapshot.New(snapshot.Config{CacheSize: 10}, disk, tdb, types.EmptyRootHash)
-		db       = NewMPTDatabase(tdb, nil).WithSnapshot(snaps)
+		tdb      = triedb.NewDatabase(disk, &triedb.Config{PathDB: &config})
+		db       = NewMPTDatabase(tdb, nil)
 		state, _ = New(types.EmptyRootHash, db)
 		addr     = common.HexToAddress("0x1")
 	)
+	defer tdb.Close()
 	// Initialize account and populate storage
 	state.SetBalance(addr, uint256.NewInt(1), tracing.BalanceChangeUnspecified)
 	state.CreateAccount(addr)
@@ -1376,9 +1371,9 @@ func TestDeleteStorage(t *testing.T) {
 		state.SetState(addr, slot, value)
 	}
 	root, _ := state.Commit(params.Rules{IsEIP158: true}, 0)
-	// Init phase done, create two states, one with snap and one without
-	fastState, _ := New(root, NewMPTDatabase(tdb, nil).WithSnapshot(snaps))
-	slowState, _ := New(root, NewMPTDatabase(tdb, nil))
+	// Compare flat state iteration with the trie fallback.
+	fastState, _ := New(root, db)
+	slowState, _ := New(root, trieOnlyDatabase{db})
 
 	obj := fastState.getOrNewStateObject(addr)
 	storageRoot := obj.data.Root
@@ -1430,6 +1425,7 @@ func TestStorageDirtiness(t *testing.T) {
 			}
 		}
 	)
+	defer tdb.Close()
 	state.CreateAccount(addr)
 
 	// the storage change is noop, no dirty marker
@@ -1490,28 +1486,21 @@ func TestStateDBCopyPBT(t *testing.T) {
 	}
 }
 
-// Opening a state whose root is unknown reports ErrStateUnavailable, for live
-// state under both schemes and for historic state.
+// Opening an unknown live or historic state reports ErrStateUnavailable.
 func TestStateUnavailable(t *testing.T) {
-	for _, scheme := range []string{rawdb.HashScheme, rawdb.PathScheme} {
-		t.Run(scheme, func(t *testing.T) {
-			disk := rawdb.NewMemoryDatabase()
-			config := triedb.HashDefaults
-			if scheme == rawdb.PathScheme {
-				config = &triedb.Config{PathDB: pathdb.Defaults}
-			}
-			tdb := triedb.NewDatabase(disk, config)
-			defer tdb.Close()
+	var (
+		disk = rawdb.NewMemoryDatabase()
+		tdb  = triedb.NewDatabase(disk, nil)
+		root = common.Hash{1}
+	)
+	defer tdb.Close()
 
-			root := common.Hash{1}
-			if _, err := New(root, NewDatabase(tdb, NewCodeDB(disk))); !errors.Is(err, database.ErrStateUnavailable) {
-				t.Errorf("live: have %v, want %v", err, database.ErrStateUnavailable)
-			}
-			if scheme == rawdb.PathScheme {
-				if _, err := New(root, NewHistoricDatabase(tdb, NewCodeDB(disk))); !errors.Is(err, database.ErrStateUnavailable) {
-					t.Errorf("historic: have %v, want %v", err, database.ErrStateUnavailable)
-				}
-			}
-		})
+	// Look up an unknown live root.
+	if _, err := New(root, NewDatabase(tdb, NewCodeDB(disk))); !errors.Is(err, database.ErrStateUnavailable) {
+		t.Errorf("live: have %v, want %v", err, database.ErrStateUnavailable)
+	}
+	// Look up an unknown historical root.
+	if _, err := New(root, NewHistoricDatabase(tdb, NewCodeDB(disk))); !errors.Is(err, database.ErrStateUnavailable) {
+		t.Errorf("historic: have %v, want %v", err, database.ErrStateUnavailable)
 	}
 }

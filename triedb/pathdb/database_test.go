@@ -63,7 +63,7 @@ func updateTrie(db *Database, stateRoot common.Hash, addrHash common.Hash, root 
 	for _, key := range deletes {
 		tr.Delete(key.Bytes())
 	}
-	return tr.Commit(false)
+	return tr.Commit()
 }
 
 func generateAccount(storageRoot common.Hash) types.StateAccount {

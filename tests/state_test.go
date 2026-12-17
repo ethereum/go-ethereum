@@ -106,61 +106,27 @@ func execStateTest(t *testing.T, st *testMatcher, test *StateTest) {
 	for _, subtest := range test.Subtests() {
 		key := fmt.Sprintf("%s/%d", subtest.Fork, subtest.Index)
 
-		// If -short flag is used, we don't execute all four permutations, only
-		// one.
-		executionMask := 0xf
-		if testing.Short() {
-			executionMask = 1 << rand.Intn(4)
-		}
-		t.Run(key+"/hash/trie", func(t *testing.T) {
-			if executionMask&0x1 == 0 {
-				t.Skip("test (randomly) skipped due to short-tag")
-			}
-			withTrace(t, test.gasLimit(subtest), func(vmconfig vm.Config) error {
-				var result error
-				test.Run(subtest, vmconfig, false, rawdb.HashScheme, func(err error, state *StateTestState) {
-					result = st.checkFailure(t, err)
-				})
-				return result
-			})
-		})
-		t.Run(key+"/hash/snap", func(t *testing.T) {
-			if executionMask&0x2 == 0 {
-				t.Skip("test (randomly) skipped due to short-tag")
-			}
-			withTrace(t, test.gasLimit(subtest), func(vmconfig vm.Config) error {
-				var result error
-				test.Run(subtest, vmconfig, true, rawdb.HashScheme, func(err error, state *StateTestState) {
-					if state.Snapshots != nil && state.StateDB != nil {
-						if _, err := state.Snapshots.Journal(state.StateDB.IntermediateRoot(params.Rules{})); err != nil {
-							result = err
-							return
-						}
-					}
-					result = st.checkFailure(t, err)
-				})
-				return result
-			})
-		})
+		// In short mode, randomly select one of the two readers.
+		snapshotter := testing.Short() && rand.Intn(2) == 1
 		t.Run(key+"/path/trie", func(t *testing.T) {
-			if executionMask&0x4 == 0 {
+			if snapshotter {
 				t.Skip("test (randomly) skipped due to short-tag")
 			}
 			withTrace(t, test.gasLimit(subtest), func(vmconfig vm.Config) error {
 				var result error
-				test.Run(subtest, vmconfig, false, rawdb.PathScheme, func(err error, state *StateTestState) {
+				test.Run(subtest, vmconfig, false, func(err error, state *StateTestState) {
 					result = st.checkFailure(t, err)
 				})
 				return result
 			})
 		})
 		t.Run(key+"/path/snap", func(t *testing.T) {
-			if executionMask&0x8 == 0 {
+			if testing.Short() && !snapshotter {
 				t.Skip("test (randomly) skipped due to short-tag")
 			}
 			withTrace(t, test.gasLimit(subtest), func(vmconfig vm.Config) error {
 				var result error
-				test.Run(subtest, vmconfig, true, rawdb.PathScheme, func(err error, state *StateTestState) {
+				test.Run(subtest, vmconfig, true, func(err error, state *StateTestState) {
 					if state.TrieDB != nil && state.StateDB != nil {
 						if err := state.TrieDB.Journal(state.StateDB.IntermediateRoot(params.Rules{})); err != nil {
 							result = err
@@ -263,7 +229,7 @@ func runBenchmark(b *testing.B, t *StateTest) {
 
 			vmconfig.ExtraEips = eips
 			block := t.genesis(config).ToBlock()
-			state := MakePreState(rawdb.NewMemoryDatabase(), t.json.Pre, false, rawdb.HashScheme)
+			state := MakePreState(rawdb.NewMemoryDatabase(), t.json.Pre)
 			defer state.Close()
 
 			var baseFee *big.Int

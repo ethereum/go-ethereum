@@ -18,6 +18,7 @@ package core
 
 import (
 	"context"
+	"errors"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/lru"
@@ -30,7 +31,6 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/trie"
-	"github.com/ethereum/go-ethereum/triedb"
 )
 
 // ExecuteStateless runs a stateless execution based on a witness, verifies
@@ -51,9 +51,14 @@ func ExecuteStateless(ctx context.Context, config *params.ChainConfig, vmconfig 
 	if block.ReceiptHash() != (common.Hash{}) {
 		log.Error("stateless runner received receipt root it's expected to calculate (faulty consensus client)", "block", block.Number())
 	}
-	// Create and populate the state database to serve as the stateless backend
+	// Witnesses contain MPT nodes keyed by their Keccak hashes.
+	if config.IsPBT(block.Number(), block.Time()) {
+		return common.Hash{}, common.Hash{}, errors.New("stateless execution is not supported for PBT")
+	}
 	memdb := witness.MakeHashDB()
-	db, err := state.New(witness.Root(), state.NewDatabase(triedb.NewDatabase(memdb, triedb.HashDefaults), state.NewCodeDB(memdb)))
+	defer memdb.Close()
+
+	db, err := state.New(witness.Root(), state.NewHashDatabase(memdb, false))
 	if err != nil {
 		return common.Hash{}, common.Hash{}, err
 	}

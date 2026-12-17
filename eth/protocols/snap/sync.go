@@ -324,7 +324,7 @@ type accountTask struct {
 	stateCompleted map[common.Hash]struct{}    // Account hashes whose storage have been completed
 
 	genBatch ethdb.Batch // Batch used by the node generator
-	genTrie  genTrie     // Node generator from storage slots
+	genTrie  *pathTrie   // Node generator from storage slots
 
 	done bool // Flag whether the task can be removed
 }
@@ -362,7 +362,7 @@ type storageTask struct {
 	req  *storageRequest // Pending request to fill this task
 
 	genBatch ethdb.Batch // Batch used by the node generator
-	genTrie  genTrie     // Node generator from storage slots
+	genTrie  *pathTrie   // Node generator from storage slots
 
 	done bool // Flag whether the task can be removed
 }
@@ -442,8 +442,7 @@ type SyncPeer interface {
 //   - The peer delivers a stale response after a previous timeout
 //   - The peer delivers a refusal to serve the requested state
 type syncer struct {
-	db     ethdb.KeyValueStore // Database to store the trie nodes into (and dedup)
-	scheme string              // Node scheme used in node database
+	db ethdb.KeyValueStore // Database to store the trie nodes into (and dedup)
 
 	root    common.Hash    // Current state trie root being synced
 	tasks   []*accountTask // Current account task set being synced
@@ -517,10 +516,9 @@ type syncer struct {
 
 // newSyncer creates the snap/1 state syncer. It is unexported; callers outside
 // the package obtain a Syncer through NewV1Syncer.
-func newSyncer(db ethdb.KeyValueStore, scheme string) *syncer {
+func newSyncer(db ethdb.KeyValueStore) *syncer {
 	s := &syncer{
-		db:     db,
-		scheme: scheme,
+		db: db,
 
 		peers:    make(map[string]SyncPeer),
 		peerJoin: new(event.Feed),
@@ -616,7 +614,7 @@ func (s *syncer) Sync(root common.Hash, cancel chan struct{}) error {
 	s.lock.Lock()
 	s.root = root
 	s.healer = &healTask{
-		scheduler: state.NewStateSync(root, s.db, s.onHealState, s.scheme),
+		scheduler: state.NewStateSync(root, s.db, s.onHealState),
 		trieTasks: make(map[string]common.Hash),
 		codeTasks: make(map[common.Hash]struct{}),
 	}
@@ -822,12 +820,7 @@ func (s *syncer) loadSyncStatus() {
 						s.accountBytes.Add(int64(len(key) + len(value)))
 					},
 				}
-				if s.scheme == rawdb.HashScheme {
-					task.genTrie = newHashTrie(task.genBatch)
-				}
-				if s.scheme == rawdb.PathScheme {
-					task.genTrie = newPathTrie(common.Hash{}, task.Next != common.Hash{}, s.db, task.genBatch)
-				}
+				task.genTrie = newPathTrie(common.Hash{}, task.Next != common.Hash{}, s.db, task.genBatch)
 				// Restore leftover storage tasks
 				for accountHash, subtasks := range task.SubTasks {
 					for _, subtask := range subtasks {
@@ -837,12 +830,7 @@ func (s *syncer) loadSyncStatus() {
 								s.storageBytes.Add(int64(len(key) + len(value)))
 							},
 						}
-						if s.scheme == rawdb.HashScheme {
-							subtask.genTrie = newHashTrie(subtask.genBatch)
-						}
-						if s.scheme == rawdb.PathScheme {
-							subtask.genTrie = newPathTrie(accountHash, subtask.Next != common.Hash{}, s.db, subtask.genBatch)
-						}
+						subtask.genTrie = newPathTrie(accountHash, subtask.Next != common.Hash{}, s.db, subtask.genBatch)
 					}
 				}
 			}
@@ -895,13 +883,7 @@ func (s *syncer) loadSyncStatus() {
 				s.accountBytes.Add(int64(len(key) + len(value)))
 			},
 		}
-		var tr genTrie
-		if s.scheme == rawdb.HashScheme {
-			tr = newHashTrie(batch)
-		}
-		if s.scheme == rawdb.PathScheme {
-			tr = newPathTrie(common.Hash{}, next != common.Hash{}, s.db, batch)
-		}
+		tr := newPathTrie(common.Hash{}, next != common.Hash{}, s.db, batch)
 		s.tasks = append(s.tasks, &accountTask{
 			Next:           next,
 			Last:           last,
@@ -1993,7 +1975,7 @@ func (s *syncer) processAccountResponse(res *accountResponse) {
 				}
 				// Mark the healing tag if storage root node is inconsistent, or
 				// it's non-existent due to storage chunking.
-				if !rawdb.HasTrieNode(s.db, res.hashes[i], nil, account.Root, s.scheme) {
+				if !rawdb.HasTrieNode(s.db, res.hashes[i], nil, account.Root) {
 					res.task.needHeal[i] = true
 				}
 			} else {
@@ -2010,10 +1992,6 @@ func (s *syncer) processAccountResponse(res *accountResponse) {
 					resumed[res.hashes[i]] = struct{}{}
 					largeStorageResumedGauge.Inc(1)
 				} else {
-					// It's possible that in the hash scheme, the storage, along
-					// with the trie nodes of the given root, is already present
-					// in the database. Schedule the storage task anyway to simplify
-					// the logic here.
 					res.task.stateTasks[res.hashes[i]] = account.Root
 				}
 				res.task.needState[i] = true
@@ -2196,14 +2174,8 @@ func (s *syncer) processStorageResponse(res *storageResponse) {
 							s.storageBytes.Add(int64(len(key) + len(value)))
 						},
 					}
-					var tr genTrie
-					if s.scheme == rawdb.HashScheme {
-						tr = newHashTrie(batch)
-					}
-					if s.scheme == rawdb.PathScheme {
-						// Keep the left boundary as it's the first range.
-						tr = newPathTrie(account, false, s.db, batch)
-					}
+					// Keep the left boundary as it's the first range.
+					tr := newPathTrie(account, false, s.db, batch)
 					tasks = append(tasks, &storageTask{
 						Next:     common.Hash{},
 						Last:     r.End(),
@@ -2218,13 +2190,7 @@ func (s *syncer) processStorageResponse(res *storageResponse) {
 								s.storageBytes.Add(int64(len(key) + len(value)))
 							},
 						}
-						var tr genTrie
-						if s.scheme == rawdb.HashScheme {
-							tr = newHashTrie(batch)
-						}
-						if s.scheme == rawdb.PathScheme {
-							tr = newPathTrie(account, true, s.db, batch)
-						}
+						tr := newPathTrie(account, true, s.db, batch)
 						tasks = append(tasks, &storageTask{
 							Next:     r.Start(),
 							Last:     r.End(),

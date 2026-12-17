@@ -15,8 +15,7 @@
 // along with the go-ethereum library. If not, see <http://www.gnu.org/licenses/>.
 
 // Package internal contains shared trie generation utilities used by both
-// triedb and triedb/pathdb. All code is ported from
-// core/state/snapshot/conversion.go (with exported names) unless noted.
+// triedb and triedb/pathdb.
 package internal
 
 import (
@@ -91,7 +90,7 @@ type TrieKV struct {
 type (
 	// TrieGeneratorFn is the interface of trie generation which can
 	// be implemented by different trie algorithm.
-	TrieGeneratorFn func(db ethdb.KeyValueWriter, scheme string, owner common.Hash, in chan (TrieKV), out chan (common.Hash))
+	TrieGeneratorFn func(db ethdb.KeyValueWriter, owner common.Hash, in chan (TrieKV), out chan (common.Hash))
 
 	// LeafCallbackFn is the callback invoked at the leaves of the trie,
 	// returns the subtrie root with the specified subtrie identifier.
@@ -233,7 +232,7 @@ func RunReport(stats *GenerateStats, stop chan bool) {
 // GenerateTrieRoot generates the trie hash based on the snapshot iterator.
 // It can be used for generating account trie, storage trie or even the
 // whole state which connects the accounts and the corresponding storages.
-func GenerateTrieRoot(db ethdb.KeyValueWriter, scheme string, it Iterator, account common.Hash, generatorFn TrieGeneratorFn, leafCallback LeafCallbackFn, stats *GenerateStats, report bool, cancel <-chan struct{}) (common.Hash, error) {
+func GenerateTrieRoot(db ethdb.KeyValueWriter, it Iterator, account common.Hash, generatorFn TrieGeneratorFn, leafCallback LeafCallbackFn, stats *GenerateStats, report bool, cancel <-chan struct{}) (common.Hash, error) {
 	var (
 		in      = make(chan TrieKV)         // chan to pass leaves
 		out     = make(chan common.Hash, 1) // chan to collect result
@@ -244,7 +243,7 @@ func GenerateTrieRoot(db ethdb.KeyValueWriter, scheme string, it Iterator, accou
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		generatorFn(db, scheme, account, in, out)
+		generatorFn(db, account, in, out)
 	}()
 	// Spin up a go-routine for progress logging
 	if report && stats != nil {
@@ -373,11 +372,11 @@ func GenerateTrieRoot(db ethdb.KeyValueWriter, scheme string, it Iterator, accou
 
 // StackTrieGenerate is the trie generation function that creates a StackTrie
 // and persists nodes via rawdb.WriteTrieNode.
-func StackTrieGenerate(db ethdb.KeyValueWriter, scheme string, owner common.Hash, in chan TrieKV, out chan common.Hash) {
+func StackTrieGenerate(db ethdb.KeyValueWriter, owner common.Hash, in chan TrieKV, out chan common.Hash) {
 	var onTrieNode trie.OnTrieNode
 	if db != nil {
 		onTrieNode = func(path []byte, hash common.Hash, blob []byte) {
-			rawdb.WriteTrieNode(db, owner, path, hash, blob, scheme)
+			rawdb.WriteTrieNode(db, owner, path, blob)
 		}
 	}
 	t := trie.NewStackTrie(onTrieNode)

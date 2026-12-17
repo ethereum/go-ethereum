@@ -36,20 +36,27 @@ import (
 // TestInspect inspects a randomly generated account trie. It's useful for
 // quickly verifying changes to the results display.
 func TestInspect(t *testing.T) {
-	db := newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
+	db := newTestDatabase(rawdb.NewMemoryDatabase())
 	trie, err := NewStateTrie(TrieID(types.EmptyRootHash), db)
 	if err != nil {
 		t.Fatalf("failed to create state trie: %v", err)
 	}
 	// Create a realistic looking account trie with storage.
-	addresses, accounts := makeAccountsWithStorage(db, 11, true)
+	addresses, accounts, merged := makeAccountsWithStorage(t, db, 11)
 	for i := 0; i < len(addresses); i++ {
-		trie.MustUpdate(crypto.Keccak256(addresses[i][:]), accounts[i])
+		trie.MustUpdate(addresses[i][:], accounts[i])
 	}
 	// Insert the accounts into the trie and hash it
-	root, nodes := trie.Commit(true)
-	db.Update(root, types.EmptyRootHash, trienode.NewWithNodeSet(nodes))
-	db.Commit(root)
+	root, nodes := trie.Commit()
+	if err := merged.Merge(nodes); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(root, types.EmptyRootHash, merged); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Commit(root); err != nil {
+		t.Fatal(err)
+	}
 
 	tempDir := t.TempDir()
 	dumpPath := filepath.Join(tempDir, "trie-dump.bin")
@@ -72,6 +79,9 @@ func TestInspect(t *testing.T) {
 	inspectOut := loadInspectJSON(t, inspectSummaryPath)
 	reanalysisOut := loadInspectJSON(t, reanalysisPath)
 
+	if got := inspectOut.StorageSummary.TotalStorageTries; got != uint64(len(addresses)) {
+		t.Fatalf("inspected %d storage tries, want %d", got, len(addresses))
+	}
 	if len(inspectOut.StorageSummary.Levels) == 0 {
 		t.Fatal("expected StorageSummary.Levels to be populated")
 	}
@@ -161,14 +171,17 @@ func assertAccountTotalsMatchLevels(t *testing.T, account storageStats) {
 // with storage and snapshot data.
 func TestInspectContract(t *testing.T) {
 	diskdb := rawdb.NewMemoryDatabase()
-	db := newTestDatabase(diskdb, rawdb.HashScheme)
+	db := newTestDatabase(diskdb)
 
 	// Create a contract address and its storage trie.
 	address := common.HexToAddress("0x1234567890abcdef1234567890abcdef12345678")
 	accountHash := crypto.Keccak256Hash(address.Bytes())
 
 	// Build a storage trie with some entries.
-	storageTrie := NewEmpty(db)
+	storageTrie, err := New(StorageTrieID(types.EmptyRootHash, accountHash, types.EmptyRootHash), db)
+	if err != nil {
+		t.Fatal(err)
+	}
 	storageSlots := make(map[common.Hash][]byte)
 	for i := 0; i < 10; i++ {
 		k := crypto.Keccak256Hash([]byte{byte(i)})
@@ -176,9 +189,7 @@ func TestInspectContract(t *testing.T) {
 		storageTrie.MustUpdate(k.Bytes(), v)
 		storageSlots[k] = v
 	}
-	storageRoot, storageNodes := storageTrie.Commit(true)
-	db.Update(storageRoot, types.EmptyRootHash, trienode.NewWithNodeSet(storageNodes))
-	db.Commit(storageRoot)
+	storageRoot, storageNodes := storageTrie.Commit()
 
 	// Build the account trie with the contract account.
 	account := types.StateAccount{
@@ -193,10 +204,18 @@ func TestInspectContract(t *testing.T) {
 	}
 
 	accountTrie := NewEmpty(db)
-	accountTrie.MustUpdate(crypto.Keccak256(address.Bytes()), accountRLP)
-	stateRoot, accountNodes := accountTrie.Commit(true)
-	db.Update(stateRoot, types.EmptyRootHash, trienode.NewWithNodeSet(accountNodes))
-	db.Commit(stateRoot)
+	accountTrie.MustUpdate(accountHash[:], accountRLP)
+	stateRoot, accountNodes := accountTrie.Commit()
+	merged := trienode.NewWithNodeSet(accountNodes)
+	if err := merged.Merge(storageNodes); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(stateRoot, types.EmptyRootHash, merged); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Commit(stateRoot); err != nil {
+		t.Fatal(err)
+	}
 
 	// Write snapshot data for the account and its storage slots.
 	rawdb.WriteAccountSnapshot(diskdb, accountHash, accountRLP)
@@ -210,8 +229,9 @@ func TestInspectContract(t *testing.T) {
 	}
 }
 
-func makeAccountsWithStorage(db *testDb, size int, storage bool) (addresses [][20]byte, accounts [][]byte) {
-	// Make the random benchmark deterministic
+func makeAccountsWithStorage(t *testing.T, db *testDb, size int) (addresses [][20]byte, accounts [][]byte, merged *trienode.MergedNodeSet) {
+	t.Helper()
+	merged = trienode.NewMergedNodeSet()
 	random := rand.New(rand.NewSource(0))
 
 	addresses = make([][20]byte, size)
@@ -224,22 +244,23 @@ func makeAccountsWithStorage(db *testDb, size int, storage bool) (addresses [][2
 	for i := 0; i < len(accounts); i++ {
 		var (
 			nonce = uint64(random.Int63())
-			root  = types.EmptyRootHash
-			code  = crypto.Keccak256(nil)
+			owner = crypto.Keccak256Hash(addresses[i][:])
 		)
-		if storage {
-			trie := NewEmpty(db)
-			for range random.Uint32()%256 + 1 { // non-zero
-				k, v := make([]byte, 32), make([]byte, 32)
-				random.Read(k)
-				random.Read(v)
-				trie.MustUpdate(k, v)
-			}
-			var nodes *trienode.NodeSet
-			root, nodes = trie.Commit(true)
-			db.Update(root, types.EmptyRootHash, trienode.NewWithNodeSet(nodes))
-			db.Commit(root)
+		trie, err := New(StorageTrieID(types.EmptyRootHash, owner, types.EmptyRootHash), db)
+		if err != nil {
+			t.Fatal(err)
 		}
+		for range random.Uint32()%256 + 1 { // non-zero
+			k, v := make([]byte, 32), make([]byte, 32)
+			random.Read(k)
+			random.Read(v)
+			trie.MustUpdate(k, v)
+		}
+		root, nodes := trie.Commit()
+		if err := merged.Merge(nodes); err != nil {
+			t.Fatal(err)
+		}
+
 		numBytes := random.Uint32() % 33 // [0, 32] bytes
 		balanceBytes := make([]byte, numBytes)
 		random.Read(balanceBytes)
@@ -248,9 +269,9 @@ func makeAccountsWithStorage(db *testDb, size int, storage bool) (addresses [][2
 			Nonce:    nonce,
 			Balance:  balance,
 			Root:     root,
-			CodeHash: code,
+			CodeHash: types.EmptyCodeHash[:],
 		})
 		accounts[i] = data
 	}
-	return addresses, accounts
+	return addresses, accounts, merged
 }

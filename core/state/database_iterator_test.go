@@ -21,7 +21,6 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/trie"
@@ -55,17 +54,12 @@ func TestExhaustedIterator(t *testing.T) {
 // hash order, valid full-format RLP, data integrity, address preimage
 // resolution, and seek behavior.
 func TestAccountIterator(t *testing.T) {
-	testAccountIterator(t, rawdb.HashScheme)
-	testAccountIterator(t, rawdb.PathScheme)
-}
-
-func testAccountIterator(t *testing.T, scheme string) {
-	_, sdb, ndb, root, accounts := makeTestState(scheme)
+	_, sdb, ndb, root, accounts := makeTestState(t)
 	ndb.Commit(root, false)
 
 	iteratee, err := sdb.Iteratee(root)
 	if err != nil {
-		t.Fatalf("(%s) failed to create iteratee: %v", scheme, err)
+		t.Fatalf("failed to create iteratee: %v", err)
 	}
 	// Build lookups from address hash.
 	addrByHash := make(map[common.Hash]*testAccount)
@@ -76,7 +70,7 @@ func testAccountIterator(t *testing.T, scheme string) {
 	// --- Full iteration: count, ordering, RLP validity, data integrity, address resolution ---
 	acctIt, err := iteratee.NewAccountIterator(common.Hash{})
 	if err != nil {
-		t.Fatalf("(%s) failed to create account iterator: %v", scheme, err)
+		t.Fatalf("failed to create account iterator: %v", err)
 	}
 	var (
 		hashes   []common.Hash
@@ -85,10 +79,10 @@ func testAccountIterator(t *testing.T, scheme string) {
 	for acctIt.Next() {
 		hash := acctIt.Hash()
 		if hash == (common.Hash{}) {
-			t.Fatalf("(%s) zero hash at position %d", scheme, len(hashes))
+			t.Fatalf("zero hash at position %d", len(hashes))
 		}
 		if len(hashes) > 0 && bytes.Compare(prevHash.Bytes(), hash.Bytes()) >= 0 {
-			t.Fatalf("(%s) hashes not ascending: %x >= %x", scheme, prevHash, hash)
+			t.Fatalf("hashes not ascending: %x >= %x", prevHash, hash)
 		}
 		prevHash = hash
 		hashes = append(hashes, hash)
@@ -96,50 +90,50 @@ func testAccountIterator(t *testing.T, scheme string) {
 		// Decode and verify account data.
 		got := acctIt.Account()
 		if got == nil {
-			t.Fatalf("(%s) nil account at %x", scheme, hash)
+			t.Fatalf("nil account at %x", hash)
 		}
 		acc := addrByHash[hash]
 		if got.Nonce != acc.nonce {
-			t.Fatalf("(%s) nonce %x: got %d, want %d", scheme, hash, got.Nonce, acc.nonce)
+			t.Fatalf("nonce %x: got %d, want %d", hash, got.Nonce, acc.nonce)
 		}
 		if got.Balance.Cmp(acc.balance) != 0 {
-			t.Fatalf("(%s) balance %x: got %v, want %v", scheme, hash, got.Balance, acc.balance)
+			t.Fatalf("balance %x: got %v, want %v", hash, got.Balance, acc.balance)
 		}
 		// Verify address preimage resolution.
 		addr, err := acctIt.Address()
 		if err != nil {
-			t.Fatalf("(%s) failed to address: %v", scheme, err)
+			t.Fatalf("failed to address: %v", err)
 		}
 		if addr != acc.address {
-			t.Fatalf("(%s) Address() = %x, want %x", scheme, addr, acc.address)
+			t.Fatalf("Address() = %x, want %x", addr, acc.address)
 		}
 	}
 	acctIt.Release()
 
 	if err := acctIt.Error(); err != nil {
-		t.Fatalf("(%s) iteration error: %v", scheme, err)
+		t.Fatalf("iteration error: %v", err)
 	}
 	if len(hashes) != len(accounts) {
-		t.Fatalf("(%s) iterated %d accounts, want %d", scheme, len(hashes), len(accounts))
+		t.Fatalf("iterated %d accounts, want %d", len(hashes), len(accounts))
 	}
 
 	// --- Seek: starting from midpoint should skip earlier entries ---
 	mid := hashes[len(hashes)/2]
 	seekIt, err := iteratee.NewAccountIterator(mid)
 	if err != nil {
-		t.Fatalf("(%s) failed to create seeked iterator: %v", scheme, err)
+		t.Fatalf("failed to create seeked iterator: %v", err)
 	}
 	seekCount := 0
 	for seekIt.Next() {
 		if bytes.Compare(seekIt.Hash().Bytes(), mid.Bytes()) < 0 {
-			t.Fatalf("(%s) seeked iterator returned hash before start", scheme)
+			t.Fatal("seeked iterator returned hash before start")
 		}
 		seekCount++
 	}
 	seekIt.Release()
 
 	if seekCount != len(hashes)/2 {
-		t.Fatalf("(%s) unexpected seeked count, %d != %d", scheme, seekCount, len(hashes)/2)
+		t.Fatalf("unexpected seeked count, %d != %d", seekCount, len(hashes)/2)
 	}
 }
 
@@ -147,53 +141,48 @@ func testAccountIterator(t *testing.T, scheme string) {
 // the trie, ascending hash order, non-nil slot data, key preimage resolution,
 // seek behavior, and empty-storage accounts.
 func TestStorageIterator(t *testing.T) {
-	testStorageIterator(t, rawdb.HashScheme)
-	testStorageIterator(t, rawdb.PathScheme)
-}
-
-func testStorageIterator(t *testing.T, scheme string) {
-	_, sdb, ndb, root, accounts := makeTestState(scheme)
+	_, sdb, ndb, root, accounts := makeTestState(t)
 	ndb.Commit(root, false)
 
 	iteratee, err := sdb.Iteratee(root)
 	if err != nil {
-		t.Fatalf("(%s) failed to create iteratee: %v", scheme, err)
+		t.Fatalf("failed to create iteratee: %v", err)
 	}
 
 	// --- Slot count and ordering for every account ---
 	var withStorage common.Hash // remember an account that has storage for seek test
 	for _, acc := range accounts {
 		addrHash := crypto.Keccak256Hash(acc.address.Bytes())
-		expected := countStorageSlots(t, scheme, sdb, root, addrHash)
+		expected := countStorageSlots(t, sdb, root, addrHash)
 
 		storageIt, err := iteratee.NewStorageIterator(addrHash, common.Hash{})
 		if err != nil {
-			t.Fatalf("(%s) failed to create storage iterator for %x: %v", scheme, acc.address, err)
+			t.Fatalf("failed to create storage iterator for %x: %v", acc.address, err)
 		}
 		count := 0
 		var prevHash common.Hash
 		for storageIt.Next() {
 			hash := storageIt.Hash()
 			if count > 0 && bytes.Compare(prevHash.Bytes(), hash.Bytes()) >= 0 {
-				t.Fatalf("(%s) storage hashes not ascending for %x", scheme, acc.address)
+				t.Fatalf("storage hashes not ascending for %x", acc.address)
 			}
 			prevHash = hash
 			if storageIt.Slot() == (common.Hash{}) {
-				t.Fatalf("(%s) nil slot at %x", scheme, hash)
+				t.Fatalf("nil slot at %x", hash)
 			}
 			// Check key preimage resolution on first slot.
 			if _, err := storageIt.Key(); err != nil {
-				t.Fatalf("(%s) Key() failed to resolve", scheme)
+				t.Fatal("Key() failed to resolve")
 			}
 			count++
 		}
 		if err := storageIt.Error(); err != nil {
-			t.Fatalf("(%s) storage iteration error for %x: %v", scheme, acc.address, err)
+			t.Fatalf("storage iteration error for %x: %v", acc.address, err)
 		}
 		storageIt.Release()
 
 		if count != expected {
-			t.Fatalf("(%s) account %x: %d slots, want %d", scheme, acc.address, count, expected)
+			t.Fatalf("account %x: %d slots, want %d", acc.address, count, expected)
 		}
 		if count > 0 {
 			withStorage = addrHash
@@ -202,11 +191,11 @@ func testStorageIterator(t *testing.T, scheme string) {
 
 	// --- Seek: starting from second slot should skip the first ---
 	if withStorage == (common.Hash{}) {
-		t.Fatalf("(%s) no account with storage found", scheme)
+		t.Fatal("no account with storage found")
 	}
 	fullIt, err := iteratee.NewStorageIterator(withStorage, common.Hash{})
 	if err != nil {
-		t.Fatalf("(%s) failed to create full storage iterator: %v", scheme, err)
+		t.Fatalf("failed to create full storage iterator: %v", err)
 	}
 	var slotHashes []common.Hash
 	for fullIt.Next() {
@@ -216,29 +205,29 @@ func testStorageIterator(t *testing.T, scheme string) {
 
 	seekIt, err := iteratee.NewStorageIterator(withStorage, slotHashes[1])
 	if err != nil {
-		t.Fatalf("(%s) failed to create seeked storage iterator: %v", scheme, err)
+		t.Fatalf("failed to create seeked storage iterator: %v", err)
 	}
 	seekCount := 0
 	for seekIt.Next() {
 		if bytes.Compare(seekIt.Hash().Bytes(), slotHashes[1].Bytes()) < 0 {
-			t.Fatalf("(%s) seeked storage iterator returned hash before start", scheme)
+			t.Fatal("seeked storage iterator returned hash before start")
 		}
 		seekCount++
 	}
 	seekIt.Release()
 
 	if seekCount != len(slotHashes)-1 {
-		t.Fatalf("(%s) unexpected seeked storage count %d != %d", scheme, seekCount, len(slotHashes)-1)
+		t.Fatalf("unexpected seeked storage count %d != %d", seekCount, len(slotHashes)-1)
 	}
 }
 
 // countStorageSlots counts storage slots for an account by opening the
 // storage trie directly.
-func countStorageSlots(t *testing.T, scheme string, sdb Database, root common.Hash, addrHash common.Hash) int {
+func countStorageSlots(t *testing.T, sdb Database, root common.Hash, addrHash common.Hash) int {
 	t.Helper()
 	accTrie, err := trie.NewStateTrie(trie.StateTrieID(root), sdb.TrieDB())
 	if err != nil {
-		t.Fatalf("(%s) failed to open account trie: %v", scheme, err)
+		t.Fatalf("failed to open account trie: %v", err)
 	}
 	acct, err := accTrie.GetAccountByHash(addrHash)
 	if err != nil || acct == nil || acct.Root == types.EmptyRootHash {
@@ -246,7 +235,7 @@ func countStorageSlots(t *testing.T, scheme string, sdb Database, root common.Ha
 	}
 	storageTrie, err := trie.NewStateTrie(trie.StorageTrieID(root, addrHash, acct.Root), sdb.TrieDB())
 	if err != nil {
-		t.Fatalf("(%s) failed to open storage trie for %x: %v", scheme, addrHash, err)
+		t.Fatalf("failed to open storage trie for %x: %v", addrHash, err)
 	}
 	it := trie.NewIterator(storageTrie.MustNodeIterator(nil))
 	count := 0

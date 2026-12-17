@@ -441,12 +441,6 @@ web3._extend({
 			inputFormatter:[null, null],
 		}),
 		new web3._extend.Method({
-			name: 'getAccessibleState',
-			call: 'debug_getAccessibleState',
-			params: 2,
-			inputFormatter:[web3._extend.formatters.inputBlockNumberFormatter, web3._extend.formatters.inputBlockNumberFormatter],
-		}),
-		new web3._extend.Method({
 			name: 'dbGet',
 			call: 'debug_dbGet',
 			params: 1
@@ -459,16 +453,6 @@ web3._extend({
 		new web3._extend.Method({
 			name: 'dbAncients',
 			call: 'debug_dbAncients',
-			params: 0
-		}),
-		new web3._extend.Method({
-			name: 'setTrieFlushInterval',
-			call: 'debug_setTrieFlushInterval',
-			params: 1
-		}),
-		new web3._extend.Method({
-			name: 'getTrieFlushInterval',
-			call: 'debug_getTrieFlushInterval',
 			params: 0
 		}),
 		new web3._extend.Method({

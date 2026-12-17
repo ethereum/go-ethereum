@@ -124,7 +124,6 @@ func (api *API) Call(ctx context.Context, args CallArgs, kinds Outputs, block *r
 	if err != nil {
 		return nil, err
 	}
-	defer env.release()
 	if err := env.applyOverrides(api.backend.ChainConfig(), stateOverrides, blockOverrides); err != nil {
 		return nil, err
 	}
@@ -147,7 +146,6 @@ func (api *API) CallMany(ctx context.Context, calls CallManyArgs, block *rpc.Blo
 	if err != nil {
 		return nil, err
 	}
-	defer env.release()
 	if err := env.applyOverrides(api.backend.ChainConfig(), stateOverrides, blockOverrides); err != nil {
 		return nil, err
 	}
@@ -181,11 +179,10 @@ func (api *API) RawTransaction(ctx context.Context, input hexutil.Bytes, kinds O
 	if err != nil {
 		return nil, err
 	}
-	st, release, err := api.backend.StateAtBlock(ctx, block, nil, true, false)
+	st, err := api.backend.StateAtBlock(ctx, block)
 	if err != nil {
 		return nil, stateError(err)
 	}
-	defer release()
 	if err := api.checkGasCap(tx.Gas()); err != nil {
 		return nil, err
 	}
@@ -436,7 +433,6 @@ type callEnv struct {
 	state       *state.StateDB
 	vmctx       vm.BlockContext
 	precompiles vm.PrecompiledContracts // nil unless state overrides replaced them
-	release     tracers.StateReleaseFunc
 }
 
 // blockByNumberOrHash selects a block by number, tag or hash. The pending
@@ -458,7 +454,7 @@ func (api *API) blockByNumberOrHash(ctx context.Context, selector rpc.BlockNumbe
 }
 
 // newCallEnv selects a block by number, tag or hash, latest by default, and
-// returns its post-state and block environment. The caller releases the state.
+// returns its post-state and block environment.
 func (api *API) newCallEnv(ctx context.Context, selector *rpc.BlockNumberOrHash) (*callEnv, error) {
 	sel := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 	if selector != nil {
@@ -468,13 +464,15 @@ func (api *API) newCallEnv(ctx context.Context, selector *rpc.BlockNumberOrHash)
 	if err != nil {
 		return nil, err
 	}
-	release := tracers.StateReleaseFunc(func() {})
 	if st == nil {
-		if st, release, err = api.backend.StateAtBlock(ctx, block, nil, true, false); err != nil {
+		if st, err = api.backend.StateAtBlock(ctx, block); err != nil {
 			return nil, stateError(err)
 		}
 	}
-	return &callEnv{state: st, vmctx: core.NewEVMBlockContext(block.Header(), api.chainContext(ctx), nil), release: release}, nil
+	return &callEnv{
+		state: st,
+		vmctx: core.NewEVMBlockContext(block.Header(), api.chainContext(ctx), nil),
+	}, nil
 }
 
 // applyOverrides applies the optional overrides as eth_call does: block
@@ -642,11 +640,10 @@ func (api *API) transaction(ctx context.Context, hash common.Hash, kinds Outputs
 	}
 	// Preceding transactions only build the target's pre-state, so they run
 	// without tracer hooks.
-	tx, vmctx, st, release, err := api.backend.StateAtTransaction(ctx, block, int(index))
+	tx, vmctx, st, err := api.backend.StateAtTransaction(ctx, block, int(index))
 	if err != nil {
 		return nil, nil, 0, stateError(err)
 	}
-	defer release()
 	msg, err := core.TransactionToMessage(tx, types.MakeSigner(api.backend.ChainConfig(), block.Number(), block.Time()), block.BaseFee())
 	if err != nil {
 		return nil, nil, 0, err
@@ -666,11 +663,10 @@ func (api *API) replayBlock(ctx context.Context, block *types.Block, kinds Outpu
 	if len(block.Transactions()) == 0 {
 		return results, nil
 	}
-	_, vmctx, st, release, err := api.backend.StateAtTransaction(ctx, block, 0)
+	_, vmctx, st, err := api.backend.StateAtTransaction(ctx, block, 0)
 	if err != nil {
 		return nil, stateError(err)
 	}
-	defer release()
 	for i, tx := range block.Transactions() {
 		msg, err := core.TransactionToMessage(tx, types.MakeSigner(api.backend.ChainConfig(), block.Number(), block.Time()), block.BaseFee())
 		if err != nil {

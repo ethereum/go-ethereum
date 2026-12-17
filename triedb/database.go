@@ -17,15 +17,10 @@
 package triedb
 
 import (
-	"errors"
-
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/ethdb"
-	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/trie/trienode"
 	"github.com/ethereum/go-ethereum/triedb/database"
-	"github.com/ethereum/go-ethereum/triedb/hashdb"
 	"github.com/ethereum/go-ethereum/triedb/pathdb"
 )
 
@@ -33,87 +28,38 @@ import (
 type Config struct {
 	Preimages bool           // Flag whether the preimage of node key is recorded
 	IsPBT     bool           // Flag whether the db is holding an EIP-8297 partitioned binary tree
-	HashDB    *hashdb.Config // Configs for hash-based scheme
-	PathDB    *pathdb.Config // Configs for experimental path-based scheme
+	PathDB    *pathdb.Config // Path database settings, nil uses pathdb.Defaults
 }
 
-// HashDefaults represents a config for using hash-based scheme with
-// default settings.
-var HashDefaults = &Config{
-	Preimages: false,
-	HashDB:    hashdb.Defaults,
-}
-
-// backend defines the methods needed to access/update trie nodes in different
-// state scheme.
-type backend interface {
-	// NodeReader returns a reader for accessing trie nodes within the specified state.
-	// An error will be returned if the specified state is not available.
-	NodeReader(root common.Hash) (database.NodeReader, error)
-
-	// StateReader returns a reader for accessing flat states within the specified
-	// state. An error will be returned if the specified state is not available.
-	StateReader(root common.Hash) (database.StateReader, error)
-
-	// Size returns the current storage size of the diff layers on top of the
-	// disk layer and the storage size of the nodes cached in the disk layer.
-	//
-	// For hash scheme, there is no differentiation between diff layer nodes
-	// and dirty disk layer nodes, so both are merged into the second return.
-	Size() (common.StorageSize, common.StorageSize)
-
-	// Commit writes all relevant trie nodes belonging to the specified state
-	// to disk. Report specifies whether logs will be displayed in info level.
-	Commit(root common.Hash, report bool) error
-
-	// Close closes the trie database backend and releases all held resources.
-	Close() error
-}
-
-// Database is the wrapper of the underlying backend which is shared by different
-// types of node backend as an entrypoint. It's responsible for all interactions
-// relevant with trie nodes and node preimages.
+// Database manages trie nodes, flat state and optional key preimages.
 type Database struct {
 	disk      ethdb.Database
-	config    *Config        // Configuration for trie database
-	preimages *preimageStore // The store for caching preimages
-	backend   backend        // The backend for managing trie nodes
+	isPBT     bool
+	preimages *preimageStore
+	backend   *pathdb.Database
 }
 
-// NewDatabase initializes the trie database with default settings, note
-// the legacy hash-based scheme is used by default.
+// NewDatabase opens the path database. A nil config uses the MPT defaults.
 func NewDatabase(diskdb ethdb.Database, config *Config) *Database {
-	// Sanitize the config and use the default one if it's not specified.
 	if config == nil {
-		config = HashDefaults
-	}
-	var preimages *preimageStore
-	if config.Preimages {
-		preimages = newPreimageStore(diskdb)
+		config = new(Config)
 	}
 	db := &Database{
-		disk:      diskdb,
-		config:    config,
-		preimages: preimages,
+		disk:  diskdb,
+		isPBT: config.IsPBT,
 	}
-	if config.HashDB != nil && config.PathDB != nil {
-		log.Crit("Both 'hash' and 'path' mode are configured")
-	}
-	if config.IsPBT && config.PathDB == nil {
-		log.Crit("The partitioned binary tree requires the 'path' mode")
+	if config.Preimages {
+		db.preimages = newPreimageStore(diskdb)
 	}
 	if config.IsPBT {
 		db.backend = pathdb.NewPBT(diskdb, config.PathDB)
-	} else if config.PathDB != nil {
-		db.backend = pathdb.New(diskdb, config.PathDB)
 	} else {
-		db.backend = hashdb.New(diskdb, config.HashDB)
+		db.backend = pathdb.New(diskdb, config.PathDB)
 	}
 	return db
 }
 
-// NodeReader returns a reader for accessing trie nodes within the specified state.
-// An error will be returned if the specified state is not available.
+// NodeReader returns a reader for the given state or an error if it is unavailable.
 func (db *Database) NodeReader(blockRoot common.Hash) (database.NodeReader, error) {
 	return db.backend.NodeReader(blockRoot)
 }
@@ -127,20 +73,12 @@ func (db *Database) StateReader(blockRoot common.Hash) (database.StateReader, er
 
 // HistoricStateReader constructs a reader for accessing the requested historic state.
 func (db *Database) HistoricStateReader(root common.Hash) (*pathdb.HistoricalStateReader, error) {
-	pdb, ok := db.backend.(*pathdb.Database)
-	if !ok {
-		return nil, errors.New("not supported")
-	}
-	return pdb.HistoricReader(root)
+	return db.backend.HistoricReader(root)
 }
 
 // HistoricNodeReader constructs a reader for accessing the historical trie node.
 func (db *Database) HistoricNodeReader(root common.Hash) (*pathdb.HistoricalNodeReader, error) {
-	pdb, ok := db.backend.(*pathdb.Database)
-	if !ok {
-		return nil, errors.New("not supported")
-	}
-	return pdb.HistoricNodeReader(root)
+	return db.backend.HistoricNodeReader(root)
 }
 
 // Update performs a state transition by committing dirty nodes contained in the
@@ -154,18 +92,10 @@ func (db *Database) Update(root common.Hash, parent common.Hash, block uint64, n
 	if db.preimages != nil {
 		db.preimages.commit(false)
 	}
-	switch b := db.backend.(type) {
-	case *hashdb.Database:
-		return b.Update(root, parent, block, nodes)
-	case *pathdb.Database:
-		return b.Update(root, parent, block, nodes, states.internal())
-	}
-	return errors.New("unknown backend")
+	return db.backend.Update(root, parent, block, nodes, states.internal())
 }
 
-// Commit iterates over all the children of a particular node, writes them out
-// to disk. As a side effect, all pre-images accumulated up to this point are
-// also written.
+// Commit persists the specified state and all accumulated preimages.
 func (db *Database) Commit(root common.Hash, report bool) error {
 	if db.preimages != nil {
 		db.preimages.commit(true)
@@ -186,14 +116,6 @@ func (db *Database) Size() (common.StorageSize, common.StorageSize, common.Stora
 		preimages = db.preimages.size()
 	}
 	return diffs, nodes, preimages
-}
-
-// Scheme returns the node scheme used in the database.
-func (db *Database) Scheme() string {
-	if db.config.PathDB != nil {
-		return rawdb.PathScheme
-	}
-	return rawdb.HashScheme
 }
 
 // Close flushes the dangling preimages to disk and closes the trie database.
@@ -232,158 +154,67 @@ func (db *Database) PreimageEnabled() bool {
 	return db.preimages != nil
 }
 
-// Cap iteratively flushes old but still referenced trie nodes until the total
-// memory usage goes below the given threshold. The held pre-images accumulated
-// up to this point will be flushed in case the size exceeds the threshold.
-//
-// It's only supported by hash-based database and will return an error for others.
-func (db *Database) Cap(limit common.StorageSize) error {
-	hdb, ok := db.backend.(*hashdb.Database)
-	if !ok {
-		return errors.New("not supported")
-	}
-	if db.preimages != nil {
-		db.preimages.commit(false)
-	}
-	return hdb.Cap(limit)
-}
-
-// Reference adds a new reference from a parent node to a child node. This function
-// is used to add reference between internal trie node and external node(e.g. storage
-// trie root), all internal trie nodes are referenced together by database itself.
-//
-// It's only supported by hash-based database and will return an error for others.
-func (db *Database) Reference(root common.Hash, parent common.Hash) error {
-	hdb, ok := db.backend.(*hashdb.Database)
-	if !ok {
-		return errors.New("not supported")
-	}
-	hdb.Reference(root, parent)
-	return nil
-}
-
-// Dereference removes an existing reference from a root node. It's only
-// supported by hash-based database and will return an error for others.
-func (db *Database) Dereference(root common.Hash) error {
-	hdb, ok := db.backend.(*hashdb.Database)
-	if !ok {
-		return errors.New("not supported")
-	}
-	hdb.Dereference(root)
-	return nil
-}
-
-// Recover rollbacks the database to a specified historical point. The state is
-// supported as the rollback destination only if it's canonical state and the
-// corresponding trie histories are existent. It's only supported by path-based
-// database and will return an error for others.
+// Recover rolls back the database to a canonical state with retained history.
 func (db *Database) Recover(target common.Hash) error {
-	pdb, ok := db.backend.(*pathdb.Database)
-	if !ok {
-		return errors.New("not supported")
-	}
-	return pdb.Recover(target)
+	return db.backend.Recover(target)
 }
 
-// Recoverable returns the indicator if the specified state is enabled to be
-// recovered. It's only supported by path-based database and will return an
-// error for others.
-func (db *Database) Recoverable(root common.Hash) (bool, error) {
-	pdb, ok := db.backend.(*pathdb.Database)
-	if !ok {
-		return false, errors.New("not supported")
-	}
-	return pdb.Recoverable(root), nil
+// Recoverable reports whether the database can roll back to root.
+func (db *Database) Recoverable(root common.Hash) bool {
+	return db.backend.Recoverable(root)
 }
 
-// Disable deactivates the database and invalidates all available state layers
-// as stale to prevent access to the persistent state, which is in the syncing
-// stage.
-//
-// It's only supported by path-based database and will return an error for others.
+// Disable invalidates all state layers while snap sync populates the database.
 func (db *Database) Disable() error {
-	pdb, ok := db.backend.(*pathdb.Database)
-	if !ok {
-		return errors.New("not supported")
-	}
-	return pdb.Disable()
+	return db.backend.Disable()
 }
 
 // Enable activates database and resets the state tree with the provided persistent
 // state root once the state sync is finished.
 func (db *Database) Enable(root common.Hash) error {
-	pdb, ok := db.backend.(*pathdb.Database)
-	if !ok {
-		return errors.New("not supported")
-	}
-	return pdb.Enable(root)
+	return db.backend.Enable(root)
 }
 
 // AdoptSyncedState activates the database after a snap/2 sync and adopts the
 // flat state populated during sync as-is, skipping regeneration.
 func (db *Database) AdoptSyncedState(root common.Hash) error {
-	pdb, ok := db.backend.(*pathdb.Database)
-	if !ok {
-		return errors.New("not supported")
-	}
-	return pdb.AdoptSyncedState(root)
+	return db.backend.AdoptSyncedState(root)
 }
 
 // Journal commits an entire diff hierarchy to disk into a single journal entry.
 // This is meant to be used during shutdown to persist the snapshot without
-// flattening everything down (bad for reorgs). It's only supported by path-based
-// database and will return an error for others.
+// flattening everything down.
 func (db *Database) Journal(root common.Hash) error {
-	pdb, ok := db.backend.(*pathdb.Database)
-	if !ok {
-		return errors.New("not supported")
-	}
-	return pdb.Journal(root)
+	return db.backend.Journal(root)
 }
 
 // VerifyState traverses the flat states specified by the given state root and
 // ensures they are matched with each other.
 func (db *Database) VerifyState(root common.Hash) error {
-	pdb, ok := db.backend.(*pathdb.Database)
-	if !ok {
-		return errors.New("not supported")
-	}
-	return pdb.VerifyState(root)
+	return db.backend.VerifyState(root)
 }
 
 // AccountIterator creates a new account iterator for the specified root hash and
 // seeks to a starting account hash.
 func (db *Database) AccountIterator(root common.Hash, seek common.Hash) (pathdb.AccountIterator, error) {
-	pdb, ok := db.backend.(*pathdb.Database)
-	if !ok {
-		return nil, errors.New("not supported")
-	}
-	return pdb.AccountIterator(root, seek)
+	return db.backend.AccountIterator(root, seek)
 }
 
 // StorageIterator creates a new storage iterator for the specified root hash and
 // account. The iterator will be move to the specific start position.
 func (db *Database) StorageIterator(root common.Hash, account common.Hash, seek common.Hash) (pathdb.StorageIterator, error) {
-	pdb, ok := db.backend.(*pathdb.Database)
-	if !ok {
-		return nil, errors.New("not supported")
-	}
-	return pdb.StorageIterator(root, account, seek)
+	return db.backend.StorageIterator(root, account, seek)
 }
 
 // IndexProgress returns the indexing progress made so far. It provides the
 // number of states that remain unindexed.
 func (db *Database) IndexProgress() (uint64, uint64, error) {
-	pdb, ok := db.backend.(*pathdb.Database)
-	if !ok {
-		return 0, 0, errors.New("not supported")
-	}
-	return pdb.IndexProgress()
+	return db.backend.IndexProgress()
 }
 
 // IsPBT returns the indicator if the database is holding a partitioned binary tree.
 func (db *Database) IsPBT() bool {
-	return db.config.IsPBT
+	return db.isPBT
 }
 
 // Disk returns the underlying disk database.
@@ -393,9 +224,5 @@ func (db *Database) Disk() ethdb.Database {
 
 // SnapshotCompleted returns the indicator if the snapshot is completed.
 func (db *Database) SnapshotCompleted() bool {
-	pdb, ok := db.backend.(*pathdb.Database)
-	if !ok {
-		return false
-	}
-	return pdb.SnapshotCompleted()
+	return db.backend.SnapshotCompleted()
 }

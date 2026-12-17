@@ -30,6 +30,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/triedb/database"
 )
 
 // newAccessorChain generates blocks with a transfer per transaction and
@@ -78,11 +79,10 @@ func TestStateAtTransactionDAOFork(t *testing.T) {
 	}
 	eth, blocks := newAccessorChain(t, genesis, ethash.NewFaker(), 1)
 
-	_, _, statedb, release, err := eth.stateAtTransaction(context.Background(), blocks[0], 0)
+	_, _, statedb, err := eth.stateAtTransaction(context.Background(), blocks[0], 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer release()
 	if have := statedb.GetBalance(params.DAORefundContract); have.Uint64() != 1 {
 		t.Errorf("refund contract balance: have %v, want 1", have)
 	}
@@ -101,13 +101,12 @@ func TestStateAtTransactionCancelled(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, _, _, _, err := eth.stateAtTransaction(ctx, blocks[0], 1); !errors.Is(err, context.Canceled) {
+	if _, _, _, err := eth.stateAtTransaction(ctx, blocks[0], 1); !errors.Is(err, context.Canceled) {
 		t.Fatalf("have %v, want %v", err, context.Canceled)
 	}
 }
 
-// The regenerated state of a block off the canonical chain re-executes its own
-// ancestry rather than the canonical blocks of the same numbers.
+// An evicted side chain state cannot be reconstructed from canonical history.
 func TestStateAtBlockSideChain(t *testing.T) {
 	var (
 		engine  = ethash.NewFaker()
@@ -123,7 +122,7 @@ func TestStateAtBlockSideChain(t *testing.T) {
 		b.SetCoinbase(common.Address{0xaa})
 	})
 	db := rawdb.NewMemoryDatabase()
-	chain, err := core.NewBlockChain(db, genesis, engine, core.DefaultConfig().WithStateScheme(rawdb.HashScheme))
+	chain, err := core.NewBlockChain(db, genesis, engine, core.DefaultConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,13 +140,7 @@ func TestStateAtBlockSideChain(t *testing.T) {
 		t.Fatal("side block is canonical or has its state")
 	}
 	eth := &Ethereum{blockchain: chain, chainDb: db}
-	statedb, release, err := eth.stateAtBlock(context.Background(), target, nil, true, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer release()
-	rules := genesis.Config.Rules(target.Number(), false, target.Time())
-	if have, want := statedb.IntermediateRoot(rules), target.Root(); have != want {
-		t.Errorf("state root: have %x, want %x", have, want)
+	if _, err := eth.stateAtBlock(context.Background(), target); !errors.Is(err, database.ErrStateUnavailable) {
+		t.Fatalf("evicted side chain state: have %v, want %v", err, database.ErrStateUnavailable)
 	}
 }

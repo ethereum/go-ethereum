@@ -474,7 +474,7 @@ func (s *stateObject) commit() (*AccountUpdate, *trienode.NodeSet, error) {
 	}
 	// The storage trie root is omitted, as it has already been updated in the
 	// previous updateRoot step.
-	_, nodes := s.trie.Commit(false)
+	_, nodes := s.trie.Commit()
 	s.origin = s.data.Copy()
 	return op, nodes, nil
 }

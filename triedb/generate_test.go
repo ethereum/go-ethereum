@@ -78,7 +78,7 @@ func computeStorageRootFromSlots(slots []testSlot) common.Hash {
 
 func TestGenerateTrieEmpty(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
-	if _, err := GenerateTrie(db, rawdb.HashScheme, types.EmptyRootHash, nil); err != nil {
+	if _, err := GenerateTrie(db, types.EmptyRootHash, nil); err != nil {
 		t.Fatalf("GenerateTrie on empty state failed: %v", err)
 	}
 }
@@ -111,7 +111,7 @@ func TestGenerateTrieAccountsOnly(t *testing.T) {
 	}
 	root := buildExpectedRoot(t, accounts)
 
-	if _, err := GenerateTrie(db, rawdb.HashScheme, root, nil); err != nil {
+	if _, err := GenerateTrie(db, root, nil); err != nil {
 		t.Fatalf("GenerateTrie failed: %v", err)
 	}
 }
@@ -146,23 +146,17 @@ func TestGenerateTrieWithStorage(t *testing.T) {
 	}
 	root := buildExpectedRoot(t, accounts)
 
-	for _, scheme := range []string{rawdb.HashScheme, rawdb.PathScheme} {
-		t.Run(scheme, func(t *testing.T) {
-			db := rawdb.NewMemoryDatabase()
-			for _, a := range accounts {
-				rawdb.WriteAccountSnapshot(db, a.hash, types.SlimAccountRLP(a.account))
-				for _, s := range a.storage {
-					rawdb.WriteStorageSnapshot(db, a.hash, s.hash, s.value)
-				}
-			}
-			if _, err := GenerateTrie(db, scheme, root, nil); err != nil {
-				t.Fatalf("GenerateTrie failed: %v", err)
-			}
-			if scheme == rawdb.PathScheme {
-				assertCanonicalNodes(t, db, accounts)
-			}
-		})
+	db := rawdb.NewMemoryDatabase()
+	for _, a := range accounts {
+		rawdb.WriteAccountSnapshot(db, a.hash, types.SlimAccountRLP(a.account))
+		for _, s := range a.storage {
+			rawdb.WriteStorageSnapshot(db, a.hash, s.hash, s.value)
+		}
 	}
+	if _, err := GenerateTrie(db, root, nil); err != nil {
+		t.Fatalf("GenerateTrie failed: %v", err)
+	}
+	assertCanonicalNodes(t, db, accounts)
 }
 
 func TestGenerateTrieRootMismatch(t *testing.T) {
@@ -177,7 +171,7 @@ func TestGenerateTrieRootMismatch(t *testing.T) {
 	rawdb.WriteAccountSnapshot(db, common.HexToHash("0x01"), types.SlimAccountRLP(acct))
 
 	wrongRoot := common.HexToHash("0xdeadbeef")
-	_, err := GenerateTrie(db, rawdb.HashScheme, wrongRoot, nil)
+	_, err := GenerateTrie(db, wrongRoot, nil)
 	if err == nil {
 		t.Fatal("expected error for root mismatch, got nil")
 	}
@@ -215,40 +209,34 @@ func TestGenerateTrieFixesStaleRoots(t *testing.T) {
 	// Expected state root with all Roots correct.
 	expectedRoot := buildExpectedRoot(t, accounts)
 
-	for _, scheme := range []string{rawdb.HashScheme, rawdb.PathScheme} {
-		t.Run(scheme, func(t *testing.T) {
-			db := rawdb.NewMemoryDatabase()
+	db := rawdb.NewMemoryDatabase()
 
-			// Write flat state. Storage-bearing accounts rotate through three
-			// on-disk Root states that GenerateTrie's pre-pass must all bring
-			// into alignment:
-			//   - stale non-empty Root
-			//   - stale empty Root
-			//   - correct Root
-			for i, a := range accounts {
-				for _, s := range a.storage {
-					rawdb.WriteStorageSnapshot(db, a.hash, s.hash, s.value)
-				}
-				onDisk := a.account
-				if len(a.storage) > 0 {
-					switch i % 3 {
-					case 0:
-						onDisk.Root = common.BytesToHash([]byte{byte(i), 0xde, 0xad})
-					case 1:
-						onDisk.Root = types.EmptyRootHash
-					}
-				}
-				rawdb.WriteAccountSnapshot(db, a.hash, types.SlimAccountRLP(onDisk))
+	// Write flat state. Storage-bearing accounts rotate through three
+	// on-disk Root states that GenerateTrie's pre-pass must all bring
+	// into alignment:
+	//   - stale non-empty Root
+	//   - stale empty Root
+	//   - correct Root
+	for i, a := range accounts {
+		for _, s := range a.storage {
+			rawdb.WriteStorageSnapshot(db, a.hash, s.hash, s.value)
+		}
+		onDisk := a.account
+		if len(a.storage) > 0 {
+			switch i % 3 {
+			case 0:
+				onDisk.Root = common.BytesToHash([]byte{byte(i), 0xde, 0xad})
+			case 1:
+				onDisk.Root = types.EmptyRootHash
 			}
-
-			if _, err := GenerateTrie(db, scheme, expectedRoot, nil); err != nil {
-				t.Fatalf("GenerateTrie failed: %v", err)
-			}
-			if scheme == rawdb.PathScheme {
-				assertCanonicalNodes(t, db, accounts)
-			}
-		})
+		}
+		rawdb.WriteAccountSnapshot(db, a.hash, types.SlimAccountRLP(onDisk))
 	}
+
+	if _, err := GenerateTrie(db, expectedRoot, nil); err != nil {
+		t.Fatalf("GenerateTrie failed: %v", err)
+	}
+	assertCanonicalNodes(t, db, accounts)
 }
 
 // TestGenerateTrieCancel verifies GenerateTrie respects the cancel channel.
@@ -268,7 +256,7 @@ func TestGenerateTrieCancel(t *testing.T) {
 
 	cancel := make(chan struct{})
 	close(cancel)
-	if _, err := GenerateTrie(db, rawdb.HashScheme, common.Hash{}, cancel); err != ErrCancelled {
+	if _, err := GenerateTrie(db, common.Hash{}, cancel); err != ErrCancelled {
 		t.Fatalf("expected ErrCancelled, got %v", err)
 	}
 }
@@ -353,7 +341,7 @@ func TestGenerateTrieOrphanStorage(t *testing.T) {
 
 	expectedRoot := buildExpectedRoot(t, accounts)
 
-	stats, err := GenerateTrie(db, rawdb.HashScheme, expectedRoot, nil)
+	stats, err := GenerateTrie(db, expectedRoot, nil)
 	if err != nil {
 		t.Fatalf("GenerateTrie with orphan storage failed: %v", err)
 	}
@@ -466,7 +454,7 @@ func TestGenerateTriePathSchemeNodeSet(t *testing.T) {
 			}
 			root := buildExpectedRoot(t, tc.accounts)
 
-			if _, err := GenerateTrie(db, rawdb.PathScheme, root, nil); err != nil {
+			if _, err := GenerateTrie(db, root, nil); err != nil {
 				t.Fatalf("GenerateTrie (path scheme) failed: %v", err)
 			}
 			assertCanonicalNodes(t, db, tc.accounts)
@@ -682,7 +670,7 @@ func TestGenerateTrieBatchFlush(t *testing.T) {
 			g := newTrieGenerator(&peakBatchDB{
 				Database: db,
 				peak:     &peak,
-			}, rawdb.HashScheme)
+			})
 			c := &g.counters
 			ranges := hashRanges(numPartitions)
 			if _, err := g.generatePartition(context.Background(), nil, 0, ranges[0][0], ranges[0][1]); err != nil {

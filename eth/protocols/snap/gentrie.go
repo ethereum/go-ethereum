@@ -25,24 +25,8 @@ import (
 	"github.com/ethereum/go-ethereum/trie"
 )
 
-// genTrie interface is used by the snap syncer to generate merkle tree nodes
-// based on a received batch of states.
-type genTrie interface {
-	// update inserts the state item into generator trie.
-	update(key, value []byte) error
-
-	// delete removes the state item from the generator trie.
-	delete(key []byte) error
-
-	// commit flushes the right boundary nodes if complete flag is true. This
-	// function must be called before flushing the associated database batch.
-	commit(complete bool) common.Hash
-}
-
-// pathTrie is a wrapper over the stackTrie, incorporating numerous additional
-// logics to handle the semi-completed trie and potential leftover dangling
-// nodes in the database. It is utilized for constructing the merkle tree nodes
-// in path mode during the snap sync process.
+// pathTrie generates trie nodes from a range of downloaded leaves, removing
+// stale nodes and excluding incomplete boundaries.
 type pathTrie struct {
 	owner common.Hash     // identifier of trie owner, empty for account trie
 	tr    *trie.StackTrie // underlying raw stack trie
@@ -152,7 +136,7 @@ func (t *pathTrie) onTrieNode(path []byte, hash common.Hash, blob []byte) {
 	}
 }
 
-// write commits the node write to provided database batch in path mode.
+// write commits the node write to the provided database batch.
 func (t *pathTrie) write(path []byte, blob []byte) {
 	if t.owner == (common.Hash{}) {
 		rawdb.WriteAccountTrieNode(t.batch, path, blob)
@@ -195,7 +179,7 @@ func (t *pathTrie) deleteStorageNode(path []byte, inner bool) {
 	rawdb.DeleteStorageTrieNode(t.batch, t.owner, path)
 }
 
-// deleteNode commits the node deletion to provided database batch in path mode.
+// deleteNode commits the node deletion to the provided database batch.
 func (t *pathTrie) deleteNode(path []byte, inner bool) {
 	if t.owner == (common.Hash{}) {
 		t.deleteAccountNode(path, inner)
@@ -204,14 +188,13 @@ func (t *pathTrie) deleteNode(path []byte, inner bool) {
 	}
 }
 
-// update implements genTrie interface, inserting a (key, value) pair into the
-// stack trie.
+// update inserts a key-value pair into the stack trie.
 func (t *pathTrie) update(key, value []byte) error {
 	return t.tr.Update(key, value)
 }
 
-// delete implements genTrie interface, deleting the item from the stack trie.
-func (t *pathTrie) delete(key []byte) error {
+// delete excludes the item from the stack trie.
+func (t *pathTrie) delete(key []byte) {
 	// Commit the trie since the right boundary is incomplete because
 	// of the deleted item. This will implicitly discard the last inserted
 	// item and clean some ancestor trie nodes of the last committed
@@ -235,12 +218,9 @@ func (t *pathTrie) delete(key []byte) error {
 	for i := 0; i <= len(tkey); i++ {
 		t.deleteNode(tkey[:i], false)
 	}
-	return nil
 }
 
-// commit implements genTrie interface, flushing the right boundary if it's
-// considered as complete. Otherwise, the nodes on the right boundary are
-// discarded and cleaned up.
+// commit flushes the right boundary if complete and discards it otherwise.
 //
 // Note, this function must be called before flushing database batch, otherwise,
 // dangling nodes might be left in database.
@@ -289,33 +269,4 @@ func (t *pathTrie) commit(complete bool) common.Hash {
 		t.deleteNode(t.last[:i], false)
 	}
 	return common.Hash{} // the hash is meaningless for incomplete commit
-}
-
-// hashTrie is a wrapper over the stackTrie for implementing genTrie interface.
-type hashTrie struct {
-	tr *trie.StackTrie
-}
-
-// newHashTrie initializes the hash trie.
-func newHashTrie(batch ethdb.Batch) *hashTrie {
-	return &hashTrie{tr: trie.NewStackTrie(func(path []byte, hash common.Hash, blob []byte) {
-		rawdb.WriteLegacyTrieNode(batch, hash, blob)
-	})}
-}
-
-// update implements genTrie interface, inserting a (key, value) pair into
-// the stack trie.
-func (t *hashTrie) update(key, value []byte) error {
-	return t.tr.Update(key, value)
-}
-
-// delete implements genTrie interface, ignoring the state item for deleting.
-func (t *hashTrie) delete(key []byte) error { return nil }
-
-// commit implements genTrie interface, committing the nodes on right boundary.
-func (t *hashTrie) commit(complete bool) common.Hash {
-	if !complete {
-		return common.Hash{} // the hash is meaningless for incomplete commit
-	}
-	return t.tr.Hash() // return hash only if it's claimed as complete
 }

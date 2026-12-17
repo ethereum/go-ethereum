@@ -27,6 +27,7 @@ import (
 	"github.com/ethereum/go-ethereum/trie/pbt"
 	"github.com/ethereum/go-ethereum/trie/trienode"
 	"github.com/ethereum/go-ethereum/triedb"
+	"github.com/ethereum/go-ethereum/triedb/pathdb"
 )
 
 // DatabaseType represents the type of trie backing the state database.
@@ -63,7 +64,7 @@ type Database interface {
 	// OpenStorageTrie opens the storage trie of an account.
 	OpenStorageTrie(stateRoot common.Hash, address common.Address, root common.Hash, trie Trie) (Trie, error)
 
-	// TrieDB returns the underlying trie database for managing trie nodes.
+	// TrieDB returns the underlying trie database, or nil for direct hash access.
 	TrieDB() *triedb.Database
 
 	// Commit flushes all pending writes and finalizes the state transition,
@@ -133,13 +134,9 @@ type Trie interface {
 	// can be used even if the trie doesn't have one.
 	Hash() common.Hash
 
-	// Commit collects all dirty nodes in the trie and replace them with the
-	// corresponding node hash. All collected nodes(including dirty leaves if
-	// collectLeaf is true) will be encapsulated into a nodeset for return.
-	// The returned nodeset can be nil if the trie is clean(nothing to commit).
-	// Once the trie is committed, it's not usable anymore. A new trie must
-	// be created with new root and updated trie database for following usage
-	Commit(collectLeaf bool) (common.Hash, *trienode.NodeSet)
+	// Commit returns the new root and the modified nodes, or a nil node set
+	// if there are no changes. The trie is unusable after Commit.
+	Commit() (common.Hash, *trienode.NodeSet)
 
 	// Witness returns a set containing all trie nodes that have been accessed.
 	// The returned map could be nil if the witness is empty.
@@ -173,11 +170,16 @@ func NewDatabase(tdb *triedb.Database, codedb *CodeDB) Database {
 	return NewMPTDatabase(tdb, codedb)
 }
 
-// NewDatabaseForTesting is similar to NewDatabase, but it initializes the caching
-// db by using an ephemeral memory db with default config for testing.
+// NewDatabaseForTesting creates an ephemeral database without a background
+// snapshot generator. Reads fall back to the trie for uncovered state.
 func NewDatabaseForTesting() Database {
-	db := rawdb.NewMemoryDatabase()
-	return NewDatabase(triedb.NewDatabase(db, nil), NewCodeDB(db))
+	tdb := triedb.NewDatabase(rawdb.NewMemoryDatabase(), &triedb.Config{
+		PathDB: &pathdb.Config{
+			SnapshotNoBuild: true,
+			TrienodeHistory: -1,
+		},
+	})
+	return NewMPTDatabase(tdb, nil)
 }
 
 // mustCopyTrie returns a deep-copied trie.

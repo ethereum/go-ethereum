@@ -32,7 +32,6 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/misc"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core"
-	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -40,13 +39,11 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/keccak"
-	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/trie"
 	"github.com/ethereum/go-ethereum/triedb"
-	"github.com/ethereum/go-ethereum/triedb/pathdb"
 	"github.com/holiman/uint256"
 )
 
@@ -142,7 +139,7 @@ type rejectedTx struct {
 }
 
 // Apply applies a set of transactions to a pre-state
-func (pre *Prestate) Apply(vmConfig vm.Config, chainConfig *params.ChainConfig, txIt txIterator, miningReward int64) (*state.StateDB, *ExecutionResult, []byte, error) {
+func (pre *Prestate) Apply(tdb *triedb.Database, vmConfig vm.Config, chainConfig *params.ChainConfig, txIt txIterator, miningReward int64) (*state.StateDB, *ExecutionResult, []byte, error) {
 	// Capture errors for BLOCKHASH operation, if we haven't been supplied the
 	// required blockhashes
 	var hashError error
@@ -160,15 +157,14 @@ func (pre *Prestate) Apply(vmConfig vm.Config, chainConfig *params.ChainConfig, 
 	var (
 		statedb *state.StateDB
 
-		isPBT       = chainConfig.IsPBT(big.NewInt(int64(pre.Env.Number)), pre.Env.Timestamp)
 		isAmsterdam = chainConfig.IsAmsterdam(big.NewInt(int64(pre.Env.Number)), pre.Env.Timestamp)
 		rules       = chainConfig.Rules(big.NewInt(int64(pre.Env.Number)), pre.Env.Random != nil, pre.Env.Timestamp)
 	)
 	var err error
 	if pre.AllocPath != "" {
-		statedb, err = MakePreStateStreaming(rawdb.NewMemoryDatabase(), pre.AllocPath, isPBT)
+		statedb, err = MakePreStateStreaming(tdb, pre.AllocPath)
 	} else {
-		statedb, err = MakePreState(rawdb.NewMemoryDatabase(), pre.Pre, isPBT)
+		statedb, err = MakePreState(tdb, pre.Pre)
 	}
 	if err != nil {
 		return nil, nil, nil, err
@@ -391,9 +387,9 @@ func (pre *Prestate) Apply(vmConfig vm.Config, chainConfig *params.ChainConfig, 
 		execRs.BlockAccessList = balRLP
 	}
 	// The block access list holds every account and slot the block wrote.
-	if isPBT {
+	if tdb.IsPBT() {
 		for addr, access := range blockAccessList.Accounts {
-			insertPreimages(statedb.Database().TrieDB(), addr, maps.Keys(access.StorageWrites))
+			insertPreimages(tdb, addr, maps.Keys(access.StorageWrites))
 		}
 	}
 
@@ -406,16 +402,6 @@ func (pre *Prestate) Apply(vmConfig vm.Config, chainConfig *params.ChainConfig, 
 	return statedb, execRs, body, nil
 }
 
-// newPrestateTrieDBConfig returns the triedb config used to construct the
-// prestate. PBT mode requires the path-based backend; the legacy hash-based
-// backend cannot decode its nodes.
-func newPrestateTrieDBConfig(isPBT bool) *triedb.Config {
-	if isPBT {
-		return &triedb.Config{Preimages: true, IsPBT: true, PathDB: pathdb.Defaults}
-	}
-	return &triedb.Config{Preimages: true}
-}
-
 // insertPreimages records the hash preimages of addr and slots, which the
 // binary tree does not keep, so that its state can be dumped.
 func insertPreimages(tdb *triedb.Database, addr common.Address, slots iter.Seq[common.Hash]) {
@@ -426,12 +412,11 @@ func insertPreimages(tdb *triedb.Database, addr common.Address, slots iter.Seq[c
 	tdb.InsertPreimage(preimages)
 }
 
-func MakePreState(db ethdb.Database, accounts types.GenesisAlloc, isPBT bool) (*state.StateDB, error) {
-	tdb := triedb.NewDatabase(db, newPrestateTrieDBConfig(isPBT))
+func MakePreState(tdb *triedb.Database, accounts types.GenesisAlloc) (*state.StateDB, error) {
 	sdb := state.NewDatabase(tdb, nil)
 
 	root := types.EmptyRootHash
-	if isPBT {
+	if tdb.IsPBT() {
 		root = types.EmptyBinaryHash
 	}
 	statedb, err := state.New(root, sdb)
@@ -445,7 +430,7 @@ func MakePreState(db ethdb.Database, accounts types.GenesisAlloc, isPBT bool) (*
 		for k, v := range a.Storage {
 			statedb.SetState(addr, k, v)
 		}
-		if isPBT {
+		if tdb.IsPBT() {
 			insertPreimages(tdb, addr, maps.Keys(a.Storage))
 		}
 	}
@@ -464,12 +449,11 @@ func MakePreState(db ethdb.Database, accounts types.GenesisAlloc, isPBT bool) (*
 
 // MakePreStateStreaming is like MakePreState, but decodes the alloc from disk
 // one account at a time so the full map is never held in memory.
-func MakePreStateStreaming(db ethdb.Database, allocPath string, isPBT bool) (*state.StateDB, error) {
-	tdb := triedb.NewDatabase(db, newPrestateTrieDBConfig(isPBT))
+func MakePreStateStreaming(tdb *triedb.Database, allocPath string) (*state.StateDB, error) {
 	sdb := state.NewDatabase(tdb, nil)
 
 	root := types.EmptyRootHash
-	if isPBT {
+	if tdb.IsPBT() {
 		root = types.EmptyBinaryHash
 	}
 	statedb, err := state.New(root, sdb)
@@ -513,7 +497,7 @@ func MakePreStateStreaming(db ethdb.Database, allocPath string, isPBT bool) (*st
 		for k, v := range acct.Storage {
 			statedb.SetState(addr, k, v)
 		}
-		if isPBT {
+		if tdb.IsPBT() {
 			insertPreimages(tdb, addr, maps.Keys(acct.Storage))
 		}
 	}

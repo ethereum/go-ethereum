@@ -19,7 +19,6 @@ package ethapi
 import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/core/rawdb"
 	corestate "github.com/ethereum/go-ethereum/core/state"
 )
 
@@ -55,10 +54,6 @@ type HistoryRetention struct {
 	// StateArchive reports whether state pruning is disabled
 	// (--gcmode=archive).
 	StateArchive bool
-
-	// StateScheme is the state storage scheme in use, either "hash" or
-	// "path".
-	StateScheme string
 }
 
 // Capabilities reports which historical data the node can serve. It is
@@ -185,27 +180,12 @@ func buildCapabilities(headNum uint64, headHash common.Hash, cutoff uint64, ret 
 
 	logs := resource(ret.LogIndexDisabled, ret.LogIndexHistory, cutoff)
 
-	// State availability is determined primarily by gcmode:
-	//
-	//   - full mode:    only the in-memory state window is reachable,
-	//                   regardless of the storage scheme.
-	//   - archive+hash: full state history is reachable.
-	//   - archive+path: honors the configured StateHistory window.
-	var state CapabilityResource
-	switch {
-	case !ret.StateArchive:
-		state = resource(false, corestate.TriesInMemory, 0)
-	case ret.StateScheme == rawdb.HashScheme:
-		state = resource(false, 0, 0)
-	default:
-		state = resource(false, ret.StateHistory, 0)
-	}
-
-	// eth_getProof availability tracks state availability in hash mode and
-	// in path-based full mode. Path-based archive nodes store trie node
-	// history separately from state history.
+	// Full nodes serve recent states. Archive nodes retain state and trie
+	// node history independently.
+	state := resource(false, corestate.TriesInMemory, 0)
 	stateproofs := state
-	if ret.StateArchive && ret.StateScheme == rawdb.PathScheme {
+	if ret.StateArchive {
+		state = resource(false, ret.StateHistory, 0)
 		switch {
 		case ret.TrienodeHistory < 0:
 			stateproofs = resource(false, corestate.TriesInMemory, 0)

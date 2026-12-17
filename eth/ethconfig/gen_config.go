@@ -44,7 +44,6 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		DatabaseEra             string
 		TrieCleanCache          int
 		TrieDirtyCache          int
-		TrieTimeout             time.Duration
 		SnapshotCache           int
 		Preimages               bool
 		FilterLogCacheSize      int
@@ -99,7 +98,6 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.DatabaseEra = c.DatabaseEra
 	enc.TrieCleanCache = c.TrieCleanCache
 	enc.TrieDirtyCache = c.TrieDirtyCache
-	enc.TrieTimeout = c.TrieTimeout
 	enc.SnapshotCache = c.SnapshotCache
 	enc.Preimages = c.Preimages
 	enc.FilterLogCacheSize = c.FilterLogCacheSize
@@ -158,7 +156,6 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		DatabaseEra             *string
 		TrieCleanCache          *int
 		TrieDirtyCache          *int
-		TrieTimeout             *time.Duration
 		SnapshotCache           *int
 		Preimages               *bool
 		FilterLogCacheSize      *int
@@ -269,9 +266,6 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	}
 	if dec.TrieDirtyCache != nil {
 		c.TrieDirtyCache = *dec.TrieDirtyCache
-	}
-	if dec.TrieTimeout != nil {
-		c.TrieTimeout = *dec.TrieTimeout
 	}
 	if dec.SnapshotCache != nil {
 		c.SnapshotCache = *dec.SnapshotCache

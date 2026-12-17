@@ -482,8 +482,9 @@ func newTestBackend(t *testing.T, n int, gspec *core.Genesis, engine consensus.E
 	}
 
 	// Generate blocks for testing
-	db, blocks, receipts := core.GenerateChainWithGenesis(gspec, engine, n+1, generator)
+	_, blocks, receipts := core.GenerateChainWithGenesis(gspec, engine, n+1, generator)
 
+	db := rawdb.NewMemoryDatabase()
 	chain, err := core.NewBlockChain(db, gspec, engine, options)
 	if err != nil {
 		t.Fatalf("failed to create tester chain: %v", err)
@@ -722,7 +723,7 @@ func (b testBackend) HistoryPruningCutoff() uint64 {
 	return bn
 }
 func (b testBackend) HistoryRetention() HistoryRetention {
-	return HistoryRetention{StateScheme: b.chain.TrieDB().Scheme()}
+	return HistoryRetention{}
 }
 
 func TestEstimateGas(t *testing.T) {

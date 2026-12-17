@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with the go-ethereum library. If not, see <http://www.gnu.org/licenses/>.
 
-package core
+package state
 
 import (
 	"errors"
@@ -22,7 +22,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
-	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -32,59 +31,67 @@ import (
 	"github.com/ethereum/go-ethereum/triedb/database"
 )
 
-// chainMakerDB stores trie nodes and contract code by hash so tests can reopen
-// any state generated in the underlying database, including side-chain states.
-type chainMakerDB struct {
+// HashDatabase stores trie nodes and contract code by hash for chain generation
+// and witness execution. Generated side chains can reopen any previous root.
+type HashDatabase struct {
 	disk  ethdb.KeyValueStore
 	isPBT bool
 }
 
-func newChainMakerDB(disk ethdb.KeyValueStore, isPBT bool) *chainMakerDB {
-	return &chainMakerDB{disk: disk, isPBT: isPBT}
-}
-
-func (db *chainMakerDB) Type() state.DatabaseType {
-	if db.isPBT {
-		return state.TypePBT
+// NewHashDatabase wraps a temporary key-value store without a trie cache or
+// garbage collection. The caller owns the store.
+func NewHashDatabase(disk ethdb.KeyValueStore, isPBT bool) *HashDatabase {
+	return &HashDatabase{
+		disk:  disk,
+		isPBT: isPBT,
 	}
-	return state.TypeMPT
 }
 
-func (db *chainMakerDB) Reader(root common.Hash) (state.Reader, error) {
+func (db *HashDatabase) Type() DatabaseType {
+	if db.isPBT {
+		return TypePBT
+	}
+	return TypeMPT
+}
+
+func (db *HashDatabase) Reader(root common.Hash) (Reader, error) {
 	var (
-		r   state.StateReader
+		r   StateReader
 		err error
 	)
 	if db.isPBT {
-		r, err = state.NewPBTTrieReader(root, db)
+		r, err = NewPBTTrieReader(root, db)
 	} else {
-		r, err = state.NewMPTTrieReader(root, db)
+		r, err = NewMPTTrieReader(root, db)
 	}
 	if err != nil {
 		return nil, err
 	}
-	return &chainMakerStateReader{StateReader: r, disk: db.disk}, nil
+	return &hashReader{
+		StateReader: r,
+		disk:        db.disk,
+	}, nil
 }
 
-func (db *chainMakerDB) Iteratee(root common.Hash) (state.Iteratee, error) {
+func (db *HashDatabase) Iteratee(root common.Hash) (Iteratee, error) {
 	if db.isPBT {
-		return chainMakerPBTIteratee{}, nil
+		return hashPBTIteratee{}, nil
 	}
-	return state.NewMPTTrieIteratee(root, db), nil
+	return NewMPTTrieIteratee(root, db), nil
 }
 
-type chainMakerPBTIteratee struct{}
+type hashPBTIteratee struct{}
 
-func (chainMakerPBTIteratee) NewAccountIterator(common.Hash) (state.AccountIterator, error) {
-	return nil, errors.New("account iteration is unavailable for the chain maker PBT")
+func (hashPBTIteratee) NewAccountIterator(common.Hash) (AccountIterator, error) {
+	return nil, errors.New("account iteration is unavailable for hash-keyed PBT state")
 }
 
-func (chainMakerPBTIteratee) NewStorageIterator(common.Hash, common.Hash) (state.StorageIterator, error) {
-	// The chain maker's PBT has no flat storage entries to iterate.
-	return state.NewEmptyStorageIterator(), nil
+func (hashPBTIteratee) NewStorageIterator(common.Hash, common.Hash) (StorageIterator, error) {
+	// There are no separate storage entries in the PBT.
+	return NewEmptyStorageIterator(), nil
 }
 
-func (db *chainMakerDB) OpenTrie(root common.Hash) (state.Trie, error) {
+func (db *HashDatabase) OpenTrie(root common.Hash) (Trie, error) {
 	if db.isPBT {
 		tr, err := pbt.New(root, db)
 		if err != nil {
@@ -99,7 +106,7 @@ func (db *chainMakerDB) OpenTrie(root common.Hash) (state.Trie, error) {
 	return tr, nil
 }
 
-func (db *chainMakerDB) OpenStorageTrie(stateRoot common.Hash, addr common.Address, root common.Hash, self state.Trie) (state.Trie, error) {
+func (db *HashDatabase) OpenStorageTrie(stateRoot common.Hash, addr common.Address, root common.Hash, self Trie) (Trie, error) {
 	if db.isPBT {
 		return self, nil
 	}
@@ -111,9 +118,9 @@ func (db *chainMakerDB) OpenStorageTrie(stateRoot common.Hash, addr common.Addre
 }
 
 // TrieDB returns nil because all trie nodes are written directly to disk.
-func (db *chainMakerDB) TrieDB() *triedb.Database { return nil }
+func (db *HashDatabase) TrieDB() *triedb.Database { return nil }
 
-func (db *chainMakerDB) Commit(update *state.StateUpdate) error {
+func (db *HashDatabase) Commit(update *StateUpdate) error {
 	if update.Empty() {
 		return nil
 	}
@@ -134,34 +141,36 @@ func (db *chainMakerDB) Commit(update *state.StateUpdate) error {
 	return batch.Write()
 }
 
-func (db *chainMakerDB) NodeReader(root common.Hash) (database.NodeReader, error) {
+// NodeReader opens the root without requiring its descendants to be present.
+// A witness only contains the nodes accessed during execution.
+func (db *HashDatabase) NodeReader(root common.Hash) (database.NodeReader, error) {
 	if root != types.EmptyRootHash && root != types.EmptyBinaryHash && !rawdb.HasLegacyTrieNode(db.disk, root) {
 		return nil, fmt.Errorf("%w: %x", database.ErrStateUnavailable, root)
 	}
-	return &chainMakerTrieReader{disk: db.disk}, nil
+	return &hashNodeReader{disk: db.disk}, nil
 }
 
-type chainMakerTrieReader struct {
+type hashNodeReader struct {
 	disk ethdb.KeyValueReader
 }
 
-func (r *chainMakerTrieReader) Node(_ common.Hash, _ []byte, hash common.Hash) ([]byte, error) {
+func (r *hashNodeReader) Node(_ common.Hash, _ []byte, hash common.Hash) ([]byte, error) {
 	return rawdb.ReadLegacyTrieNode(r.disk, hash), nil
 }
 
-type chainMakerStateReader struct {
-	state.StateReader
+type hashReader struct {
+	StateReader
 	disk ethdb.KeyValueReader
 }
 
-func (r *chainMakerStateReader) Has(addr common.Address, hash common.Hash) bool {
+func (r *hashReader) Has(addr common.Address, hash common.Hash) bool {
 	return r.CodeSize(addr, hash) > 0
 }
 
-func (r *chainMakerStateReader) Code(_ common.Address, hash common.Hash) []byte {
+func (r *hashReader) Code(_ common.Address, hash common.Hash) []byte {
 	return rawdb.ReadCode(r.disk, hash)
 }
 
-func (r *chainMakerStateReader) CodeSize(addr common.Address, hash common.Hash) int {
+func (r *hashReader) CodeSize(addr common.Address, hash common.Hash) int {
 	return len(r.Code(addr, hash))
 }

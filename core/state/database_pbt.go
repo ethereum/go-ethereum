@@ -117,5 +117,5 @@ func (db *PBTDatabase) Commit(update *StateUpdate) error {
 
 // Iteratee returns a flat state iteratee of the given root.
 func (db *PBTDatabase) Iteratee(root common.Hash) (Iteratee, error) {
-	return newStateIteratee(false, root, db.triedb, nil)
+	return newStateIteratee(false, root, db.triedb)
 }

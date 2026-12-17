@@ -17,6 +17,7 @@
 package rawdb
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -25,23 +26,11 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 )
 
-// HashScheme is the legacy hash-based state scheme with which trie nodes are
-// stored in the disk with node hash as the database key. The advantage of this
-// scheme is that different versions of trie nodes can be stored in disk, which
-// is very beneficial for constructing archive nodes. The drawback is it will
-// store different trie nodes on the same path to different locations on the disk
-// with no data locality, and it's unfriendly for designing state pruning.
-//
-// Now this scheme is still kept for backward compatibility, and it will be used
-// for archive node and some other tries(e.g. light trie).
+// HashScheme identifies legacy datadirs that require a resync. Only chain
+// generation and stateless execution still use hash-keyed trie nodes.
 const HashScheme = "hash"
 
-// PathScheme is the new path-based state scheme with which trie nodes are stored
-// in the disk with node path as the database key. This scheme will only store one
-// version of state data in the disk, which means that the state pruning operation
-// is native. At the same time, this scheme will put adjacent trie nodes in the same
-// area of the disk with good data locality property. But this scheme needs to rely
-// on extra state diffs to survive deep reorg.
+// PathScheme stores trie nodes by path and uses state history for deep reorgs.
 const PathScheme = "path"
 
 // ReadAccountTrieNode retrieves the account trie node with the specified node path.
@@ -127,95 +116,41 @@ func WriteLegacyTrieNode(db ethdb.KeyValueWriter, hash common.Hash, node []byte)
 	}
 }
 
-// DeleteLegacyTrieNode deletes the specified legacy trie node from database.
-func DeleteLegacyTrieNode(db ethdb.KeyValueWriter, hash common.Hash) {
-	if err := db.Delete(hash.Bytes()); err != nil {
-		log.Crit("Failed to delete legacy trie node", "err", err)
+// HasTrieNode reports whether the node at owner and path has the requested hash.
+func HasTrieNode(db ethdb.KeyValueReader, owner common.Hash, path []byte, hash common.Hash) bool {
+	return ReadTrieNode(db, owner, path, hash) != nil
+}
+
+// ReadTrieNode retrieves a node by path and verifies its hash. A zero owner
+// selects the account trie, otherwise owner is the account address hash.
+func ReadTrieNode(db ethdb.KeyValueReader, owner common.Hash, path []byte, hash common.Hash) []byte {
+	var blob []byte
+	if owner == (common.Hash{}) {
+		blob = ReadAccountTrieNode(db, path)
+	} else {
+		blob = ReadStorageTrieNode(db, owner, path)
+	}
+	if len(blob) == 0 || crypto.Keccak256Hash(blob) != hash {
+		return nil
+	}
+	return blob
+}
+
+// WriteTrieNode writes the account or storage trie node at the given path.
+func WriteTrieNode(db ethdb.KeyValueWriter, owner common.Hash, path []byte, node []byte) {
+	if owner == (common.Hash{}) {
+		WriteAccountTrieNode(db, path, node)
+	} else {
+		WriteStorageTrieNode(db, owner, path, node)
 	}
 }
 
-// HasTrieNode checks the trie node presence with the provided node info and
-// the associated node hash.
-func HasTrieNode(db ethdb.KeyValueReader, owner common.Hash, path []byte, hash common.Hash, scheme string) bool {
-	switch scheme {
-	case HashScheme:
-		return HasLegacyTrieNode(db, hash)
-	case PathScheme:
-		var blob []byte
-		if owner == (common.Hash{}) {
-			blob = ReadAccountTrieNode(db, path)
-		} else {
-			blob = ReadStorageTrieNode(db, owner, path)
-		}
-		if len(blob) == 0 {
-			return false
-		}
-		return crypto.Keccak256Hash(blob) == hash // exist and match
-	default:
-		panic(fmt.Sprintf("Unknown scheme %v", scheme))
-	}
-}
-
-// ReadTrieNode retrieves the trie node from database with the provided node info
-// and associated node hash.
-func ReadTrieNode(db ethdb.KeyValueReader, owner common.Hash, path []byte, hash common.Hash, scheme string) []byte {
-	switch scheme {
-	case HashScheme:
-		return ReadLegacyTrieNode(db, hash)
-	case PathScheme:
-		var blob []byte
-		if owner == (common.Hash{}) {
-			blob = ReadAccountTrieNode(db, path)
-		} else {
-			blob = ReadStorageTrieNode(db, owner, path)
-		}
-		if len(blob) == 0 {
-			return nil
-		}
-		if crypto.Keccak256Hash(blob) != hash {
-			return nil // exist but not match
-		}
-		return blob
-	default:
-		panic(fmt.Sprintf("Unknown scheme %v", scheme))
-	}
-}
-
-// WriteTrieNode writes the trie node into database with the provided node info.
-//
-// hash-scheme requires the node hash as the identifier.
-// path-scheme requires the node owner and path as the identifier.
-func WriteTrieNode(db ethdb.KeyValueWriter, owner common.Hash, path []byte, hash common.Hash, node []byte, scheme string) {
-	switch scheme {
-	case HashScheme:
-		WriteLegacyTrieNode(db, hash, node)
-	case PathScheme:
-		if owner == (common.Hash{}) {
-			WriteAccountTrieNode(db, path, node)
-		} else {
-			WriteStorageTrieNode(db, owner, path, node)
-		}
-	default:
-		panic(fmt.Sprintf("Unknown scheme %v", scheme))
-	}
-}
-
-// DeleteTrieNode deletes the trie node from database with the provided node info.
-//
-// hash-scheme requires the node hash as the identifier.
-// path-scheme requires the node owner and path as the identifier.
-func DeleteTrieNode(db ethdb.KeyValueWriter, owner common.Hash, path []byte, hash common.Hash, scheme string) {
-	switch scheme {
-	case HashScheme:
-		DeleteLegacyTrieNode(db, hash)
-	case PathScheme:
-		if owner == (common.Hash{}) {
-			DeleteAccountTrieNode(db, path)
-		} else {
-			DeleteStorageTrieNode(db, owner, path)
-		}
-	default:
-		panic(fmt.Sprintf("Unknown scheme %v", scheme))
+// DeleteTrieNode removes the account or storage trie node at the given path.
+func DeleteTrieNode(db ethdb.KeyValueWriter, owner common.Hash, path []byte) {
+	if owner == (common.Hash{}) {
+		DeleteAccountTrieNode(db, path)
+	} else {
+		DeleteStorageTrieNode(db, owner, path)
 	}
 }
 
@@ -241,52 +176,46 @@ func ReadStateScheme(db ethdb.Database) string {
 	if id := ReadPersistentStateID(vdb); id != 0 {
 		return PathScheme
 	}
-	// In a hash-based scheme, the genesis state is consistently stored
-	// on the disk. To assess the scheme of the persistent state, it
-	// suffices to inspect the scheme of the genesis state.
-	header := ReadHeader(db, ReadCanonicalHash(db, 0), 0)
-	if header == nil {
-		return "" // empty datadir
+	// Legacy databases retain the genesis trie unless the allocation was empty.
+	genesis := ReadCanonicalHash(db, 0)
+	if header := ReadHeader(db, genesis, 0); header != nil && HasLegacyTrieNode(db, header.Root) {
+		return HashScheme
 	}
-	if !HasLegacyTrieNode(db, header.Root) {
-		return "" // no state in disk
+	if root := ReadSnapshotRoot(db); root != (common.Hash{}) && HasLegacyTrieNode(db, root) {
+		return HashScheme
 	}
-	return HashScheme
+	// After an unclean shutdown the head trie may have existed only in
+	// memory. Check the recent ancestors across the legacy 128-block window.
+	hash := ReadHeadBlockHash(db)
+	number, ok := ReadHeaderNumber(db, hash)
+	if !ok {
+		return ""
+	}
+	for i := 0; i <= 128 && number > 0; i++ {
+		header := ReadHeader(db, hash, number)
+		if header == nil {
+			break
+		}
+		if HasLegacyTrieNode(db, header.Root) {
+			return HashScheme
+		}
+		hash = header.ParentHash
+		number--
+	}
+	return ""
 }
 
-// ParseStateScheme checks if the specified state scheme is compatible with
-// the stored state.
-//
-//   - If the provided scheme is none, use the scheme consistent with persistent
-//     state, or fallback to path-based scheme if state is empty.
-//
-//   - If the provided scheme is hash, use hash-based scheme or error out if not
-//     compatible with persistent state scheme.
-//
-//   - If the provided scheme is path: use path-based scheme or error out if not
-//     compatible with persistent state scheme.
+// ParseStateScheme validates the requested scheme and rejects legacy hash
+// databases. A nil disk checks only the configuration.
 func ParseStateScheme(provided string, disk ethdb.Database) (string, error) {
-	// If state scheme is not specified, use the scheme consistent
-	// with persistent state, or fallback to hash mode if database
-	// is empty.
-	stored := ReadStateScheme(disk)
-	if provided == "" {
-		if stored == "" {
-			log.Info("State schema set to default", "scheme", "path")
-			return PathScheme, nil // use default scheme for empty database
-		}
-		log.Info("State scheme set to already existing", "scheme", stored)
-		return stored, nil // reuse scheme of persistent scheme
+	if provided == HashScheme {
+		return "", errors.New("hash state scheme is no longer supported, use path instead")
 	}
-	// If state scheme is specified, ensure it's valid.
-	if provided != HashScheme && provided != PathScheme {
-		return "", fmt.Errorf("invalid state scheme %s", provided)
+	if provided != "" && provided != PathScheme {
+		return "", fmt.Errorf("invalid state scheme %q", provided)
 	}
-	// If state scheme is specified, ensure it's compatible with
-	// persistent state.
-	if stored == "" || provided == stored {
-		log.Info("State scheme set by user", "scheme", provided)
-		return provided, nil
+	if disk != nil && ReadStateScheme(disk) == HashScheme {
+		return "", errors.New("hash state database is no longer supported, resync with a new datadir")
 	}
-	return "", fmt.Errorf("incompatible state scheme, stored: %s, provided: %s", stored, provided)
+	return PathScheme, nil
 }

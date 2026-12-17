@@ -45,7 +45,6 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/triedb"
-	"github.com/ethereum/go-ethereum/triedb/hashdb"
 	"github.com/ethereum/go-ethereum/triedb/pathdb"
 )
 
@@ -216,28 +215,26 @@ type btHeaderMarshaling struct {
 	SlotNumber    *math.HexOrDecimal64
 }
 
-func (t *BlockTest) Run(snapshotter bool, scheme string, witness bool, tracer *tracing.Hooks, cfg RunConfig, postCheck func(error, *core.BlockChain)) (result error) {
+func (t *BlockTest) Run(witness bool, tracer *tracing.Hooks, cfg RunConfig, postCheck func(error, *core.BlockChain)) (result error) {
 	t.Rejections = []Rejection{}
 	config, ok := Forks[t.json.Network]
 	if !ok {
 		return UnsupportedForkError{t.json.Network}
 	}
 
-	// import pre accounts & construct test genesis block & state root
-	// Commit genesis state
+	// Build the flat state synchronously so it can be checked after import.
 	var (
 		gspec = genesisFromHeader(config, &t.json.Genesis, t.json.Pre)
 		db    = rawdb.NewMemoryDatabase()
 		tconf = &triedb.Config{
 			Preimages: true,
 			IsPBT:     gspec.IsPBT(),
+			PathDB: &pathdb.Config{
+				NoAsyncGeneration: true,
+				TrienodeHistory:   -1,
+			},
 		}
 	)
-	if scheme == rawdb.PathScheme || tconf.IsPBT {
-		tconf.PathDB = pathdb.Defaults
-	} else {
-		tconf.HashDB = hashdb.Defaults
-	}
 
 	// if ttd is not specified, set an arbitrary huge value
 	if gspec.Config.TerminalTotalDifficulty == nil {
@@ -245,10 +242,10 @@ func (t *BlockTest) Run(snapshotter bool, scheme string, witness bool, tracer *t
 	}
 	triedb := triedb.NewDatabase(db, tconf)
 	gblock, err := gspec.Commit(db, triedb, nil)
+	triedb.Close()
 	if err != nil {
 		return err
 	}
-	triedb.Close() // close the db to prevent memory leak
 
 	if gblock.Hash() != t.json.Genesis.Hash {
 		return fmt.Errorf("genesis block hash doesn't match test: computed=%x, test=%x", gblock.Hash().Bytes()[:6], t.json.Genesis.Hash[:6])
@@ -261,7 +258,6 @@ func (t *BlockTest) Run(snapshotter bool, scheme string, witness bool, tracer *t
 
 	options := &core.BlockChainConfig{
 		TrieCleanLimit: 0,
-		StateScheme:    scheme,
 		Preimages:      true,
 		TxLookupLimit:  -1, // disable tx indexing
 		VmConfig: vm.Config{
@@ -270,10 +266,6 @@ func (t *BlockTest) Run(snapshotter bool, scheme string, witness bool, tracer *t
 		},
 		NoPrecompileCache:       cfg.NoPrecompileCache,
 		StatelessSelfValidation: witness,
-	}
-	if snapshotter {
-		options.SnapshotLimit = 1
-		options.SnapshotWait = true
 	}
 	chain, err := core.NewBlockChain(db, gspec, engine, options)
 	if err != nil {
@@ -301,12 +293,10 @@ func (t *BlockTest) Run(snapshotter bool, scheme string, witness bool, tracer *t
 	if err = validatePostState(t.json.Post, newDB); err != nil {
 		return fmt.Errorf("post state validation failed: %v", err)
 	}
-	// Cross-check the snapshot-to-hash against the trie hash
-	if snapshotter {
-		if chain.Snapshots() != nil {
-			if err := chain.Snapshots().Verify(chain.CurrentBlock().Root); err != nil {
-				return err
-			}
+	// Cross-check the flat state against the MPT root.
+	if !chain.TrieDB().IsPBT() {
+		if err := chain.TrieDB().VerifyState(chain.CurrentBlock().Root); err != nil {
+			return err
 		}
 	}
 	return t.validateImportedHeaders(chain, validBlocks)

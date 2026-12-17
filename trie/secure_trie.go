@@ -323,14 +323,10 @@ func (t *StateTrie) Witness() map[string][]byte {
 	return t.trie.Witness()
 }
 
-// Commit collects all dirty nodes in the trie and replaces them with the
-// corresponding node hash. All collected nodes (including dirty leaves if
-// collectLeaf is true) will be encapsulated into a nodeset for return.
-// The returned nodeset can be nil if the trie is clean (nothing to commit).
-// All cached preimages will be also flushed if preimages recording is enabled.
-// Once the trie is committed, it's not usable anymore. A new trie must
-// be created with new root and updated trie database for following usage
-func (t *StateTrie) Commit(collectLeaf bool) (common.Hash, *trienode.NodeSet) {
+// Commit returns the new root and the modified nodes, or a nil node set
+// if there are no changes. The trie is unusable after Commit.
+// If preimage recording is enabled, Commit flushes cached preimages.
+func (t *StateTrie) Commit() (common.Hash, *trienode.NodeSet) {
 	// Write all the pre-images to the actual disk database
 	if len(t.secKeyCache) > 0 {
 		if t.preimages != nil {
@@ -339,7 +335,7 @@ func (t *StateTrie) Commit(collectLeaf bool) (common.Hash, *trienode.NodeSet) {
 		clear(t.secKeyCache)
 	}
 	// Commit the trie and return its modified nodeset.
-	return t.trie.Commit(collectLeaf)
+	return t.trie.Commit()
 }
 
 // Hash returns the root hash of StateTrie. It does not write to the

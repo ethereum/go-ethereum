@@ -45,11 +45,10 @@ func (api *DebugAPI) ReplayBadBlock(ctx context.Context, hash common.Hash) (map[
 	if parent == nil {
 		return nil, fmt.Errorf("parent block %#x not found", block.ParentHash())
 	}
-	statedb, release, err := api.eth.stateAtBlock(ctx, parent, nil, false, false)
+	statedb, err := api.eth.stateAtBlock(ctx, parent)
 	if err != nil {
 		return nil, fmt.Errorf("parent state unavailable: %w", err)
 	}
-	defer release()
 
 	importState := statedb.Copy() // snapshot before the build replay mutates it
 

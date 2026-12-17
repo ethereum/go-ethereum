@@ -511,7 +511,7 @@ func (t *PartitionedTrie) Hash() common.Hash {
 }
 
 // Commit collects the modified records. The trie is unusable afterwards.
-func (t *PartitionedTrie) Commit(_ bool) (common.Hash, *trienode.NodeSet) {
+func (t *PartitionedTrie) Commit() (common.Hash, *trienode.NodeSet) {
 	var (
 		root = t.Hash()
 		set  = trienode.NewNodeSet(common.Hash{})
