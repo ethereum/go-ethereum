@@ -88,6 +88,12 @@ func (t *txWithKey) UnmarshalJSON(input []byte) error {
 func signUnsignedTransactions(txs []*txWithKey, signer types.Signer) (types.Transactions, error) {
 	var signedTxs []*types.Transaction
 	for i, tx := range txs {
+		// EIP-8141 frame transactions carry an explicit sender and prove its
+		// signature in a PROOF frame instead of an ECDSA signature. Without
+		// a key they pass through below like any signed transaction.
+		if tx.key != nil && tx.tx.Type() == types.FrameTxType {
+			return nil, NewError(ErrorJson, fmt.Errorf("tx %d: frame transaction cannot be signed with secretKey", i))
+		}
 		var (
 			v, r, s = tx.tx.RawSignatureValues()
 			signed  *types.Transaction

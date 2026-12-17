@@ -570,6 +570,12 @@ func (s *StateDB) GetTransientState(addr common.Address, key common.Hash) common
 	return s.transientStorage.Get(addr, key)
 }
 
+// ClearTransientStorage clears the transient storage between the frames of
+// an EIP-8141 frame transaction.
+func (s *StateDB) ClearTransientStorage() {
+	s.transientStorage = newTransientStorage()
+}
+
 // GetPendingDelegation returns the pending EIP-7851 target, or zero if unset.
 func (s *StateDB) GetPendingDelegation(addr common.Address) common.Address {
 	return s.pendingDelegations[addr]
