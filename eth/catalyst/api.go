@@ -412,22 +412,14 @@ func (api *ConsensusAPI) forkchoiceUpdated(ctx context.Context, update engine.Fo
 	}
 
 	// Check finalized and safe against the requested head before applying the update.
-	if err := chain.WaitBlockWrite(ctx, update.FinalizedBlockHash); err != nil {
-		return engine.ForkChoiceResponse{}, engine.GenericServerError.With(err)
-	}
 	finalBlock, err := checkForkchoiceBlock(chain, block, update.FinalizedBlockHash, "final")
 	if err != nil {
 		return engine.STATUS_INVALID, err
-	}
-
-	if err := chain.WaitBlockWrite(ctx, update.SafeBlockHash); err != nil {
-		return engine.ForkChoiceResponse{}, engine.GenericServerError.With(err)
 	}
 	safeBlock, err := checkForkchoiceBlock(chain, block, update.SafeBlockHash, "safe")
 	if err != nil {
 		return engine.STATUS_INVALID, err
 	}
-
 	if moveHead {
 		latestValid, err := chain.SetCanonical(block)
 		if errors.Is(err, core.ErrDeferredBlockWrite) {
@@ -1077,11 +1069,7 @@ func (api *ConsensusAPI) newPayload(ctx context.Context, params engine.Executabl
 	// Stash away the last update to warn the user if the beacon client goes offline
 	api.lastNewPayloadUpdate.Store(time.Now().Unix())
 
-	// On a retry, the block body may be visible before its state is committed.
 	chain := api.eth.BlockChain()
-	if err := chain.WaitBlockWrite(ctx, block.Hash()); err != nil {
-		return engine.PayloadStatusV1{}, engine.GenericServerError.With(err)
-	}
 	if block := chain.GetBlockByHash(params.BlockHash); block != nil {
 		log.Warn("Ignoring already known beacon payload", "number", params.Number, "hash", params.BlockHash, "age", common.PrettyAge(time.Unix(int64(block.Time()), 0)))
 		hash := block.Hash()
@@ -1093,7 +1081,6 @@ func (api *ConsensusAPI) newPayload(ctx context.Context, params engine.Executabl
 	}
 
 	// Wait for the parent before deciding whether to delay this payload.
-	// Leave any sync that might reorg the chain to forkchoiceUpdated.
 	if err := chain.WaitBlockWrite(ctx, block.ParentHash()); err != nil {
 		return engine.PayloadStatusV1{}, engine.GenericServerError.With(fmt.Errorf("waiting for parent of block %s: %w", block.Hash(), err))
 	}
