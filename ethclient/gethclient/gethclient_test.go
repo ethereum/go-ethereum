@@ -528,6 +528,9 @@ func TestOverrideAccountMarshal(t *testing.T) {
 			// is ignored because it makes no difference.
 			StateDiff: map[common.Hash]common.Hash{},
 		},
+		{0xdd}: {
+			MovePrecompileTo: &common.Address{0xee},
+		},
 	}
 
 	marshalled, err := json.MarshalIndent(&om, "", "  ")
@@ -547,6 +550,9 @@ func TestOverrideAccountMarshal(t *testing.T) {
     "code": "0x",
     "balance": "0x0",
     "state": {}
+  },
+  "0xdd00000000000000000000000000000000000000": {
+    "movePrecompileToAddress": "0xee00000000000000000000000000000000000000"
   }
 }`
 
