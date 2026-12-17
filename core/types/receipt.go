@@ -402,7 +402,7 @@ func (r *Receipt) DeriveFields(signer Signer, context DeriveReceiptContext) {
 	r.Type = context.Tx.Type()
 	r.TxHash = context.Tx.Hash()
 	r.GasUsed = context.GasUsed
-	r.EffectiveGasPrice = context.Tx.inner.effectiveGasPrice(new(big.Int), context.BaseFee)
+	r.EffectiveGasPrice = context.Tx.EffectiveGasPrice(context.BaseFee, context.BlobGasPrice)
 
 	// EIP-4844 blob transaction fields
 	if context.Tx.BlobGas() > 0 {

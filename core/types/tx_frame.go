@@ -701,3 +701,39 @@ func FrameTxFeeBudget(maxFee, tip *uint256.Int, maxGas, blobGas uint64, baseFee,
 	}
 	return required.Add(required, priority), gasPrice, true
 }
+
+// EffectiveGasPrice returns the price per gas a transaction pays in a block with
+// the given base fee and blob base fee. For frame transactions it is the
+// GASPRICE of EIP-8141, which deducts the blob fees from the max_fee budget
+// before spreading the remaining tip over max_gas. For every other transaction
+// it is min(gasTipCap + baseFee, gasFeeCap), and blobBaseFee is ignored.
+func (tx *Transaction) EffectiveGasPrice(baseFee, blobBaseFee *big.Int) *big.Int {
+	frametx, ok := tx.inner.(*FrameTx)
+	if !ok || baseFee == nil {
+		return tx.inner.effectiveGasPrice(new(big.Int), baseFee)
+	}
+	base, overflow := uint256.FromBig(baseFee)
+	if overflow {
+		return tx.inner.effectiveGasPrice(new(big.Int), baseFee)
+	}
+	blobBase := new(uint256.Int)
+	if blobBaseFee != nil {
+		if blobBase, overflow = uint256.FromBig(blobBaseFee); overflow {
+			return tx.inner.effectiveGasPrice(new(big.Int), baseFee)
+		}
+	}
+	maxFee, tip := frametx.Fees.MaxFee, frametx.Fees.MaxPriorityFeePerGas
+	if maxFee == nil {
+		maxFee = new(uint256.Int)
+	}
+	if tip == nil {
+		tip = new(uint256.Int)
+	}
+	_, gasPrice, ok := FrameTxFeeBudget(maxFee, tip, frametx.gas(), tx.BlobGas(), base, blobBase)
+	if !ok {
+		// The budget doesn't cover the block's base fees, so the transaction
+		// can't have been included. Fall back to the budget spread over gas.
+		return tx.inner.effectiveGasPrice(new(big.Int), baseFee)
+	}
+	return gasPrice.ToBig()
+}
