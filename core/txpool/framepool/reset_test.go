@@ -37,7 +37,7 @@ import (
 
 // extend creates either branch of a synthetic chain. Every snapshot has a unique
 // root, including competing blocks at the same height.
-func (c *testBlockChain) extend(parent *types.Header, timestamp uint64, change func(*state.StateDB)) *types.Header {
+func (c *testBlockChain) extend(parent *types.Header, timestamp uint64, change func(*state.StateDB), txs ...*types.Transaction) *types.Header {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 	next := types.CopyHeader(parent)
@@ -50,6 +50,7 @@ func (c *testBlockChain) extend(parent *types.Header, timestamp uint64, change f
 		change(statedb)
 	}
 	c.states[next.Root], c.head = statedb, next
+	c.blocks[next.Hash()] = types.NewBlockWithHeader(next).WithBody(types.Body{Transactions: txs})
 	return next
 }
 
@@ -214,26 +215,39 @@ func TestResetExpiry(t *testing.T) {
 	assertFramePoolConsistent(t, pool)
 }
 
-// A reorg changes the head nonce, but does not submit a displaced transaction.
+// A reorg offers the frame transactions of the displaced blocks to the pool
+// again: those the new branch has not included, in block order and no more
+// than the pool has slots. Heads more than 64 blocks apart recover nothing.
 func TestResetReorg(t *testing.T) {
-	pool, chain, other := setupFramePool(t, 10, nil)
-	tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
-	addPoolTx(t, pool, tx, nil)
-	ancestor := chain.CurrentBlock()
-	old := chain.extend(ancestor, 101, func(s *state.StateDB) {
-		s.SetNonce(poolAddress(t, 1), 1, tracing.NonceChangeUnspecified)
-	})
-	pool.Reset(ancestor, old)
-	assertLive(t, pool, tx, false)
-	assertReleased(t, other, poolAddress(t, 1))
-	discover, insert := subscribeEvents(t, pool, 1)
-	pool.Reset(old, chain.extend(ancestor, 102, nil))
-	assertNoEvent(t, discover, "unexpected discovery")
-	assertNoEvent(t, insert, "unexpected re-insertion")
-	assertLive(t, pool, tx, false)
-	addPoolTx(t, pool, tx, nil)
-	assertLive(t, pool, tx, true)
-	assertFramePoolConsistent(t, pool)
+	for _, apart := range []int{64, 65} {
+		t.Run(fmt.Sprint(apart), func(t *testing.T) {
+			pool, chain, _ := setupFramePool(t, 1, nil)
+			included := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
+			displaced := signedPoolTx(t, 2, 0, 0, 20, 2, nil, nil)
+			excess := signedPoolTx(t, 3, 0, 0, 30, 3, nil, nil)
+			ancestor := chain.CurrentBlock()
+			old := chain.extend(ancestor, 101, nil, types.NewTx(&types.LegacyTx{}), included, displaced)
+			for range apart - 1 {
+				old = chain.extend(old, old.Time+1, nil)
+			}
+			old = chain.extend(old, old.Time+1, nil, excess)
+			pool.Reset(ancestor, old)
+			discover, insert := subscribeEvents(t, pool, 4)
+			pool.Reset(old, chain.extend(ancestor, 102, func(s *state.StateDB) {
+				s.SetNonce(poolAddress(t, 1), 1, tracing.NonceChangeUnspecified)
+			}, included))
+			assertLive(t, pool, displaced, apart == 64)
+			assertLive(t, pool, included, false)
+			assertLive(t, pool, excess, false)
+			for _, events := range []chan core.NewTxsEvent{discover, insert} {
+				if apart == 64 && (len(events) == 0 || (<-events).Txs[0] != displaced) {
+					t.Fatal("recovered transaction not announced")
+				}
+				assertNoEvent(t, events, "unexpected event")
+			}
+			assertFramePoolConsistent(t, pool)
+		})
+	}
 }
 
 // A Reset that cannot open the new head state leaves the pool at its last

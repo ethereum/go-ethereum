@@ -23,13 +23,18 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
 )
 
-// Reset revalidates every pending prefix against the new head. Transactions
-// from displaced blocks must be resubmitted. Admissions wait; readers don't.
+// Reset revalidates every pending prefix against the new head, then offers the
+// transactions of displaced blocks to the pool. Admissions wait; readers don't.
 func (p *FramePool) Reset(_, newHead *types.Header) {
+	// Displaced transactions are admitted like new ones, once the simulation
+	// lock is released.
+	var reinject []*types.Transaction
+	defer func() { p.Add(reinject, false) }()
 	p.simLock.Lock()
 	defer p.simLock.Unlock()
 	start := time.Now()
@@ -77,6 +82,8 @@ func (p *FramePool) Reset(_, newHead *types.Header) {
 		results[i], _ = p.simulate(newHead, statedb.Copy(), entry.tx, entry.prefix)
 	}
 	resetresimulatedMeter.Mark(resimulated)
+	// After the simulations, which copy this state: the nonces read stay cached in it.
+	reinject = p.displaced(p.head.Load(), newHead, statedb)
 	baseFee := eip1559.CalcBaseFee(p.chain.Config(), newHead)
 
 	p.lock.Lock()
@@ -125,5 +132,43 @@ func (p *FramePool) Reset(_, newHead *types.Header) {
 	removed := before - len(p.txs)
 	p.lock.Unlock()
 	evictedMeter.Mark(int64(removed))
-	log.Debug("Reset framepool", "head", newHead.Number, "resimulated", resimulated, "removed", removed)
+	log.Debug("Reset framepool", "head", newHead.Number, "resimulated", resimulated, "removed", removed, "displaced", len(reinject))
+}
+
+// displaced returns the frame transactions of the blocks that a reorg from
+// oldHead to newHead takes off the chain, in block order: those whose nonce is
+// their sender's at the new head, and at most one per slot of the pool. Like
+// the other pools it gives up when the heads are more than 64 blocks apart.
+func (p *FramePool) displaced(oldHead, newHead *types.Header, statedb *state.StateDB) []*types.Transaction {
+	oldNum, newNum := oldHead.Number.Uint64(), newHead.Number.Uint64()
+	if oldHead.Hash() == newHead.ParentHash || max(oldNum, newNum)-min(oldNum, newNum) > 64 {
+		return nil
+	}
+	var (
+		blocks []*types.Block
+		rem    = p.chain.GetBlock(oldHead.Hash(), oldNum)
+		add    = p.chain.GetBlock(newHead.Hash(), newNum)
+	)
+	// Step the higher branch down until both meet or a block is missing. The
+	// old branch only passes blocks that are off the new chain.
+	for rem != nil && add != nil && rem.Hash() != add.Hash() {
+		if rem.NumberU64() < add.NumberU64() {
+			add = p.chain.GetBlock(add.ParentHash(), add.NumberU64()-1)
+		} else {
+			blocks = append(blocks, rem)
+			rem = p.chain.GetBlock(rem.ParentHash(), rem.NumberU64()-1)
+		}
+	}
+	var txs []*types.Transaction
+	for _, block := range slices.Backward(blocks) {
+		for _, tx := range block.Transactions() {
+			if tx.Type() != types.FrameTxType || tx.Nonce() != statedb.GetNonce(*tx.FrameSender()) {
+				continue
+			}
+			if txs = append(txs, tx); uint64(len(txs)) == p.config.GlobalSlots {
+				return txs
+			}
+		}
+	}
+	return txs
 }

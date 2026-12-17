@@ -51,6 +51,7 @@ type testBlockChain struct {
 	lock   sync.Mutex
 	head   *types.Header
 	states map[common.Hash]*state.StateDB
+	blocks map[common.Hash]*types.Block
 	hook   func(common.Hash)
 }
 
@@ -59,6 +60,11 @@ func (c *testBlockChain) CurrentBlock() *types.Header {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 	return c.head
+}
+func (c *testBlockChain) GetBlock(hash common.Hash, _ uint64) *types.Block {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	return c.blocks[hash]
 }
 func (c *testBlockChain) StateAt(root common.Hash, number *big.Int, time uint64) (*state.StateDB, error) {
 	c.lock.Lock()
@@ -143,6 +149,7 @@ func setupFramePool(t *testing.T, slots uint64, change func(*state.StateDB)) (*F
 	head := &types.Header{Root: common.BigToHash(big.NewInt(1)), Number: big.NewInt(1), Time: 100, GasLimit: 30_000_000, GasUsed: 15_000_000, BaseFee: big.NewInt(10), Difficulty: new(big.Int)}
 	chain := &testBlockChain{
 		config: &config, head: head, states: map[common.Hash]*state.StateDB{head.Root: statedb},
+		blocks: map[common.Hash]*types.Block{head.Hash(): types.NewBlockWithHeader(head)},
 	}
 	tracker := txpool.NewReservationTracker()
 	pool := New(Config{GlobalSlots: slots, PriceBump: 10}, chain, nil)

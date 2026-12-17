@@ -47,11 +47,13 @@ var (
 	ErrClosed = errors.New("framepool is closed")
 )
 
-// BlockChain provides the chain configuration and fresh state at a header.
-// StateAt must return a disposable state, independent of earlier returned states.
+// BlockChain provides the chain configuration, the blocks of a reorg and fresh
+// state at a header. StateAt must return a disposable state, independent of
+// earlier returned states.
 type BlockChain interface {
 	Config() *params.ChainConfig
 	CurrentBlock() *types.Header
+	GetBlock(hash common.Hash, number uint64) *types.Block
 	StateAt(root common.Hash, number *big.Int, time uint64) (*state.StateDB, error)
 }
 
@@ -90,7 +92,8 @@ func (usage *payerUsage) overLimit(balance *uint256.Int) bool {
 // canonical-paymaster exception. Blob-carrying frames are not supported.
 //
 // Capacity eviction prefers the nearest expiry, then the lowest next-block
-// effective tip. Deadline equality remains valid. Reset checks every prefix.
+// effective tip. Deadline equality remains valid. Reset checks every prefix
+// and recovers the transactions of blocks that a reorg displaced.
 type FramePool struct {
 	config         Config
 	chain          BlockChain
@@ -264,8 +267,9 @@ func (p *FramePool) Pending(filter txpool.PendingFilter) (map[common.Address][]*
 	return pending, len(pending)
 }
 
-// SubscribeTransactions notifies subscribers of admissions. This pool doesn't
-// reinject on reorgs, so both kinds of subscribers get the same events.
+// SubscribeTransactions notifies subscribers of admissions. A transaction
+// recovered after a reorg is admitted like a new one, so both kinds of
+// subscribers get the same events, as in the legacy pool.
 func (p *FramePool) SubscribeTransactions(ch chan<- core.NewTxsEvent, _ bool) event.Subscription {
 	sub := p.txFeed.Subscribe(ch)
 	tracked := p.scope.Track(sub)
