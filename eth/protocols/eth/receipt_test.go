@@ -218,30 +218,33 @@ func TestReceiptListInvalidTrailing(t *testing.T) {
 }
 
 func TestFrameReceiptDecodeMalformed(t *testing.T) {
-	validFrame := []any{types.ReceiptStatusSuccessful, []uint64{30000, 100}, receiptsTestLogs1}
+	valid, _ := (&types.Receipt{
+		Type:              types.FrameTxType,
+		CumulativeGasUsed: 90000,
+		Payer:             &receiptsTestPayer,
+		FrameReceipts: []types.FrameReceipt{
+			{Status: types.ReceiptStatusSuccessful, GasUsed: 30000, StateGasUsed: 100, Logs: receiptsTestLogs1},
+		},
+	}).MarshalBinary()
+	payload := valid[1:]
 	tests := []struct {
-		name   string
-		payer  []byte
-		frames []any
+		name    string
+		receipt []any
 	}{
-		{"short payer", receiptsTestPayer[:19], []any{validFrame}},
-		{"status is a list", receiptsTestPayer[:], []any{validFrame, []any{[]uint64{1}, []uint64{30000, 100}, receiptsTestLogs1}}},
-		{"gas is a scalar", receiptsTestPayer[:], []any{validFrame, []any{uint64(1), uint64(30000), receiptsTestLogs1}}},
-		{"gas has one item", receiptsTestPayer[:], []any{validFrame, []any{uint64(1), []uint64{30000}, receiptsTestLogs1}}},
-		{"gas has 3 items", receiptsTestPayer[:], []any{validFrame, []any{uint64(1), []uint64{30000, 100, 7}, receiptsTestLogs1}}},
-		{"logs is a string", receiptsTestPayer[:], []any{validFrame, []any{uint64(1), []uint64{30000, 100}, []byte{1}}}},
-		{"missing logs", receiptsTestPayer[:], []any{validFrame, []any{uint64(1), []uint64{30000, 100}}}},
-		{"junk after logs", receiptsTestPayer[:], []any{validFrame, []any{uint64(1), []uint64{30000, 100}, receiptsTestLogs1, uint64(9)}}},
-		{"frame is a string", receiptsTestPayer[:], []any{validFrame, []byte{1}}},
+		{"payload is a list", []any{uint64(types.FrameTxType), []any{payload}}},
+		{"truncated payload", []any{uint64(types.FrameTxType), payload[:len(payload)-1]}},
+		{"bad union selector", []any{uint64(types.FrameTxType), append([]byte{0x02}, payload[1:]...)}},
+		{"junk after payload", []any{uint64(types.FrameTxType), payload, uint64(9)}},
+		{"storage shape", []any{uint64(types.FrameTxType), uint64(90000), receiptsTestPayer[:], []any{}}},
 	}
 	for _, test := range tests {
-		encoded, _ := rlp.EncodeToBytes([]any{uint64(types.FrameTxType), uint64(90000), test.payer, test.frames})
+		encoded, _ := rlp.EncodeToBytes(test.receipt)
 		var r Receipt
 		if err := r.decode(encoded); err == nil {
 			t.Errorf("%s: decode accepted malformed frame receipt", test.name)
 		}
-		if test.name == "short payer" {
-			continue // LogsSize does not inspect the payer
+		if test.name == "junk after payload" || test.name == "storage shape" {
+			continue // LogsSize reads only the payload
 		}
 		list, _ := rlp.EncodeToBytes([]rlp.RawValue{encoded})
 		var rl ReceiptList
@@ -251,5 +254,11 @@ func TestFrameReceiptDecodeMalformed(t *testing.T) {
 		if _, err := rl.LogsSize(); err == nil {
 			t.Errorf("%s: LogsSize accepted malformed frame receipt", test.name)
 		}
+	}
+	// The valid payload decodes.
+	encoded, _ := rlp.EncodeToBytes([]any{uint64(types.FrameTxType), payload})
+	var r Receipt
+	if err := r.decode(encoded); err != nil {
+		t.Fatalf("valid frame receipt: %v", err)
 	}
 }
