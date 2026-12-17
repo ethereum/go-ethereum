@@ -147,8 +147,9 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 
 	// The generated fast path resolves its fork gates at generate time, so it
 	// cannot see table changes made by ExtraEips. Those configs run the table
-	// loop, as do tracing and the differential test via forceTableLoop.
-	if evm.forceTableLoop || len(evm.Config.ExtraEips) > 0 || evm.Config.Tracer != nil {
+	// loop, as do tracing and the differential test via forceTableLoop. So
+	// does the pure context of a PROOF frame's verifier (EIP-8141).
+	if evm.forceTableLoop || len(evm.Config.ExtraEips) > 0 || evm.Config.Tracer != nil || evm.TxContext.FrameContext.InPureContext() {
 		return evm.execTraced(scope)
 	}
 	return evm.execUntraced(scope)
@@ -156,6 +157,8 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 
 // execTraced is the old table-walking interpreter loop. It dispatches every
 // opcode through the per-fork operation table and emits the tracing hooks.
+// The pure context of a PROOF frame's verifier (EIP-8141) runs over the pure
+// instruction set instead, in which every instruction it does not admit halts.
 //
 // The differential test also runs this loop without a tracer and compares it
 // against the generated execUntraced, which keeps the two from drifting
@@ -184,6 +187,12 @@ func (evm *EVM) execTraced(scope *ScopeContext) (ret []byte, err error) {
 		// The opcode context being provided to tracer
 		traceContext = newOpcodeContext(scope)
 	)
+	if evm.TxContext.FrameContext.InPureContext() {
+		if evm.pureTable == nil {
+			evm.pureTable = newPureInstructionSet(evm.table)
+		}
+		jumpTable = evm.pureTable
+	}
 	if debug {
 		defer func() { // this deferred method handles exit-with-error
 			// REVERT reports its rollback through OnExit.
