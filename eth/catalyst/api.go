@@ -1069,7 +1069,11 @@ func (api *ConsensusAPI) newPayload(ctx context.Context, params engine.Executabl
 	// Stash away the last update to warn the user if the beacon client goes offline
 	api.lastNewPayloadUpdate.Store(time.Now().Unix())
 
+	// Wait for a pending write of this payload so a duplicate sees it as known.
 	chain := api.eth.BlockChain()
+	if err := chain.WaitBlockWrite(ctx, params.BlockHash); err != nil {
+		return engine.PayloadStatusV1{}, engine.GenericServerError.With(err)
+	}
 	if block := chain.GetBlockByHash(params.BlockHash); block != nil {
 		log.Warn("Ignoring already known beacon payload", "number", params.Number, "hash", params.BlockHash, "age", common.PrettyAge(time.Unix(int64(block.Time()), 0)))
 		hash := block.Hash()
