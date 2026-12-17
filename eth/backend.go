@@ -436,15 +436,15 @@ func (s *Ethereum) EngineMaxReorgDepth() uint64        { return s.config.EngineM
 
 // Protocols returns all the currently configured network protocols to start.
 func (s *Ethereum) Protocols() []p2p.Protocol {
+	// SNAP/2 drops the trie node requests SNAP/1 healing needs, and peers
+	// negotiate the highest shared version, so a node syncing via SNAP/1
+	// must not advertise it. Every other node serves both versions.
+	var (
+		dl          = s.handler.downloader
+		advertiseV2 = dl.SnapSyncVersion() == snap.SNAP2 || dl.ConfigSyncMode() != ethconfig.SnapSync
+	)
 	protos := eth.MakeProtocols((*ethHandler)(s.handler), s.networkID, s.discmix)
-	if s.config.SnapshotCache > 0 {
-		// SNAP/2 drops the trie node requests SNAP/1 healing needs, and peers
-		// negotiate the highest shared version, so a node syncing via SNAP/1
-		// must not advertise it. Every other node serves both versions.
-		dl := s.handler.downloader
-		advertiseV2 := dl.SnapSyncVersion() == snap.SNAP2 || dl.ConfigSyncMode() != ethconfig.SnapSync
-		protos = append(protos, snap.MakeProtocols((*snapHandler)(s.handler), advertiseV2)...)
-	}
+	protos = append(protos, snap.MakeProtocols((*snapHandler)(s.handler), advertiseV2)...)
 	protos = append(protos, webtx.NewProtocol(s.handler.txpool))
 	return protos
 }

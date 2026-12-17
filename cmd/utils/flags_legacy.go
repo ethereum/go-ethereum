@@ -32,11 +32,20 @@ var ShowDeprecated = &cli.Command{
 }
 
 var DeprecatedFlags = []cli.Flag{
+	SnapshotFlag,
 	StateSchemeFlag,
 	StateSizeTrackingFlag,
 }
 
 var (
+	SnapshotFlag = &cli.BoolFlag{
+		Name:     "snapshot",
+		Hidden:   true,
+		Usage:    "Deprecated and ignored. Path-based storage maintains flat state by default",
+		Value:    true,
+		Category: flags.DeprecatedCategory,
+	}
+
 	// Keep accepting explicit path mode in existing startup scripts.
 	StateSchemeFlag = &cli.StringFlag{
 		Name:     "state.scheme",
