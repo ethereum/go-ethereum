@@ -59,6 +59,7 @@ var (
 		utils.SmartCardDaemonPathFlag,
 		utils.OverrideOsaka,
 		utils.OverrideAmsterdam,
+		utils.OverrideBogota,
 		utils.OverrideBPO1,
 		utils.OverrideBPO2,
 		utils.OverrideGenesisFlag,

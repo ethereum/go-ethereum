@@ -207,6 +207,9 @@ type Config struct {
 	// OverrideAmsterdam (TODO: remove after the fork)
 	OverrideAmsterdam *uint64 `toml:",omitempty"`
 
+	// OverrideBogota (TODO: remove after the fork)
+	OverrideBogota *uint64 `toml:",omitempty"`
+
 	// OverrideBPO1 (TODO: remove after the fork)
 	OverrideBPO1 *uint64 `toml:",omitempty"`
 

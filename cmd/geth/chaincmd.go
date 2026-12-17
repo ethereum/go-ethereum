@@ -63,6 +63,7 @@ var (
 			utils.CachePreimagesFlag,
 			utils.OverrideOsaka,
 			utils.OverrideAmsterdam,
+			utils.OverrideBogota,
 			utils.OverrideBPO1,
 			utils.OverrideBPO2,
 		}, utils.DatabaseFlags),
@@ -292,6 +293,10 @@ func initGenesis(ctx *cli.Context) error {
 	if ctx.IsSet(utils.OverrideAmsterdam.Name) {
 		v := ctx.Uint64(utils.OverrideAmsterdam.Name)
 		overrides.OverrideAmsterdam = &v
+	}
+	if ctx.IsSet(utils.OverrideBogota.Name) {
+		v := ctx.Uint64(utils.OverrideBogota.Name)
+		overrides.OverrideBogota = &v
 	}
 	if ctx.IsSet(utils.OverrideBPO1.Name) {
 		v := ctx.Uint64(utils.OverrideBPO1.Name)
