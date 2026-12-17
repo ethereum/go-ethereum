@@ -144,5 +144,5 @@ func (db *MPTDatabase) Commit(update *StateUpdate) error {
 // Iteratee returns a state iteratee associated with the specified state root,
 // through which the account iterator and storage iterator can be created.
 func (db *MPTDatabase) Iteratee(root common.Hash) (Iteratee, error) {
-	return newStateIteratee(true, root, db.triedb)
+	return newStateIteratee(root, db.triedb, NewMPTTrieIteratee(root, db.triedb)), nil
 }

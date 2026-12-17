@@ -23,8 +23,76 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/trie"
 )
+
+func TestIterationWithoutFlatState(t *testing.T) {
+	// MPT can traverse both tries before flat state has been generated.
+	var (
+		db    = NewDatabaseForTesting()
+		addr  = common.Address{1}
+		owner = crypto.Keccak256Hash(addr[:])
+		slot  = common.Hash{2}
+		value = common.Hash{3}
+	)
+	defer db.TrieDB().Close()
+
+	st, err := New(types.EmptyRootHash, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SetState(addr, slot, value)
+	root, err := st.Commit(params.Rules{}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	it, err := db.Iteratee(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accounts, err := it.NewAccountIterator(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer accounts.Release()
+	if !accounts.Next() {
+		t.Fatalf("account missing from trie: %v", accounts.Error())
+	}
+	if got := accounts.Hash(); got != owner {
+		t.Fatalf("account hash = %x, want %x", got, owner)
+	}
+
+	slots, err := it.NewStorageIterator(owner, crypto.Keccak256Hash(slot[:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slots.Release()
+	if !slots.Next() {
+		t.Fatalf("slot missing from trie: %v", slots.Error())
+	}
+	if got := slots.Slot(); got != value {
+		t.Fatalf("slot value = %x, want %x", got, value)
+	}
+
+	// PBT requires flat state and cannot fall back to MPT during sync.
+	pbt := newPBTState()
+	defer pbt.TrieDB().Close()
+	if err := pbt.TrieDB().Disable(); err != nil {
+		t.Fatal(err)
+	}
+	it, err = pbt.Iteratee(types.EmptyBinaryHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := it.NewAccountIterator(common.Hash{}); err == nil {
+		t.Fatal("opened account iterator during sync")
+	}
+	if _, err := it.NewStorageIterator(owner, common.Hash{}); err == nil {
+		t.Fatal("opened storage iterator during sync")
+	}
+}
 
 // TestExhaustedIterator verifies the exhaustedIterator sentinel: Next is false,
 // Error is nil, Hash/Key are zero, Slot is nil, and double Release is safe.

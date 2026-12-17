@@ -29,6 +29,7 @@ import (
 	"github.com/ethereum/go-ethereum/internal/testrand"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/trie/trienode"
+	"github.com/ethereum/go-ethereum/triedb/database"
 	"github.com/holiman/uint256"
 )
 
@@ -40,7 +41,7 @@ const (
 	verifyStorage
 )
 
-func verifyIterator(t *testing.T, expCount int, it Iterator, verify verifyContent) {
+func verifyIterator(t *testing.T, expCount int, it database.Iterator, verify verifyContent) {
 	t.Helper()
 
 	var (
@@ -53,9 +54,9 @@ func verifyIterator(t *testing.T, expCount int, it Iterator, verify verifyConten
 			t.Errorf("wrong order: %x >= %x", last, hash)
 		}
 		count++
-		if verify == verifyAccount && len(it.(AccountIterator).Account()) == 0 {
+		if verify == verifyAccount && len(it.(database.AccountIterator).Account()) == 0 {
 			t.Errorf("iterator returned nil-value for hash %x", hash)
-		} else if verify == verifyStorage && len(it.(StorageIterator).Slot()) == 0 {
+		} else if verify == verifyStorage && len(it.(database.StorageIterator).Slot()) == 0 {
 			t.Errorf("iterator returned nil-value for hash %x", hash)
 		}
 		last = hash
@@ -658,19 +659,19 @@ func TestAccountIteratorFlattening(t *testing.T) {
 
 func TestAccountIteratorSeek(t *testing.T) {
 	t.Run("fast", func(t *testing.T) {
-		testAccountIteratorSeek(t, func(db *Database, root, seek common.Hash) AccountIterator {
+		testAccountIteratorSeek(t, func(db *Database, root, seek common.Hash) database.AccountIterator {
 			it, _ := db.AccountIterator(root, seek)
 			return it
 		})
 	})
 	t.Run("binary", func(t *testing.T) {
-		testAccountIteratorSeek(t, func(db *Database, root, seek common.Hash) AccountIterator {
+		testAccountIteratorSeek(t, func(db *Database, root, seek common.Hash) database.AccountIterator {
 			return db.tree.get(root).(*diffLayer).newBinaryAccountIterator(seek)
 		})
 	})
 }
 
-func testAccountIteratorSeek(t *testing.T, newIterator func(db *Database, root, seek common.Hash) AccountIterator) {
+func testAccountIteratorSeek(t *testing.T, newIterator func(db *Database, root, seek common.Hash) database.AccountIterator) {
 	config := &Config{
 		NoAsyncGeneration: true,
 	}
@@ -729,19 +730,19 @@ func testAccountIteratorSeek(t *testing.T, newIterator func(db *Database, root, 
 
 func TestStorageIteratorSeek(t *testing.T) {
 	t.Run("fast", func(t *testing.T) {
-		testStorageIteratorSeek(t, func(db *Database, root, account, seek common.Hash) StorageIterator {
+		testStorageIteratorSeek(t, func(db *Database, root, account, seek common.Hash) database.StorageIterator {
 			it, _ := db.StorageIterator(root, account, seek)
 			return it
 		})
 	})
 	t.Run("binary", func(t *testing.T) {
-		testStorageIteratorSeek(t, func(db *Database, root, account, seek common.Hash) StorageIterator {
+		testStorageIteratorSeek(t, func(db *Database, root, account, seek common.Hash) database.StorageIterator {
 			return db.tree.get(root).(*diffLayer).newBinaryStorageIterator(account, seek)
 		})
 	})
 }
 
-func testStorageIteratorSeek(t *testing.T, newIterator func(db *Database, root, account, seek common.Hash) StorageIterator) {
+func testStorageIteratorSeek(t *testing.T, newIterator func(db *Database, root, account, seek common.Hash) database.StorageIterator) {
 	config := &Config{
 		NoAsyncGeneration: true,
 	}
@@ -800,19 +801,19 @@ func testStorageIteratorSeek(t *testing.T, newIterator func(db *Database, root, 
 // should not output any accounts or nil-values for those cases.
 func TestAccountIteratorDeletions(t *testing.T) {
 	t.Run("fast", func(t *testing.T) {
-		testAccountIteratorDeletions(t, func(db *Database, root, seek common.Hash) AccountIterator {
+		testAccountIteratorDeletions(t, func(db *Database, root, seek common.Hash) database.AccountIterator {
 			it, _ := db.AccountIterator(root, seek)
 			return it
 		})
 	})
 	t.Run("binary", func(t *testing.T) {
-		testAccountIteratorDeletions(t, func(db *Database, root, seek common.Hash) AccountIterator {
+		testAccountIteratorDeletions(t, func(db *Database, root, seek common.Hash) database.AccountIterator {
 			return db.tree.get(root).(*diffLayer).newBinaryAccountIterator(seek)
 		})
 	})
 }
 
-func testAccountIteratorDeletions(t *testing.T, newIterator func(db *Database, root, seek common.Hash) AccountIterator) {
+func testAccountIteratorDeletions(t *testing.T, newIterator func(db *Database, root, seek common.Hash) database.AccountIterator) {
 	config := &Config{
 		NoAsyncGeneration: true,
 	}
@@ -967,17 +968,17 @@ func TestStorageIteratorDeletions(t *testing.T) {
 // TestStaleIterator tests if the iterator could correctly terminate the iteration
 // if the associated layers are outdated.
 func TestStaleIterator(t *testing.T) {
-	testStaleIterator(t, func(db *Database, hash common.Hash) Iterator {
+	testStaleIterator(t, func(db *Database, hash common.Hash) database.Iterator {
 		it, _ := db.StorageIterator(hash, common.HexToHash("0xaa"), common.Hash{})
 		return it
 	})
-	testStaleIterator(t, func(db *Database, hash common.Hash) Iterator {
+	testStaleIterator(t, func(db *Database, hash common.Hash) database.Iterator {
 		head := db.tree.get(hash)
 		return head.(*diffLayer).newBinaryStorageIterator(common.HexToHash("0xaa"), common.Hash{})
 	})
 }
 
-func testStaleIterator(t *testing.T, newIter func(db *Database, hash common.Hash) Iterator) {
+func testStaleIterator(t *testing.T, newIter func(db *Database, hash common.Hash) database.Iterator) {
 	config := &Config{
 		WriteBufferSize:   16 * 1024 * 1024,
 		NoAsyncGeneration: true,
@@ -1200,7 +1201,7 @@ func BenchmarkAccountIteratorLargeBaselayer(b *testing.B) {
 
 /*
 func BenchmarkBinaryAccountIteration(b *testing.B) {
-	benchmarkAccountIteration(b, func(snap snapshot) AccountIterator {
+	benchmarkAccountIteration(b, func(snap snapshot) database.AccountIterator {
 		return snap.(*diffLayer).newBinaryAccountIterator()
 	})
 }
@@ -1209,7 +1210,7 @@ func BenchmarkFastAccountIteration(b *testing.B) {
 	benchmarkAccountIteration(b, newFastAccountIterator)
 }
 
-func benchmarkAccountIteration(b *testing.B, iterator func(snap snapshot) AccountIterator) {
+func benchmarkAccountIteration(b *testing.B, iterator func(snap snapshot) database.AccountIterator) {
 	// Create a diff stack and randomize the accounts across them
 	layers := make([]map[common.Hash][]byte, 128)
 	for i := 0; i < len(layers); i++ {

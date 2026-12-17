@@ -20,6 +20,7 @@ import (
 	"bytes"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/triedb/database"
 )
 
 // binaryIterator is a simplistic iterator to step over the accounts or storage
@@ -33,8 +34,8 @@ import (
 // but cannot obtain the corresponding values. Besides, the deleted entry will
 // also be traversed, the outer iterator must check the emptiness before returning.
 type binaryIterator struct {
-	a     Iterator
-	b     Iterator
+	a     database.Iterator
+	b     database.Iterator
 	aDone bool
 	bDone bool
 	k     common.Hash
@@ -253,7 +254,7 @@ type accountBinaryIterator struct {
 // all the accounts in a slow, but easily verifiable way.
 //
 // nolint:all
-func (dl *diskLayer) newBinaryAccountIterator(seek common.Hash) AccountIterator {
+func (dl *diskLayer) newBinaryAccountIterator(seek common.Hash) database.AccountIterator {
 	return &accountBinaryIterator{
 		binaryIterator: dl.initBinaryAccountIterator(seek),
 		layer:          dl,
@@ -262,7 +263,7 @@ func (dl *diskLayer) newBinaryAccountIterator(seek common.Hash) AccountIterator 
 
 // newBinaryAccountIterator creates a simplistic account iterator to step over
 // all the accounts in a slow, but easily verifiable way.
-func (dl *diffLayer) newBinaryAccountIterator(seek common.Hash) AccountIterator {
+func (dl *diffLayer) newBinaryAccountIterator(seek common.Hash) database.AccountIterator {
 	return &accountBinaryIterator{
 		binaryIterator: dl.initBinaryAccountIterator(seek),
 		layer:          dl,
@@ -320,7 +321,7 @@ type storageBinaryIterator struct {
 // all the storage slots in a slow, but easily verifiable way.
 //
 // nolint:all
-func (dl *diskLayer) newBinaryStorageIterator(account common.Hash, seek common.Hash) StorageIterator {
+func (dl *diskLayer) newBinaryStorageIterator(account common.Hash, seek common.Hash) database.StorageIterator {
 	return &storageBinaryIterator{
 		binaryIterator: dl.initBinaryStorageIterator(account, seek),
 		account:        account,
@@ -330,7 +331,7 @@ func (dl *diskLayer) newBinaryStorageIterator(account common.Hash, seek common.H
 
 // newBinaryStorageIterator creates a simplistic account iterator to step over
 // all the storage slots in a slow, but easily verifiable way.
-func (dl *diffLayer) newBinaryStorageIterator(account common.Hash, seek common.Hash) StorageIterator {
+func (dl *diffLayer) newBinaryStorageIterator(account common.Hash, seek common.Hash) database.StorageIterator {
 	return &storageBinaryIterator{
 		binaryIterator: dl.initBinaryStorageIterator(account, seek),
 		account:        account,

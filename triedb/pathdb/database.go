@@ -33,6 +33,7 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/trie/pbt"
 	"github.com/ethereum/go-ethereum/trie/trienode"
+	"github.com/ethereum/go-ethereum/triedb/database"
 )
 
 // layer is the interface implemented by all state layers which includes some
@@ -760,7 +761,7 @@ func (db *Database) IndexProgress() (uint64, uint64, error) {
 
 // AccountIterator creates a new account iterator for the specified root hash and
 // seeks to a starting account hash.
-func (db *Database) AccountIterator(root common.Hash, seek common.Hash) (AccountIterator, error) {
+func (db *Database) AccountIterator(root common.Hash, seek common.Hash) (database.AccountIterator, error) {
 	db.lock.RLock()
 	wait := db.waitSync
 	db.lock.RUnlock()
@@ -775,7 +776,7 @@ func (db *Database) AccountIterator(root common.Hash, seek common.Hash) (Account
 
 // StorageIterator creates a new storage iterator for the specified root hash and
 // account. The iterator will be moved to the specific start position.
-func (db *Database) StorageIterator(root common.Hash, account common.Hash, seek common.Hash) (StorageIterator, error) {
+func (db *Database) StorageIterator(root common.Hash, account common.Hash, seek common.Hash) (database.StorageIterator, error) {
 	db.lock.RLock()
 	wait := db.waitSync
 	db.lock.RUnlock()

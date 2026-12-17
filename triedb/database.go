@@ -196,13 +196,13 @@ func (db *Database) VerifyState(root common.Hash) error {
 
 // AccountIterator creates a new account iterator for the specified root hash and
 // seeks to a starting account hash.
-func (db *Database) AccountIterator(root common.Hash, seek common.Hash) (pathdb.AccountIterator, error) {
+func (db *Database) AccountIterator(root common.Hash, seek common.Hash) (database.AccountIterator, error) {
 	return db.backend.AccountIterator(root, seek)
 }
 
 // StorageIterator creates a new storage iterator for the specified root hash and
 // account. The iterator will be move to the specific start position.
-func (db *Database) StorageIterator(root common.Hash, account common.Hash, seek common.Hash) (pathdb.StorageIterator, error) {
+func (db *Database) StorageIterator(root common.Hash, account common.Hash, seek common.Hash) (database.StorageIterator, error) {
 	return db.backend.StorageIterator(root, account, seek)
 }
 
