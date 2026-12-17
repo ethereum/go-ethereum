@@ -33,7 +33,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/params"
-	"github.com/ethereum/go-ethereum/triedb"
 	"github.com/holiman/uint256"
 )
 
@@ -119,17 +118,12 @@ func (b *BlockGen) addTx(bc *BlockChain, vmConfig vm.Config, tx *types.Transacti
 		evm          = vm.NewEVM(blockContext, b.statedb, b.cm.config, vmConfig)
 	)
 	b.statedb.SetTxContext(tx.Hash(), len(b.txs), uint32(len(b.txs)+1))
-	receipt, bal, err := ApplyTransaction(evm, b.gasPool, b.statedb, b.header, tx)
+	receipt, bal, err := ApplyTransaction(context.Background(), evm, b.gasPool, b.statedb, b.header, tx)
 	if err != nil {
 		panic(err)
 	}
 	b.header.GasUsed = b.gasPool.Used()
 
-	// Merge the tx-local access event into the "block-local" one, in order to collect
-	// all values, so that the witness can be built.
-	if b.statedb.Database().Type().Is(state.TypeUBT) {
-		b.statedb.AccessEvents().Merge(evm.AccessEvents)
-	}
 	b.txs = append(b.txs, tx)
 	b.receipts = append(b.receipts, receipt)
 	if b.header.BlobGasUsed != nil {
@@ -326,16 +320,16 @@ func (b *BlockGen) collectRequests(readonly bool) (requests [][]byte, bal *bal.C
 	blockContext := NewEVMBlockContext(b.header, b.cm, &b.header.Coinbase)
 	evm := vm.NewEVM(blockContext, statedb, b.cm.config, vm.Config{})
 
-	requests, bal, err := PostExecution(context.Background(), b.cm.config, b.header.Number, b.header.Time, blockLogs, evm, uint32(len(b.txs)+1))
+	requests, bal, err := PostExecution(context.Background(), b.cm.config, b.header.Number, b.header.Time, blockLogs, b.withdrawals, evm, uint32(len(b.txs)+1))
 	if err != nil {
 		panic(fmt.Sprintf("failed to run post-execution: %v", err))
 	}
 	return requests, bal
 }
 
-// GenerateChain creates a chain of n blocks. The first block's
-// parent will be the provided parent. db is used to store
-// intermediate states and should contain the parent's state trie.
+// GenerateChain creates a chain of n blocks on top of the provided parent.
+// The database must contain the parent's state trie by hash. All generated
+// states remain available to later calls using the same database.
 //
 // The generator function is called with a new block generator for
 // every block. Any transactions and uncles added to the generator
@@ -353,8 +347,9 @@ func GenerateChain(config *params.ChainConfig, parent *types.Block, engine conse
 		panic("nil consensus engine")
 	}
 	cm := newChainMaker(parent, config, engine)
+	sdb := newChainMakerDB(db, config.IsPBT(parent.Number(), parent.Time()))
 
-	genblock := func(i int, parent *types.Block, triedb *triedb.Database, statedb *state.StateDB) (*types.Block, types.Receipts) {
+	genblock := func(i int, parent *types.Block, statedb *state.StateDB) (*types.Block, types.Receipts) {
 		b := &BlockGen{i: i, cm: cm, parent: parent, statedb: statedb, engine: engine}
 		b.header = cm.makeHeader(parent, b.engine)
 		b.bal = bal.NewConstructionBlockAccessList()
@@ -384,7 +379,7 @@ func GenerateChain(config *params.ChainConfig, parent *types.Block, engine conse
 		if config.DAOForkSupport && config.DAOForkBlock != nil && config.DAOForkBlock.Cmp(b.header.Number) == 0 {
 			misc.ApplyDAOHardFork(statedb)
 		}
-		if config.IsPrague(b.header.Number, b.header.Time) || config.IsUBT(b.header.Number, b.header.Time) {
+		if config.IsPrague(b.header.Number, b.header.Time) {
 			// EIP-2935
 			blockContext := NewEVMBlockContext(b.header, cm, &b.header.Coinbase)
 			blockContext.Random = &common.Hash{} // enable post-merge instruction set
@@ -435,37 +430,25 @@ func GenerateChain(config *params.ChainConfig, parent *types.Block, engine conse
 			}
 		}
 		// Apply the consensus-specific post-transaction changes
-		b.engine.Finalize(cm, b.header, statedb, &body, uint32(len(b.txs)+1), b.bal)
+		b.engine.Finalize(cm, b.header, statedb, &body)
 
 		// Assemble the block for delivery.
 		block := AssembleBlock(cm, b.header, statedb, &body, b.receipts, b.bal)
 
 		// Write state changes to db
 		rules := config.Rules(b.header.Number, b.header.Difficulty.Sign() == 0, b.header.Time)
-		root, err := statedb.Commit(rules, b.header.Number.Uint64())
-		if err != nil {
+		if _, err := statedb.Commit(rules, b.header.Number.Uint64()); err != nil {
 			panic(fmt.Sprintf("state write error: %v", err))
-		}
-		if err = triedb.Commit(root, false); err != nil {
-			panic(fmt.Sprintf("trie write error: %v", err))
 		}
 		return block, b.receipts
 	}
 
-	// Forcibly use hash-based state scheme for retaining all nodes in disk.
-	var triedbConfig = triedb.HashDefaults
-	if config.IsUBT(config.ChainID, 0) {
-		triedbConfig = triedb.UBTDefaults
-	}
-	triedb := triedb.NewDatabase(db, triedbConfig)
-	defer triedb.Close()
-
 	for i := 0; i < n; i++ {
-		statedb, err := state.New(parent.Root(), state.NewDatabase(triedb, nil))
+		statedb, err := state.New(parent.Root(), sdb)
 		if err != nil {
 			panic(err)
 		}
-		block, receipts := genblock(i, parent, triedb, statedb)
+		block, receipts := genblock(i, parent, statedb)
 
 		// Post-process the receipts.
 		// Here we assign the final block hash and other info into the receipt.
@@ -502,17 +485,18 @@ func GenerateChain(config *params.ChainConfig, parent *types.Block, engine conse
 // then generate chain on top.
 func GenerateChainWithGenesis(genesis *Genesis, engine consensus.Engine, n int, gen func(int, *BlockGen)) (ethdb.Database, []*types.Block, []types.Receipts) {
 	db := rawdb.NewMemoryDatabase()
-	var triedbConfig *triedb.Config = triedb.HashDefaults
-	if genesis.Config != nil && genesis.Config.IsUBT(genesis.Config.ChainID, 0) {
-		triedbConfig = triedb.UBTDefaults
+	isPBT := genesis.IsPBT()
+	emptyRoot := types.EmptyRootHash
+	if isPBT {
+		emptyRoot = types.EmptyBinaryHash
 	}
-	genesisTriedb := triedb.NewDatabase(db, triedbConfig)
-	block, err := genesis.Commit(db, genesisTriedb, nil)
+	sdb := newChainMakerDB(db, isPBT)
+	block, err := genesis.commit(db, func() (common.Hash, error) {
+		return commitGenesisAlloc(&genesis.Alloc, emptyRoot, sdb, nil)
+	})
 	if err != nil {
-		genesisTriedb.Close()
 		panic(err)
 	}
-	genesisTriedb.Close()
 	blocks, receipts := GenerateChain(genesis.Config, block, engine, db, n, gen)
 	return db, blocks, receipts
 }

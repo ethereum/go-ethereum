@@ -31,7 +31,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/log"
-	"github.com/ethereum/go-ethereum/trie/bintrie"
+	"github.com/ethereum/go-ethereum/trie/pbt"
 	"github.com/ethereum/go-ethereum/trie/trienode"
 )
 
@@ -97,14 +97,6 @@ func merkleNodeHasher(blob []byte) (common.Hash, error) {
 	return crypto.Keccak256Hash(blob), nil
 }
 
-// binaryNodeHasher computes the hash of the given verkle node.
-func binaryNodeHasher(blob []byte) (common.Hash, error) {
-	if len(blob) == 0 {
-		return types.EmptyBinaryHash, nil
-	}
-	return bintrie.DeserializeAndHash(blob, 0)
-}
-
 // Database is a multiple-layered structure for maintaining in-memory states
 // along with its dirty trie nodes. It consists of one persistent base layer
 // backed by a key-value store, on top of which arbitrarily many in-memory diff
@@ -123,7 +115,7 @@ type Database struct {
 	// the shutdown to reject all following unexpected mutations.
 	readOnly bool       // Flag if database is opened in read only mode
 	waitSync bool       // Flag if database is deactivated due to initial state sync
-	isUBT    bool       // Flag if database is used for verkle tree
+	isPBT    bool       // Flag if database is used for partitioned binary tree
 	hasher   nodeHasher // Trie node hasher
 
 	config *Config        // Configuration for database
@@ -135,6 +127,7 @@ type Database struct {
 
 	trienodeFreezer ethdb.ResettableAncientStore // Freezer for storing trienode histories, nil possible in tests
 	trienodeIndexer *historyIndexer              // History indexer for historical trienode data
+	writer          *asyncWriter                 // Background writer off the commit path
 
 	lock sync.RWMutex // Lock to prevent mutations from happening at the same time
 }
@@ -142,7 +135,17 @@ type Database struct {
 // New attempts to load an already existing layer from a persistent key-value
 // store (with a number of memory layers from a journal). If the journal is not
 // matched with the base persistent layer, all the recorded diff layers are discarded.
-func New(diskdb ethdb.Database, config *Config, isUBT bool) *Database {
+func New(diskdb ethdb.Database, config *Config) *Database {
+	return newDatabase(diskdb, config, false)
+}
+
+// NewPBT is New for an EIP-8297 partitioned binary tree, kept in its own
+// namespace.
+func NewPBT(diskdb ethdb.Database, config *Config) *Database {
+	return newDatabase(diskdb, config, true)
+}
+
+func newDatabase(diskdb ethdb.Database, config *Config, isPBT bool) *Database {
 	if config == nil {
 		config = Defaults
 	}
@@ -150,31 +153,36 @@ func New(diskdb ethdb.Database, config *Config, isUBT bool) *Database {
 
 	db := &Database{
 		readOnly: config.ReadOnly,
-		isUBT:    isUBT,
+		isPBT:    isPBT,
 		config:   config,
 		diskdb:   diskdb,
 		hasher:   merkleNodeHasher,
+		writer:   newAsyncWriter(),
 	}
-	// Establish a dedicated database namespace tailored for verkle-specific
-	// data, ensuring the isolation of both verkle and merkle tree data. It's
-	// important to note that the introduction of a prefix won't lead to
-	// substantial storage overhead, as the underlying database will efficiently
-	// compress the shared key prefix.
-	if isUBT {
-		db.diskdb = rawdb.NewTable(diskdb, string(rawdb.VerklePrefix))
-		db.hasher = binaryNodeHasher
+	// Establish a dedicated database namespace tailored for the partitioned
+	// binary tree data, ensuring the isolation of both binary and merkle tree
+	// data. It's important to note that the introduction of a prefix won't lead
+	// to substantial storage overhead, as the underlying database will
+	// efficiently compress the shared key prefix.
+	if isPBT {
+		db.diskdb = rawdb.NewTable(diskdb, string(rawdb.PBTPrefix))
+		db.hasher = pbt.DeserializeAndHash
 	}
 	// Construct the layer tree by resolving the in-disk singleton state
 	// and in-memory layer journal.
 	db.tree = newLayerTree(db.loadLayers())
 
 	// Repair the history, which might not be aligned with the persistent
-	// state in the key-value store due to an unclean shutdown.
-	states, trienodes, err := repairHistory(db.diskdb, isUBT, db.config.ReadOnly, db.tree.bottom().stateID(), db.config.TrienodeHistory >= 0)
-	if err != nil {
-		log.Crit("Failed to repair history", "err", err)
+	// state in the key-value store due to an unclean shutdown. The partitioned
+	// binary tree keeps none: rolling back replays history through a
+	// merkle-patricia trie, which cannot revert it.
+	if !isPBT {
+		states, trienodes, err := repairHistory(db.diskdb, db.config.ReadOnly, db.tree.bottom().stateID(), db.config.TrienodeHistory >= 0)
+		if err != nil {
+			log.Crit("Failed to repair history", "err", err)
+		}
+		db.stateFreezer, db.trienodeFreezer = states, trienodes
 	}
-	db.stateFreezer, db.trienodeFreezer = states, trienodes
 
 	// Disable database in case node is still in the initial state sync stage.
 	if rawdb.ReadSnapSyncStatusFlag(diskdb) == rawdb.StateSyncRunning && !db.readOnly {
@@ -192,16 +200,29 @@ func New(diskdb ethdb.Database, config *Config, isUBT bool) *Database {
 	db.setHistoryIndexer()
 
 	fields := config.fields()
-	if db.isUBT {
-		fields = append(fields, "verkle", true)
+	if db.isPBT {
+		fields = append(fields, "pbt", true)
 	}
 	log.Info("Initialized path database", fields...)
 	return db
 }
 
+// waitWrites blocks until the writes scheduled so far are done.
+func (db *Database) waitWrites() error {
+	return db.writer.wait()
+}
+
+// persistHistory blocks until the writes scheduled so far are done and syncs
+// the history freezers, making the histories durable.
+func (db *Database) persistHistory() error {
+	if err := db.waitWrites(); err != nil {
+		return err
+	}
+	return syncHistory(db.stateFreezer, db.trienodeFreezer)
+}
+
 // setHistoryIndexer initializes the indexers for both state history and
-// trienode history if available. Note that this function may be called while
-// existing indexers are still running, so they must be closed beforehand.
+// trienode history if available.
 func (db *Database) setHistoryIndexer() {
 	// TODO (rjl493456442) disable the background indexing in read-only mode
 	if !db.config.EnableStateIndexing {
@@ -232,6 +253,14 @@ func (db *Database) setStateGenerator() error {
 	if err != nil {
 		return err
 	}
+	// The partitioned binary tree cannot be walked back into flat state: it is
+	// complete only if accumulated from the empty tree, so mark that as done.
+	if generator == nil && db.isPBT && root == types.EmptyBinaryHash {
+		generator = &journalGenerator{Done: true}
+		if !db.readOnly {
+			journalProgress(db.diskdb, nil, nil)
+		}
+	}
 	if generator == nil {
 		// Initialize an empty generator to rebuild the state snapshot from scratch
 		generator = &journalGenerator{
@@ -260,8 +289,8 @@ func (db *Database) setStateGenerator() error {
 	// Disable the background snapshot building in these circumstances:
 	// - the database is opened in read only mode
 	// - the snapshot build is explicitly disabled
-	// - the database is opened in verkle tree mode
-	noBuild := db.readOnly || db.config.SnapshotNoBuild || db.isUBT
+	// - the database is opened in partitioned binary tree mode
+	noBuild := db.readOnly || db.config.SnapshotNoBuild || db.isPBT
 
 	// Construct the generator and link it to the disk layer, ensuring that the
 	// generation progress is resolved to prevent accessing uncovered states
@@ -301,12 +330,11 @@ func (db *Database) Update(root common.Hash, parentRoot common.Hash, block uint6
 	if err := db.modifyAllowed(); err != nil {
 		return err
 	}
-	var nodesWithOrigins *nodeSetWithOrigin
+	var origins map[common.Hash]map[string][]byte
 	if db.config.TrienodeHistory >= 0 {
-		nodesWithOrigins = NewNodeSetWithOrigin(nodes.NodeAndOrigins())
-	} else {
-		nodesWithOrigins = NewNodeSetWithOrigin(nodes.Nodes(), nil)
+		_, origins = nodes.NodeAndOrigins()
 	}
+	nodesWithOrigins := newNodeSetWithOrigin(newMergedNodeSet(nodes), origins)
 	if err := db.tree.add(root, parentRoot, block, nodesWithOrigins, states); err != nil {
 		return err
 	}
@@ -357,8 +385,12 @@ func (db *Database) Disable() error {
 	if err := disk.terminate(); err != nil {
 		return err
 	}
+	disk.resetCache() // a stale layer can no longer release its caches
 	disk.markStale()
 
+	if err := db.waitWrites(); err != nil {
+		return err
+	}
 	// Write the initial sync flag to persist it across restarts.
 	rawdb.WriteSnapSyncStatusFlag(db.diskdb, rawdb.StateSyncRunning)
 	log.Info("Disabled trie database due to state sync")
@@ -376,12 +408,29 @@ func (db *Database) resetForReactivation(root common.Hash) error {
 	if stored != root {
 		return fmt.Errorf("state root mismatch: stored %x, synced %x", stored, root)
 	}
-	// Drop the stale state journal marker and reset the persistent state id
-	// back to zero.
+	if err := db.waitWrites(); err != nil {
+		return err
+	}
+	// Stop the history indexers before the histories are purged: they work in
+	// the background, and one still indexing the old histories would write
+	// their index back after the purge.
+	if db.stateIndexer != nil {
+		db.stateIndexer.close()
+	}
+	if db.trienodeIndexer != nil {
+		db.trienodeIndexer.close()
+	}
+	// Reset the persistent state id back to zero.
 	batch := db.diskdb.NewBatch()
 	rawdb.DeleteSnapshotRoot(batch)
 	rawdb.WritePersistentStateID(batch, 0)
 	if err := batch.Write(); err != nil {
+		return err
+	}
+	// Drop the old state's layer journal, in the file and in the key-value
+	// store, before the histories are purged: if the sync ended at its root,
+	// a restart would load it.
+	if err := db.deleteJournal(); err != nil {
 		return err
 	}
 	// Clean up all state histories in the freezer. Theoretically all root->id
@@ -410,12 +459,11 @@ func (db *Database) Enable(root common.Hash) error {
 	}
 	// Re-construct a new disk layer backed by persistent state and schedule
 	// the state snapshot generation if it's permitted.
-	db.tree.init(generateSnapshot(db, root, db.isUBT || db.config.SnapshotNoBuild))
+	db.tree.init(generateSnapshot(db, root, db.isPBT || db.config.SnapshotNoBuild))
 
 	// After snap sync, the state of the database may have changed completely.
-	// To ensure the history indexer always matches the current state, we must:
-	//   1. Close any existing indexer
-	//   2. Re-initialize the indexer so it starts indexing from the new state root.
+	// The indexers of the old state were stopped before the purge: start new
+	// ones, indexing from the new state root.
 	db.setHistoryIndexer()
 
 	log.Info("Rebuilt trie database", "root", root)
@@ -475,6 +523,9 @@ func (db *Database) Recover(root common.Hash) error {
 	if db.stateFreezer == nil {
 		return errors.New("state rollback is non-supported")
 	}
+	if err := db.waitWrites(); err != nil {
+		return err
+	}
 	// Short circuit if the target state is not recoverable
 	if !db.Recoverable(root) {
 		return errStateUnrecoverable
@@ -497,6 +548,14 @@ func (db *Database) Recover(root common.Hash) error {
 		// done after each revert operation, otherwise the new
 		// disk layer won't be accessible from outside.
 		db.tree.init(dl)
+	}
+	// Delete the journal before truncating the histories, otherwise, it's
+	// possible the unclean shutdown happens after the history truncation
+	// with stale journal left, in the next restart, the database is initialized
+	// with the journal (the persistent state is unchanged) and the gap
+	// exists between the history and top diff-layer.
+	if err := db.deleteJournal(); err != nil {
+		log.Crit("Failed to delete journal after rollback", "err", err)
 	}
 	// Explicitly sync the key-value store to ensure all recent writes are
 	// flushed to disk. This step is crucial to prevent a scenario where
@@ -528,7 +587,11 @@ func (db *Database) Recoverable(root common.Hash) bool {
 	if db.waitSync {
 		return false
 	}
-	// Ensure the requested state is a known state.
+	// Ensure the requested state is a known state. The lookup and the history
+	// are written in background, wait for the scheduled writes first.
+	if err := db.waitWrites(); err != nil {
+		return false
+	}
 	id := rawdb.ReadStateID(db.diskdb, root)
 	if id == nil {
 		return false
@@ -576,6 +639,10 @@ func (db *Database) Close() error {
 	}
 	dl.resetCache() // release the memory held by clean cache
 
+	// Terminate the background writer after the scheduled writes
+	if err := db.writer.close(); err != nil {
+		return err
+	}
 	// Terminate the background state history indexer
 	if db.stateIndexer != nil {
 		db.stateIndexer.close()
@@ -629,8 +696,8 @@ func (db *Database) journalPath() string {
 		return ""
 	}
 	var fname string
-	if db.isUBT {
-		fname = fmt.Sprintf("verkle.journal")
+	if db.isPBT {
+		fname = "pbt.journal"
 	} else {
 		fname = fmt.Sprintf("merkle.journal")
 	}

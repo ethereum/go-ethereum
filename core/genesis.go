@@ -130,22 +130,18 @@ func ReadGenesis(db ethdb.Database) (*Genesis, error) {
 }
 
 // hashAlloc computes the state root according to the genesis specification.
-func hashAlloc(ga *types.GenesisAlloc, isUBT bool) (common.Hash, error) {
-	// If a genesis-time verkle trie is requested, create a trie config
-	// with the verkle trie enabled so that the tree can be initialized
+func hashAlloc(ga *types.GenesisAlloc, isPBT bool) (common.Hash, error) {
+	// If a genesis-time partitioned binary tree is requested, create a trie
+	// config with the binary tree enabled so that the tree can be initialized
 	// as such.
 	var config *triedb.Config
-	if isUBT {
-		config = &triedb.Config{
-			PathDB:            pathdb.Defaults,
-			IsUBT:             true,
-			BinTrieGroupDepth: triedb.UBTDefaults.BinTrieGroupDepth,
-		}
+	if isPBT {
+		config = &triedb.Config{PathDB: pathdb.Defaults, IsPBT: true}
 	}
 	// Create an ephemeral in-memory database for computing hash,
 	// all the derived states will be discarded to not pollute disk.
 	emptyRoot := types.EmptyRootHash
-	if isUBT {
+	if isPBT {
 		emptyRoot = types.EmptyBinaryHash
 	}
 	db := rawdb.NewMemoryDatabase()
@@ -171,10 +167,24 @@ func hashAlloc(ga *types.GenesisAlloc, isUBT bool) (common.Hash, error) {
 // generated states will be persisted into the given database.
 func flushAlloc(ga *types.GenesisAlloc, triedb *triedb.Database, tracer *tracing.Hooks) (common.Hash, error) {
 	emptyRoot := types.EmptyRootHash
-	if triedb.IsUBT() {
+	if triedb.IsPBT() {
 		emptyRoot = types.EmptyBinaryHash
 	}
-	statedb, err := state.New(emptyRoot, state.NewDatabase(triedb, nil))
+	root, err := commitGenesisAlloc(ga, emptyRoot, state.NewDatabase(triedb, nil), tracer)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	// Commit newly generated states into disk if it's not empty.
+	if root != emptyRoot {
+		if err := triedb.Commit(root, true); err != nil {
+			return common.Hash{}, err
+		}
+	}
+	return root, nil
+}
+
+func commitGenesisAlloc(ga *types.GenesisAlloc, emptyRoot common.Hash, db state.Database, tracer *tracing.Hooks) (common.Hash, error) {
+	statedb, err := state.New(emptyRoot, db)
 	if err != nil {
 		return common.Hash{}, err
 	}
@@ -191,9 +201,8 @@ func flushAlloc(ga *types.GenesisAlloc, triedb *triedb.Database, tracer *tracing
 		}
 	}
 
-	var root common.Hash
 	if tracer != nil && tracer.OnStateUpdate != nil {
-		r, update, err := statedb.CommitWithUpdate(params.Rules{}, 0)
+		root, update, err := statedb.CommitWithUpdate(params.Rules{}, 0)
 		if err != nil {
 			return common.Hash{}, err
 		}
@@ -202,21 +211,9 @@ func flushAlloc(ga *types.GenesisAlloc, triedb *triedb.Database, tracer *tracing
 			return common.Hash{}, err
 		}
 		tracer.OnStateUpdate(trUpdate)
-		root = r
-	} else {
-		root, err = statedb.Commit(params.Rules{}, 0)
-		if err != nil {
-			return common.Hash{}, err
-		}
+		return root, nil
 	}
-
-	// Commit newly generated states into disk if it's not empty.
-	if root != emptyRoot {
-		if err := triedb.Commit(root, true); err != nil {
-			return common.Hash{}, err
-		}
-	}
-	return root, nil
+	return statedb.Commit(params.Rules{}, 0)
 }
 
 func getGenesisState(db ethdb.Database, blockhash common.Hash) (alloc types.GenesisAlloc, err error) {
@@ -240,8 +237,6 @@ func getGenesisState(db ethdb.Database, blockhash common.Hash) (alloc types.Gene
 		genesis = DefaultGenesisBlock()
 	case params.SepoliaGenesisHash:
 		genesis = DefaultSepoliaGenesisBlock()
-	case params.HoleskyGenesisHash:
-		genesis = DefaultHoleskyGenesisBlock()
 	case params.HoodiGenesisHash:
 		genesis = DefaultHoodiGenesisBlock()
 	}
@@ -284,7 +279,6 @@ type ChainOverrides struct {
 	OverrideAmsterdam *uint64
 	OverrideBPO1      *uint64
 	OverrideBPO2      *uint64
-	OverrideUBT       *uint64
 }
 
 // apply applies the chain overrides on the supplied chain config.
@@ -303,9 +297,6 @@ func (o *ChainOverrides) apply(cfg *params.ChainConfig) error {
 	}
 	if o.OverrideBPO2 != nil {
 		cfg.BPO2Time = o.OverrideBPO2
-	}
-	if o.OverrideUBT != nil {
-		cfg.UBTTime = o.OverrideUBT
 	}
 	return cfg.CheckConfigForkOrder()
 }
@@ -466,8 +457,6 @@ func (g *Genesis) chainConfigOrDefault(ghash common.Hash, stored *params.ChainCo
 		return g.Config
 	case ghash == params.MainnetGenesisHash:
 		return params.MainnetChainConfig
-	case ghash == params.HoleskyGenesisHash:
-		return params.HoleskyChainConfig
 	case ghash == params.SepoliaGenesisHash:
 		return params.SepoliaChainConfig
 	case ghash == params.HoodiGenesisHash:
@@ -477,15 +466,15 @@ func (g *Genesis) chainConfigOrDefault(ghash common.Hash, stored *params.ChainCo
 	}
 }
 
-// IsUBT indicates whether the state is already stored in a verkle
-// tree at genesis time.
-func (g *Genesis) IsUBT() bool {
-	return g.Config.IsUBTGenesis()
+// IsPBT indicates whether the genesis state is committed with the partitioned
+// binary tree.
+func (g *Genesis) IsPBT() bool {
+	return g.Config != nil && g.Config.IsPBT(new(big.Int).SetUint64(g.Number), g.Timestamp)
 }
 
 // ToBlock returns the genesis block according to genesis specification.
 func (g *Genesis) ToBlock() *types.Block {
-	root, err := hashAlloc(&g.Alloc, g.IsUBT())
+	root, err := hashAlloc(&g.Alloc, g.IsPBT())
 	if err != nil {
 		panic(err)
 	}
@@ -571,6 +560,12 @@ func (g *Genesis) toBlockWithRoot(root common.Hash) *types.Block {
 // Commit writes the block and state of a genesis specification to the database.
 // The block is committed as the canonical head block.
 func (g *Genesis) Commit(db ethdb.Database, triedb *triedb.Database, tracer *tracing.Hooks) (*types.Block, error) {
+	return g.commit(db, func() (common.Hash, error) {
+		return flushAlloc(&g.Alloc, triedb, tracer)
+	})
+}
+
+func (g *Genesis) commit(db ethdb.Database, commitAlloc func() (common.Hash, error)) (*types.Block, error) {
 	if g.Number != 0 {
 		return nil, errors.New("can't commit genesis block with number > 0")
 	}
@@ -585,7 +580,7 @@ func (g *Genesis) Commit(db ethdb.Database, triedb *triedb.Database, tracer *tra
 		return nil, errors.New("can't start clique chain without signers")
 	}
 	// flush the data to disk and compute the state root
-	root, err := flushAlloc(&g.Alloc, triedb, tracer)
+	root, err := commitAlloc()
 	if err != nil {
 		return nil, err
 	}
@@ -618,27 +613,18 @@ func (g *Genesis) MustCommit(db ethdb.Database, triedb *triedb.Database) *types.
 	return block
 }
 
-// EnableUBTAtGenesis indicates whether the verkle fork should be activated
-// at genesis. This is a temporary solution only for verkle devnet testing, where
-// verkle fork is activated at genesis, and the configured activation date has
-// already passed.
-//
-// In production networks (mainnet and public testnets), verkle activation always
-// occurs after the genesis block, making this function irrelevant in those cases.
-func EnableUBTAtGenesis(db ethdb.Database, genesis *Genesis) (bool, error) {
+// pbtAtGenesis reports whether the given genesis, or the stored one, commits
+// the state with the partitioned binary tree.
+func pbtAtGenesis(db ethdb.Database, genesis *Genesis) (bool, error) {
 	if genesis != nil {
 		if genesis.Config == nil {
 			return false, errGenesisNoConfig
 		}
-		return genesis.Config.EnableUBTAtGenesis, nil
+		return genesis.IsPBT(), nil
 	}
-	if ghash := rawdb.ReadCanonicalHash(db, 0); ghash != (common.Hash{}) {
-		chainCfg := rawdb.ReadChainConfig(db, ghash)
-		if chainCfg != nil {
-			return chainCfg.EnableUBTAtGenesis, nil
-		}
-	}
-	return false, nil
+	hash := rawdb.ReadCanonicalHash(db, 0)
+	config, header := rawdb.ReadChainConfig(db, hash), rawdb.ReadHeader(db, hash, 0)
+	return config != nil && header != nil && config.IsPBT(header.Number, header.Time), nil
 }
 
 // DefaultGenesisBlock returns the Ethereum main net genesis block.
@@ -666,18 +652,6 @@ func DefaultSepoliaGenesisBlock() *Genesis {
 	}
 }
 
-// DefaultHoleskyGenesisBlock returns the Holesky network genesis block.
-func DefaultHoleskyGenesisBlock() *Genesis {
-	return &Genesis{
-		Config:     params.HoleskyChainConfig,
-		Nonce:      0x1234,
-		GasLimit:   0x17d7840,
-		Difficulty: big.NewInt(0x01),
-		Timestamp:  1695902100,
-		Alloc:      decodePrealloc(holeskyAllocData),
-	}
-}
-
 // DefaultHoodiGenesisBlock returns the Hoodi network genesis block.
 func DefaultHoodiGenesisBlock() *Genesis {
 	return &Genesis{
@@ -693,6 +667,10 @@ func DefaultHoodiGenesisBlock() *Genesis {
 // SystemContractAllocs returns the genesis allocation of the system contracts
 // that the post-shanghai forks issue system calls into.
 func SystemContractAllocs() types.GenesisAlloc {
+	var (
+		pqRegistrationExcessSlot    = common.Hash{}
+		pqRegistrationPreForkExcess = common.HexToHash("0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe")
+	)
 	return types.GenesisAlloc{
 		// EIP-4788 - Beacon block root in the EVM
 		params.BeaconRootsAddress: {Nonce: 1, Code: params.BeaconRootsCode, Balance: common.Big0},
@@ -707,6 +685,25 @@ func SystemContractAllocs() types.GenesisAlloc {
 		// EIP-8282 - Builder execution requests
 		params.BuilderDepositAddress: {Nonce: 1, Code: params.BuilderDepositCode, Balance: common.Big0},
 		params.BuilderExitAddress:    {Nonce: 1, Code: params.BuilderExitCode, Balance: common.Big0},
+
+		// EIP-8483 - Post-quantum material registration
+		// Mirror the constructors so the fixed fee applies until the first system call.
+		params.ValidatorPQRegistrationAddress: {
+			Nonce:   1,
+			Code:    params.ValidatorPQRegistrationCode,
+			Balance: common.Big0,
+			Storage: map[common.Hash]common.Hash{
+				pqRegistrationExcessSlot: pqRegistrationPreForkExcess,
+			},
+		},
+		params.BuilderPQRegistrationAddress: {
+			Nonce:   1,
+			Code:    params.BuilderPQRegistrationCode,
+			Balance: common.Big0,
+			Storage: map[common.Hash]common.Hash{
+				pqRegistrationExcessSlot: pqRegistrationPreForkExcess,
+			},
+		},
 
 		// EIP-7997 - Deterministic deployment factory
 		params.DeterministicFactoryAddress: {Nonce: 1, Code: params.DeterministicFactoryCode, Balance: common.Big0},

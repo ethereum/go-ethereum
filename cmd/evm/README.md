@@ -386,7 +386,7 @@ Output:
 It is also possible to experiment with future eips that are not yet defined in a hard fork.
 Example, putting EIP-1344 into Frontier: 
 ```
-./evm t8n --state.fork=Frontier+1344 --input.pre=./testdata/1/pre.json --input.txs=./testdata/1/txs.json --input.env=/testdata/1/env.json
+./evm t8n --state.fork=Frontier+1344 --input.alloc=./testdata/1/alloc.json --input.txs=./testdata/1/txs.json --input.env=./testdata/1/env.json
 ```
 
 #### Block history
@@ -534,10 +534,6 @@ Command line params that need to be supported are:
                                 `stdout` - into the stdout output
                                 `stderr` - into the stderr output
     --seal.clique value         Seal block with Clique. `stdin` or file name of where to find the Clique sealing data.
-    --seal.ethash               Seal block with ethash. (default: false)
-    --seal.ethash.dir value     Path to ethash DAG. If none exists, a new DAG will be generated.
-    --seal.ethash.mode value    Defines the type and amount of PoW verification an ethash engine makes. (default: "normal")
-    --verbosity value           Sets the verbosity level. (default: 3)
 ```
 
 #### Objects

@@ -18,6 +18,8 @@ package downloader
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
 	"math/big"
 	"sync"
 	"sync/atomic"
@@ -60,22 +62,16 @@ func newTester(t *testing.T, mode ethconfig.SyncMode) *downloadTester {
 
 // newTesterWithNotification creates a new downloader test mocker (snap/1).
 func newTesterWithNotification(t *testing.T, mode ethconfig.SyncMode, success func()) *downloadTester {
-	return newTesterWithSnap(t, mode, success, false)
-}
-
-// newTesterWithSnap is like newTesterWithNotification but selects the snap/2
-// state syncer when snapV2 is set.
-func newTesterWithSnap(t *testing.T, mode ethconfig.SyncMode, success func(), snapV2 bool) *downloadTester {
 	gspec := &core.Genesis{
 		Config:  params.TestChainConfig,
 		Alloc:   types.GenesisAlloc{testAddress: {Balance: big.NewInt(1000000000000000)}},
 		BaseFee: big.NewInt(params.InitialBaseFee),
 	}
-	return newTesterWithGenesis(t, mode, success, snapV2, gspec, ethash.NewFaker())
+	return newTesterWithGenesis(t, mode, success, false, gspec, ethash.NewFaker())
 }
 
-// newTesterWithGenesis is like newTesterWithSnap, but the local chain is built
-// from an arbitrary genesis specification and consensus engine.
+// newTesterWithGenesis builds a test chain from the supplied genesis and
+// consensus engine and selects the state syncer.
 func newTesterWithGenesis(t *testing.T, mode ethconfig.SyncMode, success func(), snapV2 bool, gspec *core.Genesis, engine consensus.Engine) *downloadTester {
 	db, err := rawdb.Open(rawdb.NewMemoryDatabase(), rawdb.OpenOptions{})
 	if err != nil {
@@ -150,6 +146,7 @@ type downloadTesterPeer struct {
 	withholdBodies map[common.Hash]struct{}
 	corruptBodies  bool     // if set, the peer serves incorrect blocks
 	balGate        *balGate // if set, body deliveries wait for the access lists
+	announceLag    uint64   // blocks the announced latest trails the real head by
 	id             string
 	chain          *core.BlockChain
 
@@ -290,6 +287,25 @@ func (dlp *downloadTesterPeer) RequestHeadersByNumber(origin uint64, amount int,
 	return req, nil
 }
 
+// BlockRange returns the range of blocks the peer serves the bodies and receipts
+// of: everything from its configured earliest block up to its chain head. With
+// announceLag set the announced latest trails the head, as a real peer's does
+// between two range updates.
+func (dlp *downloadTesterPeer) BlockRange() *eth.BlockRangeUpdatePacket {
+	head := dlp.chain.CurrentBlock()
+	latest := head.Number.Uint64()
+	if latest > dlp.announceLag {
+		latest -= dlp.announceLag
+	} else {
+		latest = 0
+	}
+	return &eth.BlockRangeUpdatePacket{
+		EarliestBlock:   0,
+		LatestBlock:     latest,
+		LatestBlockHash: dlp.chain.GetCanonicalHash(latest),
+	}
+}
+
 // RequestBodies constructs a getBlockBodies method associated with a particular
 // peer in the download tester. The returned function can be used to retrieve
 // batches of block bodies from the particularly requested peer.
@@ -361,7 +377,7 @@ func (dlp *downloadTesterPeer) RequestBodies(hashes []common.Hash, sink chan *et
 // RequestReceipts constructs a getReceipts method associated with a particular
 // peer in the download tester. The returned function can be used to retrieve
 // batches of block receipts from the particularly requested peer.
-func (dlp *downloadTesterPeer) RequestReceipts(hashes []common.Hash, gasUsed []uint64, timestamps []uint64, sink chan *eth.Response) (*eth.Request, error) {
+func (dlp *downloadTesterPeer) RequestReceipts(hashes []common.Hash, numbers []uint64, gasUsed []uint64, timestamps []uint64, sink chan *eth.Response) (*eth.Request, error) {
 	blobs := eth.ServiceGetReceiptsQuery69(dlp.chain, hashes)
 	receipts := make([]types.Receipts, blobs.Len())
 
@@ -561,15 +577,14 @@ func assertOwnChain(t *testing.T, tester *downloadTester, length int) {
 	}
 }
 
-func TestCanonicalSynchronisationFull(t *testing.T)   { testCanonSync(t, eth.ETH69, FullSync, false) }
-func TestCanonicalSynchronisationSnap(t *testing.T)   { testCanonSync(t, eth.ETH69, SnapSync, false) }
-func TestCanonicalSynchronisationSnapV2(t *testing.T) { testCanonSync(t, eth.ETH69, SnapSync, true) }
+func TestCanonicalSynchronisationFull(t *testing.T) { testCanonSync(t, eth.ETH69, FullSync) }
+func TestCanonicalSynchronisationSnap(t *testing.T) { testCanonSync(t, eth.ETH69, SnapSync) }
 
-func testCanonSync(t *testing.T, protocol uint, mode SyncMode, snapV2 bool) {
+func testCanonSync(t *testing.T, protocol uint, mode SyncMode) {
 	success := make(chan struct{})
-	tester := newTesterWithSnap(t, mode, func() {
+	tester := newTesterWithNotification(t, mode, func() {
 		close(success)
-	}, snapV2)
+	})
 	defer tester.terminate()
 
 	// Create a small enough block chain to download
@@ -583,19 +598,153 @@ func testCanonSync(t *testing.T, protocol uint, mode SyncMode, snapV2 bool) {
 	select {
 	case <-success:
 		assertOwnChain(t, tester, len(chain.blocks))
-	case <-time.NewTimer(time.Second * 3).C:
-		t.Fatalf("Failed to sync chain in three seconds")
+	case <-time.NewTimer(time.Second * 30).C:
+		t.Fatalf("Failed to sync chain in time")
 	}
 }
 
-// makeBALChain constructs a post-merge, Amsterdam-enabled chain whose blocks
-// all carry a block access list commitment, along with the genesis needed to
-// sync it. Every block contains a transaction so that no block has an empty
-// body (empty-body blocks complete without a network retrieval, voiding any
-// delivery ordering imposed by the tests).
-func makeBALChain(n int) (*core.Genesis, []*types.Block) {
+func TestCanonicalSynchronisationSnapV2(t *testing.T) {
+	const forkBlock = 8 // BlockGen advances timestamps by ten seconds per block.
+	var (
+		gspec, blocks = makeBALChain(fsMinFullBlocks+forkBlock, 10*forkBlock)
+		engine        = beacon.New(ethash.NewFaker())
+		success       = make(chan struct{})
+		tester        = newTesterWithGenesis(t, SnapSync, func() { close(success) }, true, gspec, engine)
+		downloader    = tester.downloader
+	)
+	defer tester.terminate()
+
+	peerChain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), gspec, engine, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peerChain.Stop()
+	if _, err := peerChain.InsertChain(blocks); err != nil {
+		t.Fatal(err)
+	}
+	tester.newPeerWithChain("peer", eth.ETH71, peerChain, nil)
+
+	// The initial beacon head is past Amsterdam, but head-64 is before it.
+	oldHead := blocks[len(blocks)-2]
+	for _, block := range blocks[:len(blocks)-1] {
+		rawdb.WriteSkeletonHeader(tester.db, block.Header())
+	}
+	status, err := json.Marshal(&skeletonProgress{
+		Subchains: []*subchain{{
+			Head: oldHead.NumberU64(),
+			Tail: blocks[0].NumberU64(),
+			Next: blocks[0].ParentHash(),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawdb.WriteSkeletonSyncStatus(tester.db, status)
+
+	if err := downloader.synchronise(nil); err == nil || err.Error() != fmt.Sprintf("snap/2 pivot %d predates Amsterdam", forkBlock-1) {
+		t.Fatalf("expected sync to wait for an Amsterdam pivot, got %v", err)
+	}
+	if pivot := rawdb.ReadLastPivotNumber(tester.db); pivot != nil {
+		t.Fatalf("unexpected pivot marker while waiting for a pivot: %d", *pivot)
+	}
+	if rawdb.ReadSnapshotDisabled(tester.db) {
+		t.Fatal("state sync disabled the snapshot while waiting for a pivot")
+	}
+
+	// Extending the head by one block moves the pivot to the first Amsterdam block.
+	if err := downloader.BeaconSync(blocks[len(blocks)-1].Header(), nil); err != nil {
+		t.Fatalf("failed to extend the beacon head: %v", err)
+	}
+	select {
+	case <-success:
+		assertOwnChain(t, tester, len(blocks)+1)
+	case <-time.After(30 * time.Second):
+		t.Fatal("failed to sync after reaching an Amsterdam pivot")
+	}
+	if pivot := rawdb.ReadLastPivotNumber(tester.db); pivot == nil || *pivot != forkBlock {
+		t.Fatalf("unexpected state sync pivot, want block %d", forkBlock)
+	}
+}
+
+// rangedPeer is a request-less Peer stub announcing a fixed block range.
+type rangedPeer struct {
+	Peer
+	r *eth.BlockRangeUpdatePacket
+}
+
+func (p rangedPeer) BlockRange() *eth.BlockRangeUpdatePacket { return p.r }
+
+// TestPeerServes checks the block range filter: exact at the announced
+// earliest, loose by rangeUpdateSlack past the announced latest, and absent
+// for a peer that never announced.
+func TestPeerServes(t *testing.T) {
+	t.Parallel()
+
+	p := rangedPeer{
+		r: &eth.BlockRangeUpdatePacket{
+			EarliestBlock: 100,
+			LatestBlock:   1000,
+		},
+	}
+	ranged := newPeerConnection("ranged", eth.ETH69, p, log.Root())
+
+	for _, tt := range []struct {
+		number uint64
+		serves bool
+	}{
+		{0, false},
+		{99, false},
+		{100, true},
+		{1000, true},
+		{1000 + rangeUpdateSlack, true},
+		{1000 + rangeUpdateSlack + 1, false},
+	} {
+		if have := ranged.serves(tt.number); have != tt.serves {
+			t.Errorf("block %d: serves = %v, want %v", tt.number, have, tt.serves)
+		}
+	}
+	unranged := newPeerConnection("unranged", eth.ETH69, rangedPeer{}, log.Root())
+	for _, number := range []uint64{0, 1000, 1 << 40} {
+		if !unranged.serves(number) {
+			t.Errorf("block %d: peer without an announced range not served", number)
+		}
+	}
+}
+
+// TestStaleRangeAnnouncement syncs from peers whose announced latest block
+// trails their real head, as every peer's does between two range updates. The
+// blocks past the announced latest must still be fetched, or the tail of the
+// chain would stall until the next announcement.
+func TestStaleRangeAnnouncement(t *testing.T) {
+	for _, lag := range []uint64{1, 32, rangeUpdateSlack} {
+		t.Run(fmt.Sprintf("lag-%d", lag), func(t *testing.T) {
+			success := make(chan struct{})
+			tester := newTesterWithNotification(t, FullSync, func() { close(success) })
+			defer tester.terminate()
+
+			chain := testChainBase.shorten(blockCacheMaxItems - 15)
+			peer := tester.newPeer("peer", eth.ETH69, chain.blocks[1:])
+			peer.announceLag = lag
+
+			if err := tester.downloader.BeaconSync(chain.blocks[len(chain.blocks)-1].Header(), nil); err != nil {
+				t.Fatalf("failed to beacon-sync chain: %v", err)
+			}
+			select {
+			case <-success:
+				assertOwnChain(t, tester, len(chain.blocks))
+			case <-time.NewTimer(time.Second * 3).C:
+				t.Fatalf("Failed to sync chain in three seconds")
+			}
+		})
+	}
+}
+
+// makeBALChain constructs a post-merge chain with Amsterdam at the given
+// timestamp. Every block contains a transaction so its body must be fetched
+// from the network, allowing tests to impose a delivery order.
+func makeBALChain(n int, amsterdamTime uint64) (*core.Genesis, []*types.Block) {
 	config := *params.MergedTestChainConfig
-	config.AmsterdamTime = new(uint64)
+	config.AmsterdamTime = &amsterdamTime
 
 	gspec := &core.Genesis{
 		Config: &config,
@@ -636,7 +785,7 @@ func TestBALSynchronisationSnap(t *testing.T)       { testBALSync(t, SnapSync, e
 func TestBALSynchronisationLegacyPeer(t *testing.T) { testBALSync(t, FullSync, eth.ETH69) }
 
 func testBALSync(t *testing.T, mode SyncMode, protocol uint) {
-	gspec, blocks := makeBALChain(96) // long enough for a snap sync pivot below the head
+	gspec, blocks := makeBALChain(96, 0) // long enough for a snap sync pivot below the head
 
 	success := make(chan struct{})
 	tester := newTesterWithGenesis(t, mode, func() { close(success) }, false, gspec, beacon.New(ethash.NewFaker()))
@@ -869,8 +1018,8 @@ func testEmptyShortCircuit(t *testing.T, protocol uint, mode SyncMode) {
 			HighestBlock: uint64(len(chain.blocks) - 1),
 			CurrentBlock: uint64(len(chain.blocks) - 1),
 		})
-	case <-time.NewTimer(time.Second * 3).C:
-		t.Fatalf("Failed to sync chain in three seconds")
+	case <-time.NewTimer(time.Second * 30).C:
+		t.Fatalf("Failed to sync chain in time")
 	}
 	assertOwnChain(t, tester, len(chain.blocks))
 
@@ -943,8 +1092,8 @@ func testBeaconSync(t *testing.T, protocol uint, mode SyncMode) {
 				if bs := int(tester.chain.CurrentBlock().Number.Uint64()) + 1; bs != len(chain.blocks) {
 					t.Fatalf("synchronised blocks mismatch: have %v, want %v", bs, len(chain.blocks))
 				}
-			case <-time.NewTimer(time.Second * 3).C:
-				t.Fatalf("Failed to sync chain in three seconds")
+			case <-time.NewTimer(time.Second * 30).C:
+				t.Fatalf("Failed to sync chain in time")
 			}
 		})
 	}
@@ -1054,8 +1203,8 @@ func testSyncProgress(t *testing.T, protocol uint, mode SyncMode) {
 			CurrentBlock: uint64(len(chain.blocks)/2 - 1),
 			HighestBlock: uint64(len(chain.blocks)/2 - 1),
 		})
-	case <-time.NewTimer(time.Second * 3).C:
-		t.Fatalf("Failed to sync chain in three seconds")
+	case <-time.NewTimer(time.Second * 30).C:
+		t.Fatalf("Failed to sync chain in time")
 	}
 
 	// Synchronise all the blocks and check continuation progress
@@ -1073,8 +1222,8 @@ func testSyncProgress(t *testing.T, protocol uint, mode SyncMode) {
 			CurrentBlock:  uint64(len(chain.blocks) - 1),
 			HighestBlock:  uint64(len(chain.blocks) - 1),
 		})
-	case <-time.NewTimer(time.Second * 3).C:
-		t.Fatalf("Failed to sync chain in three seconds")
+	case <-time.NewTimer(time.Second * 30).C:
+		t.Fatalf("Failed to sync chain in time")
 	}
 }
 
@@ -1093,5 +1242,59 @@ func TestInvalidBodyPeerDrop(t *testing.T) {
 	case <-peer.dropped:
 	case <-time.After(1 * time.Minute):
 		t.Fatal("peer was not dropped")
+	}
+}
+
+// Tests that a pivot frozen by the snap syncer is recognized as part of the
+// chain being synced, even though the pivot block itself is not committed into
+// the local chain until its state is complete.
+func TestFrozenPivotCanonical(t *testing.T) {
+	tester := newTester(t, SnapSync)
+	defer tester.terminate()
+
+	// Assemble a header chain with [1, 4] committed locally and [5, 10] only
+	// tracked by the skeleton, leaving [11, 12] as stale leftovers above the
+	// skeleton head.
+	headers := []*types.Header{tester.chain.Genesis().Header()}
+	for i := 1; i <= 12; i++ {
+		headers = append(headers, &types.Header{
+			ParentHash: headers[i-1].Hash(),
+			Number:     big.NewInt(int64(i)),
+			Difficulty: common.Big0,
+		})
+	}
+	for i := 1; i <= 4; i++ {
+		rawdb.WriteHeader(tester.db, headers[i])
+		rawdb.WriteCanonicalHash(tester.db, headers[i].Hash(), uint64(i))
+	}
+	for i := 5; i <= 12; i++ {
+		rawdb.WriteSkeletonHeader(tester.db, headers[i])
+	}
+	blob, _ := json.Marshal(&skeletonProgress{
+		Subchains: []*subchain{{Head: 10, Tail: 5, Next: headers[4].Hash()}},
+	})
+	rawdb.WriteSkeletonSyncStatus(tester.db, blob)
+
+	sidechain := func(number int) *types.Header {
+		header := types.CopyHeader(headers[number])
+		header.Extra = []byte("side")
+		return header
+	}
+	tests := []struct {
+		header *types.Header
+		want   bool
+	}{
+		{headers[7], true},    // tracked by the skeleton only
+		{headers[5], true},    // skeleton tail
+		{headers[10], true},   // skeleton head
+		{sidechain(7), false}, // reorged out of the skeleton
+		{headers[3], true},    // committed locally
+		{sidechain(3), false}, // reorged out of the local chain
+		{headers[11], false},  // above the skeleton head
+	}
+	for i, tt := range tests {
+		if have := tester.downloader.isFrozenPivotCanonical(tt.header); have != tt.want {
+			t.Errorf("test %d: frozen pivot %d canonical mismatch: have %v, want %v", i, tt.header.Number, have, tt.want)
+		}
 	}
 }

@@ -162,7 +162,7 @@ func setupTestBlockchain(t *testing.T, genesis *core.Genesis, tx *types.Transact
 	if genesisBlock == nil {
 		t.Fatalf("failed to get genesis block")
 	}
-	statedb, err := blockchain.StateAt(genesisBlock.Header())
+	statedb, err := blockchain.StateAt(genesisBlock.Root(), genesisBlock.Number(), genesisBlock.Time())
 	if err != nil {
 		t.Fatalf("failed to get state: %v", err)
 	}
@@ -551,10 +551,10 @@ func TestSelfdestructStateTracer(t *testing.T) {
 		},
 		{
 			name:           "post_6780_create_destroy_to_self",
-			description:    "Post-EIP-6780: Factory creates contract, contract selfdestructs to itself. Balance IS burnt and contract destroyed (EIP-6780 exception for same-tx creation).",
+			description:    "Post-EIP-6780: Factory creates contract, contract selfdestructs to itself. Balance IS burnt and contract destroyed (EIP-6780 exception for same-tx creation). Runs before Amsterdam, where EIP-8246 removes the burn.",
 			targetContract: factorySelfDestructBalanceCheck,
 			genesis: &core.Genesis{
-				Config: params.AllDevChainProtocolChanges,
+				Config: params.MergedTestChainConfig,
 				Alloc: types.GenesisAlloc{
 					caller: {Balance: big.NewInt(params.Ether)},
 					factorySelfDestructBalanceCheck: {
@@ -632,7 +632,7 @@ func TestSelfdestructStateTracer(t *testing.T) {
 			}
 			context := core.NewEVMBlockContext(block.Header(), blockchain, nil)
 			evm := vm.NewEVM(context, hookedState, tt.genesis.Config, vm.Config{Tracer: tracer.Hooks()})
-			_, _, err = core.ApplyTransactionWithEVM(msg, core.NewGasPool(msg.GasLimit), statedb, block.Number(), block.Hash(), block.Time(), tx, evm)
+			_, _, err = core.ApplyTransactionWithEVM(t.Context(), msg, core.NewGasPool(msg.GasLimit), statedb, block.Number(), block.Hash(), block.Time(), tx, evm)
 			if err != nil {
 				t.Fatalf("failed to execute transaction: %v", err)
 			}

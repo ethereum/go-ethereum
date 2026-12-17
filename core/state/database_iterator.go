@@ -26,6 +26,7 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/trie"
 	"github.com/ethereum/go-ethereum/triedb"
+	"github.com/ethereum/go-ethereum/triedb/database"
 )
 
 // Iterator is an iterator to step over all the accounts or the specific
@@ -346,19 +347,22 @@ func (ti *merkleIterator) Slot() common.Hash {
 // stateIteratee implements Iteratee interface, providing the state traversal
 // functionalities of a specific state.
 type stateIteratee struct {
-	merkle bool
-	root   common.Hash
-	triedb *triedb.Database
-	snap   *snapshot.Tree
+	root     common.Hash
+	triedb   *triedb.Database
+	snap     *snapshot.Tree
+	fallback Iteratee
 }
 
 func newStateIteratee(merkle bool, root common.Hash, triedb *triedb.Database, snap *snapshot.Tree) (*stateIteratee, error) {
-	return &stateIteratee{
-		merkle: merkle,
+	si := &stateIteratee{
 		root:   root,
 		triedb: triedb,
 		snap:   snap,
-	}, nil
+	}
+	if merkle {
+		si.fallback = NewMPTTrieIteratee(root, triedb)
+	}
+	return si, nil
 }
 
 // NewAccountIterator creates an account iterator for the state specified by
@@ -382,16 +386,10 @@ func (si *stateIteratee) NewAccountIterator(start common.Hash) (AccountIterator,
 	if err == nil {
 		return newFlatAccountIterator(it, si.triedb), nil
 	}
-	if !si.merkle {
+	if si.fallback == nil {
 		return nil, fmt.Errorf("state %x is not available for account traversal", si.root)
 	}
-	// The snapshot is not usable so far, construct the account iterator from
-	// the trie as the fallback. It's not as efficient as the flat state iterator.
-	tr, err := trie.NewStateTrie(trie.StateTrieID(si.root), si.triedb)
-	if err != nil {
-		return nil, err
-	}
-	return newMerkleTrieIterator(tr, start, true)
+	return si.fallback.NewAccountIterator(start)
 }
 
 // NewStorageIterator creates a storage iterator for the state specified by
@@ -414,12 +412,36 @@ func (si *stateIteratee) NewStorageIterator(addressHash common.Hash, start commo
 	if err == nil {
 		return newFlatStorageIterator(it, si.triedb), nil
 	}
-	if !si.merkle {
+	if si.fallback == nil {
 		return nil, fmt.Errorf("state %x is not available for storage traversal", si.root)
 	}
-	// The snapshot is not usable so far, construct the storage iterator from
-	// the trie as the fallback. It's not as efficient as the flat state iterator.
-	tr, err := trie.NewStateTrie(trie.StateTrieID(si.root), si.triedb)
+	return si.fallback.NewStorageIterator(addressHash, start)
+}
+
+type mptTrieIteratee struct {
+	root common.Hash
+	db   database.NodeDatabase
+}
+
+// NewMPTTrieIteratee creates an iteratee that traverses the account and storage tries
+// for the given state root.
+func NewMPTTrieIteratee(root common.Hash, db database.NodeDatabase) Iteratee {
+	return &mptTrieIteratee{
+		root: root,
+		db:   db,
+	}
+}
+
+func (si *mptTrieIteratee) NewAccountIterator(start common.Hash) (AccountIterator, error) {
+	tr, err := trie.NewStateTrie(trie.StateTrieID(si.root), si.db)
+	if err != nil {
+		return nil, err
+	}
+	return newMerkleTrieIterator(tr, start, true)
+}
+
+func (si *mptTrieIteratee) NewStorageIterator(addressHash common.Hash, start common.Hash) (StorageIterator, error) {
+	tr, err := trie.NewStateTrie(trie.StateTrieID(si.root), si.db)
 	if err != nil {
 		return nil, err
 	}
@@ -428,13 +450,18 @@ func (si *stateIteratee) NewStorageIterator(addressHash common.Hash, start commo
 		return nil, err
 	}
 	if acct == nil || acct.Root == types.EmptyRootHash {
-		return &exhaustedIterator{}, nil
+		return NewEmptyStorageIterator(), nil
 	}
-	storageTr, err := trie.NewStateTrie(trie.StorageTrieID(si.root, addressHash, acct.Root), si.triedb)
+	storageTr, err := trie.NewStateTrie(trie.StorageTrieID(si.root, addressHash, acct.Root), si.db)
 	if err != nil {
 		return nil, err
 	}
 	return newMerkleTrieIterator(storageTr, start, false)
+}
+
+// NewEmptyStorageIterator returns a storage iterator that yields no slots.
+func NewEmptyStorageIterator() StorageIterator {
+	return &exhaustedIterator{}
 }
 
 type exhaustedIterator struct{}

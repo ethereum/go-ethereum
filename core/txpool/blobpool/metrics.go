@@ -29,6 +29,8 @@ var (
 	datarealGauge = metrics.NewRegisteredGauge("blobpool/datareal", nil)
 	slotusedGauge = metrics.NewRegisteredGauge("blobpool/slotused", nil)
 
+	blockedGauge = metrics.NewRegisteredGauge("blobpool/blocked", nil)
+
 	limboDatausedGauge = metrics.NewRegisteredGauge("blobpool/limbo/dataused", nil)
 	limboDatarealGauge = metrics.NewRegisteredGauge("blobpool/limbo/datareal", nil)
 	limboSlotusedGauge = metrics.NewRegisteredGauge("blobpool/limbo/slotused", nil)
@@ -94,6 +96,7 @@ var (
 	dropOverflownMeter   = metrics.NewRegisteredMeter("blobpool/drop/overflown", nil)   // Global disk cap exceeded, neutral-ish
 	dropUnderpricedMeter = metrics.NewRegisteredMeter("blobpool/drop/underpriced", nil) // Gas tip changed, neutral
 	dropReplacedMeter    = metrics.NewRegisteredMeter("blobpool/drop/replaced", nil)    // Transaction replaced, neutral
+	dropSenderCodeMeter  = metrics.NewRegisteredMeter("blobpool/drop/sendercode", nil)  // Sender holds code (EIP-3607), neutral
 
 	// The below metrics track various outcomes of transactions being added to
 	// the pool.
@@ -111,5 +114,5 @@ var (
 	// Gapped queue metrics for observability
 	gappedGauge         = metrics.NewRegisteredGauge("blobpool/gapped/count", nil)    // Current gapped queue size
 	gappedPromotedMeter = metrics.NewRegisteredMeter("blobpool/gapped/promoted", nil) // Gapped txs successfully promoted to pool
-	gappedEvictedMeter  = metrics.NewRegisteredMeter("blobpool/gapped/evicted", nil)  // Gapped txs evicted due to timeout/stale
+	gappedEvictedMeter  = metrics.NewRegisteredMeter("blobpool/gapped/evicted", nil)  // Gapped txs evicted due to timeout or invalidation
 )

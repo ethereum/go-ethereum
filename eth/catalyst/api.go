@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"reflect"
 	"slices"
 	"strconv"
@@ -34,9 +35,14 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/txpool"
+	"github.com/ethereum/go-ethereum/core/txpool/blobpool"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/eth"
+	"github.com/ethereum/go-ethereum/eth/downloader"
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
+	"github.com/ethereum/go-ethereum/eth/fetcher"
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/internal/telemetry"
 	"github.com/ethereum/go-ethereum/internal/version"
 	"github.com/ethereum/go-ethereum/log"
@@ -85,8 +91,22 @@ const (
 	beaconUpdateWarnFrequency = 5 * time.Minute
 )
 
+// Backend is the part of the eth service that the engine API uses.
+type Backend interface {
+	BlockChain() *core.BlockChain
+	ChainDb() ethdb.Database
+	Downloader() *downloader.Downloader
+	Synced() bool
+	SetSynced()
+	EngineMaxReorgDepth() uint64
+	TxPool() *txpool.TxPool
+	Miner() *miner.Miner
+	BlobCache() *blobpool.Cache
+	BlobFetcher() *fetcher.BlobFetcher
+}
+
 type ConsensusAPI struct {
-	eth *eth.Ethereum
+	eth Backend
 
 	// maxReorgDepth is the maximum reorg depth accepted via forkchoiceUpdated
 	// (0 = no limit). Configured via ethconfig.Config.EngineMaxReorgDepth.
@@ -133,15 +153,23 @@ type ConsensusAPI struct {
 // The underlying blockchain needs to have a valid terminal total difficulty set.
 //
 // This function creates a long-lived object with an attached background thread.
-// For testing or other short-term use cases, please use newConsensusAPIWithoutHeartbeat.
-func NewConsensusAPI(eth *eth.Ethereum) *ConsensusAPI {
+// For testing or other short-term use cases, please use NewConsensusAPIWithoutHeartbeat.
+func NewConsensusAPI(eth Backend) *ConsensusAPI {
 	api := newConsensusAPIWithoutHeartbeat(eth)
 	go api.heartbeat()
 	return api
 }
 
+// NewConsensusAPIWithoutHeartbeat creates a new consensus api for the given
+// backend without the background thread that watches for a beacon client, so
+// it can be dropped together with a short-lived backend, such as one built to
+// run an engine test fixture.
+func NewConsensusAPIWithoutHeartbeat(eth Backend) *ConsensusAPI {
+	return newConsensusAPIWithoutHeartbeat(eth)
+}
+
 // newConsensusAPIWithoutHeartbeat creates a new consensus api for the SimulatedBeacon Node.
-func newConsensusAPIWithoutHeartbeat(eth *eth.Ethereum) *ConsensusAPI {
+func newConsensusAPIWithoutHeartbeat(eth Backend) *ConsensusAPI {
 	if eth.BlockChain().Config().TerminalTotalDifficulty == nil {
 		log.Warn("Engine API started but chain not configured for merge yet")
 	}
@@ -177,73 +205,99 @@ func (api *ConsensusAPI) ForkchoiceUpdatedV1(ctx context.Context, update engine.
 			return engine.STATUS_INVALID, paramsErr("fcuV1 called post-shanghai")
 		}
 	}
-	return api.forkchoiceUpdated(ctx, update, payloadAttributes, engine.PayloadV1, false)
+	return api.forkchoiceUpdated(ctx, update, payloadAttributes, nil, engine.PayloadV1, false)
 }
 
 // ForkchoiceUpdatedV2 is equivalent to V1 with the addition of withdrawals in the payload
 // attributes. It supports both PayloadAttributesV1 and PayloadAttributesV2.
 func (api *ConsensusAPI) ForkchoiceUpdatedV2(ctx context.Context, update engine.ForkchoiceStateV1, params *engine.PayloadAttributes) (engine.ForkChoiceResponse, error) {
-	if params != nil {
-		switch {
-		case params.BeaconRoot != nil:
-			return engine.STATUS_INVALID, attributesErr("unexpected beacon root")
-		case api.checkFork(params.Timestamp, forks.Paris) && params.Withdrawals != nil:
-			return engine.STATUS_INVALID, attributesErr("withdrawals before shanghai")
-		case api.checkFork(params.Timestamp, forks.Shanghai) && params.Withdrawals == nil:
-			return engine.STATUS_INVALID, attributesErr("missing withdrawals")
-		case !api.checkFork(params.Timestamp, forks.Paris, forks.Shanghai):
-			return engine.STATUS_INVALID, unsupportedForkErr("fcuV2 must only be called with paris or shanghai payloads")
-		}
-	}
-	return api.forkchoiceUpdated(ctx, update, params, engine.PayloadV2, false)
+	return api.forkchoiceUpdated(ctx, update, params, api.verifyAttributesV2, engine.PayloadV2, false)
 }
 
 // ForkchoiceUpdatedV3 is equivalent to V2 with the addition of parent beacon block root
 // in the payload attributes. It supports only PayloadAttributesV3.
 func (api *ConsensusAPI) ForkchoiceUpdatedV3(ctx context.Context, update engine.ForkchoiceStateV1, params *engine.PayloadAttributes) (engine.ForkChoiceResponse, error) {
-	if params != nil {
-		switch {
-		case params.Withdrawals == nil:
-			return engine.STATUS_INVALID, attributesErr("missing withdrawals")
-		case params.BeaconRoot == nil:
-			return engine.STATUS_INVALID, attributesErr("missing beacon root")
-		case !api.checkFork(params.Timestamp, forks.Cancun, forks.Prague, forks.Osaka, forks.BPO1, forks.BPO2):
-			return engine.STATUS_INVALID, unsupportedForkErr("fcuV3 must only be called for cancun/prague/osaka payloads")
-		}
-	}
-	// TODO(matt): the spec requires that fcu is applied when called on a valid
-	// hash, even if params are wrong. To do this we need to split up
-	// forkchoiceUpdate into a function that only updates the head and then a
-	// function that kicks off block construction.
-	return api.forkchoiceUpdated(ctx, update, params, engine.PayloadV3, false)
+	return api.forkchoiceUpdated(ctx, update, params, api.verifyAttributesV3, engine.PayloadV3, false)
 }
 
 // ForkchoiceUpdatedV4 is equivalent to V3 with the addition of slot number
 // in the payload attributes. It supports only PayloadAttributesV4.
 func (api *ConsensusAPI) ForkchoiceUpdatedV4(ctx context.Context, update engine.ForkchoiceStateV1, params *engine.PayloadAttributes, custodyColumns *types.CustodyBitmap) (engine.ForkChoiceResponse, error) {
-	if params != nil {
-		switch {
-		case params.Withdrawals == nil:
-			return engine.STATUS_INVALID, attributesErr("missing withdrawals")
-		case params.BeaconRoot == nil:
-			return engine.STATUS_INVALID, attributesErr("missing beacon root")
-		case params.SlotNumber == nil:
-			return engine.STATUS_INVALID, attributesErr("missing slot number")
-		case !api.checkFork(params.Timestamp, forks.Amsterdam, forks.BPO3, forks.BPO4, forks.BPO5, forks.Bogota):
-			return engine.STATUS_INVALID, unsupportedForkErr("fcuV4 must only be called for amsterdam payloads")
-		}
-	}
 	if custodyColumns != nil {
 		api.eth.BlobFetcher().UpdateCustody(*custodyColumns)
 	}
-	// TODO(matt): the spec requires that fcu is applied when called on a valid
-	// hash, even if params are wrong. To do this we need to split up
-	// forkchoiceUpdate into a function that only updates the head and then a
-	// function that kicks off block construction.
-	return api.forkchoiceUpdated(ctx, update, params, engine.PayloadV4, false)
+	return api.forkchoiceUpdated(ctx, update, params, api.verifyAttributesV4, engine.PayloadV4, false)
 }
 
-func (api *ConsensusAPI) forkchoiceUpdated(ctx context.Context, update engine.ForkchoiceStateV1, payloadAttributes *engine.PayloadAttributes, payloadVersion engine.PayloadVersion, payloadWitness bool) (result engine.ForkChoiceResponse, err error) {
+// verifyAttributesV2 checks the payload attributes given to forkchoiceUpdatedV2.
+func (api *ConsensusAPI) verifyAttributesV2(params *engine.PayloadAttributes) error {
+	if err := checkWithdrawals(params.Withdrawals); err != nil {
+		return err
+	}
+	switch {
+	case params.BeaconRoot != nil:
+		return attributesErr("unexpected beacon root")
+	case api.checkFork(params.Timestamp, forks.Paris) && params.Withdrawals != nil:
+		return attributesErr("withdrawals before shanghai")
+	case api.checkFork(params.Timestamp, forks.Shanghai) && params.Withdrawals == nil:
+		return attributesErr("missing withdrawals")
+	case !api.checkFork(params.Timestamp, forks.Paris, forks.Shanghai):
+		return unsupportedForkErr("fcuV2 must only be called with paris or shanghai payloads")
+	}
+	return nil
+}
+
+// verifyAttributesV3 checks the payload attributes given to forkchoiceUpdatedV3.
+func (api *ConsensusAPI) verifyAttributesV3(params *engine.PayloadAttributes) error {
+	if err := checkWithdrawals(params.Withdrawals); err != nil {
+		return err
+	}
+	switch {
+	case params.Withdrawals == nil:
+		return attributesErr("missing withdrawals")
+	case params.BeaconRoot == nil:
+		return attributesErr("missing beacon root")
+	case !api.checkFork(params.Timestamp, forks.Cancun, forks.Prague, forks.Osaka, forks.BPO1, forks.BPO2):
+		return unsupportedForkErr("fcuV3 must only be called for cancun/prague/osaka payloads")
+	}
+	return nil
+}
+
+// verifyAttributesV4 checks the payload attributes given to forkchoiceUpdatedV4.
+func (api *ConsensusAPI) verifyAttributesV4(params *engine.PayloadAttributes) error {
+	if err := checkWithdrawals(params.Withdrawals); err != nil {
+		return err
+	}
+	switch {
+	case params.Withdrawals == nil:
+		return attributesErr("missing withdrawals")
+	case params.BeaconRoot == nil:
+		return attributesErr("missing beacon root")
+	case params.SlotNumber == nil:
+		return attributesErr("missing slot number")
+	case params.TargetGasLimit == nil:
+		return attributesErr("missing target gas limit")
+	case !api.checkFork(params.Timestamp, forks.Amsterdam, forks.BPO3, forks.BPO4, forks.BPO5, forks.Bogota):
+		return unsupportedForkErr("fcuV4 must only be called for amsterdam payloads")
+	}
+	return nil
+}
+
+// checkWithdrawals rejects null entries in the withdrawals list. The engine API
+// schema only allows withdrawal objects, but JSON decoding accepts null entries
+// as nil pointers, which payload building would dereference.
+func checkWithdrawals(withdrawals []*types.Withdrawal) error {
+	for i, w := range withdrawals {
+		if w == nil {
+			return attributesErr(fmt.Sprintf("withdrawal %d is null", i))
+		}
+	}
+	return nil
+}
+
+// forkchoiceUpdated applies the forkchoice state, then checks the payload
+// attributes with verify (if set) and starts building a payload.
+func (api *ConsensusAPI) forkchoiceUpdated(ctx context.Context, update engine.ForkchoiceStateV1, payloadAttributes *engine.PayloadAttributes, verify func(*engine.PayloadAttributes) error, payloadVersion engine.PayloadVersion, payloadWitness bool) (result engine.ForkChoiceResponse, err error) {
 	ctx, _, spanEnd := telemetry.StartSpan(ctx, "engine.forkchoiceUpdated")
 	defer spanEnd(&err)
 
@@ -261,7 +315,8 @@ func (api *ConsensusAPI) forkchoiceUpdated(ctx context.Context, update engine.Fo
 	// Check whether we have the block yet in our database or not. If not, we'll
 	// need to either trigger a sync, or to reject this forkchoice update for a
 	// reason.
-	block := api.eth.BlockChain().GetBlockByHash(update.HeadBlockHash)
+	chain := api.eth.BlockChain()
+	block := chain.GetBlockByHash(update.HeadBlockHash)
 	if block == nil {
 		// If this block was previously invalidated, keep rejecting it here too
 		if res := api.checkInvalidAncestor(update.HeadBlockHash, update.HeadBlockHash); res != nil {
@@ -321,69 +376,71 @@ func (api *ConsensusAPI) forkchoiceUpdated(ctx context.Context, update engine.Fo
 			PayloadID: id,
 		}
 	}
-	if rawdb.ReadCanonicalHash(api.eth.ChainDb(), block.NumberU64()) != update.HeadBlockHash {
-		// Block is not canonical, set head.
-		if latestValid, err := api.eth.BlockChain().SetCanonical(block); err != nil {
-			return engine.ForkChoiceResponse{PayloadStatus: engine.PayloadStatusV1{Status: engine.INVALID, LatestValidHash: &latestValid}}, err
-		}
-	} else if api.eth.BlockChain().CurrentBlock().Hash() == update.HeadBlockHash {
-		// If the specified head matches with our local head, do nothing and keep
-		// generating the payload. It's a special corner case that a few slots are
-		// missing and we are requested to generate the payload in slot.
-	} else {
-		if finalized := api.eth.BlockChain().CurrentFinalBlock(); finalized != nil && block.NumberU64() < finalized.Number.Uint64() {
+	var (
+		// canonical whether the specified head block is already canonical
+		canonical = chain.GetCanonicalHash(block.NumberU64()) == update.HeadBlockHash
+
+		// moveHead whether the chain head move is required:
+		// - new head is on a side chain
+		// - new head is canonical, but is different with current head
+		moveHead = !canonical || chain.CurrentBlock().Hash() != update.HeadBlockHash
+	)
+	// The specified head block is already canonicalized and it's different
+	// with the current chain head (above or below), check if the movement
+	// is allowed.
+	if canonical && moveHead {
+		if finalized := chain.CurrentFinalBlock(); finalized != nil && block.NumberU64() < finalized.Number.Uint64() {
 			log.Info("Skipping beacon update to finalized ancestor", "number", block.NumberU64(), "hash", update.HeadBlockHash)
 			return valid(nil), nil
 		}
-		depth := api.eth.BlockChain().CurrentBlock().Number.Uint64() - block.NumberU64()
-		if api.maxReorgDepth > 0 && depth > api.maxReorgDepth {
-			log.Warn("Refusing too deep reorg", "depth", depth, "head", update.HeadBlockHash)
-			return engine.STATUS_INVALID, engine.TooDeepReorg.With(fmt.Errorf("reorg depth %d exceeds limit %d", depth, api.maxReorgDepth))
+		// A canonical block above the current head (the index outlived a head
+		// rewind, e.g. after an unclean shutdown) is a forward move, not a reorg.
+		if current := chain.CurrentBlock().Number.Uint64(); block.NumberU64() < current {
+			depth := current - block.NumberU64()
+			if api.maxReorgDepth > 0 && depth > api.maxReorgDepth {
+				log.Warn("Refusing too deep reorg", "depth", depth, "head", update.HeadBlockHash)
+				return engine.STATUS_INVALID, engine.TooDeepReorg.With(fmt.Errorf("reorg depth %d exceeds limit %d", depth, api.maxReorgDepth))
+			}
 		}
 		if !api.eth.Synced() {
 			log.Info("Ignoring beacon update to old head while syncing", "number", block.NumberU64(), "hash", update.HeadBlockHash)
 			return valid(nil), nil
 		}
-		if latestValid, err := api.eth.BlockChain().SetCanonical(block); err != nil {
+	}
+	// Check finalized and safe against the requested head before applying the update.
+	finalBlock, err := checkForkchoiceBlock(chain, block, update.FinalizedBlockHash, "final")
+	if err != nil {
+		return engine.STATUS_INVALID, err
+	}
+	safeBlock, err := checkForkchoiceBlock(chain, block, update.SafeBlockHash, "safe")
+	if err != nil {
+		return engine.STATUS_INVALID, err
+	}
+	if moveHead {
+		if latestValid, err := chain.SetCanonical(block); err != nil {
 			log.Error("Error setting canonical", "number", block.NumberU64(), "hash", update.HeadBlockHash, "error", err)
 			return engine.ForkChoiceResponse{PayloadStatus: engine.PayloadStatusV1{Status: engine.INVALID, LatestValidHash: &latestValid}}, err
 		}
 	}
 	api.eth.SetSynced()
 
-	// If the beacon client also advertised a finalized block, mark the local
-	// chain final and completely in PoS mode.
-	if update.FinalizedBlockHash != (common.Hash{}) {
-		// If the finalized block is not in our canonical tree, something is wrong
-		finalBlock := api.eth.BlockChain().GetBlockByHash(update.FinalizedBlockHash)
-		if finalBlock == nil {
-			log.Warn("Final block not available in database", "hash", update.FinalizedBlockHash)
-			return engine.STATUS_INVALID, engine.InvalidForkChoiceState.With(errors.New("final block not available in database"))
-		} else if rawdb.ReadCanonicalHash(api.eth.ChainDb(), finalBlock.NumberU64()) != update.FinalizedBlockHash {
-			log.Warn("Final block not in canonical chain", "number", finalBlock.NumberU64(), "hash", update.FinalizedBlockHash)
-			return engine.STATUS_INVALID, engine.InvalidForkChoiceState.With(errors.New("final block not in canonical chain"))
-		}
-		// Set the finalized block
-		api.eth.BlockChain().SetFinalized(finalBlock.Header())
+	if finalBlock != nil {
+		chain.SetFinalized(finalBlock.Header())
 	}
-	// Check if the safe block hash is in our canonical tree, if not something is wrong
-	if update.SafeBlockHash != (common.Hash{}) {
-		safeBlock := api.eth.BlockChain().GetBlockByHash(update.SafeBlockHash)
-		if safeBlock == nil {
-			log.Warn("Safe block not available in database")
-			return engine.STATUS_INVALID, engine.InvalidForkChoiceState.With(errors.New("safe block not available in database"))
-		}
-		if rawdb.ReadCanonicalHash(api.eth.ChainDb(), safeBlock.NumberU64()) != update.SafeBlockHash {
-			log.Warn("Safe block not in canonical chain")
-			return engine.STATUS_INVALID, engine.InvalidForkChoiceState.With(errors.New("safe block not in canonical chain"))
-		}
-		// Set the safe block
-		api.eth.BlockChain().SetSafe(safeBlock.Header())
+	if safeBlock != nil {
+		chain.SetSafe(safeBlock.Header())
 	}
 	// If payload generation was requested, create a new block to be potentially
 	// sealed by the beacon client. The payload will be requested later, and we
 	// will replace it arbitrarily many times in between.
 	if payloadAttributes != nil {
+		// The spec checks attributes only after the forkchoice state is
+		// applied, so a rejected request still moves the head.
+		if verify != nil {
+			if err := verify(payloadAttributes); err != nil {
+				return valid(nil), err
+			}
+		}
 		args := &miner.BuildPayloadArgs{
 			Parent:         update.HeadBlockHash,
 			Timestamp:      payloadAttributes.Timestamp,
@@ -410,6 +467,38 @@ func (api *ConsensusAPI) forkchoiceUpdated(ctx context.Context, update engine.Fo
 		return valid(&id), nil
 	}
 	return valid(nil), nil
+}
+
+// checkForkchoiceBlock resolves an optional forkchoice block on the head chain.
+func checkForkchoiceBlock(chain *core.BlockChain, head *types.Block, hash common.Hash, name string) (*types.Block, error) {
+	if hash == (common.Hash{}) {
+		return nil, nil
+	}
+	block := chain.GetBlockByHash(hash)
+	if block == nil {
+		log.Warn("Forkchoice block not available in database", "type", name, "hash", hash)
+		return nil, engine.InvalidForkChoiceState.With(fmt.Errorf("%s block not available in database", name))
+	}
+	if !blockOnChain(chain, head, block) {
+		log.Warn("Forkchoice block not on head chain", "type", name, "number", block.NumberU64(), "hash", hash)
+		return nil, engine.InvalidForkChoiceState.With(fmt.Errorf("%s block not in canonical chain", name))
+	}
+	return block, nil
+}
+
+// blockOnChain reports whether block belongs to the chain ending at head.
+func blockOnChain(chain *core.BlockChain, head, block *types.Block) bool {
+	headNumber, number := head.NumberU64(), block.NumberU64()
+	if number >= headNumber {
+		return number == headNumber && block.Hash() == head.Hash()
+	}
+	// Start from the known parent link and walk only until the canonical index
+	// can answer the lookup, or until we reach the requested height.
+	parentNumber := headNumber - 1
+	distance := parentNumber - number
+	maxNonCanonical := distance
+	hash, _ := chain.GetAncestor(head.ParentHash(), parentNumber, distance, &maxNonCanonical)
+	return hash == block.Hash()
 }
 
 // ExchangeTransitionConfigurationV1 checks the given configuration against
@@ -663,6 +752,10 @@ func (api *ConsensusAPI) getBlobs(ctx context.Context, hashes []common.Hash, v2 
 	if len(hashes) > 128 {
 		return nil, engine.TooLargeRequest.With(fmt.Errorf("requested blob count too large: %v", len(hashes)))
 	}
+	// The blob pool cannot be served while the node is syncing.
+	if !api.eth.Synced() {
+		return nil, nil
+	}
 	available := 0
 	for _, ok := range api.eth.BlobCache().HasBlobs(ctx, hashes) {
 		if ok {
@@ -728,6 +821,10 @@ func (api *ConsensusAPI) GetBlobsV4(hashes []common.Hash, indicesBitarray types.
 	}
 	if len(hashes) > 128 {
 		return nil, engine.TooLargeRequest.With(fmt.Errorf("requested blob count too large: %v", len(hashes)))
+	}
+	// The blob pool cannot be served while the node is syncing.
+	if !api.eth.Synced() {
+		return nil, nil
 	}
 	cells, proofs, err := api.eth.BlobCache().GetCells(hashes, indicesBitarray)
 	if err != nil {
@@ -844,6 +941,10 @@ func (api *ConsensusAPI) NewPayloadV4(ctx context.Context, params engine.Executa
 		return invalidStatus, paramsErr("nil beaconRoot post-cancun")
 	case executionRequests == nil:
 		return invalidStatus, paramsErr("nil executionRequests post-prague")
+	case params.SlotNumber != nil:
+		return invalidStatus, paramsErr("slotNumber not supported pre-amsterdam")
+	case params.BlockAccessList != nil:
+		return invalidStatus, paramsErr("block access list not supported pre-amsterdam")
 	case !api.checkFork(params.Timestamp, forks.Prague, forks.Osaka, forks.BPO1, forks.BPO2):
 		return invalidStatus, unsupportedForkErr("newPayloadV4 must only be called for prague/osaka payloads")
 	}
@@ -872,7 +973,11 @@ func (api *ConsensusAPI) NewPayloadV5(ctx context.Context, params engine.Executa
 	case params.SlotNumber == nil:
 		return invalidStatus, paramsErr("nil slotnumber post-amsterdam")
 	case params.BlockAccessList == nil:
-		return invalidStatus, paramsErr("nil block access list post-amsterdam")
+		// Post-Amsterdam the access list field is always present, an empty
+		// block still carries the RLP encoding of an empty list. A field that
+		// is present but does not decode (including the empty byte string) is
+		// not a params error, the payload is rejected as INVALID further down.
+		return invalidStatus, paramsErr("missing block access list post-amsterdam")
 	case !api.checkFork(params.Timestamp, forks.Amsterdam, forks.BPO3, forks.BPO4, forks.BPO5, forks.Bogota):
 		return invalidStatus, unsupportedForkErr("newPayloadV5 must only be called for amsterdam payloads")
 	}
@@ -881,6 +986,17 @@ func (api *ConsensusAPI) NewPayloadV5(ctx context.Context, params engine.Executa
 		return engine.PayloadStatusV1{Status: engine.INVALID}, engine.InvalidParams.With(err)
 	}
 	return api.newPayload(ctx, params, versionedHashes, beaconRoot, requests, false)
+}
+
+// payloadToBlock builds the block of a payload. The senders are recovered in the
+// background while the block is hashed and checked, so execution finds them ready.
+func (api *ConsensusAPI) payloadToBlock(params engine.ExecutableData, versionedHashes []common.Hash, beaconRoot *common.Hash, requests [][]byte) (*types.Block, error) {
+	txs, err := engine.DecodeTransactions(params.Transactions)
+	if err != nil {
+		return nil, err
+	}
+	core.SenderCacher().Recover(types.MakeSigner(api.config(), new(big.Int).SetUint64(params.Number), params.Timestamp), txs)
+	return engine.ExecutableDataToBlockWithTxs(params, txs, versionedHashes, beaconRoot, requests)
 }
 
 func (api *ConsensusAPI) newPayload(ctx context.Context, params engine.ExecutableData, versionedHashes []common.Hash, beaconRoot *common.Hash, requests [][]byte, witness bool) (result engine.PayloadStatusV1, err error) {
@@ -907,8 +1023,11 @@ func (api *ConsensusAPI) newPayload(ctx context.Context, params engine.Executabl
 	api.newPayloadLock.Lock()
 	defer api.newPayloadLock.Unlock()
 
+	// The slow block log reports the time from here to the start of the processing
+	ctx = core.WithPrepareStart(ctx, time.Now())
+
 	log.Trace("Engine API request received", "method", "NewPayload", "number", params.Number, "hash", params.BlockHash)
-	block, err := engine.ExecutableDataToBlock(params, versionedHashes, beaconRoot, requests)
+	block, err := api.payloadToBlock(params, versionedHashes, beaconRoot, requests)
 	if err != nil {
 		bgu := "nil"
 		if params.BlobGasUsed != nil {

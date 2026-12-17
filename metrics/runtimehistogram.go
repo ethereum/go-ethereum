@@ -100,14 +100,17 @@ func (h *runtimeHistogramSnapshot) calc() {
 		if count == 0 { // Set min only first loop iteration
 			min = int64(math.Floor(h.internal.Buckets[i]))
 		}
+		first := count == 0
 		count += int64(c)
-		sum += h.midpoint(i) * float64(c)
+		// The explicit conversion keeps the compiler from fusing the multiply
+		// and add (FMA), which would make the result platform dependent.
+		sum += float64(h.midpoint(i) * float64(c))
 		// Set max on every iteration
 		edge := h.internal.Buckets[i+1]
 		if math.IsInf(edge, 1) {
 			edge = h.internal.Buckets[i]
 		}
-		if edge > max {
+		if first || edge > max {
 			max = edge
 		}
 	}
@@ -183,7 +186,8 @@ func (h *runtimeHistogramSnapshot) Variance() float64 {
 	for i, c := range h.internal.Counts {
 		midpoint := h.midpoint(i)
 		d := midpoint - h.mean
-		sum += float64(c) * (d * d)
+		// See calc for why the product is converted explicitly.
+		sum += float64(float64(c) * (d * d))
 	}
 	h.variance = sum / float64(h.count-1)
 	return h.variance

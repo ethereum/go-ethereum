@@ -34,6 +34,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/bitutil"
 	"github.com/ethereum/go-ethereum/core/tracing"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/blake2b"
 	"github.com/ethereum/go-ethereum/crypto/bn256"
@@ -44,13 +45,18 @@ import (
 	"golang.org/x/crypto/ripemd160"
 )
 
-// PrecompiledContract is the basic interface for native Go contracts. The implementation
-// requires a deterministic gas count based on the input size of the Run method of the
-// contract.
+// PrecompiledContract defines the input-dependent portion of a native contract.
+// RunPrecompiledContract charges gas and executes the complete contract.
 type PrecompiledContract interface {
-	RequiredGas(input []byte) uint64  // RequiredPrice calculates the contract gas use
-	Run(input []byte) ([]byte, error) // Run runs the precompiled contract
+	RequiredGas(input []byte) uint64
+	Run(input []byte) ([]byte, error)
 	Name() string
+}
+
+// statefulPrecompile completes execution after Run succeeds. The output of Run
+// may come from the cache, but this method always uses the current state.
+type statefulPrecompile interface {
+	runWithState(stateDB StateDB, input, output []byte, gas GasBudget, logger *tracing.Hooks) ([]byte, GasBudget, error)
 }
 
 // PrecompiledContracts contains the precompiled contracts supported at the given fork.
@@ -145,12 +151,32 @@ var PrecompiledContractsPrague = PrecompiledContracts{
 
 var PrecompiledContractsBLS = PrecompiledContractsPrague
 
-var PrecompiledContractsVerkle = PrecompiledContractsBerlin
-
 // PrecompiledContractsOsaka contains the set of pre-compiled Ethereum
 // contracts used in the Osaka release.
 var PrecompiledContractsOsaka = PrecompiledContracts{
 	common.BytesToAddress([]byte{0x01}): &ecrecover{},
+	common.BytesToAddress([]byte{0x02}): &sha256hash{},
+	common.BytesToAddress([]byte{0x03}): &ripemd160hash{},
+	common.BytesToAddress([]byte{0x04}): &dataCopy{},
+	common.BytesToAddress([]byte{0x05}): &bigModExp{eip2565: true, eip7823: true, eip7883: true},
+	common.BytesToAddress([]byte{0x06}): &bn256AddIstanbul{},
+	common.BytesToAddress([]byte{0x07}): &bn256ScalarMulIstanbul{},
+	common.BytesToAddress([]byte{0x08}): &bn256PairingIstanbul{},
+	common.BytesToAddress([]byte{0x09}): &blake2F{},
+	common.BytesToAddress([]byte{0x0a}): &kzgPointEvaluation{},
+	common.BytesToAddress([]byte{0x0b}): &bls12381G1Add{},
+	common.BytesToAddress([]byte{0x0c}): &bls12381G1MultiExp{},
+	common.BytesToAddress([]byte{0x0d}): &bls12381G2Add{},
+	common.BytesToAddress([]byte{0x0e}): &bls12381G2MultiExp{},
+	common.BytesToAddress([]byte{0x0f}): &bls12381Pairing{},
+	common.BytesToAddress([]byte{0x10}): &bls12381MapG1{},
+	common.BytesToAddress([]byte{0x11}): &bls12381MapG2{},
+
+	common.BytesToAddress([]byte{0x1, 0x00}): &p256Verify{},
+}
+
+var precompiledContractsBogota = PrecompiledContracts{
+	common.BytesToAddress([]byte{0x01}): &ecrecover8151{},
 	common.BytesToAddress([]byte{0x02}): &sha256hash{},
 	common.BytesToAddress([]byte{0x03}): &ripemd160hash{},
 	common.BytesToAddress([]byte{0x04}): &dataCopy{},
@@ -178,6 +204,7 @@ var PrecompiledContractsP256Verify = PrecompiledContracts{
 }
 
 var (
+	precompiledAddressesBogota    []common.Address
 	PrecompiledAddressesOsaka     []common.Address
 	PrecompiledAddressesPrague    []common.Address
 	PrecompiledAddressesCancun    []common.Address
@@ -209,6 +236,9 @@ func init() {
 	for k := range PrecompiledContractsOsaka {
 		PrecompiledAddressesOsaka = append(PrecompiledAddressesOsaka, k)
 	}
+	for k := range precompiledContractsBogota {
+		precompiledAddressesBogota = append(precompiledAddressesBogota, k)
+	}
 }
 
 // activePrecompiledContracts returns a pointer to the precompile set variable
@@ -216,10 +246,8 @@ func init() {
 // precompile result cache, forks reusing a set share its cache entries.
 func activePrecompiledContracts(rules params.Rules) *PrecompiledContracts {
 	switch {
-	case rules.IsUBT:
-		return &PrecompiledContractsVerkle
 	case rules.IsBogota:
-		return &PrecompiledContractsOsaka
+		return &precompiledContractsBogota
 	case rules.IsOsaka:
 		return &PrecompiledContractsOsaka
 	case rules.IsPrague:
@@ -246,7 +274,7 @@ func ActivePrecompiledContracts(rules params.Rules) PrecompiledContracts {
 func ActivePrecompiles(rules params.Rules) []common.Address {
 	switch {
 	case rules.IsBogota:
-		return PrecompiledAddressesOsaka
+		return precompiledAddressesBogota
 	case rules.IsOsaka:
 		return PrecompiledAddressesOsaka
 	case rules.IsPrague:
@@ -269,7 +297,7 @@ func ActivePrecompiles(rules params.Rules) []common.Address {
 // - the returned bytes,
 // - the remaining gas budget,
 // - any error that occurred
-func RunPrecompiledContract(stateDB StateDB, p PrecompiledContract, address common.Address, input []byte, gas GasBudget, logger *tracing.Hooks, rules params.Rules, cache *PrecompileCache) (ret []byte, remaining GasBudget, err error) {
+func RunPrecompiledContract(stateDB StateDB, p PrecompiledContract, precompileAddr common.Address, input []byte, gas GasBudget, logger *tracing.Hooks, rules params.Rules, cache *PrecompileCache) (ret []byte, remaining GasBudget, err error) {
 	gasCost := p.RequiredGas(input)
 	prior, ok := gas.ChargeExecution(gasCost)
 	if !ok {
@@ -281,26 +309,31 @@ func RunPrecompiledContract(stateDB StateDB, p PrecompiledContract, address comm
 	// Touch the precompile for block-level accessList recording once Amsterdam
 	// fork is activated.
 	if rules.IsAmsterdam {
-		stateDB.Touch(address)
+		stateDB.Touch(precompileAddr)
 	}
-	// Serve pure precompiles from the shared result cache if one is attached.
-	// Gas accounting and state touching above are identical on hit and miss,
-	// only the recomputation is skipped.
+	output, err := runPrecompile(p, precompileAddr, input, gasCost, rules, cache)
+	if p, ok := p.(statefulPrecompile); ok && err == nil {
+		return p.runWithState(stateDB, input, output, gas, logger)
+	}
+	return output, gas, err
+}
+
+// runPrecompile runs the input-dependent computation, using the cache when available.
+func runPrecompile(p PrecompiledContract, address common.Address, input []byte, gasCost uint64, rules params.Rules, cache *PrecompileCache) ([]byte, error) {
 	if cache != nil {
 		if key, ok := precompileCacheKey(p, input); ok {
 			scope := precompileCacheScope{activePrecompiledContracts(rules), address}
 			if output, ok := cache.load(scope, key); ok {
-				return output, gas, nil
+				return output, nil
 			}
 			output, err := p.Run(input)
-			if err == nil && len(output) <= maxCacheablePrecompileOutput {
+			if err == nil && len(output) <= maxCacheablePrecompileOutput && gasCost >= minCacheablePrecompileGas {
 				cache.store(scope, key, output)
 			}
-			return output, gas, err
+			return output, err
 		}
 	}
-	output, err := p.Run(input)
-	return output, gas, err
+	return p.Run(input)
 }
 
 // ecrecover implemented as a native contract.
@@ -309,6 +342,49 @@ type ecrecover struct{}
 // ecRecoverInputLength is the number of input bytes ecrecover reads, shorter
 // inputs are right padded and longer ones are ignored past this point.
 const ecRecoverInputLength = 128
+
+var ecRecoverVouchPrefix = crypto.Keccak256Hash([]byte("EIP-8151 vouch"))
+
+// ecrecover8151 uses the same signature recovery as ecrecover, then checks the
+// recovered account's code and vouch in the current state.
+type ecrecover8151 struct{ ecrecover }
+
+func (c *ecrecover8151) runWithState(stateDB StateDB, input, recovered []byte, gas GasBudget, logger *tracing.Hooks) ([]byte, GasBudget, error) {
+	if len(recovered) == 0 {
+		return nil, gas, nil
+	}
+	addr := common.BytesToAddress(recovered)
+
+	// Calculate the access cost before reading the code
+	accessCost := params.ColdAccountAccessAmsterdam
+	if stateDB.AddressInAccessList(addr) {
+		accessCost = params.WarmAccountAccessAmsterdam
+	}
+	accessCost += params.WarmAccountAccessAmsterdam // The access cost of reading code
+
+	prior, ok := gas.ChargeExecution(accessCost)
+	if !ok {
+		return nil, gas, ErrOutOfGas
+	}
+	if logger.HasGasHook() {
+		logger.EmitGasChange(prior.AsTracing(), gas.AsTracing(), tracing.GasChangeCallPrecompiledContract)
+	}
+	// GetCode records the paid account read in the BAL, even on rejection or
+	// an enclosing revert. Only the access-list addition is reverted.
+	stateDB.AddAddressToAccessList(addr)
+
+	code := stateDB.GetCode(addr)
+	if len(code) != 0 && !types.IsEIP7702Delegation(code) {
+		// Hash the same four words used for recovery, including right padding.
+		var words [ecRecoverInputLength]byte
+		copy(words[:], input)
+		slot := crypto.Keccak256Hash(ecRecoverVouchPrefix[:], words[:])
+		if stateDB.GetTransientState(addr, slot) == (common.Hash{}) {
+			return nil, gas, nil
+		}
+	}
+	return recovered, gas, nil
+}
 
 func (c *ecrecover) RequiredGas(input []byte) uint64 {
 	return params.EcrecoverGas
@@ -1154,6 +1230,11 @@ func (c *bls12381G1MultiExp) Run(input []byte) ([]byte, error) {
 
 	// Compute r = e_0 * p_0 + e_1 * p_1 + ... + e_(k-1) * p_(k-1)
 	r := new(bls12381.G1Affine)
+	if k == 1 {
+		// Skip the Pippenger setup MultiExp would pay for one point.
+		r.ScalarMultiplication(&points[0], scalars[0].BigInt(new(big.Int)))
+		return encodePointG1(r), nil
+	}
 	r.MultiExp(points, scalars, ecc.MultiExpConfig{})
 
 	// Encode the G1 point to 128 bytes
@@ -1273,6 +1354,11 @@ func (c *bls12381G2MultiExp) Run(input []byte) ([]byte, error) {
 
 	// Compute r = e_0 * p_0 + e_1 * p_1 + ... + e_(k-1) * p_(k-1)
 	r := new(bls12381.G2Affine)
+	if k == 1 {
+		// Skip the Pippenger setup MultiExp would pay for one point.
+		r.ScalarMultiplication(&points[0], scalars[0].BigInt(new(big.Int)))
+		return encodePointG2(r), nil
+	}
 	r.MultiExp(points, scalars, ecc.MultiExpConfig{})
 
 	// Encode the G2 point to 256 bytes.

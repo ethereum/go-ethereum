@@ -33,6 +33,9 @@ import (
 
 // hookedStateDB represents a statedb which emits calls to tracing-hooks
 // on state operations.
+//
+// Note, NewTracerView unwraps it to suspend access list recording for tracer
+// reads; any other wrapper of StateDB must be handled there as well.
 type hookedStateDB struct {
 	inner *StateDB
 	hooks *tracing.Hooks
@@ -107,6 +110,18 @@ func (s *hookedStateDB) SetTransientState(addr common.Address, key, value common
 	s.inner.SetTransientState(addr, key, value)
 }
 
+func (s *hookedStateDB) GetPendingDelegation(addr common.Address) common.Address {
+	return s.inner.GetPendingDelegation(addr)
+}
+
+func (s *hookedStateDB) SetPendingDelegation(addr, target common.Address) {
+	s.inner.SetPendingDelegation(addr, target)
+}
+
+func (s *hookedStateDB) ApplyPendingDelegations() {
+	s.inner.applyPendingDelegations(s.SetCode)
+}
+
 func (s *hookedStateDB) HasSelfDestructed(addr common.Address) bool {
 	return s.inner.HasSelfDestructed(addr)
 }
@@ -157,10 +172,6 @@ func (s *hookedStateDB) AddPreimage(hash common.Hash, bytes []byte) {
 
 func (s *hookedStateDB) Witness() *stateless.Witness {
 	return s.inner.Witness()
-}
-
-func (s *hookedStateDB) AccessEvents() *AccessEvents {
-	return s.inner.AccessEvents()
 }
 
 func (s *hookedStateDB) SubBalance(addr common.Address, amount *uint256.Int, reason tracing.BalanceChangeReason) uint256.Int {

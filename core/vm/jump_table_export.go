@@ -17,8 +17,6 @@
 package vm
 
 import (
-	"errors"
-
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -26,8 +24,6 @@ import (
 // the rules.
 func LookupInstructionSet(rules params.Rules) (JumpTable, error) {
 	switch {
-	case rules.IsUBT:
-		return newCancunInstructionSet(), errors.New("verkle-fork not defined yet")
 	case rules.IsBogota:
 		return newBogotaInstructionSet(), nil
 	case rules.IsAmsterdam:
@@ -65,6 +61,11 @@ func LookupInstructionSet(rules params.Rules) (JumpTable, error) {
 // Stack returns the minimum and maximum stack requirements.
 func (op *operation) Stack() (int, int) {
 	return op.minStack, op.maxStack
+}
+
+// Undefined returns true if the opcode is not defined in the instruction set.
+func (op *operation) Undefined() bool {
+	return op.undefined
 }
 
 // HasCost returns true if the opcode has a cost. Opcodes which do _not_ have

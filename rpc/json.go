@@ -109,6 +109,14 @@ func (msg *jsonrpcMessage) errorResponse(err error) *jsonrpcMessage {
 	return resp
 }
 
+// dropNullError clears an error member that is JSON null, which some servers
+// send along with the result.
+func (msg *jsonrpcMessage) dropNullError() {
+	if bytes.Equal(msg.Error, null) {
+		msg.Error = nil
+	}
+}
+
 // decodeError decodes the Error field into a jsonError struct.
 func (msg *jsonrpcMessage) decodeError() *jsonError {
 	if msg.Error == nil {
@@ -430,6 +438,13 @@ func fillMessage(input []byte, msg *jsonrpcMessage) {
 	// The raw fields point into input rather than being copied out of it, which
 	// matters because params is nearly all of a large request.
 	forEachJSONField(input, func(key, value []byte) {
+		if bytes.IndexByte(key, '\\') >= 0 {
+			var name string
+			if err := json.Unmarshal([]byte(`"`+string(key)+`"`), &name); err != nil {
+				return
+			}
+			key = []byte(name)
+		}
 		switch string(key) {
 		case "jsonrpc":
 			// The string fields go through encoding/json to unescape them.
@@ -448,6 +463,7 @@ func fillMessage(input []byte, msg *jsonrpcMessage) {
 			// ignore unknown fields
 		}
 	})
+	msg.dropNullError()
 }
 
 // isBatch returns true when the first non-whitespace characters is '['
@@ -506,12 +522,12 @@ func parseArgumentArray(rawArgs json.RawMessage, types []reflect.Type) ([]reflec
 			return
 		}
 		argval := reflect.New(types[i])
-		if err := decodeArgument(elem, argval.Interface()); err != nil {
-			scanErr = fmt.Errorf("invalid argument %d: %v", i, err)
+		if types[i].Kind() != reflect.Pointer && isJSONNull(elem) {
+			scanErr = fmt.Errorf("missing value for required argument %d", i)
 			return
 		}
-		if argval.IsNil() && types[i].Kind() != reflect.Pointer {
-			scanErr = fmt.Errorf("missing value for required argument %d", i)
+		if err := decodeArgument(elem, argval.Interface()); err != nil {
+			scanErr = fmt.Errorf("invalid argument %d: %v", i, err)
 			return
 		}
 		args = append(args, argval.Elem())

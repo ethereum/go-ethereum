@@ -72,6 +72,7 @@ func newChainFreezer(datadir string, eraDir string, namespace string, readonly b
 	}
 	edb, err := eradb.New(resolveChainEraDir(datadir, eraDir))
 	if err != nil {
+		freezer.Close()
 		return nil, err
 	}
 	return &chainFreezer{
@@ -407,8 +408,8 @@ func tableTailGroup(kind string) (string, error) {
 // i.e. if fn performs multiple reads, they will be consistent with each other.
 func (f *chainFreezer) ReadAncients(fn func(ethdb.AncientReaderOp) error) (err error) {
 	if store, ok := f.ancients.(*Freezer); ok {
-		store.writeLock.Lock()
-		defer store.writeLock.Unlock()
+		store.writeLock.RLock()
+		defer store.writeLock.RUnlock()
 	}
 	return fn(f)
 }
