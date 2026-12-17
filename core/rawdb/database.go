@@ -727,9 +727,9 @@ func InspectDatabase(db ethdb.Database, keyPrefix, keyStart []byte) error {
 // This is the list of known 'metadata' keys stored in the databasse.
 var knownMetadataKeys = [][]byte{
 	databaseVersionKey, headHeaderKey, headBlockKey, headFastBlockKey, headFinalizedBlockKey,
-	lastPivotKey, fastTrieProgressKey, SnapshotRootKey,
-	snapshotGeneratorKey, txIndexTailKey, fastTxLookupLimitKey,
-	uncleanShutdownKey, badBlockKey, transitionStatusKey, skeletonSyncStatusKey,
+	lastPivotKey, SnapshotRootKey,
+	snapshotGeneratorKey, txIndexTailKey,
+	uncleanShutdownKey, badBlockKey, skeletonSyncStatusKey,
 	persistentStateIDKey, trieJournalKey, snapshotSyncStatusKey, snapSyncStatusFlagKey,
 	filterMapsRangeKey, headStateHistoryIndexKey, headTrienodeHistoryIndexKey,
 }
