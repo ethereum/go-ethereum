@@ -139,3 +139,45 @@ func TestFrameTxSSZNotRepresentable(t *testing.T) {
 		}
 	}
 }
+
+// TestFrameReceiptSSZ checks the receipt of test_receipts in EIP-8141's
+// assets/eip-8141/tests.py: its trie value is its type byte and SSZ root, and
+// its encoding round-trips.
+func TestFrameReceiptSSZ(t *testing.T) {
+	log := &Log{
+		Address: common.HexToAddress("0x2222222222222222222222222222222222222222"),
+		Topics:  []common.Hash{common.BigToHash(common.Big1), common.BigToHash(common.Big2)},
+		Data:    []byte{0x00, 0x80, 0xff},
+	}
+	payer := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	receipt := &Receipt{
+		Type:              FrameTxType,
+		CumulativeGasUsed: 121_000,
+		Payer:             &payer,
+		FrameReceipts: []FrameReceipt{
+			{Status: 1, GasUsed: 8_000},
+			{Status: 1, GasUsed: 41_000, StateGasUsed: 32_000, Logs: []*Log{log, log}},
+			{Status: 0, GasUsed: 30_000},
+			{Status: 2},
+		},
+	}
+	var trieValue bytes.Buffer
+	Receipts{receipt}.EncodeIndex(0, &trieValue)
+	want := append([]byte{FrameTxType}, common.FromHex("0x3f3e7983830488e65ac01775115047df92b1d644a089de428c2235f4124ea779")...)
+	if !bytes.Equal(trieValue.Bytes(), want) {
+		t.Fatalf("trie value %x, want %x", trieValue.Bytes(), want)
+	}
+	enc, err := receipt.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dec Receipt
+	if err := dec.UnmarshalBinary(enc); err != nil {
+		t.Fatal(err)
+	}
+	var decTrieValue bytes.Buffer
+	Receipts{&dec}.EncodeIndex(0, &decTrieValue)
+	if !bytes.Equal(decTrieValue.Bytes(), want) || len(dec.Logs) != 2 || dec.Status != ReceiptStatusFailed {
+		t.Fatalf("receipt does not round-trip: %+v", dec)
+	}
+}

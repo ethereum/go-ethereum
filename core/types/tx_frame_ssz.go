@@ -179,6 +179,53 @@ func joinFrameProofs(frames []Frame, proofs []hexutil.Bytes) ([]Frame, error) {
 	return joined, nil
 }
 
+// frameReceiptSSZ returns the SSZ form of a frame transaction receipt.
+func (r *Receipt) frameReceiptSSZ() *frametx.Receipt {
+	sr := &frametx.Receipt{
+		CumulativeGasUsed: r.CumulativeGasUsed,
+		FrameReceipts:     make([]frametx.FrameReceipt, len(r.FrameReceipts)),
+	}
+	if r.Payer != nil {
+		sr.Payer = *r.Payer
+	}
+	for i, fr := range r.FrameReceipts {
+		sfr := &sr.FrameReceipts[i]
+		sfr.Status = uint8(fr.Status) // 0, 1 or 2
+		sfr.GasUsed = frametx.GasAmounts{Execution: fr.GasUsed, State: fr.StateGasUsed}
+		sfr.Logs = make([]frametx.Log, len(fr.Logs))
+		for j, log := range fr.Logs {
+			sfr.Logs[j] = frametx.Log{Address: log.Address, Topics: log.Topics, Data: log.Data}
+		}
+	}
+	return sr
+}
+
+// setFromFrameReceiptSSZ sets the consensus fields of a frame transaction
+// receipt from its SSZ form.
+func (r *Receipt) setFromFrameReceiptSSZ(sr *frametx.Receipt) {
+	r.PostState = nil
+	r.CumulativeGasUsed = sr.CumulativeGasUsed
+	payer := sr.Payer
+	r.Payer = &payer
+	r.FrameReceipts = make([]FrameReceipt, len(sr.FrameReceipts))
+	r.Logs = nil
+	for i, sfr := range sr.FrameReceipts {
+		fr := FrameReceipt{
+			Status:       uint64(sfr.Status),
+			GasUsed:      sfr.GasUsed.Execution,
+			StateGasUsed: sfr.GasUsed.State,
+			Logs:         make([]*Log, len(sfr.Logs)),
+		}
+		for j, log := range sfr.Logs {
+			fr.Logs[j] = &Log{Address: log.Address, Topics: log.Topics, Data: log.Data}
+		}
+		r.FrameReceipts[i] = fr
+		r.Logs = append(r.Logs, fr.Logs...)
+	}
+	r.Status = FrameTxStatus(r.FrameReceipts)
+	r.Bloom = CreateBloom(r)
+}
+
 func setUint256(dst, src *uint256.Int) {
 	if src != nil {
 		dst.Set(src)

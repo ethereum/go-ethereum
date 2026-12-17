@@ -28,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/common/math"
+	"github.com/ethereum/go-ethereum/core/types/frametx"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
@@ -161,7 +162,7 @@ type receiptRLP struct {
 	Logs              []*Log
 }
 
-// frameReceiptRLP is the consensus encoding of a single frame receipt. The
+// frameReceiptRLP is the storage encoding of a single frame receipt. The
 // gas used is the nested [execution, state] pair.
 type frameReceiptRLP struct {
 	Status  uint64
@@ -169,8 +170,9 @@ type frameReceiptRLP struct {
 	Logs    []*Log
 }
 
-// frameTxReceiptRLP is the consensus encoding of a frame transaction
-// receipt: [cumulative_gas_used, payer, [frame_receipt, ...]].
+// frameTxReceiptRLP is the storage encoding of a frame transaction receipt:
+// [cumulative_gas_used, payer, [frame_receipt, ...]]. Its consensus encoding
+// is SSZ (EIP-8141).
 type frameTxReceiptRLP struct {
 	CumulativeGasUsed uint64
 	Payer             common.Address
@@ -209,7 +211,7 @@ func (r *Receipt) EncodeRLP(w io.Writer) error {
 	return rlp.Encode(w, buf.Bytes())
 }
 
-// frameRLP returns the consensus fields of a frame transaction receipt.
+// frameRLP returns the stored fields of a frame transaction receipt.
 func (r *Receipt) frameRLP() *frameTxReceiptRLP {
 	payload := &frameTxReceiptRLP{CumulativeGasUsed: r.CumulativeGasUsed}
 	if r.Payer != nil {
@@ -231,7 +233,8 @@ func (r *Receipt) frameRLP() *frameTxReceiptRLP {
 func (r *Receipt) encodeTyped(data *receiptRLP, w *bytes.Buffer) error {
 	w.WriteByte(r.Type)
 	if r.Type == FrameTxType {
-		return rlp.Encode(w, r.frameRLP())
+		w.Write(r.frameReceiptSSZ().Encode()) // SSZ-encoded (EIP-8141)
+		return nil
 	}
 	return rlp.Encode(w, data)
 }
@@ -302,12 +305,13 @@ func (r *Receipt) decodeTyped(b []byte) error {
 	}
 	switch b[0] {
 	case FrameTxType:
-		var data frameTxReceiptRLP
-		if err := rlp.DecodeBytes(b[1:], &data); err != nil {
+		sr, err := frametx.DecodeReceipt(b[1:])
+		if err != nil {
 			return err
 		}
 		r.Type = b[0]
-		return r.setFromFrameRLP(data)
+		r.setFromFrameReceiptSSZ(sr)
+		return nil
 	case DynamicFeeTxType, AccessListTxType, BlobTxType, SetCodeTxType:
 		var data receiptRLP
 		err := rlp.DecodeBytes(b[1:], &data)
@@ -533,7 +537,11 @@ func (rs Receipts) Len() int { return len(rs) }
 func (rs Receipts) EncodeIndex(i int, w *bytes.Buffer) {
 	r := rs[i]
 	if r.Type == FrameTxType {
-		r.encodeTyped(nil, w)
+		// The receipts trie holds the type byte and SSZ hash tree root of a
+		// frame transaction receipt (EIP-8141).
+		root := r.frameReceiptSSZ().HashTreeRoot()
+		w.WriteByte(FrameTxType)
+		w.Write(root[:])
 		return
 	}
 	data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, r.Bloom, r.Logs}
