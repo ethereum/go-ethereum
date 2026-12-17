@@ -18,6 +18,7 @@ package types
 
 import (
 	"errors"
+	"math/big"
 	"runtime"
 	"strings"
 	"testing"
@@ -105,5 +106,55 @@ func TestFrameTxFloorGas(t *testing.T) {
 	// the handle of the pooled encoder buffer.
 	if allocs := testing.AllocsPerRun(100, func() { FrameTxFloorGas(frames) }); allocs > 1 {
 		t.Fatalf("floor computation allocates %v times, want at most 1", allocs)
+	}
+}
+
+// TestFrameTxEffectiveGasPrice checks that the effective gas price of a frame
+// transaction and its derived receipt is the EIP-8141 GASPRICE, which deducts
+// the blob fees from the max_fee budget before spreading the tip over max_gas.
+func TestFrameTxEffectiveGasPrice(t *testing.T) {
+	const (
+		gwei   = params.GWei
+		maxGas = 100_000
+	)
+	frames := []Frame{{Mode: ModeSender, Value: new(uint256.Int)}}
+	intrinsic, err := FrameTxIntrinsicGas(frames, common.Address{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames[0].GasLimits.Execution = maxGas - intrinsic
+
+	tests := []struct {
+		name   string
+		maxFee uint64
+		blobs  int
+		want   uint64
+	}{
+		// required = 100,000*10 gwei + 131,072*1 gwei, so 68,928 gwei of
+		// the 1,200,000 gwei budget is left for the 200,000 gwei tip.
+		{name: "blob, budget binds", maxFee: 12 * gwei * maxGas, blobs: 1, want: 10*gwei + 68_928*gwei/maxGas},
+		{name: "blob, tip binds", maxFee: 20 * gwei * maxGas, blobs: 1, want: 12 * gwei},
+		{name: "no blob, budget binds", maxFee: 11 * gwei * maxGas, want: 11 * gwei},
+		{name: "no blob, tip binds", maxFee: 12 * gwei * maxGas, want: 12 * gwei},
+	}
+	for _, tt := range tests {
+		tx := NewTx(&FrameTx{
+			ChainID:             uint256.NewInt(1),
+			Frames:              frames,
+			Fees:                Fees{MaxFee: uint256.NewInt(tt.maxFee), MaxPriorityFeePerGas: uint256.NewInt(2 * gwei)},
+			BlobVersionedHashes: make([]common.Hash, tt.blobs),
+		})
+		if tx.Gas() != maxGas {
+			t.Fatalf("%s: max_gas %d, want %d", tt.name, tx.Gas(), maxGas)
+		}
+		var receipt Receipt
+		receipt.DeriveFields(LatestSignerForChainID(big.NewInt(1)), DeriveReceiptContext{
+			BaseFee:      big.NewInt(10 * gwei),
+			BlobGasPrice: big.NewInt(gwei),
+			Tx:           tx,
+		})
+		if have := receipt.EffectiveGasPrice.Uint64(); have != tt.want {
+			t.Errorf("%s: receipt effective gas price %d, want %d", tt.name, have, tt.want)
+		}
 	}
 }
