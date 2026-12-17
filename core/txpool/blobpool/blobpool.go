@@ -150,7 +150,6 @@ type blobTxMeta struct {
 	execGas    uint64       // Needed to check inclusion validity before reading the blob
 	blobGas    uint64       // Needed to check inclusion validity before reading the blob
 
-	// TODO(karalabe): save the time received into the db, so that it survives restarts
 	firstSeen time.Time // Needed to prioritize inclusion order across accounts at equal tips
 
 	basefeeJumps float64 // Absolute number of 1559 fee adjustments needed to reach the tx's fee cap
