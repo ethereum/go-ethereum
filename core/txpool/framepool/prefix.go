@@ -39,19 +39,14 @@ var (
 	ErrPrefixGasLimit = errors.New("frame validation prefix exceeds gas limit")
 )
 
-// Prefix describes a recognized validation prefix. Optional frame indexes are
-// -1 when absent. ProofFrames counts the proof frames leading the prefix. End
-// is the inclusive index of the payment-approving frame, always within the
-// classified frame list, and Payer is that frame's resolved target, which
-// APPROVE makes the payer. ExecutionGas and StateGas are the declared prefix
-// budgets, the proof frames' included. ExpiryDeadline is meaningful only when
-// ExpiryFrame is present; equality with the head timestamp is valid.
+// Prefix describes validation through the payment approval at End (inclusive).
+// Payer is that frame's resolved target. Budgets include all leading proofs.
+// Absent indexes are -1. An expiry deadline equal to the head time is valid.
 type Prefix struct {
 	ProofFrames    int
 	ExpiryFrame    int
 	ExpiryDeadline uint64
 	DeployFrame    int
-	VerifyFrame    int
 	PayFrame       int
 	End            int
 	Payer          common.Address
@@ -59,13 +54,11 @@ type Prefix struct {
 	StateGas       uint64
 }
 
-// ClassifyPrefix recognizes the public-mempool validation shapes without state
-// access or proof verification. Consensus static validation is separate. Any
-// number of proof frames may lead the prefix. A deploy must be the first shape
-// frame after them: immediately after the proof frames, or after an optional
-// expiry frame following them. Later DEFAULT frames are post-ops, not deploys.
+// ClassifyPrefix recognizes public-mempool prefixes without state access or
+// proof verification. A deploy must immediately follow the leading proofs
+// and optional expiry. Later DEFAULT frames are post-ops.
 func ClassifyPrefix(frames []types.Frame, sender common.Address) (Prefix, error) {
-	prefix := Prefix{ExpiryFrame: -1, DeployFrame: -1, VerifyFrame: -1, PayFrame: -1, End: -1}
+	prefix := Prefix{ExpiryFrame: -1, DeployFrame: -1, PayFrame: -1, End: -1}
 	invalid := func(reason string) (Prefix, error) {
 		return Prefix{}, fmt.Errorf("%w: %s", ErrInvalidPrefix, reason)
 	}
@@ -95,7 +88,6 @@ func ClassifyPrefix(frames []types.Frame, sender common.Address) (Prefix, error)
 	if verify.Mode != types.ModeVerify || verify.ResolvedTarget(sender) != sender {
 		return invalid("sender verification must target sender")
 	}
-	prefix.VerifyFrame = start
 	switch verify.Flags {
 	case types.ApproveExecutionAndPayment:
 		prefix.End = start

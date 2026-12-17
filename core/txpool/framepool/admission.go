@@ -17,7 +17,6 @@
 package framepool
 
 import (
-	"errors"
 	"fmt"
 	"math/big"
 
@@ -59,11 +58,8 @@ func (p *FramePool) classify(tx *types.Transaction, head *types.Header) (Prefix,
 	return ClassifyPrefix(tx.Frames(), sender)
 }
 
-// verifyProtocolClaims evaluates the proof frames whose verifier is a
-// protocol verifier, which depend on no state, in frame order, stopping at
-// the first claim that does not hold. Proof frames with contract verifiers
-// are left to the prefix simulation, which takes the claims checked here as
-// holding.
+// verifyProtocolClaims checks stateless proofs, leaving contract verifiers
+// to the prefix simulation.
 func (p *FramePool) verifyProtocolClaims(tx *types.Transaction, head *types.Header, prefix Prefix) error {
 	if prefix.ProofFrames == 0 {
 		return nil
@@ -75,8 +71,7 @@ func (p *FramePool) verifyProtocolClaims(tx *types.Transaction, head *types.Head
 }
 
 // verifyProtocolClaims evaluates the protocol verifiers among the given proof
-// frames natively. A frame whose budget cannot cover its verifier fails its
-// claim as it would in a block.
+// frames natively, in frame order, failing a frame whose budget cannot cover it.
 func verifyProtocolClaims(proofs []types.Frame, sender common.Address, sigHash common.Hash, rules params.Rules) error {
 	for i := range proofs {
 		frame := &proofs[i]
@@ -87,46 +82,36 @@ func verifyProtocolClaims(proofs []types.Frame, sender common.Address, sigHash c
 		if frame.GasLimits.Execution < params.WarmAccountAccessAmsterdam+verifier.Gas {
 			return fmt.Errorf("%w: proof frame %d cannot cover its verifier", core.ErrFrameTxInvalidExecution, i)
 		}
-		key, msg, proof := frame.ResolveClaim(sigHash)
-		input := make([]byte, 0, params.FrameTxClaimLength+len(proof))
-		input = append(append(append(input, key[:]...), msg[:]...), proof...)
-		if !verifier.Verify(input) {
+		if !verifier.Verify(frame.VerifierInput(sigHash)) {
 			return fmt.Errorf("%w: proof frame %d claim does not hold", core.ErrFrameTxInvalidExecution, i)
 		}
 	}
 	return nil
 }
 
-// Add validates and immediately integrates the batch. Protocol-verifier claims
-// are checked once per admission; prefix simulations always run outside the
-// pool lock.
+// Add validates and immediately integrates the batch. Prefix simulations run
+// outside the pool lock. Subscribers are notified after it is released.
 func (p *FramePool) Add(txs []*types.Transaction, _ bool) []error {
 	errs := make([]error, len(txs))
 	for i, tx := range txs {
-		errs[i] = p.add(tx, false)
+		errs[i] = p.add(tx)
 		if errs[i] != nil {
 			rejectedMeter.Mark(1)
+			continue
 		}
+		p.txFeed.Send(core.NewTxsEvent{Txs: []*types.Transaction{tx}})
 	}
 	return errs
 }
 
-// add validates a frame transaction and, if it passes, inserts it into the
-// pool, replacing the sender's pending transaction when the fees are bumped.
-// Reset sets reorg when reinjecting transactions from displaced blocks: it
-// already owns the generation, so the call skips the reset wait, and the
-// acceptance is announced only to reorg-inclusive subscribers. Rejections
-// after any prefix execution carry txpool.ErrValidationExecuted.
-func (p *FramePool) add(tx *types.Transaction, reorg bool) error {
+// add marks rejections after prefix execution so the fetcher can charge for them.
+func (p *FramePool) add(tx *types.Transaction) error {
 	validatedHead := p.head.Load()
 	prefix, err := p.classify(tx, validatedHead)
 	if err != nil {
 		return err
 	}
-	entry := &frameTx{tx: tx, sender: *tx.FrameSender(), prefix: prefix, index: -1, simResult: new(simResult)}
-	if prefix.ExpiryFrame >= 0 {
-		entry.expiryDeadline = &entry.prefix.ExpiryDeadline
-	}
+	entry := &frameTx{tx: tx, sender: *tx.FrameSender(), prefix: prefix, index: -1}
 	if err := p.precheck(entry); err != nil {
 		return err
 	}
@@ -136,102 +121,60 @@ func (p *FramePool) add(tx *types.Transaction, reorg bool) error {
 	if p.hasPendingAuth != nil && p.hasPendingAuth(entry.sender) {
 		return txpool.ErrInflightTxLimitReached
 	}
-	var executed bool
-	// The simulation runs without the pool lock, so a Reset can land meanwhile
-	// and make its result stale. Retry against the new head once, then give up
-	// with a retryable error rather than chase a moving head indefinitely.
-	for range admitAttempts {
-		// A Reset owns the generation until its fresh results are committed.
-		// Wait without the pool lock before taking a reconciled head snapshot.
-		p.lock.RLock()
-		done := p.resetDone
-		p.lock.RUnlock()
-		if done != nil && !reorg {
-			<-done
-		}
-		// Read-state checks populate StateDB caches, so take a write lock.
-		p.lock.Lock()
-		if p.closed {
-			p.lock.Unlock()
-			return ErrClosed
-		}
-		if p.resetDone != nil && !reorg {
-			p.lock.Unlock()
-			continue
-		}
-		if p.unreconciled {
-			p.lock.Unlock()
-			return rejected(errUnreconciled, executed)
-		}
-		head, generation := p.head.Load(), p.generation
-		err = p.precheckState(entry)
-		p.lock.Unlock()
-		if err != nil {
-			return rejected(err, executed)
-		}
-		// Fork rules and the block gas limit may have changed since the basics
-		// check. Recheck only on a head change, without verifying claims.
-		if head != validatedHead {
-			err = p.validatePolicy(tx, head)
-			if err == nil {
-				validatedHead = head
-			}
-		}
-		if err == nil {
-			var result *simResult
-			statedb, stateErr := p.chain.StateAt(head.Root, head.Number, head.Time)
-			if stateErr != nil {
-				err = stateErr
-			} else {
-				executed = true
-				result, err = p.simulate(head, statedb, tx, prefix)
-				entry.simResult = result
-			}
-		}
-		p.lock.Lock()
-		if generation != p.generation || (p.resetDone != nil && !reorg) {
-			p.lock.Unlock()
-			continue
-		}
-		if p.closed {
-			p.lock.Unlock()
-			return ErrClosed
-		}
-		if err == nil {
-			err = p.commit(entry)
-		}
-		if err == nil {
-			p.announce(tx, reorg)
-		}
-		p.lock.Unlock()
-		return rejected(err, executed)
+	// Simulations run without the pool lock, serialized with each other and
+	// with Reset, so the head cannot move under one.
+	p.simLock.Lock()
+	defer p.simLock.Unlock()
+	// Read-state checks populate StateDB caches, so take a write lock.
+	p.lock.Lock()
+	head := p.head.Load()
+	err = p.precheckState(entry)
+	p.lock.Unlock()
+	if err != nil {
+		return err
 	}
-	return rejected(ErrHeadChanged, executed)
-}
+	// Fork rules and the block gas limit may have changed since the basics
+	// check. Recheck only on a head change, without verifying claims.
+	if head != validatedHead {
+		if err := p.validatePolicy(tx, head); err != nil {
+			return err
+		}
+	}
+	statedb, err := p.chain.StateAt(head.Root, head.Number, head.Time)
+	if err != nil {
+		return err
+	}
+	entry.simResult, err = p.simulate(head, statedb, tx, prefix)
 
-// admitAttempts bounds how many times add simulates a transaction when a
-// Reset invalidates the head it was simulated against.
-const admitAttempts = 2
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	if p.closed {
+		return ErrClosed
+	}
+	if err == nil {
+		err = p.commit(entry)
+	}
+	if err != nil {
+		return fmt.Errorf("%w (%w)", err, txpool.ErrValidationExecuted)
+	}
+	return nil
+}
 
 // errUnreconciled rejects admissions while the pool's read state is stale.
 var errUnreconciled = fmt.Errorf("%w: head state unavailable", ErrHeadChanged)
 
-// rejected marks a rejection reached after executing the validation prefix,
-// keeping the cause matchable. Duplicates of accepted transactions, which only
-// concurrent deliveries can reach after execution, stay unmarked.
-func rejected(err error, executed bool) error {
-	if err == nil || !executed || errors.Is(err, txpool.ErrAlreadyKnown) {
-		return err
-	}
-	return fmt.Errorf("%w (%w)", err, txpool.ErrValidationExecuted)
-}
-
-// precheckState rejects, before any prefix execution, a transaction whose
-// sender nonce or payer capacity already fails at the pool's read state. The
-// payer is static: the target of the payment-approving prefix frame. commit
-// rechecks the payer against the simulated approval. The caller holds the
-// write lock.
+// precheckState checks the pool and the static payer after waiting for simLock.
+// The caller holds the write lock.
 func (p *FramePool) precheckState(entry *frameTx) error {
+	if p.closed {
+		return ErrClosed
+	}
+	if p.unreconciled {
+		return errUnreconciled
+	}
+	if p.all[entry.tx.Hash()] != nil {
+		return txpool.ErrAlreadyKnown
+	}
 	nonce, next := p.state.GetNonce(entry.sender), entry.tx.Nonce()
 	if next < nonce {
 		return fmt.Errorf("%w: address %v, tx: %d state: %d", core.ErrNonceTooLow, entry.sender, next, nonce)
@@ -268,10 +211,8 @@ func (p *FramePool) checkPayer(entry, old *frameTx, payer common.Address, balanc
 	return nil
 }
 
-// precheck cheaply rejects gossip duplicates and uncompetitive transactions
-// before signature verification or prefix simulation. These decisions use only
-// static transaction fields and the pool's current contents and pricing keys.
-// commit repeats them authoritatively after the expensive work.
+// precheck cheaply rejects duplicates and uncompetitive transactions before
+// claims are verified or the prefix runs.
 func (p *FramePool) precheck(entry *frameTx) error {
 	p.lock.RLock()
 	defer p.lock.RUnlock()
@@ -313,11 +254,7 @@ func (p *FramePool) checkReplacement(entry *frameTx) (*frameTx, error) {
 
 // commit computes all policy decisions before taking a new sender hold, then
 // performs only infallible mutations. A replacement retains its existing hold.
-// The caller queues the acceptance announcement under the same lock.
 func (p *FramePool) commit(entry *frameTx) error {
-	if p.all[entry.tx.Hash()] != nil {
-		return txpool.ErrAlreadyKnown
-	}
 	if entry.tipCap.Lt(p.gasTip.Load()) {
 		return txpool.ErrTxGasPriceTooLow
 	}
@@ -383,13 +320,29 @@ func (p *FramePool) capacityVictims(entry, old *frameTx, collect bool) ([]*frame
 	if len(p.evict) == 0 {
 		return nil, txpool.ErrUnderpriced
 	}
-	cursor := evictionCursor{heap: p.evict, front: []int{0}}
+	// Walk the heap without popping live entries. We need at most four
+	// victims plus the replaced entry, so scan the small frontier directly.
+	front := make([]int, 1, txMaxSize/txSlotSize+2)
 	var victims []*frameTx
 	for needed > 0 {
-		victim := cursor.next()
-		if victim == nil {
+		if len(front) == 0 {
 			return nil, txpool.ErrUnderpriced
 		}
+		best := 0
+		for i := 1; i < len(front); i++ {
+			if p.evict.Less(front[i], front[best]) {
+				best = i
+			}
+		}
+		root := front[best]
+		front[best] = front[len(front)-1]
+		front = front[:len(front)-1]
+		for _, child := range [...]int{2*root + 1, 2*root + 2} {
+			if child < len(p.evict) {
+				front = append(front, child)
+			}
+		}
+		victim := p.evict[root]
 		if victim == old {
 			continue
 		}

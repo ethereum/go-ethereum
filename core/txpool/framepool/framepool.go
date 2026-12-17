@@ -37,8 +37,7 @@ import (
 )
 
 var (
-	// ErrHeadChanged is retryable: validation could not commit against a
-	// reconciled head after the bounded head-change retry.
+	// ErrHeadChanged indicates that the pool has no reconciled head for admission.
 	ErrHeadChanged = errors.New("framepool head changed during validation")
 
 	// ErrSenderPending rejects a second nonce from an already pooled sender.
@@ -48,8 +47,9 @@ var (
 	ErrClosed = errors.New("framepool is closed")
 )
 
-// BlockChain provides the chain configuration and fresh state at a header.
-// StateAt must return a disposable state, independent of earlier returned states.
+// BlockChain provides the chain configuration, the blocks of a reorg and fresh
+// state at a header. StateAt must return a disposable state, independent of
+// earlier returned states.
 type BlockChain interface {
 	Config() *params.ChainConfig
 	CurrentBlock() *types.Header
@@ -77,6 +77,10 @@ type payerUsage struct {
 	coded    int
 }
 
+func (usage *payerUsage) overLimit(balance *uint256.Int) bool {
+	return usage.reserved.Gt(balance) || usage.coded > MaxPendingTxsUsingNonCanonicalPaymaster
+}
+
 // FramePool holds one publicly valid frame transaction per sender. It never
 // queues nonce gaps and does not execute operations after the validation prefix.
 //
@@ -88,8 +92,8 @@ type payerUsage struct {
 // canonical-paymaster exception. Blob-carrying frames are not supported.
 //
 // Capacity eviction prefers the nearest expiry, then the lowest next-block
-// effective tip. Deadline equality remains valid. Reset uses block access lists
-// to revalidate dependencies and recovers displaced transactions on bounded reorgs.
+// effective tip. Deadline equality remains valid. Reset checks every prefix
+// and recovers the transactions of blocks that a reorg displaced.
 type FramePool struct {
 	config         Config
 	chain          BlockChain
@@ -103,42 +107,19 @@ type FramePool struct {
 	baseFee *big.Int       // Next-block fee used only for eviction pricing.
 
 	lock         sync.RWMutex
-	resetLock    sync.Mutex // Serializes Reset calls, not simulations with readers.
-	generation   uint64
-	resetDone    chan struct{} // Non-nil while Reset is in flight.
-	unreconciled bool          // The last Reset could not open the new head state.
+	simLock      sync.Mutex // Serializes admissions and Reset; readers never wait on it.
+	unreconciled bool       // The last Reset could not open the new head state.
 	closed       bool
 	simulations  atomic.Uint64 // Counts prefix executions, including rejected ones.
 
-	txs       map[common.Address]*frameTx
-	all       map[common.Hash]*frameTx
-	payers    map[common.Address]*payerUsage
-	slots     uint64
-	evict     evictHeap
-	byAccount map[common.Address]map[common.Hash]accountFields
-	bySlot    map[common.Address]map[common.Hash]map[common.Hash]struct{}
+	txs    map[common.Address]*frameTx
+	all    map[common.Hash]*frameTx
+	payers map[common.Address]*payerUsage
+	slots  uint64
+	evict  evictHeap
 
-	// Acceptances are queued under lock in commit order and published by a
-	// single dispatcher, so neither admission nor Reset waits on subscribers.
-	// Subscribers are in-process and must keep draining their channels; if one
-	// stalls, the queue keeps only the newest announceLimit acceptances.
-	announces    []announcement
-	enqueued     uint64        // Acceptances queued so far, guarded by lock.
-	published    atomic.Uint64 // Acceptances published or dropped so far.
-	overflowing  bool          // Dropping since the queue last drained, guarded by lock.
-	announceWake chan struct{}
-	quit         chan struct{} // Closed by Close to stop the dispatcher.
-	dispatched   chan struct{} // Closed when the dispatcher exits.
-	discoverFeed event.Feed
-	insertFeed   event.Feed
-	scope        event.SubscriptionScope
-}
-
-// announcement is an accepted transaction awaiting publication. Transactions
-// recovered from displaced blocks are insertions, not new discoveries.
-type announcement struct {
-	tx    *types.Transaction
-	reorg bool
+	txFeed event.Feed
+	scope  event.SubscriptionScope
 }
 
 var _ txpool.SubPool = (*FramePool)(nil)
@@ -149,10 +130,7 @@ func New(config Config, chain BlockChain, hasPendingAuth func(common.Address) bo
 		config: config.sanitize(), chain: chain, signer: types.LatestSigner(chain.Config()),
 		hasPendingAuth: hasPendingAuth,
 		txs:            make(map[common.Address]*frameTx), all: make(map[common.Hash]*frameTx),
-		payers:       make(map[common.Address]*payerUsage),
-		byAccount:    make(map[common.Address]map[common.Hash]accountFields),
-		bySlot:       make(map[common.Address]map[common.Hash]map[common.Hash]struct{}),
-		announceWake: make(chan struct{}, 1),
+		payers: make(map[common.Address]*payerUsage),
 	}
 	p.gasTip.Store(new(uint256.Int))
 	return p
@@ -164,8 +142,7 @@ func (p *FramePool) Filter(tx *types.Transaction) bool { return p.FilterType(tx.
 // FilterType reports whether this pool handles the transaction type.
 func (p *FramePool) FilterType(kind byte) bool { return kind == types.FrameTxType }
 
-// Init installs the reconciled head, read state and address reservation handle,
-// and starts the acceptance dispatcher.
+// Init installs the reconciled head, read state and address reservation handle.
 func (p *FramePool) Init(gasTip uint64, head *types.Header, reserver txpool.Reserver) error {
 	if head == nil {
 		head = p.chain.CurrentBlock()
@@ -182,99 +159,20 @@ func (p *FramePool) Init(gasTip uint64, head *types.Header, reserver txpool.Rese
 	p.gasTip.Store(uint256.NewInt(gasTip))
 	pooltipGauge.Update(int64(gasTip))
 	p.updateMetrics()
-	if p.quit == nil {
-		p.quit, p.dispatched = make(chan struct{}), make(chan struct{})
-		go p.dispatch(p.quit, p.dispatched)
-	}
 	return nil
 }
 
-// Close releases every sender reservation, terminates event subscriptions and
-// stops the dispatcher. Acceptances not yet published are dropped, since no
-// subscription remains to receive them.
+// Close terminates event subscriptions and releases every sender reservation.
 func (p *FramePool) Close() error {
 	p.scope.Close()
 	p.lock.Lock()
-	if p.closed {
-		p.lock.Unlock()
-		return nil
-	}
-	p.closed = true
-	p.clear()
-	p.published.Add(uint64(len(p.announces)))
-	p.announces = nil
-	announceQueueGauge.Update(0)
-	quit := p.quit
-	p.lock.Unlock()
-	if quit != nil {
-		close(quit)
-		<-p.dispatched
+	defer p.lock.Unlock()
+
+	if !p.closed {
+		p.closed = true
+		p.clear()
 	}
 	return nil
-}
-
-// announceLimit bounds the acceptances awaiting publication.
-func (p *FramePool) announceLimit() int {
-	return int(4 * min(p.config.GlobalSlots, (1<<20)/4))
-}
-
-// announce queues an acceptance in commit order. When a stalled subscriber
-// lets the queue reach its bound, the oldest acceptances are dropped instead
-// of blocking admission. The caller holds the lock.
-func (p *FramePool) announce(tx *types.Transaction, reorg bool) {
-	if len(p.announces) >= p.announceLimit() {
-		if !p.overflowing {
-			p.overflowing = true
-			log.Warn("Framepool subscriber stalled, dropping oldest acceptance events", "queued", len(p.announces))
-		}
-		p.announces[0] = announcement{}
-		p.announces = p.announces[1:]
-		p.published.Add(1)
-		announceDroppedMeter.Mark(1)
-	}
-	p.announces = append(p.announces, announcement{tx: tx, reorg: reorg})
-	p.enqueued++
-	announceQueueGauge.Update(int64(len(p.announces)))
-	select {
-	case p.announceWake <- struct{}{}:
-	default:
-	}
-}
-
-// dispatch publishes queued acceptances in commit order, one event per
-// transaction: a discovery, unless recovered from a reorg, then an insertion.
-// It never holds the pool lock while sending, so subscribers may read the pool.
-// Acceptances are taken one at a time, so a stalled send holds back only one
-// and everything else stays subject to the queue bound.
-func (p *FramePool) dispatch(quit, done chan struct{}) {
-	defer close(done)
-	for {
-		select {
-		case <-p.announceWake:
-		case <-quit:
-			return
-		}
-		for {
-			p.lock.Lock()
-			if len(p.announces) == 0 {
-				p.announces, p.overflowing = nil, false
-				p.lock.Unlock()
-				break
-			}
-			announced := p.announces[0]
-			p.announces[0] = announcement{}
-			p.announces = p.announces[1:]
-			announceQueueGauge.Update(int64(len(p.announces)))
-			p.lock.Unlock()
-
-			event := core.NewTxsEvent{Txs: []*types.Transaction{announced.tx}}
-			if !announced.reorg {
-				p.discoverFeed.Send(event)
-			}
-			p.insertFeed.Send(event)
-			p.published.Add(1)
-		}
-	}
 }
 
 // SetGasTip updates the tip-cap floor and releases transactions below it.
@@ -369,18 +267,14 @@ func (p *FramePool) Pending(filter txpool.PendingFilter) (map[common.Address][]*
 	return pending, len(pending)
 }
 
-// SubscribeTransactions separates first discovery from reorg-inclusive insertion
-// notifications, as in the blob pool. Recovered reorg transactions are inserted
-// but not rediscovered. Events are published asynchronously, in commit order.
-func (p *FramePool) SubscribeTransactions(ch chan<- core.NewTxsEvent, reorgs bool) event.Subscription {
-	feed := &p.discoverFeed
-	if reorgs {
-		feed = &p.insertFeed
-	}
-	sub := feed.Subscribe(ch)
+// SubscribeTransactions notifies subscribers of admissions. A transaction
+// recovered after a reorg is admitted like a new one, so both kinds of
+// subscribers get the same events, as in the legacy pool.
+func (p *FramePool) SubscribeTransactions(ch chan<- core.NewTxsEvent, _ bool) event.Subscription {
+	sub := p.txFeed.Subscribe(ch)
 	tracked := p.scope.Track(sub)
 	if tracked == nil {
-		// Closed: an untracked subscription could block the final dispatch.
+		// An untracked subscription could block a concurrent publisher.
 		sub.Unsubscribe()
 	}
 	return tracked
@@ -433,7 +327,7 @@ func (p *FramePool) Status(hash common.Hash) txpool.TxStatus {
 	return txpool.TxStatusUnknown
 }
 
-// Clear releases all transactions, dependencies, payer exposure and sender holds.
+// Clear releases all transactions, payer exposure and sender holds.
 func (p *FramePool) Clear() {
 	p.lock.Lock()
 	defer p.lock.Unlock()
@@ -441,7 +335,6 @@ func (p *FramePool) Clear() {
 }
 
 func (p *FramePool) clear() {
-	p.generation++
 	for _, entry := range p.txs {
 		p.remove(entry, true)
 	}
@@ -465,7 +358,6 @@ func (p *FramePool) insert(entry *frameTx) {
 	if entry.codedPaymaster {
 		usage.coded++
 	}
-	p.indexDependencies(entry)
 }
 
 func (p *FramePool) remove(entry *frameTx, release bool) {
@@ -474,57 +366,17 @@ func (p *FramePool) remove(entry *frameTx, release bool) {
 	delete(p.all, hash)
 	p.slots -= numSlots(entry.tx)
 	heap.Remove(&p.evict, entry.index)
-	if usage := p.payers[entry.payer]; usage != nil && usage.txs[hash] != nil {
-		usage.reserved.Sub(&usage.reserved, &entry.maxCost)
-		delete(usage.txs, hash)
-		if entry.codedPaymaster {
-			usage.coded--
-		}
-		if len(usage.txs) == 0 {
-			delete(p.payers, entry.payer)
-		}
+	usage := p.payers[entry.payer]
+	usage.reserved.Sub(&usage.reserved, &entry.maxCost)
+	delete(usage.txs, hash)
+	if entry.codedPaymaster {
+		usage.coded--
 	}
-	p.unindexDependencies(entry)
+	if len(usage.txs) == 0 {
+		delete(p.payers, entry.payer)
+	}
 	if release {
 		p.reserver.Release(entry.sender)
-	}
-}
-
-func (p *FramePool) indexDependencies(entry *frameTx) {
-	hash := entry.tx.Hash()
-	for addr, fields := range entry.dependencies.accounts {
-		if p.byAccount[addr] == nil {
-			p.byAccount[addr] = make(map[common.Hash]accountFields)
-		}
-		p.byAccount[addr][hash] = fields
-	}
-	for slot := range entry.dependencies.slots {
-		if p.bySlot[entry.sender] == nil {
-			p.bySlot[entry.sender] = make(map[common.Hash]map[common.Hash]struct{})
-		}
-		if p.bySlot[entry.sender][slot] == nil {
-			p.bySlot[entry.sender][slot] = make(map[common.Hash]struct{})
-		}
-		p.bySlot[entry.sender][slot][hash] = struct{}{}
-	}
-}
-
-func (p *FramePool) unindexDependencies(entry *frameTx) {
-	hash := entry.tx.Hash()
-	for addr := range entry.dependencies.accounts {
-		delete(p.byAccount[addr], hash)
-		if len(p.byAccount[addr]) == 0 {
-			delete(p.byAccount, addr)
-		}
-	}
-	for slot := range entry.dependencies.slots {
-		delete(p.bySlot[entry.sender][slot], hash)
-		if len(p.bySlot[entry.sender][slot]) == 0 {
-			delete(p.bySlot[entry.sender], slot)
-		}
-	}
-	if len(p.bySlot[entry.sender]) == 0 {
-		delete(p.bySlot, entry.sender)
 	}
 }
 

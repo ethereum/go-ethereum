@@ -249,48 +249,15 @@ func TestValidateFrameTransaction(t *testing.T) {
 		mutate func(*types.FrameTx)
 		want   error
 	}{
-		{name: "valid"},
-		{
-			name:   "explicit target",
-			mutate: func(tx *types.FrameTx) { tx.Frames[1].Target = &common.Address{0xbb} },
-		},
-		{
-			name:   "state gas above the total gas cap",
-			mutate: func(tx *types.FrameTx) { tx.Frames[1].GasLimits.State = params.MaxTxTotalGas + 1 },
-		},
-		{
-			name:   "blob hashes",
-			mutate: func(tx *types.FrameTx) { tx.BlobVersionedHashes = []common.Hash{{0x01}} },
-			want:   core.ErrTxTypeNotSupported,
-		},
-		{
-			name:   "zero frames",
-			mutate: func(tx *types.FrameTx) { tx.Frames = nil },
-			want:   types.ErrFrameTxInvalidFormat,
-		},
-		{
-			name:   "unknown mode",
-			mutate: func(tx *types.FrameTx) { tx.Frames[0].Mode = types.ModeProof + 1 },
-			want:   types.ErrFrameTxInvalidFormat,
-		},
-		{
-			name:   "reserved flags",
-			mutate: func(tx *types.FrameTx) { tx.Frames[0].Flags = types.FlagsLimit },
-			want:   types.ErrFrameTxInvalidFormat,
-		},
-		{
-			name: "foreign execution approval",
-			mutate: func(tx *types.FrameTx) {
-				target := common.Address{0xbb}
-				tx.Frames[0].Target = &target
-			},
-			want: types.ErrFrameTxInvalidFormat,
-		},
-		{
-			name:   "unterminated atomic batch",
-			mutate: func(tx *types.FrameTx) { tx.Frames[1].Flags = types.AtomicBatchFlag },
-			want:   types.ErrFrameTxInvalidFormat,
-		},
+		{"valid", nil, nil},
+		{"explicit target", func(tx *types.FrameTx) { tx.Frames[1].Target = &common.Address{0xbb} }, nil},
+		{"state gas above the total gas cap", func(tx *types.FrameTx) { tx.Frames[1].GasLimits.State = params.MaxTxTotalGas + 1 }, nil},
+		{"blob hashes", func(tx *types.FrameTx) { tx.BlobVersionedHashes = []common.Hash{{0x01}} }, core.ErrTxTypeNotSupported},
+		{"zero frames", func(tx *types.FrameTx) { tx.Frames = nil }, types.ErrFrameTxInvalidFormat},
+		{"unknown mode", func(tx *types.FrameTx) { tx.Frames[0].Mode = types.ModeProof + 1 }, types.ErrFrameTxInvalidFormat},
+		{"reserved flags", func(tx *types.FrameTx) { tx.Frames[0].Flags = types.FlagsLimit }, types.ErrFrameTxInvalidFormat},
+		{"foreign execution approval", func(tx *types.FrameTx) { tx.Frames[0].Target = &common.Address{0xbb} }, types.ErrFrameTxInvalidFormat},
+		{"unterminated atomic batch", func(tx *types.FrameTx) { tx.Frames[1].Flags = types.AtomicBatchFlag }, types.ErrFrameTxInvalidFormat},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

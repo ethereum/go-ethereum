@@ -37,12 +37,8 @@ var ErrFrameTxInvalidFormat = errors.New("invalid frame tx format")
 
 // FrameTx represents an EIP-8141 frame transaction.
 type FrameTx struct {
-	ChainID *uint256.Int
-	// NonceKeys is reserved and must be empty: a later fork may let the
-	// transaction take its replay protection from keyed nonce sequences
-	// (EIP-8250). Reserving the list keeps the payload encoding and the
-	// canonical signature hash unchanged when keys are allowed.
-	NonceKeys           FrameNonceKeys
+	ChainID             *uint256.Int
+	NonceKeys           FrameNonceKeys // Reserved for EIP-8250, must be empty.
 	Nonce               uint64
 	Sender              common.Address
 	Frames              []Frame
@@ -64,10 +60,7 @@ func (tx *Transaction) FrameTxValidateStatic() error {
 	return nil
 }
 
-// ValidateStatic checks the static constraints of the frame transaction
-// defined in EIP-8141. The checks run at transaction validation time, not
-// at decode time, so a structurally well-formed but statically invalid
-// frame transaction decodes successfully and is rejected when applied.
+// ValidateStatic checks the EIP-8141 constraints at transaction validation time.
 func (tx *FrameTx) ValidateStatic() error {
 	if tx.ChainID == nil || tx.Fees.MaxFee == nil || tx.Fees.MaxPriorityFeePerGas == nil {
 		return ErrFrameTxInvalidFormat
@@ -92,7 +85,8 @@ func (tx *FrameTx) ValidateStatic() error {
 		totalFrameGas        uint64
 		expiryVerifierFrames int
 	)
-	for i, frame := range tx.Frames {
+	for i := range tx.Frames {
+		frame := &tx.Frames[i]
 		if frame.Mode > ModeProof {
 			return fmt.Errorf("%w: unknown frame mode", ErrFrameTxInvalidFormat)
 		}
@@ -109,10 +103,7 @@ func (tx *FrameTx) ValidateStatic() error {
 		if frame.Target != nil && *frame.Target == (common.Address{}) {
 			return fmt.Errorf("%w: frame target is the zero address", ErrFrameTxInvalidFormat)
 		}
-		// Proof frames lead the frame list, so every claim is verified
-		// before any other frame executes. A proof frame sets no flags,
-		// its state gas budget is zero, and its data starts with a claim
-		// whose key is not zero.
+		// All claims must be verified before the first non-proof frame runs.
 		if frame.Mode == ModeProof {
 			if i > 0 && tx.Frames[i-1].Mode != ModeProof {
 				return fmt.Errorf("%w: proof frames must lead the frame list", ErrFrameTxInvalidFormat)
@@ -136,16 +127,12 @@ func (tx *FrameTx) ValidateStatic() error {
 				return fmt.Errorf("%w: proof frame key cannot be zero", ErrFrameTxInvalidFormat)
 			}
 		}
-		// The frames' total gas budget, over both dimensions, must fit the
-		// encoding limit.
-		if gomath.MaxUint64-totalFrameGas < frame.GasLimits.Execution {
+		// The two budgets together must fit the encoding limit.
+		remaining := gomath.MaxUint64 - totalFrameGas
+		if frame.GasLimits.Execution > remaining || frame.GasLimits.State > remaining-frame.GasLimits.Execution {
 			return fmt.Errorf("%w: total frame gas too high", ErrFrameTxInvalidFormat)
 		}
-		totalFrameGas += frame.GasLimits.Execution
-		if gomath.MaxUint64-totalFrameGas < frame.GasLimits.State {
-			return fmt.Errorf("%w: total frame gas too high", ErrFrameTxInvalidFormat)
-		}
-		totalFrameGas += frame.GasLimits.State
+		totalFrameGas += frame.GasLimits.Execution + frame.GasLimits.State
 
 		// Execution approval is only allowed for frames that resolve to
 		// the transaction sender.
@@ -155,20 +142,15 @@ func (tx *FrameTx) ValidateStatic() error {
 
 		// Atomic batches cannot contain VERIFY frames.
 		if frame.Flags&AtomicBatchFlag != 0 {
-			if frame.Mode == ModeVerify {
+			if frame.Mode == ModeVerify || (i+1 < len(tx.Frames) && tx.Frames[i+1].Mode == ModeVerify) {
 				return fmt.Errorf("%w: atomic batches cannot contain verify frames", ErrFrameTxInvalidFormat)
 			}
-			if i+1 >= len(tx.Frames) {
+			if i+1 == len(tx.Frames) {
 				return fmt.Errorf("%w: atomic batch flag set on last frame", ErrFrameTxInvalidFormat)
-			}
-			if tx.Frames[i+1].Mode == ModeVerify {
-				return fmt.Errorf("%w: atomic batches cannot contain verify frames", ErrFrameTxInvalidFormat)
 			}
 		}
 
-		// Approval scope is disallowed on every frame of an atomic batch,
-		// including its terminating frame. A frame belongs to a batch when
-		// it or its predecessor carries the flag.
+		// The terminating frame belongs to the batch too.
 		inBatch := frame.Flags&AtomicBatchFlag != 0 ||
 			(i > 0 && tx.Frames[i-1].Flags&AtomicBatchFlag != 0)
 		if inBatch && frame.Flags&ApproveScopeMask != 0 {
@@ -196,11 +178,8 @@ func (tx *FrameTx) ValidateStatic() error {
 	if tx.Nonce == gomath.MaxUint64 {
 		return fmt.Errorf("%w: nonce has max value", ErrFrameTxInvalidFormat)
 	}
-	// The per-transaction gas cap of EIP-7825 bounds the execution
-	// dimension alone: the intrinsic cost plus the frames' execution
-	// budgets, with the calldata floor checked against the same cap. State
-	// gas is bounded only by the encoding limit and the block's state gas
-	// capacity.
+	// EIP-7825 caps execution gas, including the calldata floor. Only
+	// the encoding and block limits bound the state budget.
 	intrinsicGas, err := FrameTxIntrinsicGas(tx.Frames, tx.Sender)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrFrameTxInvalidFormat, err)
@@ -244,46 +223,34 @@ func (tx *FrameTx) treeRoot() common.Hash {
 	return stx.HashTreeRoot()
 }
 
-func (tx *FrameTx) copy() TxData {
-	cpy := &FrameTx{
-		NonceKeys:           make([]*uint256.Int, len(tx.NonceKeys)),
-		Nonce:               tx.Nonce,
-		Sender:              tx.Sender,
-		Frames:              make([]Frame, len(tx.Frames)),
-		BlobVersionedHashes: make([]common.Hash, len(tx.BlobVersionedHashes)),
-
-		ChainID: new(uint256.Int),
-		Fees: Fees{
-			MaxFee:               new(uint256.Int),
-			MaxPriorityFeePerGas: new(uint256.Int),
-		},
+// copyFrameInt treats missing numeric fields as zero.
+func copyFrameInt(value *uint256.Int) *uint256.Int {
+	if value == nil {
+		return new(uint256.Int)
 	}
+	return value.Clone()
+}
+
+func (tx *FrameTx) copy() TxData {
+	cpy := *tx
+	cpy.ChainID = copyFrameInt(tx.ChainID)
+	cpy.Fees.MaxFee = copyFrameInt(tx.Fees.MaxFee)
+	cpy.Fees.MaxPriorityFeePerGas = copyFrameInt(tx.Fees.MaxPriorityFeePerGas)
+	cpy.Frames = make([]Frame, len(tx.Frames))
 	for i, frame := range tx.Frames {
 		frame.Target = copyAddressPtr(frame.Target)
 		frame.Data = common.CopyBytes(frame.Data)
-		value := new(uint256.Int)
-		if frame.Value != nil {
-			value.Set(frame.Value)
-		}
-		frame.Value = value
+		frame.Value = copyFrameInt(frame.Value)
 		cpy.Frames[i] = frame
 	}
+	cpy.NonceKeys = make(FrameNonceKeys, len(tx.NonceKeys))
 	for i, key := range tx.NonceKeys {
 		if key != nil {
-			cpy.NonceKeys[i] = new(uint256.Int).Set(key)
+			cpy.NonceKeys[i] = key.Clone()
 		}
 	}
-	copy(cpy.BlobVersionedHashes, tx.BlobVersionedHashes)
-	if tx.ChainID != nil {
-		cpy.ChainID.Set(tx.ChainID)
-	}
-	if tx.Fees.MaxFee != nil {
-		cpy.Fees.MaxFee.Set(tx.Fees.MaxFee)
-	}
-	if tx.Fees.MaxPriorityFeePerGas != nil {
-		cpy.Fees.MaxPriorityFeePerGas.Set(tx.Fees.MaxPriorityFeePerGas)
-	}
-	return cpy
+	cpy.BlobVersionedHashes = append([]common.Hash{}, tx.BlobVersionedHashes...)
+	return &cpy
 }
 
 func (tx *FrameTx) txType() byte { return FrameTxType }
@@ -299,10 +266,8 @@ func (tx *FrameTx) value() *big.Int        { return common.Big0 }
 func (tx *FrameTx) data() []byte           { return nil }
 func (tx *FrameTx) accessList() AccessList { return nil }
 
-// gasFeeCap returns the frame transaction's max_fee budget spread over its
-// max_gas anchor: the highest per-gas price the transaction can pay if it
-// uses all of its gas and carries no blobs. The budget itself caps the
-// fee; this per-gas view only serves pricing that is expressed per gas.
+// gasFeeCap spreads max_fee over max_gas for per-gas comparisons.
+// The budget itself, not this price, caps the fee.
 func (tx *FrameTx) gasFeeCap() *big.Int {
 	if tx.Fees.MaxFee == nil {
 		return new(big.Int)
@@ -336,8 +301,8 @@ func (tx *FrameTx) effectiveGasPrice(dst *big.Int, baseFee *big.Int) *big.Int {
 		return dst.Set(tx.gasFeeCap())
 	}
 	tip := dst.Sub(tx.gasFeeCap(), baseFee)
-	if tip.Cmp(tx.gasTipCap()) > 0 {
-		tip.Set(tx.gasTipCap())
+	if cap := tx.gasTipCap(); tip.Cmp(cap) > 0 {
+		tip.Set(cap)
 	}
 	return tip.Add(tip, baseFee)
 }
@@ -442,10 +407,8 @@ func (f Frame) MarshalJSON() ([]byte, error) {
 		Target:        f.Target,
 		GasLimit:      math.HexOrDecimal64(f.GasLimits.Execution),
 		StateGasLimit: math.HexOrDecimal64(f.GasLimits.State),
+		Value:         (*math.HexOrDecimal256)(f.Value.ToBig()),
 		Data:          f.Data,
-	}
-	if f.Value != nil {
-		enc.Value = (*math.HexOrDecimal256)(f.Value.ToBig())
 	}
 	return json.Marshal(&enc)
 }
@@ -483,19 +446,14 @@ func (f *Frame) UnmarshalJSON(input []byte) error {
 	return nil
 }
 
-// Limits is the gas budget pair of a frame, one per gas dimension.
-// The two budgets are independent: neither dimension can fund charges of the
-// other, and unused gas in one is not available to the other. It encodes as
-// the nested `limits = [execution, state]` list of the frame payload.
+// Limits holds a frame's independent execution and state gas budgets.
 type Limits struct {
 	Execution uint64
 	State     uint64
 }
 
-// Claim is the claim of a PROOF frame, (verifier, key, msg): the verifier,
-// the frame's resolved target left-padded to 32 bytes, attests that key
-// authorizes msg. For a signature scheme, key identifies the signer and msg
-// is the signed digest.
+// Claim records a verifier's attestation that key authorizes msg.
+// For signatures, key identifies the signer and msg is the signed digest.
 type Claim struct {
 	Verifier common.Hash
 	Key      common.Hash
@@ -518,28 +476,22 @@ func splitProofData(data []byte) (claim, proof []byte) {
 	return data[:params.FrameTxClaimLength], data[params.FrameTxClaimLength:]
 }
 
-// ResolveClaim splits a statically valid PROOF frame's data into its key,
-// msg and proof, substituting the canonical signature hash for a zero msg.
-func (f *Frame) ResolveClaim(sigHash common.Hash) (key, msg common.Hash, proof []byte) {
-	key = common.Hash(f.Data[:common.HashLength])
-	msg = common.Hash(f.Data[common.HashLength:params.FrameTxClaimLength])
-	if msg == (common.Hash{}) {
-		msg = sigHash
+func (f *Frame) claimMessage() common.Hash {
+	return common.Hash(f.Data[common.HashLength:params.FrameTxClaimLength])
+}
+
+// VerifierInput returns the read-only input of a statically valid PROOF
+// frame, substituting the signature hash for a zero message.
+func (f *Frame) VerifierInput(sigHash common.Hash) []byte {
+	if f.claimMessage() != (common.Hash{}) || sigHash == (common.Hash{}) {
+		return f.Data
 	}
-	return key, msg, f.Data[params.FrameTxClaimLength:]
+	input := bytes.Clone(f.Data)
+	copy(input[common.HashLength:], sigHash[:])
+	return input
 }
 
-// Claim returns the claim of a PROOF frame resolved against the sender and
-// the canonical signature hash.
-func (f *Frame) Claim(sender common.Address, sigHash common.Hash) Claim {
-	key, msg, _ := f.ResolveClaim(sigHash)
-	return Claim{Verifier: AddressClaimKey(f.ResolvedTarget(sender)), Key: key, Msg: msg}
-}
-
-// FrameTxClaims collects the claims the proof frames of a frame transaction
-// prove, as HASCLAIM tests them: the result depends only on the set of
-// claims, not on their order, on how many prove the same claim, or on their
-// proofs.
+// FrameTxClaims returns the set of claims tested by HASCLAIM.
 func FrameTxClaims(frames []Frame, sender common.Address, sigHash common.Hash) map[Claim]struct{} {
 	var claims map[Claim]struct{}
 	for i := range frames {
@@ -549,7 +501,16 @@ func FrameTxClaims(frames []Frame, sender common.Address, sigHash common.Hash) m
 		if claims == nil {
 			claims = make(map[Claim]struct{})
 		}
-		claims[frames[i].Claim(sender, sigHash)] = struct{}{}
+		frame := &frames[i]
+		claim := Claim{
+			Verifier: AddressClaimKey(frame.ResolvedTarget(sender)),
+			Key:      common.Hash(frame.Data[:common.HashLength]),
+			Msg:      frame.claimMessage(),
+		}
+		if claim.Msg == (common.Hash{}) {
+			claim.Msg = sigHash
+		}
+		claims[claim] = struct{}{}
 	}
 	return claims
 }
@@ -572,15 +533,10 @@ func FrameTxBudgetTotals(frames []Frame) (execution, state uint64) {
 	return execution, state
 }
 
-// FrameTxIntrinsicGas computes the intrinsic execution gas of an EIP-8141
-// frame transaction: the costs it pays regardless of execution, the base
-// cost, the per-frame cost and the value transfer cost of each value-bearing
-// frame with an explicit target other than the sender, plus the standard
-// calldata cost of the frames' data. The proof of a PROOF frame counts as
-// non-zero bytes whatever its value: the canonical signature hash commits
-// only to its length. Unlike other transaction types there is no recipient
-// component: target access is paid during frame execution from each frame's
-// own execution gas budget, and verifying a proof from its proof frame's.
+// FrameTxIntrinsicGas computes the intrinsic execution gas (EIP-8141).
+// All proof bytes count as non-zero because the signature hash commits
+// only to their length. Target access and verification are charged to
+// the individual frames at execution time.
 func FrameTxIntrinsicGas(frames []Frame, sender common.Address) (uint64, error) {
 	var (
 		gas        = params.FrameTxIntrinsicGas + uint64(len(frames))*params.FrameTxPerFrameGas
@@ -598,26 +554,19 @@ func FrameTxIntrinsicGas(frames []Frame, sender common.Address) (uint64, error) 
 		}
 		z += uint64(bytes.Count(data, []byte{0}))
 	}
-	if dataLen > 0 {
-		nz := dataLen - z
-		// Frame transactions exist only post-Istanbul.
-		nonZeroGas := params.TxDataNonZeroGasEIP2028
-		if (gomath.MaxUint64-gas)/nonZeroGas < nz {
-			return 0, errors.New("gas uint64 overflow")
-		}
-		gas += nz * nonZeroGas
-		if (gomath.MaxUint64-gas)/params.TxDataZeroGas < z {
-			return 0, errors.New("gas uint64 overflow")
-		}
-		gas += z * params.TxDataZeroGas
+	nonZero := dataLen - z
+	if nonZero > (gomath.MaxUint64-gas)/params.TxDataNonZeroGasEIP2028 {
+		return 0, errors.New("gas uint64 overflow")
 	}
-	return gas, nil
+	gas += nonZero * params.TxDataNonZeroGasEIP2028
+	if z > (gomath.MaxUint64-gas)/params.TxDataZeroGas {
+		return 0, errors.New("gas uint64 overflow")
+	}
+	return gas + z*params.TxDataZeroGas, nil
 }
 
-// FrameTxFloorGas computes the calldata floor of a frame transaction per
-// EIP-8141: the base cost plus every byte of every frame, as encoded in the
-// transaction, proofs included, at the floor cost per byte. The per-frame and value
-// transfer costs price work, not bytes, and stay out of it.
+// FrameTxFloorGas charges the base cost plus every byte of the SSZ-encoded
+// frames and their proofs. Per-frame and value transfer charges don't count.
 func FrameTxFloorGas(frames []Frame) (uint64, error) {
 	contentBytes := frameTxContentBytes(frames)
 	if (gomath.MaxUint64-params.FrameTxIntrinsicGas)/params.FrameTxFloorGasPerByte < contentBytes {
@@ -626,29 +575,8 @@ func FrameTxFloorGas(frames []Frame) (uint64, error) {
 	return params.FrameTxIntrinsicGas + contentBytes*params.FrameTxFloorGasPerByte, nil
 }
 
-// FrameTxStandardGasLimit computes the settlement anchor of a frame
-// transaction: its intrinsic execution gas plus the sum of the frames' gas
-// budgets in both dimensions.
-func FrameTxStandardGasLimit(frames []Frame, sender common.Address) (uint64, error) {
-	intrinsicGas, err := FrameTxIntrinsicGas(frames, sender)
-	if err != nil {
-		return 0, err
-	}
-	executionGas, stateGas := FrameTxBudgetTotals(frames)
-	total := intrinsicGas
-	for _, budget := range []uint64{executionGas, stateGas} {
-		if gomath.MaxUint64-total < budget {
-			return 0, errors.New("gas uint64 overflow")
-		}
-		total += budget
-	}
-	return total, nil
-}
-
-// FrameTxMaxGas computes the inclusion anchor of a frame transaction: the
-// larger of its standard gas limit and its calldata floor plus the frames'
-// total state gas budget, which is its block gas reservation summed over
-// both dimensions. The fee budget must cover this anchor at the base fee.
+// FrameTxMaxGas sums both block gas reservations for inclusion.
+// The fee budget must cover this amount at the base fee.
 func FrameTxMaxGas(frames []Frame, sender common.Address) (uint64, error) {
 	execution, state, err := FrameTxGasReservation(frames, sender)
 	if err != nil {
@@ -680,15 +608,10 @@ func FrameTxGasReservation(frames []Frame, sender common.Address) (execution, st
 	return max(intrinsicGas+executionGas, floorGas), stateGas, nil
 }
 
-// FrameTxFeeBudget checks a frame transaction's max_fee budget against the
-// base fees of the including block (EIP-8141). The budget covers execution,
-// state and blob gas together and must cover their worst case at these base
-// fees, required_max_fee = maxGas * baseFee + blobGas * blobBaseFee; ok
-// reports whether it does. maxCost, escrowed from the payer on payment
-// approval, is that worst case plus the largest tip the rest of the budget
-// allows, the priority fee per gas on every unit of maxGas at most. gasPrice
-// is the price GASPRICE reports: the base fee plus that tip spread over
-// maxGas. blobBaseFee may be nil if blobGas is zero.
+// FrameTxFeeBudget checks that maxFee covers maxGas and blobGas at the
+// block's base fees. maxCost includes the largest affordable tip up to
+// tip * maxGas. GASPRICE spreads the tip over maxGas and adds baseFee.
+// blobBaseFee may be nil if blobGas is zero.
 func FrameTxFeeBudget(maxFee, tip *uint256.Int, maxGas, blobGas uint64, baseFee, blobBaseFee *uint256.Int) (maxCost, gasPrice *uint256.Int, ok bool) {
 	required := new(uint256.Int).SetUint64(maxGas)
 	if _, overflow := required.MulOverflow(required, baseFee); overflow {

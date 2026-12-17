@@ -50,61 +50,30 @@ type FrameContext struct {
 	SigHash              common.Hash
 	Frames               []types.Frame
 
-	// Claims holds the claims the transaction's proof frames prove, as
-	// HASCLAIM tests them. The proof frames run before any other frame, so
-	// the set is fixed once execution reaches code that can read it.
+	// Proof frames run first, so the claim set is fixed when HASCLAIM can read it.
 	Claims map[types.Claim]struct{}
 
 	CurrentFrame int
 
-	// Receipts holds the live receipts of the completed frames, growing as
-	// frames complete. Entries are not final until the transaction ends: a
-	// later frame's refill of a state charge lowers the owning frame's
-	// state gas, and an atomic batch unroll zeroes the state gas of the
-	// unrolled frames' receipts. Logs are materialized by the frame loop
-	// once the transaction has finished.
+	// Completed frames' receipts. Refills and batch rollback can still lower
+	// their state gas. The frame loop fills in logs at the end.
 	Receipts []types.FrameReceipt
 
 	SenderApproved bool
 	Payer          *common.Address
 
-	// ChargeOwners records, for each storage slot whose creation charge is
-	// outstanding, the frame that paid it. A refill of the slot lowers the
-	// owner's attributed state gas — the executing frame's pool when the
-	// owner is still executing, its receipt entry otherwise — and clears
-	// the entry either way. Entries are written through SetChargeOwner and
-	// CreditStateRefund, which journal them.
+	// ChargeOwners maps outstanding slot creation charges to the frames
+	// that paid them. Only SetChargeOwner and CreditStateRefund change it.
 	ChargeOwners map[FrameChargeKey]int
 
-	// journal records every change to the fields above that a failing call
-	// takes back, so a snapshot is a journal position and a revert replays
-	// the entries past it. Nothing is copied on a call.
-	journal []frameJournalEntry
+	journal []frameChargeChange
 }
 
-// frameJournalKind names the change a frameJournalEntry undoes.
-type frameJournalKind uint8
-
-const (
-	// frameJournalApproval restores SenderApproved and Payer.
-	frameJournalApproval frameJournalKind = iota
-	// frameJournalRefund restores the state gas a refill took off a
-	// completed frame's receipt.
-	frameJournalRefund
-	// frameJournalOwner restores a ChargeOwners entry.
-	frameJournalOwner
-)
-
-// frameJournalEntry is one undo record of the frame context journal.
-type frameJournalEntry struct {
-	kind frameJournalKind
-
-	approved bool            // frameJournalApproval: previous SenderApproved
-	payer    *common.Address // frameJournalApproval: previous Payer
-
-	owner  int            // frameJournalRefund: edited receipt; frameJournalOwner: previous owner, -1 when the slot had none
-	amount uint64         // frameJournalRefund: state gas to give back
-	key    FrameChargeKey // frameJournalOwner: the slot
+// frameChargeChange records the previous owner and any cross-frame refund.
+type frameChargeChange struct {
+	key    FrameChargeKey
+	owner  int    // Previous owner, or -1 if the slot wasn't charged.
+	refund uint64 // Amount deducted from the previous owner's receipt.
 }
 
 // CurrentTarget returns the resolved target of the currently executing frame.
@@ -112,10 +81,8 @@ func (fc *FrameContext) CurrentTarget() common.Address {
 	return fc.Frames[fc.CurrentFrame].ResolvedTarget(fc.Sender)
 }
 
-// InPureContext reports whether the executing code runs in the pure context
-// of a PROOF frame's verifier. The pure context lasts for the whole proof
-// frame: its verifier can call nothing but the active precompiles, so every
-// call depth within the frame belongs to it.
+// InPureContext reports whether the current frame is a PROOF frame.
+// The restriction applies at every call depth.
 func (fc *FrameContext) InPureContext() bool {
 	return fc != nil && fc.Frames[fc.CurrentFrame].Mode == types.ModeProof
 }
@@ -127,21 +94,16 @@ func (fc *FrameContext) HasClaim(verifier, key, msg common.Hash) bool {
 	return ok
 }
 
-// ProvesSecp256k1Signature reports whether the transaction proves the
-// secp256k1 signature of addr over its signature hash: the claim
-// (SECP256K1_VERIFIER, addr, sig_hash) of one of its proof frames, as the
-// default code tests it.
+// ProvesSecp256k1Signature reports whether addr signed the transaction's
+// signature hash, as required by the default code.
 func (fc *FrameContext) ProvesSecp256k1Signature(addr common.Address) bool {
 	return fc.HasClaim(types.AddressClaimKey(params.Secp256k1VerifierAddress), types.AddressClaimKey(addr), fc.SigHash)
 }
 
-// FrameContextSnapshot marks a point of the frame context's history to which
-// it can be restored when the call that changed it fails. The context
-// follows the same journaling scope as state: an approval granted, a receipt
-// edited by a cross-frame refill, or an ownership change made in a child call
-// is discarded together with that call's state changes. Taking a snapshot
-// costs nothing: it is a journal position and a receipt count.
+// FrameContextSnapshot captures approvals, the journal length and the receipt count.
 type FrameContextSnapshot struct {
+	approved bool
+	payer    *common.Address
 	journal  int
 	receipts int
 }
@@ -151,29 +113,25 @@ func (fc *FrameContext) Snapshot() FrameContextSnapshot {
 	if fc == nil {
 		return FrameContextSnapshot{}
 	}
-	return FrameContextSnapshot{journal: len(fc.journal), receipts: len(fc.Receipts)}
+	return FrameContextSnapshot{approved: fc.SenderApproved, payer: fc.Payer, journal: len(fc.journal), receipts: len(fc.Receipts)}
 }
 
-// RestoreSnapshot restores a previously captured frame context: the changes
-// journaled since are undone, newest first, and the receipts appended since
-// are dropped.
+// RestoreSnapshot restores a previously captured frame context: approvals are
+// reset, the changes journaled since are undone, newest first, and the
+// receipts appended since are dropped.
 func (fc *FrameContext) RestoreSnapshot(s FrameContextSnapshot) {
 	if fc == nil {
 		return
 	}
+	fc.SenderApproved, fc.Payer = s.approved, s.payer
 	for i := len(fc.journal) - 1; i >= s.journal; i-- {
-		e := &fc.journal[i]
-		switch e.kind {
-		case frameJournalApproval:
-			fc.SenderApproved = e.approved
-			fc.Payer = e.payer
-		case frameJournalRefund:
-			fc.Receipts[e.owner].StateGasUsed += e.amount
-		case frameJournalOwner:
-			if e.owner < 0 {
-				delete(fc.ChargeOwners, e.key)
-			} else {
-				fc.ChargeOwners[e.key] = e.owner
+		change := &fc.journal[i]
+		if change.owner < 0 {
+			delete(fc.ChargeOwners, change.key)
+		} else {
+			fc.ChargeOwners[change.key] = change.owner
+			if change.refund != 0 {
+				fc.Receipts[change.owner].StateGasUsed += change.refund
 			}
 		}
 	}
@@ -188,39 +146,27 @@ func (fc *FrameContext) SetChargeOwner(key FrameChargeKey) {
 	if !ok {
 		prev = -1
 	}
-	fc.journal = append(fc.journal, frameJournalEntry{kind: frameJournalOwner, key: key, owner: prev})
+	fc.journal = append(fc.journal, frameChargeChange{key: key, owner: prev})
 	fc.ChargeOwners[key] = fc.CurrentFrame
 }
 
-// setApproval records the approval state, journaling the previous one.
-func (fc *FrameContext) setApproval(approved bool, payer *common.Address) {
-	fc.journal = append(fc.journal, frameJournalEntry{kind: frameJournalApproval, approved: fc.SenderApproved, payer: fc.Payer})
-	fc.SenderApproved = approved
-	fc.Payer = payer
-}
-
-// CreditStateRefund attributes a state-gas refill of a slot creation charge
-// to the frame that paid it. It returns the share the executing frame's
-// budget is refilled with: the full amount when it owns the charge, zero
-// otherwise, in which case the refill lowers the owner's receipt instead and
-// returns to the payer at settlement without granting the executing frame
-// budget it never declared.
+// CreditStateRefund returns the refill for the executing frame's budget.
+// A charge paid by an earlier frame reduces its receipt instead: the payer
+// recovers it at settlement, but the current frame can't spend it.
 func (fc *FrameContext) CreditStateRefund(key FrameChargeKey, amount uint64) uint64 {
 	owner, ok := fc.ChargeOwners[key]
 	if !ok {
-		// Unreachable: every frame-transaction creation charge records its
-		// owner. Default to the executing frame.
-		owner = fc.CurrentFrame
-	} else {
-		fc.journal = append(fc.journal, frameJournalEntry{kind: frameJournalOwner, key: key, owner: owner})
-		delete(fc.ChargeOwners, key)
-	}
-	if owner == fc.CurrentFrame {
 		return amount
 	}
-	fc.journal = append(fc.journal, frameJournalEntry{kind: frameJournalRefund, owner: owner, amount: amount})
-	fc.Receipts[owner].StateGasUsed -= amount
-	return 0
+	change := frameChargeChange{key: key, owner: owner}
+	if owner != fc.CurrentFrame {
+		change.refund = amount
+		fc.Receipts[owner].StateGasUsed -= amount
+		amount = 0
+	}
+	delete(fc.ChargeOwners, key)
+	fc.journal = append(fc.journal, change)
+	return amount
 }
 
 // FrameApprove validates and performs an APPROVE of the given scope for the
@@ -233,30 +179,17 @@ func FrameApprove(statedb StateDB, fc *FrameContext, budget *GasBudget, scope ui
 	if scope == 0 || scope&^allowed != 0 {
 		return ErrExecutionReverted
 	}
-	if scope&types.ApproveExecution != 0 {
-		if fc.SenderApproved {
-			return ErrExecutionReverted
-		}
-		if target != fc.Sender {
-			return ErrExecutionReverted
-		}
-	}
-	if scope&types.ApprovePayment != 0 {
-		if fc.Payer != nil {
-			return ErrExecutionReverted
-		}
-		if scope&types.ApproveExecution == 0 && !fc.SenderApproved {
-			return ErrExecutionReverted
-		}
-		if statedb.GetBalance(target).Cmp(fc.MaxCost) < 0 {
-			return ErrExecutionReverted
-		}
-	}
 	approved, payer := fc.SenderApproved, fc.Payer
 	if scope&types.ApproveExecution != 0 {
+		if approved || target != fc.Sender {
+			return ErrExecutionReverted
+		}
 		approved = true
 	}
 	if scope&types.ApprovePayment != 0 {
+		if payer != nil || !approved || statedb.GetBalance(target).Cmp(fc.MaxCost) < 0 {
+			return ErrExecutionReverted
+		}
 		nonce := statedb.GetNonce(fc.Sender)
 		if nonce == stdmath.MaxUint64 {
 			return ErrNonceUintOverflow
@@ -270,7 +203,7 @@ func FrameApprove(statedb StateDB, fc *FrameContext, budget *GasBudget, scope ui
 		statedb.SubBalance(target, fc.MaxCost, tracing.BalanceDecreaseGasBuy)
 		payer = &target
 	}
-	fc.setApproval(approved, payer)
+	fc.SenderApproved, fc.Payer = approved, payer
 	return nil
 }
 
@@ -282,9 +215,7 @@ func opApprove(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	if fc == nil {
 		return nil, errNoFrameContext
 	}
-	offset := scope.Stack.pop()
-	length := scope.Stack.pop()
-	scopeArg := scope.Stack.pop()
+	offset, length, scopeArg := scope.Stack.pop3()
 
 	if scope.Contract.Address() != fc.CurrentTarget() {
 		return nil, ErrExecutionReverted
@@ -308,35 +239,18 @@ func frameByIndex(fc *FrameContext, index *uint256.Int) (*types.Frame, error) {
 	return &fc.Frames[i], nil
 }
 
-// readableFrameData returns the data of the chosen frame, or an exceptional
-// halt when the executing frame may not read it: a proof frame reads no
-// frame's data, and no frame reads the data of a proof frame. Only its
-// verifier receives the proof, so a proof never reaches the execution of
-// another frame.
-func readableFrameData(fc *FrameContext, index *uint256.Int) ([]byte, error) {
-	if fc.InPureContext() {
-		return nil, errInvalidTxParam
-	}
+// frameData reads with CALLDATACOPY padding, except that a proof frame
+// can neither read nor be read.
+func frameData(fc *FrameContext, index, offset *uint256.Int, size uint64) ([]byte, error) {
 	frame, err := frameByIndex(fc, index)
-	if err != nil {
-		return nil, err
-	}
-	if frame.Mode == types.ModeProof {
+	if err != nil || fc.InPureContext() || frame.Mode == types.ModeProof {
 		return nil, errInvalidTxParam
 	}
-	return frame.Data, nil
-}
-
-func pushWord(scope *ScopeContext, word []byte) {
-	scope.Stack.push(new(uint256.Int).SetBytes(word))
-}
-
-func pushUint(scope *ScopeContext, v uint64) {
-	scope.Stack.push(new(uint256.Int).SetUint64(v))
-}
-
-func pushAddress(scope *ScopeContext, addr common.Address) {
-	scope.Stack.push(new(uint256.Int).SetBytes(addr[:]))
+	start, overflow := offset.Uint64WithOverflow()
+	if overflow {
+		start = stdmath.MaxUint64
+	}
+	return getData(frame.Data, start, size), nil
 }
 
 // opTxParam implements the TXPARAM instruction (EIP-8141), giving access to
@@ -353,26 +267,25 @@ func opTxParam(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	}
 	switch selector {
 	case 0x00:
-		pushUint(scope, types.FrameTxType)
+		scope.Stack.get().SetUint64(types.FrameTxType)
 	case 0x01:
-		pushUint(scope, fc.Nonce)
+		scope.Stack.get().SetUint64(fc.Nonce)
 	case 0x02:
-		pushAddress(scope, fc.Sender)
+		scope.Stack.get().SetBytes(fc.Sender[:])
 	case 0x03:
-		scope.Stack.push(new(uint256.Int).Set(fc.MaxPriorityFeePerGas))
+		scope.Stack.get().Set(fc.MaxPriorityFeePerGas)
 	case 0x04:
-		scope.Stack.push(new(uint256.Int).Set(fc.MaxFee))
+		scope.Stack.get().Set(fc.MaxFee)
 	case 0x07:
-		pushUint(scope, uint64(len(evm.TxContext.BlobHashes)))
+		scope.Stack.get().SetUint64(uint64(len(evm.TxContext.BlobHashes)))
 	case 0x08:
-		pushWord(scope, fc.SigHash[:])
+		scope.Stack.get().SetBytes32(fc.SigHash[:])
 	case 0x09:
-		pushUint(scope, uint64(len(fc.Frames)))
+		scope.Stack.get().SetUint64(uint64(len(fc.Frames)))
 	case 0x0a:
-		pushUint(scope, uint64(fc.CurrentFrame))
+		scope.Stack.get().SetUint64(uint64(fc.CurrentFrame))
 	case 0x0b:
-		// State gas remaining in the executing frame's pool.
-		pushUint(scope, scope.Contract.Gas.StateGas)
+		scope.Stack.get().SetUint64(scope.Contract.Gas.StateGas)
 	default:
 		return nil, errInvalidTxParam
 	}
@@ -387,18 +300,12 @@ func opFrameDataLoad(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) 
 	if fc == nil {
 		return nil, errNoFrameContext
 	}
-	offset := scope.Stack.pop()
-	frameIndex := scope.Stack.pop()
-
-	data, err := readableFrameData(fc, &frameIndex)
+	offset, frameIndex := scope.Stack.pop2()
+	data, err := frameData(fc, frameIndex, offset, 32)
 	if err != nil {
 		return nil, err
 	}
-	off, overflow := offset.Uint64WithOverflow()
-	if overflow {
-		off = stdmath.MaxUint64
-	}
-	pushWord(scope, getData(data, off, 32))
+	scope.Stack.get().SetBytes(data)
 	return nil, nil
 }
 
@@ -409,94 +316,68 @@ func opFrameDataCopy(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) 
 	if fc == nil {
 		return nil, errNoFrameContext
 	}
-	memOffset := scope.Stack.pop()
-	dataOffset := scope.Stack.pop()
-	length := scope.Stack.pop()
-	frameIndex := scope.Stack.pop()
-
-	data, err := readableFrameData(fc, &frameIndex)
+	memOffset, dataOffset, length, frameIndex := scope.Stack.pop4()
+	data, err := frameData(fc, frameIndex, dataOffset, length.Uint64())
 	if err != nil {
 		return nil, err
 	}
-	off, overflow := dataOffset.Uint64WithOverflow()
-	if overflow {
-		off = stdmath.MaxUint64
-	}
-	scope.Memory.Set(memOffset.Uint64(), length.Uint64(), getData(data, off, length.Uint64()))
+	scope.Memory.Set(memOffset.Uint64(), length.Uint64(), data)
 	return nil, nil
 }
 
-// opFrameParam implements the FRAMEPARAM instruction (EIP-8141), giving
-// access to frame-scoped information. A frame's status and gas usage are
-// read from its live receipt, which exists only once the frame has
-// completed: requesting them for the current or a future frame results in
-// an exceptional halt.
+// opFrameParam implements the FRAMEPARAM instruction (EIP-8141).
 func opFrameParam(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	fc := evm.TxContext.FrameContext
 	if fc == nil {
 		return nil, errNoFrameContext
 	}
-	frameIndex := scope.Stack.pop()
-	param := scope.Stack.pop()
+	frameIndex, param := scope.Stack.pop2()
 
-	frame, err := frameByIndex(fc, &frameIndex)
+	frame, err := frameByIndex(fc, frameIndex)
 	if err != nil {
 		return nil, err
-	}
-	// completedReceipt returns the receipt of a completed frame, or an
-	// exceptional halt for the current or a future frame.
-	completedReceipt := func() (*types.FrameReceipt, error) {
-		index := frameIndex.Uint64()
-		if index >= uint64(fc.CurrentFrame) || index >= uint64(len(fc.Receipts)) {
-			return nil, errInvalidTxParam
-		}
-		return &fc.Receipts[index], nil
 	}
 	selector, overflow := param.Uint64WithOverflow()
 	if overflow {
 		return nil, errInvalidTxParam
 	}
+	// Status and gas usage are available only for completed frames.
+	index := frameIndex.Uint64()
+	switch selector {
+	case 0x05, 0x0a, 0x0b:
+		if index >= uint64(fc.CurrentFrame) || index >= uint64(len(fc.Receipts)) {
+			return nil, errInvalidTxParam
+		}
+	}
 	switch selector {
 	case 0x00:
-		pushAddress(scope, frame.ResolvedTarget(fc.Sender))
+		scope.Stack.get().SetBytes(frame.ResolvedTarget(fc.Sender).Bytes())
 	case 0x01:
-		pushUint(scope, frame.GasLimits.Execution)
+		scope.Stack.get().SetUint64(frame.GasLimits.Execution)
 	case 0x02:
-		pushUint(scope, frame.Mode)
+		scope.Stack.get().SetUint64(frame.Mode)
 	case 0x03:
-		pushUint(scope, frame.Flags)
+		scope.Stack.get().SetUint64(frame.Flags)
 	case 0x04:
-		pushUint(scope, uint64(len(frame.Data)))
+		scope.Stack.get().SetUint64(uint64(len(frame.Data)))
 	case 0x05:
-		receipt, err := completedReceipt()
-		if err != nil {
-			return nil, err
-		}
-		pushUint(scope, receipt.Status)
+		scope.Stack.get().SetUint64(fc.Receipts[index].Status)
 	case 0x06:
-		pushUint(scope, frame.Flags&types.ApproveScopeMask)
+		scope.Stack.get().SetUint64(frame.Flags & types.ApproveScopeMask)
 	case 0x07:
-		pushUint(scope, (frame.Flags&types.AtomicBatchFlag)>>2)
+		scope.Stack.get().SetUint64((frame.Flags & types.AtomicBatchFlag) >> 2)
 	case 0x08:
-		value := new(uint256.Int)
-		if frame.Value != nil {
-			value.Set(frame.Value)
+		if frame.Value == nil {
+			scope.Stack.get().Clear()
+		} else {
+			scope.Stack.get().Set(frame.Value)
 		}
-		scope.Stack.push(value)
 	case 0x09:
-		pushUint(scope, frame.GasLimits.State)
+		scope.Stack.get().SetUint64(frame.GasLimits.State)
 	case 0x0a:
-		receipt, err := completedReceipt()
-		if err != nil {
-			return nil, err
-		}
-		pushUint(scope, receipt.GasUsed)
+		scope.Stack.get().SetUint64(fc.Receipts[index].GasUsed)
 	case 0x0b:
-		receipt, err := completedReceipt()
-		if err != nil {
-			return nil, err
-		}
-		pushUint(scope, receipt.StateGasUsed)
+		scope.Stack.get().SetUint64(fc.Receipts[index].StateGasUsed)
 	default:
 		return nil, errInvalidTxParam
 	}
@@ -513,13 +394,11 @@ func opHasClaim(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	if fc == nil {
 		return nil, errNoFrameContext
 	}
-	verifier := scope.Stack.pop()
-	key := scope.Stack.pop()
-	msg := scope.Stack.pop()
+	verifier, key, msg := scope.Stack.pop3()
 	if fc.HasClaim(verifier.Bytes32(), key.Bytes32(), msg.Bytes32()) {
-		pushUint(scope, 1)
+		scope.Stack.get().SetOne()
 	} else {
-		pushUint(scope, 0)
+		scope.Stack.get().Clear()
 	}
 	return nil, nil
 }

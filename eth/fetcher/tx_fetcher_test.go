@@ -2376,37 +2376,17 @@ func newThrottleTestFetcher(t *testing.T, addTxs func([]*types.Transaction) []er
 	return f, clock, sleeps
 }
 
-func testFrameTx(nonce uint64) *types.Transaction {
-	return types.NewTx(&types.FrameTx{
-		ChainID: uint256.NewInt(1), Nonce: nonce,
-		Fees: types.Fees{MaxFee: new(uint256.Int), MaxPriorityFeePerGas: new(uint256.Int)},
-	})
-}
-
-// testFrameTxs returns n frame transactions with consecutive nonces starting
-// at *nonce, which is advanced so that later batches do not repeat them.
-func testFrameTxs(nonce *uint64, n int) []*types.Transaction {
-	txs := make([]*types.Transaction, n)
+// testFrameTxs gives successive batches distinct hashes.
+func testFrameTxs(nonce *uint64, count int) []*types.Transaction {
+	txs := make([]*types.Transaction, count)
 	for i := range txs {
-		txs[i] = testFrameTx(*nonce)
+		txs[i] = types.NewTx(&types.FrameTx{
+			ChainID: uint256.NewInt(1), Nonce: *nonce,
+			Fees: types.Fees{MaxFee: new(uint256.Int), MaxPriorityFeePerGas: new(uint256.Int)},
+		})
 		*nonce++
 	}
 	return txs
-}
-
-// rejectFrameTxs returns a pool that rejects every frame transaction after
-// executing validation, counting the ones it is handed in passed.
-func rejectFrameTxs(passed *int) func([]*types.Transaction) []error {
-	return func(txs []*types.Transaction) []error {
-		errs := make([]error, len(txs))
-		for i, tx := range txs {
-			if tx.Type() == types.FrameTxType {
-				*passed++
-				errs[i] = errValidationExecuted
-			}
-		}
-		return errs
-	}
 }
 
 // Tests that rejections after executing validation code charge the delivering
@@ -2453,110 +2433,90 @@ func TestTransactionFetcherValidationThrottle(t *testing.T) {
 	}
 }
 
-// Tests that validation debt carries across deliveries and is paid at most 2s
-// per delivery, that a peer above the 10s ceiling gets its frame transactions
-// withheld from the pool until the debt decays, and that disconnecting and
-// reconnecting does not discard the debt.
-func TestTransactionFetcherValidationDebt(t *testing.T) {
-	t.Parallel()
-
-	var passed int // Frame transactions handed to the pool
-	f, _, sleeps := newThrottleTestFetcher(t, rejectFrameTxs(&passed), func(string, []common.Hash) error { return nil }, nil)
-
-	var nonce uint64
-	frames := func(n int) []*types.Transaction { return testFrameTxs(&nonce, n) }
-	legacy := []*types.Transaction{types.NewTransaction(0, common.Address{}, new(big.Int), 0, new(big.Int), nil)}
-	ms := time.Millisecond
-	for i, step := range []struct {
-		peer   string
-		txs    []*types.Transaction
-		passed int
-		sleep  time.Duration
-		drop   bool // Disconnect the peer before delivering
-	}{
-		// Two full batches owe 10.24s. Two generic 200ms delays and a 2s chunk
-		// are slept, leaving 7.84s.
-		{"A", frames(256), 256, 2400 * ms, false},
-		// One more batch owes 12.96s, so the second is withheld. 10.76s remain.
-		{"A", frames(256), 128, 2200 * ms, false},
-		// Above the ceiling: nothing reaches the pool. 8.76s remain.
-		{"A", frames(128), 0, 2000 * ms, false},
-		// Below the ceiling again. 8.80s owed, 6.80s remain.
-		{"A", frames(1), 1, 2000 * ms, false},
-		// The rest is charged on later deliveries, even valid ones.
-		{"A", legacy, 0, 2000 * ms, false},
-		{"A", legacy, 0, 2000 * ms, false},
-		{"A", legacy, 0, 2000 * ms, false},
-		{"A", legacy, 0, 800 * ms, false},
-		{"A", legacy, 0, 0, false},
-		// Debt survives reconnects: B disconnects before each later delivery,
-		// yet reaches the ceiling exactly as A did and is withheld from at 10.76s.
-		{"B", frames(256), 256, 2400 * ms, false},
-		{"B", frames(384), 128, 2200 * ms, true},
-		{"B", frames(128), 0, 2000 * ms, true},
-		{"B", legacy, 0, 2000 * ms, true},
-	} {
-		if step.drop {
-			if err := f.Drop(step.peer); err != nil {
-				t.Fatal(err)
+// debtTest rejects frames after execution. Freeze time to model simultaneous
+// deliveries, or advance it on sleep to model successive deliveries.
+func debtTest(t *testing.T, freeze bool) (*TxFetcher, *mclock.Simulated, func(string, []*types.Transaction, int, time.Duration)) {
+	t.Helper()
+	var passed int
+	fetcher, clock, sleeps := newThrottleTestFetcher(t, func(txs []*types.Transaction) []error {
+		errs := make([]error, len(txs))
+		for i, tx := range txs {
+			if tx.Type() == types.FrameTxType {
+				passed++
+				errs[i] = errValidationExecuted
 			}
 		}
+		return errs
+	}, func(string, []common.Hash) error { return nil }, nil)
+	if freeze {
+		fetcher.sleep = func(delay time.Duration) { *sleeps = append(*sleeps, delay) }
+	}
+	deliver := func(peer string, txs []*types.Transaction, wantPassed int, delay time.Duration) {
+		t.Helper()
 		passed, *sleeps = 0, nil
-		if err := f.Enqueue(step.peer, eth.ETH70, step.txs, false); err != nil {
+		if err := fetcher.Enqueue(peer, eth.ETH70, txs, false); err != nil {
 			t.Fatal(err)
 		}
-		if passed != step.passed {
-			t.Errorf("step %d: %d frame transactions reached the pool, want %d", i, passed, step.passed)
-		}
 		var want []time.Duration
-		if step.sleep != 0 {
-			want = []time.Duration{step.sleep}
+		if delay > 0 {
+			want = []time.Duration{delay}
 		}
-		if !slices.Equal(*sleeps, want) {
-			t.Errorf("step %d: slept %v, want %v", i, *sleeps, want)
+		if passed != wantPassed || !slices.Equal(*sleeps, want) {
+			t.Errorf("peer %s: passed %d, slept %v; want %d, %v", peer, passed, *sleeps, wantPassed, want)
+		}
+	}
+	return fetcher, clock, deliver
+}
+
+func TestTransactionFetcherValidationDebt(t *testing.T) {
+	t.Parallel()
+	fetcher, _, deliver := debtTest(t, false)
+	var nonce uint64
+	frames := func(count int) []*types.Transaction { return testFrameTxs(&nonce, count) }
+	// Repeat with a peer disconnecting before every subsequent delivery.
+	for _, peer := range []string{"A", "B"} {
+		// Two full batches owe 10.24s, less two 200ms stalls and a 2s chunk.
+		deliver(peer, frames(256), 256, 2400*time.Millisecond)
+		batch := 256
+		if peer == "B" {
+			batch = 384
+		}
+		for _, step := range []struct {
+			txs    []*types.Transaction
+			passed int
+			delay  time.Duration
+		}{
+			{frames(batch), 128, 2200 * time.Millisecond}, // Only the first batch gets through.
+			{frames(128), 0, 2 * time.Second},             // Still above 10s.
+			{frames(1), 1, 2 * time.Second},               // Below the ceiling again.
+			{testTxs[:1], 0, 2 * time.Second},             // Even valid deliveries pay debt.
+			{testTxs[:1], 0, 2 * time.Second},
+			{testTxs[:1], 0, 2 * time.Second},
+			{testTxs[:1], 0, 800 * time.Millisecond},
+			{testTxs[:1], 0, 0},
+		} {
+			if peer == "B" {
+				if err := fetcher.Drop(peer); err != nil {
+					t.Fatal(err)
+				}
+			}
+			deliver(peer, step.txs, step.passed, step.delay)
 		}
 	}
 }
 
-// Tests that validation debt is also bounded node-wide: peers each below their
-// own ceiling together push the node's debt over it, after which every peer's
-// frame transactions are withheld until the node's debt decays. The sleeps
-// leave the clock alone, as peers delivering at once would.
 func TestTransactionFetcherValidationDebtNodeWide(t *testing.T) {
 	t.Parallel()
-
-	var passed int // Frame transactions handed to the pool
-	f, clock, sleeps := newThrottleTestFetcher(t, rejectFrameTxs(&passed), func(string, []common.Hash) error { return nil }, nil)
-	f.sleep = func(d time.Duration) { *sleeps = append(*sleeps, d) }
-
+	_, clock, deliver := debtTest(t, true)
 	var nonce uint64
-	frames := func(n int) []*types.Transaction { return testFrameTxs(&nonce, n) }
-	deliver := func(peer string, txs []*types.Transaction, wantPassed int, wantSleep time.Duration) {
-		t.Helper()
-		passed, *sleeps = 0, nil
-		if err := f.Enqueue(peer, eth.ETH70, txs, false); err != nil {
-			t.Fatal(err)
-		}
-		if passed != wantPassed {
-			t.Errorf("peer %s: %d frame transactions reached the pool, want %d", peer, passed, wantPassed)
-		}
-		if !slices.Equal(*sleeps, []time.Duration{wantSleep}) {
-			t.Errorf("peer %s: slept %v, want %v", peer, *sleeps, wantSleep)
-		}
-	}
-	ms := time.Millisecond
-	// A batch of 128 rejections owes a peer 5.12s, under its 10s ceiling,
-	// and the node 0.64s. Each peer sleeps the generic 200ms and a 2s chunk
-	// of its own debt.
+	// Each peer owes only 5.12s, but together they owe the node 10.24s.
 	for i := 1; i <= 16; i++ {
-		deliver(fmt.Sprintf("peer-%d", i), frames(128), 128, 2200*ms)
+		deliver(fmt.Sprintf("peer-%d", i), testFrameTxs(&nonce, 128), 128, 2200*time.Millisecond)
 	}
-	// The node owes 10.24s: a fresh peer, owing nothing itself, is withheld
-	// from and sleeps a chunk of the node's debt.
-	deliver("peer-17", frames(128), 0, 2000*ms)
-	// Once the node's debt decays below the ceiling, deliveries resume.
-	clock.Run(1000 * ms)
-	deliver("peer-17", frames(1), 1, 2000*ms)
+	// A fresh peer pays node debt until it falls below the ceiling.
+	deliver("peer-17", testFrameTxs(&nonce, 128), 0, 2*time.Second)
+	clock.Run(time.Second)
+	deliver("peer-17", testFrameTxs(&nonce, 1), 1, 2*time.Second)
 }
 
 // Tests that a throttled direct response is accounted for before the stall, so

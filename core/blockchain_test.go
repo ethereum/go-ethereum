@@ -4194,12 +4194,9 @@ func TestEIP7702(t *testing.T) {
 	}
 }
 
-// TestEIP8141 inserts a block with an EIP-8141 frame transaction: a PROOF
-// frame proves the sender's signature, a VERIFY frame authorizes execution
-// and payment through the default code on that claim, and a SENDER frame
-// calls a contract that writes storage and emits a log. The block is
-// processed identically when a tracer wraps the state, so a tracing node
-// derives the same frame receipt logs and accepts the block.
+// TestEIP8141 checks parallel import and traced execution of the same block.
+// The frame transaction reserves the whole state gas limit, so charging
+// execution against the same limit would reject it.
 func TestEIP8141(t *testing.T) {
 	var (
 		engine = beacon.New(ethash.NewFaker())
@@ -4210,12 +4207,12 @@ func TestEIP8141(t *testing.T) {
 	alloc[senderAddr] = types.Account{Balance: funds}
 	// The address 0xAAAA sstores 42 into slot 42 and emits an empty log.
 	alloc[aa] = types.Account{Code: program.New().Sstore(0x42, 0x42).Push(0).Push(0).Op(vm.LOG0).Bytes()}
-	gspec := &Genesis{Config: bogotaConfig(), Alloc: alloc}
+	gspec := &Genesis{Config: bogotaConfig(), Alloc: alloc, GasLimit: 1_000_000}
 
 	// The proof frame of the sender's signature leads these frames.
 	tx := prefixTestTx(t, []types.Frame{
 		{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 100_000}, Value: uint256.NewInt(0)},
-		{Mode: types.ModeSender, Target: &aa, GasLimits: types.Limits{Execution: 300_000, State: 200_000}, Value: uint256.NewInt(0)},
+		{Mode: types.ModeSender, Target: &aa, GasLimits: types.Limits{Execution: 300_000, State: gspec.GasLimit}, Value: uint256.NewInt(0)},
 		// Runs out of gas, failing the transaction without undoing the others.
 		{Mode: types.ModeSender, Target: &aa, GasLimits: types.Limits{Execution: 1}, Value: uint256.NewInt(0)},
 	}, 1e10, 2)
@@ -4242,6 +4239,9 @@ func TestEIP8141(t *testing.T) {
 				t.Fatalf("failed to create tester chain: %v", err)
 			}
 			defer chain.Stop()
+			if !tracer && !chain.useBALExecution(blocks[0], chain.cfg.VmConfig, false) {
+				t.Fatal("block does not take the parallel execution path")
+			}
 			if n, err := chain.InsertChain(blocks); err != nil {
 				t.Fatalf("block %d: failed to insert into chain: %v", n, err)
 			}
@@ -4254,13 +4254,9 @@ func TestEIP8141(t *testing.T) {
 			if actual := state.GetState(aa, fortyTwo); actual.Cmp(fortyTwo) != 0 {
 				t.Fatalf("aa storage wrong: expected %d, got %d", fortyTwo, actual)
 			}
-			// Verify the sender's nonce was incremented by the payment approval
-			// and the sender paid for the transaction.
+			// Verify the sender's nonce was incremented by the payment approval.
 			if nonce := state.GetNonce(senderAddr); nonce != 1 {
 				t.Fatalf("sender nonce wrong: expected 1, got %d", nonce)
-			}
-			if balance := state.GetBalance(senderAddr); balance.CmpBig(funds) >= 0 {
-				t.Fatalf("sender balance not charged: %v", balance)
 			}
 			// Verify the frame transaction receipt.
 			receipts := chain.GetReceiptsByHash(blocks[0].Hash())
@@ -4268,6 +4264,11 @@ func TestEIP8141(t *testing.T) {
 				t.Fatalf("expected 1 receipt, got %d", len(receipts))
 			}
 			receipt := receipts[0]
+			// The payer is charged the gas used and gets the rest of its escrow back.
+			paid := new(big.Int).Mul(receipt.EffectiveGasPrice, new(big.Int).SetUint64(receipt.GasUsed))
+			if balance := state.GetBalance(senderAddr); balance.CmpBig(new(big.Int).Sub(funds, paid)) != 0 {
+				t.Fatalf("sender balance %v, want %v less than %v", balance, paid, funds)
+			}
 			if receipt.Payer == nil || *receipt.Payer != senderAddr {
 				t.Fatalf("receipt payer wrong: expected %v, got %v", senderAddr, receipt.Payer)
 			}
@@ -4291,35 +4292,6 @@ func TestEIP8141(t *testing.T) {
 				t.Fatalf("SENDER frame log wrong: %v", log)
 			}
 		})
-	}
-}
-
-// Tests that block-access-list driven parallel execution reserves block gas
-// for a frame transaction per dimension, like sequential execution: a frame
-// transaction whose state budget fills the whole block gas limit is valid.
-func TestEIP8141ParallelStateReservation(t *testing.T) {
-	engine := beacon.New(ethash.NewFaker())
-	alloc := SystemContractAllocs()
-	alloc[senderAddr] = types.Account{Balance: big.NewInt(params.Ether)}
-	gspec := &Genesis{Config: bogotaConfig(), Alloc: alloc, GasLimit: 1_000_000}
-
-	tx := prefixTestTx(t, []types.Frame{
-		{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 50_000, State: gspec.GasLimit}, Value: uint256.NewInt(0)},
-	}, 1e9, 2)
-	_, blocks, _ := GenerateChainWithGenesis(gspec, engine, 1, func(i int, b *BlockGen) {
-		b.SetParentBeaconRoot(common.Hash{})
-		b.AddTx(tx)
-	})
-	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), gspec, engine, DefaultConfig())
-	if err != nil {
-		t.Fatalf("failed to create tester chain: %v", err)
-	}
-	defer chain.Stop()
-	if !chain.useBALExecution(blocks[0], chain.cfg.VmConfig, false) {
-		t.Fatal("block does not take the parallel execution path")
-	}
-	if n, err := chain.InsertChain(blocks); err != nil {
-		t.Fatalf("block %d: failed to insert into chain: %v", n, err)
 	}
 }
 

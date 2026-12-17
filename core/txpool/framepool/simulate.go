@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"math"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -36,53 +35,13 @@ import (
 // ErrTraceViolation marks validation prefixes forbidden by public mempool policy.
 var ErrTraceViolation = errors.New("frame validation trace violation")
 
-// creatorNonceMargin bounds how far below 2^64-1 a creator's nonce must be for
-// no single block to reach the creation nonce-overflow precheck.
-const creatorNonceMargin = 1 << 32
-
 // frameParamGasUsed is the FRAMEPARAM selector of a frame's execution gas usage.
 const frameParamGasUsed = 0x0a
-
-type accountFields uint8
-
-const (
-	dependencyNonce accountFields = 1 << iota
-	dependencyBalance
-	dependencyCode
-)
-
-// dependencies stores keys only. Each field is independently invalidated by
-// block access list changes; read and written storage slots are always in the
-// sender's account.
-type dependencies struct {
-	accounts map[common.Address]accountFields
-	slots    map[common.Hash]struct{}
-}
-
-func (d *dependencies) add(address common.Address, fields accountFields) {
-	d.accounts[address] |= fields
-}
-
-// codeReads records every account whose code the EVM resolves while the
-// prefix executes as a code dependency: the targets it calls, the delegates
-// it follows, and the accounts a state-reading precompile inspects — with
-// EIP-8151, the owner ECRECOVER recovers, whose code decides the result.
-type codeReads struct {
-	vm.StateDB
-	deps *dependencies
-}
-
-func (s codeReads) GetCode(addr common.Address) []byte {
-	s.deps.add(addr, dependencyCode)
-	return s.StateDB.GetCode(addr)
-}
 
 type simResult struct {
 	payer          common.Address
 	payerBalance   *uint256.Int // Head balance, before APPROVE's maximum-cost debit.
 	codedPaymaster bool
-	dependencies   dependencies
-	expiryDeadline *uint64
 }
 
 // simulate is the common pool execution path for admission and revalidation.
@@ -91,57 +50,34 @@ func (p *FramePool) simulate(head *types.Header, statedb *state.StateDB, tx *typ
 	return simulate(p.chain.Config(), head, statedb, tx, prefix)
 }
 
-// simulate consumes a fresh disposable StateDB at head.Root. Protocol-verifier
-// claims must already have been verified and the prefix classified; proof
-// frames with contract verifiers run here, in the pure context, and a claim
-// that does not hold fails the simulation. The full transaction is
-// retained for introspection and maximum-cost approval accounting.
-// APPROVE's nonce increment and full maximum-cost debit remain in statedb;
-// callers must discard it on both success and failure. Dependencies describe
-// head-state inputs, including native default VERIFY and delegated frame targets.
-// Coded paymasters use the generic trace policy, with no canonical exception.
+// simulate runs a classified prefix after protocol proof verification.
+// Contract verifiers still run here. The full transaction is needed for
+// introspection and escrow. Discard statedb even on success: APPROVE
+// increments the nonce and charges the payer.
 func simulate(config *params.ChainConfig, head *types.Header, statedb *state.StateDB, tx *types.Transaction, prefix Prefix) (*simResult, error) {
 	msg, err := core.TransactionToMessage(tx, types.MakeSigner(config, head.Number, head.Time), head.BaseFee)
 	if err != nil {
 		return nil, err
 	}
 	sender := msg.From
-	expectedPayer := prefix.Payer
-	result := &simResult{dependencies: dependencies{accounts: make(map[common.Address]accountFields), slots: make(map[common.Hash]struct{})}}
-	result.payerBalance = new(uint256.Int).Set(statedb.GetBalance(expectedPayer))
-	deps := &result.dependencies
-	deps.add(sender, dependencyNonce|dependencyBalance|dependencyCode)
-	senderHadCode := len(statedb.GetCode(sender)) != 0
+	result := &simResult{
+		payer:          prefix.Payer,
+		payerBalance:   statedb.GetBalance(prefix.Payer).Clone(),
+		codedPaymaster: prefix.PayFrame >= 0 && len(statedb.GetCode(prefix.Payer)) != 0,
+	}
 	if prefix.DeployFrame >= 0 {
-		if senderHadCode {
+		if len(statedb.GetCode(sender)) != 0 {
 			return nil, fmt.Errorf("%w: deploy sender already has code", ErrTraceViolation)
 		}
-		// Stricter than the pinned EIP-8141 deploy rules: a single
-		// authorization per block could re-delegate a shared factory, making
-		// every pending deploy through it re-simulate. Nested delegated
-		// targets are rejected during execution.
+		// Stricter than EIP-8141: one authorization could re-delegate a shared
+		// factory and invalidate every pending deploy through it.
 		factory := msg.Frames[prefix.DeployFrame].ResolvedTarget(sender)
 		if _, delegated := types.ParseDelegation(statedb.GetCode(factory)); delegated {
 			return nil, fmt.Errorf("%w: delegated deploy factory", ErrTraceViolation)
 		}
 	}
-	if prefix.PayFrame >= 0 {
-		target := msg.Frames[prefix.PayFrame].ResolvedTarget(sender)
-		result.codedPaymaster = len(statedb.GetCode(target)) != 0
-	}
-	for i := 0; i <= prefix.End; i++ {
-		target := msg.Frames[i].ResolvedTarget(sender)
-		deps.add(target, dependencyCode)
-		if delegate, ok := types.ParseDelegation(statedb.GetCode(target)); ok {
-			deps.add(delegate, dependencyCode)
-		}
-	}
-	if prefix.ExpiryFrame >= 0 {
-		if !bytes.Equal(statedb.GetCode(params.FrameTxExpiryVerifier), params.FrameTxExpiryVerifierCode) {
-			return nil, fmt.Errorf("%w: non-canonical expiry verifier", ErrTraceViolation)
-		}
-		deadline := prefix.ExpiryDeadline
-		result.expiryDeadline = &deadline
+	if prefix.ExpiryFrame >= 0 && !bytes.Equal(statedb.GetCode(params.FrameTxExpiryVerifier), params.FrameTxExpiryVerifierCode) {
+		return nil, fmt.Errorf("%w: non-canonical expiry verifier", ErrTraceViolation)
 	}
 	// Only head number/time and merge status affect fork selection. Other block
 	// reads are banned, but safe values let execution finish after a violation.
@@ -173,7 +109,6 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 		}
 	}
 	checkTarget := func(target common.Address) {
-		deps.add(target, dependencyCode)
 		if target == sender {
 			return
 		}
@@ -186,13 +121,10 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 	}
 	hooks := &tracing.Hooks{
 		OnEnter: func(depth int, typ byte, from, to common.Address, input []byte, gas uint64, value *big.Int) {
-			switch op := vm.OpCode(typ); op {
+			switch vm.OpCode(typ) {
 			case vm.CREATE, vm.CREATE2:
 				if evm.TxContext.FrameContext.CurrentFrame != prefix.DeployFrame || to != sender {
 					reject("creation outside sender deploy")
-				}
-				if op == vm.CREATE {
-					deps.add(from, dependencyNonce)
 				}
 			case vm.CALL, vm.CALLCODE, vm.DELEGATECALL, vm.STATICCALL:
 				if depth >= 1 {
@@ -234,39 +166,19 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 				if frame != prefix.DeployFrame {
 					reject("creation outside deploy frame")
 				}
-				// A creator unable to afford the endowment fails the creation
-				// without entering it, which would leave its balance an
-				// unrecorded input.
+				// An unaffordable endowment can fail before OnEnter.
 				if stack := scope.StackData(); len(stack) > 0 && !stack[len(stack)-1].IsZero() {
 					reject("value-bearing call or creation")
-				}
-				// A creation fails its precheck, before entering, at the
-				// creator's maximum nonce. Nonces grow by one per creation,
-				// transaction or authorization, so no block advances one by
-				// creatorNonceMargin; only creators this close to the limit
-				// depend on their nonce. Shared CREATE2 factories, whose nonce
-				// every deployment bumps, otherwise stay untracked.
-				if creator := scope.Address(); math.MaxUint64-statedb.GetNonce(creator) <= creatorNonceMargin {
-					deps.add(creator, dependencyNonce)
 				}
 			case vm.SSTORE, vm.SLOAD:
 				if op == vm.SSTORE && (frame != prefix.DeployFrame || scope.Address() != sender) {
 					reject("storage write outside sender deploy")
 				} else if scope.Address() != sender {
 					reject("foreign storage read")
-				} else if stack := scope.StackData(); len(stack) > 0 {
-					// SSTORE gas depends on the slot's head value too.
-					deps.slots[common.Hash(stack[len(stack)-1].Bytes32())] = struct{}{}
 				}
 			case vm.EXTCODESIZE, vm.EXTCODECOPY, vm.EXTCODEHASH:
 				if stack := scope.StackData(); len(stack) > 0 {
-					target := common.Address(stack[len(stack)-1].Bytes20())
-					checkTarget(target)
-					// EXTCODEHASH of a codeless account, such as a precompile,
-					// is zero exactly when the account is EIP-161 empty.
-					if op == vm.EXTCODEHASH && len(statedb.GetCode(target)) == 0 {
-						deps.add(target, dependencyNonce|dependencyBalance)
-					}
+					checkTarget(common.Address(stack[len(stack)-1].Bytes20()))
 				}
 			case vm.FRAMEPARAM:
 				// An earlier frame's gas usage reveals gas, see OnExit.
@@ -276,19 +188,17 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 			}
 		},
 		// Stricter than the pinned EIP-8141 trace rules, like ERC-7562 OP-020:
-		// execution gas depends on the block author, whose account is warm
-		// during inclusion (EIP-3651) but not during simulation, so a prefix
-		// observing gas may pass here and fail for some builders. GAS is
-		// banned except before *CALL; a nested frame running out of gas and
-		// FRAMEPARAM's gas usage of an earlier frame are the other channels.
-		// A failed top-level frame already rejects the prefix.
+		// the author's account is warm during inclusion (EIP-3651) but not here,
+		// so observed gas may differ by builder. A nested out-of-gas is one such
+		// observation, as are GAS, except before *CALL, and an earlier frame's
+		// FRAMEPARAM gas usage.
 		OnExit: func(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
 			if depth >= 1 && (errors.Is(err, vm.ErrOutOfGas) || errors.Is(err, vm.ErrCodeStoreOutOfGas)) {
 				reject("out of gas in nested call")
 			}
 		},
 	}
-	evm = vm.NewEVM(ctx, codeReads{statedb, deps}, config, vm.Config{Tracer: hooks})
+	evm = vm.NewEVM(ctx, statedb, config, vm.Config{Tracer: hooks})
 	approval, err := core.ApplyFramePrefix(evm, msg, nil, prefix.End)
 	if violation != nil {
 		return nil, violation
@@ -296,13 +206,11 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 	if err != nil {
 		return nil, err
 	}
-	if approval.Payer != expectedPayer {
+	if approval.Payer != prefix.Payer {
 		return nil, fmt.Errorf("%w: unexpected prefix payer", core.ErrFrameTxInvalidExecution)
 	}
 	if prefix.DeployFrame >= 0 && len(statedb.GetCode(sender)) == 0 {
 		return nil, fmt.Errorf("%w: deploy installed no sender code", ErrTraceViolation)
 	}
-	result.payer = approval.Payer
-	deps.add(result.payer, dependencyBalance|dependencyCode)
 	return result, nil
 }

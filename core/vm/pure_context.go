@@ -26,14 +26,9 @@ import (
 // frame's verifier does not admit (EIP-8141).
 var ErrInvalidInPureContext = errors.New("instruction invalid in pure context")
 
-// pureContextAdmitted lists the instruction ranges, inclusive, admitted in
-// the pure context of a PROOF frame's verifier, which computes a function of
-// its input and its gas limit alone. Any other instruction halts there:
-// those that read the call's context, other accounts, the chain, the block,
-// storage, or the transaction, calls to code other than a precompile, and
-// any instruction a later EIP introduces without admitting it. State writes
-// are admitted since they halt as in any static call. STATICCALL is admitted
-// only to an active precompile.
+// pureContextAdmitted lists inclusive opcode ranges for proof verifiers,
+// which may depend only on input and gas. New instructions are forbidden
+// by default. State writes already halt under static call protection.
 var pureContextAdmitted = [][2]OpCode{
 	{STOP, SIGNEXTEND},     // arithmetic
 	{LT, CLZ},              // comparison and bitwise logic
@@ -76,24 +71,12 @@ func newPureInstructionSet(base *JumpTable) *JumpTable {
 	staticCall := *base[STATICCALL]
 	callGas := staticCall.dynamicGas
 	staticCall.dynamicGas = func(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
-		p, ok := evm.precompiles[common.Address(stack.back(1).Bytes20())]
-		if !ok {
-			return GasCosts{}, ErrInvalidInPureContext
-		}
-		if _, stateful := p.(statefulPrecompile); stateful {
+		precompile, active := evm.precompiles[common.Address(stack.back(1).Bytes20())]
+		if _, stateful := precompile.(statefulPrecompile); !active || stateful {
 			return GasCosts{}, ErrInvalidInPureContext
 		}
 		return callGas(evm, contract, stack, mem, memorySize)
 	}
 	jt[STATICCALL] = &staticCall
 	return jt
-}
-
-// pureJumpTable returns the instruction set of the pure context, derived from
-// the active one on first use.
-func (evm *EVM) pureJumpTable() *JumpTable {
-	if evm.pureTable == nil {
-		evm.pureTable = newPureInstructionSet(evm.table)
-	}
-	return evm.pureTable
 }

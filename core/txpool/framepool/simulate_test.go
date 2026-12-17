@@ -28,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/tracing"
+	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/core/vm/program"
@@ -122,6 +123,30 @@ func runSimulationAlter(t *testing.T, sender common.Address, frames []types.Fram
 	return result, sdb, tx, err
 }
 
+// A pure contract proof can read GAS, while the sender's VERIFY can inspect
+// its own code. The proof is checked during simulation, not statelessly.
+func TestContractProofAdmission(t *testing.T) {
+	pool, _, _ := setupFramePool(t, 10, func(s *state.StateDB) {
+		s.SetCode(simulationHelper, program.New().Op(vm.GAS, vm.POP, vm.STOP).Bytes(), tracing.CodeChangeUnspecified)
+		code := approveCode(program.New().Op(vm.ADDRESS, vm.EXTCODESIZE, vm.POP), types.ApproveExecutionAndPayment)
+		s.SetCode(poolAddress(t, 1), code, tracing.CodeChangeUnspecified)
+	})
+	for _, gas := range []uint64{1, params.ColdAccountAccessAmsterdam, 10_000} {
+		tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, func(tx *types.FrameTx) {
+			tx.Frames[0].Target = &simulationHelper
+			tx.Frames[0].GasLimits.Execution = gas
+		})
+		if err := pool.ValidateTxBasics(tx); err != nil {
+			t.Fatal(err)
+		}
+		if gas <= params.ColdAccountAccessAmsterdam {
+			addPoolTx(t, pool, tx, txpool.ErrValidationExecuted)
+		} else {
+			addPoolTx(t, pool, tx, nil)
+		}
+	}
+}
+
 func TestSimulationBannedOpcodes(t *testing.T) {
 	for _, op := range []vm.OpCode{vm.GASPRICE, vm.BLOCKHASH, vm.COINBASE, vm.TIMESTAMP, vm.NUMBER, vm.PREVRANDAO, vm.GASLIMIT, vm.BASEFEE, vm.BLOBBASEFEE, vm.SLOTNUM, vm.INVALID, vm.SELFDESTRUCT, vm.SETSELFDELEGATE, vm.BALANCE, vm.SELFBALANCE, vm.CREATE, vm.CREATE2, vm.SSTORE, vm.GAS} {
 		t.Run(op.String(), func(t *testing.T) {
@@ -146,75 +171,24 @@ func TestSimulationStorageAndTargets(t *testing.T) {
 		p      *program.Program
 		helper []byte
 		want   error
-		slot   bool
-		target common.Address
 	}{
-		{"sender storage", program.New().Push(slot).Op(vm.SLOAD, vm.POP), nil, nil, true, simulationHelper},
-		{"foreign storage", program.New().Call(nil, simulationHelper, 0, 0, 0, 0, 0).Op(vm.POP), load, ErrTraceViolation, false, simulationHelper},
-		{"delegate storage", program.New().DelegateCall(nil, simulationHelper, 0, 0, 0, 0).Op(vm.POP), load, nil, true, simulationHelper},
-		{"empty call", program.New().Call(nil, simulationHelper, 0, 0, 0, 0, 0).Op(vm.POP), nil, ErrTraceViolation, false, simulationHelper},
-		{"precompile", program.New().Call(nil, common.HexToAddress("0x04"), 0, 0, 0, 0, 0).Op(vm.POP), nil, nil, false, common.HexToAddress("0x04")},
-		{"delegated call", program.New().Call(nil, simulationHelper, 0, 0, 0, 0, 0).Op(vm.POP), types.AddressToEIP7702Delegation(simulationSender), ErrTraceViolation, false, simulationHelper},
-		{"empty extcodesize", program.New().Push(simulationHelper).Op(vm.EXTCODESIZE, vm.POP), nil, ErrTraceViolation, false, simulationHelper},
-		{"contract extcodehash", program.New().Push(simulationHelper).Op(vm.EXTCODEHASH, vm.POP), []byte{byte(vm.STOP)}, nil, false, simulationHelper},
-		{"contract extcodecopy", program.New().Push(0).Push(0).Push(0).Push(simulationHelper).Op(vm.EXTCODECOPY), []byte{byte(vm.STOP)}, nil, false, simulationHelper},
+		{"sender storage", program.New().Push(slot).Op(vm.SLOAD, vm.POP), nil, nil},
+		{"foreign storage", program.New().Call(nil, simulationHelper, 0, 0, 0, 0, 0).Op(vm.POP), load, ErrTraceViolation},
+		{"delegate storage", program.New().DelegateCall(nil, simulationHelper, 0, 0, 0, 0).Op(vm.POP), load, nil},
+		{"empty call", program.New().Call(nil, simulationHelper, 0, 0, 0, 0, 0).Op(vm.POP), nil, ErrTraceViolation},
+		{"precompile", program.New().Call(nil, common.HexToAddress("0x04"), 0, 0, 0, 0, 0).Op(vm.POP), nil, nil},
+		{"delegated call", program.New().Call(nil, simulationHelper, 0, 0, 0, 0, 0).Op(vm.POP), types.AddressToEIP7702Delegation(simulationSender), ErrTraceViolation},
+		{"empty extcodesize", program.New().Push(simulationHelper).Op(vm.EXTCODESIZE, vm.POP), nil, ErrTraceViolation},
+		{"contract extcodehash", program.New().Push(simulationHelper).Op(vm.EXTCODEHASH, vm.POP), []byte{byte(vm.STOP)}, nil},
+		{"contract extcodecopy", program.New().Push(0).Push(0).Push(0).Push(simulationHelper).Op(vm.EXTCODECOPY), []byte{byte(vm.STOP)}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			code := map[common.Address][]byte{simulationSender: approveCode(tc.p, types.ApproveExecutionAndPayment)}
 			if tc.helper != nil {
 				code[simulationHelper] = tc.helper
 			}
-			result, err := runSimulation(t, simulationSender, []types.Frame{verifyFrame(types.ApproveExecutionAndPayment)}, code)
-			if !errors.Is(err, tc.want) {
+			if _, err := runSimulation(t, simulationSender, []types.Frame{verifyFrame(types.ApproveExecutionAndPayment)}, code); !errors.Is(err, tc.want) {
 				t.Fatalf("got %v, want %v", err, tc.want)
-			}
-			if err != nil {
-				return
-			}
-			if tc.slot {
-				if _, ok := result.dependencies.slots[slot]; !ok {
-					t.Fatal("missing sender slot")
-				}
-			}
-			if tc.name != "sender storage" && result.dependencies.accounts[tc.target]&dependencyCode == 0 {
-				t.Fatal("missing helper code dependency")
-			}
-		})
-	}
-}
-
-// EXTCODEHASH of a codeless precompile is zero exactly when the account is
-// EIP-161 empty, so its existence is recorded; a contract's hash depends only
-// on its code.
-func TestSimulationExtcodehashExistence(t *testing.T) {
-	precompile := common.BytesToAddress([]byte{0x0b})
-	p := continueIf(program.New().Push(precompile).Op(vm.EXTCODEHASH, vm.ISZERO))
-	approveIfEmpty := approveCode(p, types.ApproveExecutionAndPayment)
-	readContract := approveCode(program.New().Push(simulationHelper).Op(vm.EXTCODEHASH, vm.POP), types.ApproveExecutionAndPayment)
-	for _, tc := range []struct {
-		name   string
-		code   []byte
-		exists bool
-		target common.Address
-		want   error
-		fields accountFields
-	}{
-		{"empty precompile", approveIfEmpty, false, precompile, nil, dependencyNonce | dependencyBalance | dependencyCode},
-		{"existing precompile", approveIfEmpty, true, precompile, core.ErrFrameTxInvalidExecution, 0},
-		{"contract", readContract, false, simulationHelper, nil, dependencyCode},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			code := map[common.Address][]byte{simulationSender: tc.code, simulationHelper: {byte(vm.STOP)}}
-			result, _, _, err := runSimulationAlter(t, simulationSender, []types.Frame{verifyFrame(types.ApproveExecutionAndPayment)}, code, func(sdb *state.StateDB) {
-				if tc.exists {
-					sdb.SetBalance(precompile, uint256.NewInt(1), tracing.BalanceChangeUnspecified)
-				}
-			})
-			if !errors.Is(err, tc.want) {
-				t.Fatalf("got %v, want %v", err, tc.want)
-			}
-			if err == nil && result.dependencies.accounts[tc.target] != tc.fields {
-				t.Fatalf("target fields %v, want %v", result.dependencies.accounts[tc.target], tc.fields)
 			}
 		})
 	}
@@ -258,15 +232,18 @@ func TestSimulationAuthorIndependence(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			world := make(fuzzWorld)
-			world.account(simulationSender).code = tc.sender
-			world.account(simulationSender).balance.SetUint64(1e18)
-			world.account(simulationHelper).code = helper
-			world.account(author).code = []byte{byte(vm.STOP)}
+			statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+			if err != nil {
+				t.Fatal(err)
+			}
+			statedb.SetCode(simulationSender, tc.sender, tracing.CodeChangeUnspecified)
+			statedb.SetBalance(simulationSender, uint256.NewInt(1e18), tracing.BalanceChangeUnspecified)
+			statedb.SetCode(simulationHelper, helper, tracing.CodeChangeUnspecified)
+			statedb.SetCode(author, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified)
 			frames := []types.Frame{verifyFrame(types.ApproveExecutionAndPayment)}
 			if tc.paymaster != nil {
-				world.account(paymaster).code = tc.paymaster
-				world.account(paymaster).balance.SetUint64(1e18)
+				statedb.SetCode(paymaster, tc.paymaster, tracing.CodeChangeUnspecified)
+				statedb.SetBalance(paymaster, uint256.NewInt(1e18), tracing.BalanceChangeUnspecified)
 				pay := verifyFrame(types.ApprovePayment)
 				pay.Target = &paymaster
 				frames = []types.Frame{verifyFrame(types.ApproveExecution), pay}
@@ -276,36 +253,41 @@ func TestSimulationAuthorIndependence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			result, err := simulate(&config, head, world.state(t, rules), tx, prefix)
+			statedb.Finalise(rules)
+			result, err := simulate(&config, head, statedb.Copy(), tx, prefix)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("got %v, want %v", err, tc.want)
 			}
 			if err != nil {
 				return
 			}
-			for _, coinbase := range []common.Address{{}, author} {
-				msg, err := core.TransactionToMessage(tx, types.MakeSigner(&config, head.Number, head.Time), head.BaseFee)
-				if err != nil {
-					t.Fatal(err)
-				}
-				evm := vm.NewEVM(core.NewEVMBlockContext(head, fuzzChain{&config}, &coinbase), world.state(t, rules), &config, vm.Config{})
-				if res, err := core.ApplyMessage(evm, msg, nil); err != nil || res.FramePayer == nil || *res.FramePayer != result.payer {
-					t.Fatalf("execution by %v: %v", coinbase, err)
-				}
-			}
+			checkSimulationExecution(t, &config, head, statedb, tx, prefix, result.payer, common.Address{}, author)
 		})
 	}
 }
 
-func TestSimulationDelegatedSender(t *testing.T) {
-	result, err := runSimulation(t, simulationSender, []types.Frame{verifyFrame(types.ApproveExecutionAndPayment)}, map[common.Address][]byte{
-		simulationSender: types.AddressToEIP7702Delegation(simulationHelper), simulationHelper: approveCode(program.New(), types.ApproveExecutionAndPayment),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.dependencies.accounts[simulationHelper] != dependencyCode {
-		t.Fatal("missing delegate code")
+// checkSimulationExecution checks an accepted prefix against full transaction
+// execution with each of the given block authors.
+func checkSimulationExecution(t *testing.T, config *params.ChainConfig, head *types.Header, statedb *state.StateDB, tx *types.Transaction, prefix Prefix, payer common.Address, authors ...common.Address) {
+	t.Helper()
+	signer := types.MakeSigner(config, head.Number, head.Time)
+	for _, author := range authors {
+		msg, err := core.TransactionToMessage(tx, signer, head.BaseFee)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The chain is only read for an absent author, a blob fee or ancestors
+		// beyond the parent, none of which a head at block 1 here needs.
+		evm := vm.NewEVM(core.NewEVMBlockContext(head, nil, &author), statedb.Copy(), config, vm.Config{})
+		result, err := core.ApplyMessage(evm, msg, nil)
+		if err != nil || result.FramePayer == nil || *result.FramePayer != payer {
+			t.Fatalf("execution by %v disagrees with simulated payer %v: %+v, %v", author, payer, result, err)
+		}
+		for i, receipt := range result.FrameReceipts[:prefix.End+1] {
+			if receipt.Status != types.ReceiptStatusSuccessful {
+				t.Fatalf("execution by %v: prefix frame %d status %d", author, i, receipt.Status)
+			}
+		}
 	}
 }
 
@@ -335,26 +317,25 @@ func TestSimulationDeploy(t *testing.T) {
 		senderCode  []byte
 		alter       func(*state.StateDB)
 		want        error
-		nonce       bool
 	}{
-		{"create2", sender2, create2, nil, nil, nil, false},
-		{"create", sender1, create, nil, nil, nil, true},
-		{"foreign sstore", sender2, program.New().Sstore(0, 1).Append(create2).Bytes(), nil, nil, ErrTraceViolation, false},
-		{"value call", sender2, program.New().Call(nil, common.HexToAddress("0x04"), 1, 0, 0, 0, 0).Append(create2).Bytes(), nil, nil, ErrTraceViolation, false},
-		{"value create", sender2, valueCreate, nil, nil, ErrTraceViolation, false},
-		{"unaffordable value create", sender2, valueCreate, nil, unfunded, ErrTraceViolation, false},
-		{"value create2", sender2, valueCreate2, nil, nil, ErrTraceViolation, false},
-		{"unaffordable value create2", sender2, valueCreate2, nil, unfunded, ErrTraceViolation, false},
-		{"no code", simulationSender, []byte{byte(vm.STOP)}, nil, nil, ErrTraceViolation, false},
-		{"existing sender", sender2, create2, runtime, nil, ErrTraceViolation, false},
-		{"wrong created address", simulationSender, create2, nil, nil, ErrTraceViolation, false},
+		{"create2", sender2, create2, nil, nil, nil},
+		{"create", sender1, create, nil, nil, nil},
+		{"foreign sstore", sender2, program.New().Sstore(0, 1).Append(create2).Bytes(), nil, nil, ErrTraceViolation},
+		{"value call", sender2, program.New().Call(nil, common.HexToAddress("0x04"), 1, 0, 0, 0, 0).Append(create2).Bytes(), nil, nil, ErrTraceViolation},
+		{"value create", sender2, valueCreate, nil, nil, ErrTraceViolation},
+		{"unaffordable value create", sender2, valueCreate, nil, unfunded, ErrTraceViolation},
+		{"value create2", sender2, valueCreate2, nil, nil, ErrTraceViolation},
+		{"unaffordable value create2", sender2, valueCreate2, nil, unfunded, ErrTraceViolation},
+		{"no code", simulationSender, []byte{byte(vm.STOP)}, nil, nil, ErrTraceViolation},
+		{"existing sender", sender2, create2, runtime, nil, ErrTraceViolation},
+		{"wrong created address", simulationSender, create2, nil, nil, ErrTraceViolation},
 		// A shared factory's delegation can change with one authorization.
 		{"delegated factory", sender2, types.AddressToEIP7702Delegation(delegate), nil, func(sdb *state.StateDB) {
 			sdb.SetCode(delegate, create2, tracing.CodeChangeUnspecified)
-		}, ErrTraceViolation, false},
+		}, ErrTraceViolation},
 		// CREATE2 fails its precheck at the creator's maximum nonce.
-		{"create2 below nonce limit", sender2, create2, nil, factoryNonce(math.MaxUint64 - 1), nil, true},
-		{"create2 at nonce limit", sender2, create2, nil, factoryNonce(math.MaxUint64), ErrTraceViolation, false},
+		{"create2 below nonce limit", sender2, create2, nil, factoryNonce(math.MaxUint64 - 1), nil},
+		{"create2 at nonce limit", sender2, create2, nil, factoryNonce(math.MaxUint64), ErrTraceViolation},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			frames := []types.Frame{{Mode: types.ModeDefault, Target: &factory, GasLimits: types.Limits{Execution: 50_000, State: 500_000}, Value: new(uint256.Int)}, verifyFrame(types.ApproveExecutionAndPayment)}
@@ -362,24 +343,8 @@ func TestSimulationDeploy(t *testing.T) {
 			if tc.senderCode != nil {
 				code[tc.sender] = tc.senderCode
 			}
-			result, _, _, err := runSimulationAlter(t, tc.sender, frames, code, tc.alter)
-			if !errors.Is(err, tc.want) {
+			if _, _, _, err := runSimulationAlter(t, tc.sender, frames, code, tc.alter); !errors.Is(err, tc.want) {
 				t.Fatalf("got %v, want %v", err, tc.want)
-			}
-			if err != nil {
-				return
-			}
-			want := dependencyCode
-			if tc.nonce {
-				want |= dependencyNonce
-			}
-			if result.dependencies.accounts[factory] != want {
-				t.Fatalf("factory fields %v, want %v", result.dependencies.accounts[factory], want)
-			}
-			// The SSTORE's gas, and so the frame's outcome, depends on the
-			// slot's head value.
-			if _, ok := result.dependencies.slots[common.BigToHash(big.NewInt(7))]; !ok {
-				t.Fatal("missing written sender slot")
 			}
 		})
 	}
@@ -401,18 +366,14 @@ func TestSimulationExpiry(t *testing.T) {
 			binary.BigEndian.PutUint64(data, tc.deadline)
 			target := params.FrameTxExpiryVerifier
 			frames := []types.Frame{{Mode: types.ModeVerify, Target: &target, Data: data, GasLimits: types.Limits{Execution: 10_000}, Value: new(uint256.Int)}, verifyFrame(types.ApproveExecutionAndPayment)}
-			result, err := runSimulation(t, simulationSender, frames, map[common.Address][]byte{target: tc.code})
-			if !errors.Is(err, tc.want) {
+			if _, err := runSimulation(t, simulationSender, frames, map[common.Address][]byte{target: tc.code}); !errors.Is(err, tc.want) {
 				t.Fatalf("got %v, want %v", err, tc.want)
-			}
-			if err == nil && (result.expiryDeadline == nil || *result.expiryDeadline != tc.deadline || result.dependencies.accounts[target] != dependencyCode) {
-				t.Fatal("missing expiry dependencies")
 			}
 		})
 	}
 }
 
-func TestSimulationPayerDependencies(t *testing.T) {
+func TestSimulationPayer(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		sponsor bool
@@ -450,15 +411,6 @@ func TestSimulationPayerDependencies(t *testing.T) {
 			wantBalance := new(uint256.Int).Sub(uint256.NewInt(1e18), tx.FrameMaxFee())
 			if sdb.GetBalance(payer).Cmp(wantBalance) != 0 {
 				t.Fatalf("simulation payer balance %v, want %v", sdb.GetBalance(payer), wantBalance)
-			}
-			if result.dependencies.accounts[simulationSender] != dependencyNonce|dependencyBalance|dependencyCode {
-				t.Fatal("missing sender fields")
-			}
-			if result.dependencies.accounts[payer]&(dependencyBalance|dependencyCode) != dependencyBalance|dependencyCode {
-				t.Fatal("missing payer fields")
-			}
-			if payer != simulationSender && result.dependencies.accounts[payer]&dependencyNonce != 0 {
-				t.Fatal("unnecessary payer nonce dependency")
 			}
 		})
 	}

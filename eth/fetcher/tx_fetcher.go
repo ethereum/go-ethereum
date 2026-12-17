@@ -118,17 +118,6 @@ const (
 	frameNodeRejectThrottle = frameRejectThrottle / 8
 )
 
-// frameDebt is a peer's unpaid validation throttle, decaying with wall time.
-type frameDebt struct {
-	owed    time.Duration
-	updated mclock.AbsTime
-}
-
-// remaining returns the debt left at now.
-func (d *frameDebt) remaining(now mclock.AbsTime) time.Duration {
-	return max(0, d.owed-time.Duration(now-d.updated))
-}
-
 var (
 	// txFetchTimeout is the maximum allotted time to return an explicitly
 	// requested transaction.
@@ -266,10 +255,10 @@ type TxFetcher struct {
 	realTime func() time.Time // Real system time or simulated time for tests
 	rand     *mrand.Rand      // Randomizer to use in tests instead of map range loops (soft-random)
 
-	sleep    func(time.Duration)              // Delivery throttle, replaced in tests to avoid real sleeping
-	debtLock sync.Mutex                       // Protects debts and nodeDebt, used outside the fetcher loop
-	debts    lru.BasicLRU[string, *frameDebt] // Validation throttle debt per peer ID, kept across disconnects
-	nodeDebt frameDebt                        // Validation throttle debt of all peers together
+	sleep    func(time.Duration)                  // Delivery throttle, replaced in tests to avoid real sleeping
+	debtLock sync.Mutex                           // Protects debts and nodeDebt, used outside the fetcher loop
+	debts    lru.BasicLRU[string, mclock.AbsTime] // Per-peer deadline, kept across disconnects
+	nodeDebt mclock.AbsTime                       // Node-wide deadline
 }
 
 // NewTxFetcher creates a transaction fetcher to retrieve transaction
@@ -312,7 +301,7 @@ func NewTxFetcherForTests(
 		realTime:       realTime,
 		rand:           rand,
 		sleep:          time.Sleep,
-		debts:          lru.NewBasicLRU[string, *frameDebt](maxFrameDebtors),
+		debts:          lru.NewBasicLRU[string, mclock.AbsTime](maxFrameDebtors),
 	}
 }
 
@@ -540,7 +529,7 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 		// other invalid transactions, so charge the peer proportionally.
 		if executed > 0 {
 			log.Debug("Peer delivering transactions failing validation", "rejected", executed)
-			f.chargeFrameDebt(peer, time.Duration(executed)*frameRejectThrottle)
+			f.chargeFrameDebt(peer, executed)
 		}
 		// If we encountered a protocol violation, disconnect this peer.
 		if violation != nil {
@@ -565,41 +554,25 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 	return nil
 }
 
-// chargeFrameDebt decays the peer's and the node's validation debt by the
-// time elapsed since their last update, adds charge to the peer's and the
-// node's share of it to the node's, and returns the larger outstanding debt.
-// Time spent sleeping for the peer pays its debt like any other elapsed time.
-// Fully decayed entries are forgotten.
-func (f *TxFetcher) chargeFrameDebt(peer string, charge time.Duration) time.Duration {
+// chargeFrameDebt extends both deadlines for executed rejections and returns
+// the longer remaining delay. Sleeping pays debt like any other elapsed time.
+func (f *TxFetcher) chargeFrameDebt(peer string, executed int64) time.Duration {
 	f.debtLock.Lock()
 	defer f.debtLock.Unlock()
 
 	now := f.clock.Now()
-	f.nodeDebt.owed = f.nodeDebt.remaining(now) + charge/(frameRejectThrottle/frameNodeRejectThrottle)
-	f.nodeDebt.updated = now
-	return max(f.chargePeerFrameDebt(peer, charge, now), f.nodeDebt.owed)
-}
-
-// chargePeerFrameDebt is chargeFrameDebt for the peer's debt alone.
-func (f *TxFetcher) chargePeerFrameDebt(peer string, charge time.Duration, now mclock.AbsTime) time.Duration {
-	if _, oldest, ok := f.debts.GetOldest(); ok && oldest.remaining(now) == 0 {
+	if _, oldest, ok := f.debts.GetOldest(); ok && oldest <= now {
 		f.debts.RemoveOldest()
 	}
-	debt, ok := f.debts.Peek(peer)
-	if !ok {
-		if charge == 0 {
-			return 0
-		}
-		debt = &frameDebt{updated: now}
-	}
-	debt.owed = debt.remaining(now) + charge
-	debt.updated = now
-	if debt.owed == 0 {
+	deadline, ok := f.debts.Peek(peer)
+	if executed > 0 {
+		deadline = max(now, deadline).Add(time.Duration(executed) * frameRejectThrottle)
+		f.debts.Add(peer, deadline)
+		f.nodeDebt = max(now, f.nodeDebt).Add(time.Duration(executed) * frameNodeRejectThrottle)
+	} else if ok && deadline <= now {
 		f.debts.Remove(peer)
-	} else if charge != 0 {
-		f.debts.Add(peer, debt)
 	}
-	return debt.owed
+	return max(now, deadline, f.nodeDebt).Sub(now)
 }
 
 // handleAddErrors tracks pool rejections. Rejections reached after executing
