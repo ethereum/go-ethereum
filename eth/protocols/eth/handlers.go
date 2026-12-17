@@ -24,6 +24,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/types/frametx"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/log"
@@ -516,9 +517,20 @@ func writeTxForHash(tx []byte, buf *bytes.Buffer) {
 	k, content, _, _ := rlp.Split(tx)
 	if k == rlp.List {
 		buf.Write(tx) // legacy tx
-	} else {
-		buf.Write(content) // typed tx
+		return
 	}
+	// A frame transaction is held in the trie as its type byte and SSZ hash
+	// tree root (EIP-8141). A malformed one is written as is, so the root
+	// does not match.
+	if len(content) > 0 && content[0] == types.FrameTxType {
+		if ftx, err := frametx.DecodeTransaction(content[1:]); err == nil {
+			root := ftx.HashTreeRoot()
+			buf.WriteByte(types.FrameTxType)
+			buf.Write(root[:])
+			return
+		}
+	}
+	buf.Write(content) // typed tx
 }
 
 func handleReceipts69(backend Backend, msg Decoder, peer *Peer) error {

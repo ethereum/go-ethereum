@@ -1098,6 +1098,7 @@ type RPCTransaction struct {
 	BlobVersionedHashes []common.Hash                `json:"blobVersionedHashes,omitempty"`
 	AuthorizationList   []types.SetCodeAuthorization `json:"authorizationList,omitempty"`
 	Frames              []rpcFrame                   `json:"frames,omitempty"`
+	Proofs              []hexutil.Bytes              `json:"proofs,omitempty"`
 	V                   *hexutil.Big                 `json:"v"`
 	R                   *hexutil.Big                 `json:"r"`
 	S                   *hexutil.Big                 `json:"s"`
@@ -1220,7 +1221,11 @@ func newRPCTransaction(tx *types.Transaction, blockHash common.Hash, blockNumber
 
 	case types.FrameTxType:
 		result.ChainID = (*hexutil.Big)(tx.ChainId())
-		for _, f := range tx.Frames() {
+		frames, proofs := types.SplitFrameProofs(tx.Frames())
+		for _, proof := range proofs {
+			result.Proofs = append(result.Proofs, proof)
+		}
+		for _, f := range frames {
 			result.Frames = append(result.Frames, rpcFrame{
 				Mode:         hexutil.Uint64(f.Mode),
 				Flags:        hexutil.Uint64(f.Flags),

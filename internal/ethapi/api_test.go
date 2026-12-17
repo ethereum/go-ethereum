@@ -5480,9 +5480,10 @@ func TestFrameTransactionRPC(t *testing.T) {
 		"from":     `"0xaa00000000000000000000000000000000000000"`,
 		"gasPrice": `"0x9"`,
 		"maxFee":   `"0xe8d4a51000"`,
-		"frames": `[{"mode":"0x3","flags":"0x0","target":"0x00000000000000000000000000000000000081a1","executionGas":"0xc1c","stateGas":"0x0","value":"0x0","data":"0x000000000000000000000000aa00000000000000000000000000000000000000` + strings.Repeat("00", 32+65) + `"},` +
+		"frames": `[{"mode":"0x3","flags":"0x0","target":"0x00000000000000000000000000000000000081a1","executionGas":"0xc1c","stateGas":"0x0","value":"0x0","data":"0x000000000000000000000000aa00000000000000000000000000000000000000` + strings.Repeat("00", 32) + `00000041"},` +
 			`{"mode":"0x1","flags":"0x3","executionGas":"0x1388","stateGas":"0x0","value":"0x0","data":"0x"},` +
 			`{"mode":"0x2","flags":"0x0","target":"0xbb00000000000000000000000000000000000000","executionGas":"0x7530","stateGas":"0x64","value":"0x0","data":"0x01"}]`,
+		"proofs": `["0x` + strings.Repeat("00", 65) + `"]`,
 	}
 	for name, want := range wantFields {
 		require.JSONEqf(t, want, string(fields[name]), "field %s", name)

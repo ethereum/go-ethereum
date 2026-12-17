@@ -23,36 +23,31 @@ import (
 	"iter"
 	"math/big"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/types/frametx"
 	"github.com/ethereum/go-ethereum/rlp"
 )
 
 // Receipt is the representation of receipts for networking purposes.
 //
 // Most receipts use the network shape [txType, postStateOrStatus, gasUsed, logs].
-// Frame transaction receipts (EIP-8141) use [txType, gasUsed, payer, frameReceipts],
-// where frameReceipts is the list of [status, [executionGas, stateGas], logs].
+// Frame transaction receipts (EIP-8141) use [txType, receiptPayload], where the
+// payload is the SSZ encoding of the receipt.
 type Receipt struct {
 	TxType            byte
 	PostStateOrStatus []byte
 	GasUsed           uint64
 	Logs              rlp.RawValue
 
-	// Frame transaction receipt fields.
-	Payer         []byte       `rlp:"-"`
-	FrameReceipts rlp.RawValue `rlp:"-"`
+	// Payload is the SSZ encoding of a frame transaction receipt.
+	Payload []byte `rlp:"-"`
 }
 
 func newReceipt(tr *types.Receipt) Receipt {
 	r := Receipt{TxType: tr.Type, GasUsed: tr.CumulativeGasUsed}
 	if tr.Type == types.FrameTxType {
-		// The network shape of a frame receipt is its storage encoding:
-		// [gasUsed, payer, frameReceipts].
-		stored, _ := rlp.EncodeToBytes((*types.ReceiptForStorage)(tr))
-		content, _, _ := rlp.SplitList(stored)
-		_, content, _ = rlp.SplitUint64(content)
-		r.Payer, r.FrameReceipts, _ = rlp.SplitString(content)
+		enc, _ := tr.MarshalBinary()
+		r.Payload = enc[1:]
 		return r
 	}
 	if tr.PostState != nil {
@@ -70,9 +65,7 @@ func (r *Receipt) EncodeRLP(out io.Writer) error {
 	l := w.List()
 	w.WriteUint64(uint64(r.TxType))
 	if r.TxType == types.FrameTxType {
-		w.WriteUint64(r.GasUsed)
-		w.WriteBytes(r.Payer)
-		w.Write(r.FrameReceipts)
+		w.WriteBytes(r.Payload)
 	} else {
 		w.WriteBytes(r.PostStateOrStatus)
 		w.WriteUint64(r.GasUsed)
@@ -84,20 +77,22 @@ func (r *Receipt) EncodeRLP(out io.Writer) error {
 
 // encodeForHash encodes a receipt for the block receiptsRoot derivation.
 func (r *Receipt) encodeForHash(bloomBuf *[6]byte, out *bytes.Buffer) {
+	// A frame receipt is held in the trie as its type byte and SSZ hash tree
+	// root (EIP-8141).
+	if r.TxType == types.FrameTxType {
+		receipt, err := frametx.DecodeReceipt(r.Payload)
+		if err != nil {
+			out.WriteByte(r.TxType) // malformed, the root will not match
+			return
+		}
+		root := receipt.HashTreeRoot()
+		out.WriteByte(r.TxType)
+		out.Write(root[:])
+		return
+	}
 	// For typed receipts, add the tx type.
 	if r.TxType != 0 {
 		out.WriteByte(r.TxType)
-	}
-	// Frame receipts carry no bloom: list = [gasUsed, payer, frameReceipts].
-	if r.TxType == types.FrameTxType {
-		w := rlp.NewEncoderBuffer(out)
-		l := w.List()
-		w.WriteUint64(r.GasUsed)
-		w.WriteBytes(r.Payer)
-		w.Write(r.FrameReceipts)
-		w.ListEnd(l)
-		w.Flush()
-		return
 	}
 	// Encode list = [postStateOrStatus, gasUsed, bloom, logs].
 	w := rlp.NewEncoderBuffer(out)
@@ -186,73 +181,53 @@ func (r *Receipt) decode(input []byte) error {
 	return nil
 }
 
-// decodeFrame assigns the frame receipt fields of r from the network format
+// decodeFrame assigns the frame receipt payload of r from the network format
 // content following the txType.
 func (r *Receipt) decodeFrame(input []byte) (err error) {
-	r.GasUsed, input, err = rlp.SplitUint64(input)
+	payload, rest, err := rlp.SplitString(input)
 	if err != nil {
-		return fmt.Errorf("invalid gasUsed: %w", err)
-	}
-	r.Payer, input, err = rlp.SplitString(input)
-	if err != nil {
-		return fmt.Errorf("invalid payer: %w", err)
-	}
-	if len(r.Payer) != common.AddressLength {
-		return fmt.Errorf("invalid payer length %d", len(r.Payer))
-	}
-	_, rest, err := rlp.SplitList(input)
-	if err != nil {
-		return fmt.Errorf("invalid frame receipts: %w", err)
+		return fmt.Errorf("invalid frame receipt payload: %w", err)
 	}
 	if len(rest) != 0 {
 		return fmt.Errorf("junk at end of receipt")
 	}
-	if _, err := frameReceiptsLogsSize(input); err != nil {
-		return fmt.Errorf("invalid frame receipts: %w", err)
+	if _, err := frametx.DecodeReceipt(payload); err != nil {
+		return fmt.Errorf("invalid frame receipt: %w", err)
 	}
-	r.FrameReceipts = input
+	r.Payload = payload
 	return nil
 }
 
-// frameReceiptsLogsSize validates the structure of an encoded frame receipt list
-// and returns the total size of log data across all frames.
-func frameReceiptsLogsSize(frameReceipts []byte) (uint64, error) {
-	it, err := rlp.NewListIterator(frameReceipts)
+// decodeFramePayload decodes the SSZ payload of a frame transaction receipt.
+func decodeFramePayload(payload []byte) (*types.Receipt, error) {
+	receipt := new(types.Receipt)
+	if err := receipt.UnmarshalBinary(append([]byte{types.FrameTxType}, payload...)); err != nil {
+		return nil, err
+	}
+	return receipt, nil
+}
+
+// frameLogsSize returns the size of the logs of a frame transaction receipt
+// payload, as their RLP list content, the measure used for other receipts.
+func frameLogsSize(payload []byte) (uint64, error) {
+	receipt, err := frametx.DecodeReceipt(payload)
 	if err != nil {
 		return 0, err
 	}
 	var size uint64
-	for i := 0; it.Next(); i++ {
-		frame, _, err := rlp.SplitList(it.Value())
+	for _, fr := range receipt.FrameReceipts {
+		logs := make([]*types.Log, len(fr.Logs))
+		for i, log := range fr.Logs {
+			logs[i] = &types.Log{Address: log.Address, Topics: log.Topics, Data: log.Data}
+		}
+		enc, err := rlp.EncodeToBytes(logs)
 		if err != nil {
-			return 0, fmt.Errorf("frame receipt %d: %v", i, err)
+			return 0, err
 		}
-		if _, frame, err = rlp.SplitUint64(frame); err != nil {
-			return 0, fmt.Errorf("frame receipt %d: invalid status: %w", i, err)
-		}
-		gasUsed, frame, err := rlp.SplitList(frame)
-		if err != nil {
-			return 0, fmt.Errorf("frame receipt %d: invalid gasUsed: %w", i, err)
-		}
-		if _, gasUsed, err = rlp.SplitUint64(gasUsed); err != nil {
-			return 0, fmt.Errorf("frame receipt %d: invalid execution gasUsed: %w", i, err)
-		}
-		if _, gasUsed, err = rlp.SplitUint64(gasUsed); err != nil {
-			return 0, fmt.Errorf("frame receipt %d: invalid state gasUsed: %w", i, err)
-		}
-		if len(gasUsed) != 0 {
-			return 0, fmt.Errorf("frame receipt %d: junk at end of gasUsed", i)
-		}
-		logs, rest, err := rlp.SplitList(frame)
-		if err != nil {
-			return 0, fmt.Errorf("frame receipt %d: invalid logs: %w", i, err)
-		}
-		if len(rest) != 0 {
-			return 0, fmt.Errorf("frame receipt %d: junk at end of frame receipt", i)
-		}
-		size += uint64(len(logs))
+		content, _, _ := rlp.SplitList(enc)
+		size += uint64(len(content))
 	}
-	return size, it.Err()
+	return size, nil
 }
 
 // ReceiptList is the block receipt list as downloaded by eth/69.
@@ -295,9 +270,24 @@ func (rl *ReceiptList) EncodeForStorage() (rlp.RawValue, error) {
 		if err != nil {
 			return nil, fmt.Errorf("bad receipt: %v", err)
 		}
-		_, _, rest, err := rlp.Split(content)
+		txType, rest, err := rlp.SplitUint64(content)
 		if err != nil {
 			return nil, fmt.Errorf("bad receipt: %v", err)
+		}
+		// The storage encoding of a frame receipt is RLP, its network one SSZ.
+		if txType == types.FrameTxType {
+			payload, _, err := rlp.SplitString(rest)
+			if err != nil {
+				return nil, fmt.Errorf("bad receipt: %v", err)
+			}
+			receipt, err := decodeFramePayload(payload)
+			if err != nil {
+				return nil, fmt.Errorf("bad receipt: %v", err)
+			}
+			if err := rlp.Encode(w, (*types.ReceiptForStorage)(receipt)); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		inner := w.List()
 		w.Write(rest)
@@ -338,7 +328,7 @@ func (rl *ReceiptList) LogsSize() (uint64, error) {
 		// The encoded receipts are of the form:
 		//
 		//   [txType, status, cumulativeGasUsed, [logs...]]
-		//   [txType, cumulativeGasUsed, payer, [[status, gasUsed, [logs...]]...]]  (frame tx)
+		//   [txType, receiptPayload]  (frame tx, SSZ payload)
 		//
 		// We want to count the size of logs.
 		// So we strip the outer list first:
@@ -351,19 +341,23 @@ func (rl *ReceiptList) LogsSize() (uint64, error) {
 		if err != nil {
 			return 0, fmt.Errorf("invalid receipt structure: %v", err)
 		}
+		if txType == types.FrameTxType {
+			payload, _, err := rlp.SplitString(rest)
+			if err != nil {
+				return 0, fmt.Errorf("invalid receipt structure: %v", err)
+			}
+			frameLogs, err := frameLogsSize(payload)
+			if err != nil {
+				return 0, fmt.Errorf("invalid frame receipt: %v", err)
+			}
+			size += frameLogs
+			continue
+		}
 		for range 2 {
 			_, _, rest, err = rlp.Split(rest)
 			if err != nil {
 				return 0, fmt.Errorf("invalid receipt structure: %v", err)
 			}
-		}
-		if txType == types.FrameTxType {
-			frameLogsSize, err := frameReceiptsLogsSize(rest)
-			if err != nil {
-				return 0, fmt.Errorf("invalid frame receipts: %v", err)
-			}
-			size += frameLogsSize
-			continue
 		}
 		// and finally access the logs list to get its inner size:
 		logsContent, _, err := rlp.SplitList(rest)
@@ -406,6 +400,20 @@ func blockReceiptsToNetwork(blockReceipts, blockBody rlp.RawValue, q receiptQuer
 			continue
 		}
 		content, _, _ := rlp.SplitList(it.Value())
+		// A frame receipt is stored in RLP, but goes over the network as its
+		// SSZ payload (EIP-8141).
+		if txType == types.FrameTxType {
+			var stored types.ReceiptForStorage
+			if err := rlp.DecodeBytes(it.Value(), &stored); err != nil {
+				return nil, false, fmt.Errorf("invalid frame receipt %d: %v", i, err)
+			}
+			receipt := (*types.Receipt)(&stored)
+			receipt.Type = types.FrameTxType
+			payload, _ := receipt.MarshalBinary()
+			var buf bytes.Buffer
+			rlp.Encode(&buf, payload[1:])
+			content = buf.Bytes()
+		}
 		// Stop appending receipts when they would go over the size limit.
 		// Note we rely on the assumption that the txType is encoded as a single byte,
 		// which is always true because EIP-2718 does not allow tx types > 0x7f.

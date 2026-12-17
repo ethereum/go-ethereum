@@ -18,13 +18,11 @@ package types
 
 import (
 	"errors"
-	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/params"
-	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/uint256"
 )
 
@@ -37,62 +35,44 @@ func testFrameTx(nonceKeys FrameNonceKeys) *FrameTx {
 	}
 }
 
-// TestFrameTxNonceKeysDecode checks that a frame transaction with nonce keys is
-// rejected while decoding, before the list is decoded: a 10 MiB payload that
-// is nothing but nonce keys must not allocate in proportion to it.
+// TestFrameTxNonceKeysDecode checks that the reserved nonce key list decodes
+// but makes the transaction statically invalid while it must be empty.
 func TestFrameTxNonceKeysDecode(t *testing.T) {
-	// 33 bytes per key, 320k keys: a payload past 10 MiB.
-	keys := make(FrameNonceKeys, 320_000)
-	for i := range keys {
-		keys[i] = new(uint256.Int).Lsh(uint256.NewInt(1), 255)
-	}
+	keys := FrameNonceKeys{uint256.NewInt(1)}
 	payload, err := NewTx(testFrameTx(keys)).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(payload) < 10<<20 {
-		t.Fatalf("payload is %d bytes, want over 10 MiB", len(payload))
+	var tx Transaction
+	if err := tx.UnmarshalBinary(payload); err != nil {
+		t.Fatal(err)
 	}
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	err = new(Transaction).UnmarshalBinary(payload)
-	runtime.ReadMemStats(&after)
-	if !errors.Is(err, ErrFrameTxInvalidFormat) || !strings.Contains(err.Error(), errNonceKeysNotEmpty.Error()) {
+	if err := tx.FrameTxValidateStatic(); !errors.Is(err, ErrFrameTxInvalidFormat) || !strings.Contains(err.Error(), errNonceKeysNotEmpty.Error()) {
 		t.Fatalf("error %v, want %v: %v", err, ErrFrameTxInvalidFormat, errNonceKeysNotEmpty)
-	}
-	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 64<<10 {
-		t.Fatalf("decoding allocated %d bytes, want well under the %d byte payload", allocated, len(payload))
-	}
-	// The empty list still decodes.
-	payload, _ = NewTx(testFrameTx(nil)).MarshalBinary()
-	if err := new(Transaction).UnmarshalBinary(payload); err != nil {
-		t.Fatalf("empty nonce keys: %v", err)
-	}
-	// A list that is not a list is a format error of its own.
-	if err := rlp.DecodeBytes([]byte{0x01}, new(FrameNonceKeys)); err == nil {
-		t.Fatal("non-list nonce keys decoded")
 	}
 }
 
-// TestFrameTxFloorGas checks the calldata floor against frames encoded
-// independently: the base cost and every byte of every frame as encoded in
-// the payload, at the floor cost per byte, with no per-frame or value cost.
+// TestFrameTxFloorGas checks the calldata floor against the SSZ encoding: the
+// base cost and every byte of the frame list and the proof list, at the floor
+// cost per byte, with no per-frame or value cost.
 func TestFrameTxFloorGas(t *testing.T) {
 	target := common.BytesToAddress([]byte("target"))
 	frames := []Frame{
-		{Mode: ModeProof, Value: new(uint256.Int), GasLimits: Limits{Execution: 5000}, Data: make([]byte, 64+100)},
+		{Mode: ModeProof, Target: &target, Value: new(uint256.Int), GasLimits: Limits{Execution: 5000}, Data: make([]byte, 64+100)},
 		{Mode: ModeVerify, Flags: 1, Value: new(uint256.Int), GasLimits: Limits{Execution: 21000, State: 1000}},
 		{Mode: ModeSender, Target: &target, Value: new(uint256.Int).Lsh(uint256.NewInt(1), 70), GasLimits: Limits{Execution: 1 << 32}, Data: []byte{0xff, 0, 0xff}},
 		{Mode: ModeDefault, Target: &target, Value: new(uint256.Int), Data: []byte{0x01}},
 	}
-	var contentBytes uint64
-	for i := range frames {
-		enc, err := rlp.EncodeToBytes(&frames[i])
-		if err != nil {
-			t.Fatal(err)
-		}
-		contentBytes += uint64(len(enc))
+	tx := testFrameTx(nil)
+	tx.Frames = frames
+	stx, err := tx.toSSZ()
+	if err != nil {
+		t.Fatal(err)
 	}
+	// Without nonce keys and blobs, the encoding is the two offsets of the
+	// transaction, the payload's selector and fixed part, the frame list and
+	// the proof list.
+	contentBytes := uint64(len(stx.Encode()) - 8 - 1 - 136)
 	want := params.FrameTxIntrinsicGas + params.FrameTxFloorGasPerByte*contentBytes
 	have, err := FrameTxFloorGas(frames)
 	if err != nil {
@@ -101,9 +81,8 @@ func TestFrameTxFloorGas(t *testing.T) {
 	if have != want {
 		t.Fatalf("floor %d, want %d (%d content bytes)", have, want, contentBytes)
 	}
-	// Computing the floor materializes no encoding: the one allocation is
-	// the handle of the pooled encoder buffer.
-	if allocs := testing.AllocsPerRun(100, func() { FrameTxFloorGas(frames) }); allocs > 1 {
-		t.Fatalf("floor computation allocates %v times, want at most 1", allocs)
+	// Computing the floor materializes no encoding.
+	if allocs := testing.AllocsPerRun(100, func() { FrameTxFloorGas(frames) }); allocs > 0 {
+		t.Fatalf("floor computation allocates %v times, want none", allocs)
 	}
 }
