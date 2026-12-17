@@ -255,10 +255,6 @@ func benchGenerateTrie(ctx *cli.Context) error {
 		}
 	}()
 
-	if _, err := rawdb.ParseStateScheme(ctx.String(utils.StateSchemeFlag.Name), source); err != nil {
-		return err
-	}
-
 	// The snapshot root identifies the flat state. Use the head as a fallback.
 	var (
 		root common.Hash
@@ -381,9 +377,6 @@ func checkDanglingStorage(ctx *cli.Context) error {
 	db := utils.MakeChainDatabase(ctx, stack, true)
 	defer db.Close()
 
-	if _, err := rawdb.ParseStateScheme(ctx.String(utils.StateSchemeFlag.Name), db); err != nil {
-		return err
-	}
 	var (
 		start      = time.Now()
 		lastReport = start
@@ -916,9 +909,6 @@ func checkAccount(ctx *cli.Context) error {
 	db := utils.MakeChainDatabase(ctx, stack, true)
 	defer db.Close()
 
-	if _, err := rawdb.ParseStateScheme(ctx.String(utils.StateSchemeFlag.Name), db); err != nil {
-		return err
-	}
 	fmt.Printf("Disklayer: Root: %x\n", rawdb.ReadSnapshotRoot(db))
 	if data := rawdb.ReadAccountSnapshot(db, hash); data != nil {
 		account, err := types.FullAccount(data)
