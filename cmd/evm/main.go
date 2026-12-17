@@ -249,13 +249,6 @@ func init() {
 	}
 	app.Before = func(ctx *cli.Context) error {
 		flags.MigrateGlobalFlags(ctx)
-		// Keep trie database startup logs out of traces and JSON output on stderr.
-		command := ctx.Args().First()
-		if !ctx.IsSet("verbosity") && (runCommand.HasName(command) || stateTestCommand.HasName(command) || stateTransitionCommand.HasName(command)) {
-			if err := ctx.Set("verbosity", "2"); err != nil {
-				return err
-			}
-		}
 		return debug.Setup(ctx)
 	}
 	app.After = func(ctx *cli.Context) error {

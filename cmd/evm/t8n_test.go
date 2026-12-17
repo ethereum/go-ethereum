@@ -679,8 +679,10 @@ func TestEvmRun(t *testing.T) {
 			wantStderr: "./testdata/evmrun/8.out.2.txt",
 		},
 	} {
-		tt.Logf("args: go run ./cmd/evm %v\n", strings.Join(tc.input, " "))
-		tt.Run("evm-test", tc.input...)
+		// Keep PathDB's informational logs out of the stderr fixture comparison.
+		args := append([]string{"--log.vmodule=triedb/pathdb=2"}, tc.input...)
+		tt.Logf("args: go run ./cmd/evm %v\n", strings.Join(args, " "))
+		tt.Run("evm-test", args...)
 
 		haveStdOut := tt.Output()
 		tt.WaitExit()
