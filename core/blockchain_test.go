@@ -41,6 +41,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/history"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/core/vm/program"
@@ -4190,6 +4191,160 @@ func TestEIP7702(t *testing.T) {
 	)
 	if actual.Cmp(fortyTwo) != 0 {
 		t.Fatalf("addr2 storage wrong: expected %d, got %d", fortyTwo, actual)
+	}
+}
+
+func frameTestEVM(sdb *state.StateDB, baseFee int64, timestamp uint64) *vm.EVM {
+	config := *cfg8037
+	config.BogotaTime = new(uint64)
+	ctx := amsterdamCoreEVM(sdb).Context
+	ctx.BaseFee, ctx.Time = big.NewInt(baseFee), timestamp
+	ctx.Coinbase = common.HexToAddress("0xc01b")
+	return vm.NewEVM(ctx, sdb, &config, vm.Config{})
+}
+
+// frameTestTx prepends the sender's signature proof. The signature hash
+// commits to the proof length, so allocate the full frame before signing.
+func frameTestTx(t *testing.T, frames []types.Frame, feeCap, tip uint64) *types.Transaction {
+	t.Helper()
+	data := make([]byte, params.FrameTxClaimLength+65)
+	copy(data[common.HashLength-common.AddressLength:], senderAddr[:])
+	proof := types.Frame{
+		Mode: types.ModeProof, Target: &params.Secp256k1VerifierAddress,
+		GasLimits: types.Limits{Execution: params.WarmAccountAccessAmsterdam + params.Secp256k1VerifierGas},
+		Value:     new(uint256.Int), Data: data,
+	}
+	ftx := &types.FrameTx{
+		ChainID: uint256.MustFromBig(cfg8037.ChainID), Sender: senderAddr,
+		Frames: append([]types.Frame{proof}, frames...),
+	}
+	maxGas, err := types.FrameTxMaxGas(ftx.Frames, ftx.Sender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ftx.Fees = types.Fees{MaxFee: new(uint256.Int).Mul(uint256.NewInt(feeCap), uint256.NewInt(maxGas)), MaxPriorityFeePerGas: uint256.NewInt(tip)}
+	signer := types.NewBogotaSigner(cfg8037.ChainID)
+	hash := signer.Hash(types.NewTx(ftx))
+	sig, err := crypto.Sign(hash[:], senderKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data[params.FrameTxClaimLength] = sig[64]
+	copy(data[params.FrameTxClaimLength+1:], sig[:64])
+	return types.NewTx(ftx)
+}
+
+func frameTestMessage(t *testing.T, evm *vm.EVM, tx *types.Transaction) *Message {
+	t.Helper()
+	msg, err := TransactionToMessage(tx, types.NewBogotaSigner(cfg8037.ChainID), evm.Context.BaseFee)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return msg
+}
+
+func frameTestVerify() types.Frame {
+	return types.Frame{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int)}
+}
+
+// TestEIP8141 checks parallel import and traced execution of the same block.
+// The frame transaction reserves the whole state gas limit, so charging
+// execution against the same limit would reject it.
+func TestEIP8141(t *testing.T) {
+	var (
+		engine = beacon.New(ethash.NewFaker())
+		aa     = common.HexToAddress("0x000000000000000000000000000000000000aaaa")
+		funds  = new(big.Int).Mul(common.Big1, big.NewInt(params.Ether))
+	)
+	alloc := SystemContractAllocs()
+	alloc[senderAddr] = types.Account{Balance: funds}
+	// The address 0xAAAA sstores 42 into slot 42 and emits an empty log.
+	alloc[aa] = types.Account{Code: program.New().Sstore(0x42, 0x42).Push(0).Push(0).Op(vm.LOG0).Bytes()}
+	gspec := &Genesis{Config: bogotaConfig(), Alloc: alloc, GasLimit: 1_000_000}
+
+	// The proof frame of the sender's signature leads these frames.
+	tx := frameTestTx(t, []types.Frame{
+		{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 100_000}, Value: uint256.NewInt(0)},
+		{Mode: types.ModeSender, Target: &aa, GasLimits: types.Limits{Execution: 300_000, State: gspec.GasLimit}, Value: uint256.NewInt(0)},
+		// Runs out of gas, failing the transaction without undoing the others.
+		{Mode: types.ModeSender, Target: &aa, GasLimits: types.Limits{Execution: 1}, Value: uint256.NewInt(0)},
+	}, 1e10, 2)
+	_, blocks, generated := GenerateChainWithGenesis(gspec, engine, 1, func(i int, b *BlockGen) {
+		// Run the EIP-4788 system call with the zero root set by the chain
+		// maker, so the generated access list matches block processing.
+		b.SetParentBeaconRoot(common.Hash{})
+		b.AddTx(tx)
+	})
+	// The transaction status is derived from the frames, both when the
+	// receipt is produced and when it is read back from the database.
+	if status := generated[0][0].Status; status != types.ReceiptStatusFailed {
+		t.Fatalf("produced receipt status wrong: expected %d, got %d", types.ReceiptStatusFailed, status)
+	}
+	for _, tracer := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tracer=%t", tracer), func(t *testing.T) {
+			var traced int
+			options := DefaultConfig()
+			if tracer {
+				options.VmConfig.Tracer = &tracing.Hooks{OnLog: func(*types.Log) { traced++ }}
+			}
+			chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), gspec, engine, options)
+			if err != nil {
+				t.Fatalf("failed to create tester chain: %v", err)
+			}
+			defer chain.Stop()
+			if !tracer && !chain.useBALExecution(blocks[0], chain.cfg.VmConfig, false) {
+				t.Fatal("block does not take the parallel execution path")
+			}
+			if n, err := chain.InsertChain(blocks); err != nil {
+				t.Fatalf("block %d: failed to insert into chain: %v", n, err)
+			}
+			if tracer && traced != 1 {
+				t.Fatalf("tracer saw %d logs, want 1", traced)
+			}
+			// Verify the SENDER frame executed the storage write.
+			state, _ := chain.State()
+			fortyTwo := common.BytesToHash([]byte{0x42})
+			if actual := state.GetState(aa, fortyTwo); actual.Cmp(fortyTwo) != 0 {
+				t.Fatalf("aa storage wrong: expected %d, got %d", fortyTwo, actual)
+			}
+			// Verify the sender's nonce was incremented by the payment approval.
+			if nonce := state.GetNonce(senderAddr); nonce != 1 {
+				t.Fatalf("sender nonce wrong: expected 1, got %d", nonce)
+			}
+			// Verify the frame transaction receipt.
+			receipts := chain.GetReceiptsByHash(blocks[0].Hash())
+			if len(receipts) != 1 {
+				t.Fatalf("expected 1 receipt, got %d", len(receipts))
+			}
+			receipt := receipts[0]
+			// The payer is charged the gas used and gets the rest of its escrow back.
+			paid := new(big.Int).Mul(receipt.EffectiveGasPrice, new(big.Int).SetUint64(receipt.GasUsed))
+			if balance := state.GetBalance(senderAddr); balance.CmpBig(new(big.Int).Sub(funds, paid)) != 0 {
+				t.Fatalf("sender balance %v, want %v less than %v", balance, paid, funds)
+			}
+			if receipt.Payer == nil || *receipt.Payer != senderAddr {
+				t.Fatalf("receipt payer wrong: expected %v, got %v", senderAddr, receipt.Payer)
+			}
+			if receipt.Status != types.ReceiptStatusFailed {
+				t.Fatalf("stored receipt status wrong: expected %d, got %d", types.ReceiptStatusFailed, receipt.Status)
+			}
+			wantFrames := []uint64{types.ReceiptStatusSuccessful, types.ReceiptStatusSuccessful, types.ReceiptStatusSuccessful, types.ReceiptStatusFailed}
+			wantLogs := []int{0, 0, 1, 0} // Only the successful SENDER frame keeps its log.
+			if len(receipt.FrameReceipts) != len(wantFrames) {
+				t.Fatalf("expected %d frame receipts, got %d", len(wantFrames), len(receipt.FrameReceipts))
+			}
+			for i, frameReceipt := range receipt.FrameReceipts {
+				if frameReceipt.Status != wantFrames[i] {
+					t.Fatalf("frame %d status wrong: expected %d, got %d", i, wantFrames[i], frameReceipt.Status)
+				}
+				if len(frameReceipt.Logs) != wantLogs[i] {
+					t.Fatalf("frame %d has %d logs, want %d", i, len(frameReceipt.Logs), wantLogs[i])
+				}
+			}
+			if log := receipt.FrameReceipts[2].Logs[0]; log.Address != aa {
+				t.Fatalf("SENDER frame log wrong: %v", log)
+			}
+		})
 	}
 }
 
