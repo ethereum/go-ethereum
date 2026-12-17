@@ -2129,11 +2129,7 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, opts 
 		if err != nil {
 			return insertResult{index: it.index}, err
 		}
-		res.stats.reportMetrics()
-		if res.write == nil {
-			// The background writer reports its own commit timings.
-			res.stats.Commit.reportMetrics()
-		}
+		res.stats.reportMetrics(res.write == nil)
 
 		// Log slow block only if a single block is inserted (usually after the
 		// initial sync) to not overwhelm the users.

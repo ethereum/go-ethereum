@@ -139,8 +139,8 @@ func (s *CommitStats) reportMetrics() {
 	blockCommitTimer.Update(s.Total)
 }
 
-// reportMetrics records execution statistics. The writer reports commit timings separately.
-func (s *ExecuteStats) reportMetrics() {
+// reportMetrics records execution statistics and optionally commit timings.
+func (s *ExecuteStats) reportMetrics(includeCommit bool) {
 	var (
 		p = &s.Process
 		v = &s.Validate
@@ -185,6 +185,10 @@ func (s *ExecuteStats) reportMetrics() {
 	storageCacheMissMeter.Mark(s.StateReadCacheStats.StateStats.StorageCacheMiss)
 	codeCacheHitMeter.Mark(s.StateReadCacheStats.CodeStats.CacheHit)
 	codeCacheMissMeter.Mark(s.StateReadCacheStats.CodeStats.CacheMiss)
+
+	if includeCommit {
+		s.Commit.reportMetrics()
+	}
 }
 
 // slowBlockLog represents the JSON structure for slow block logging.
