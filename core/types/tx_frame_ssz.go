@@ -23,7 +23,6 @@ import (
 	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types/frametx"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
@@ -156,10 +155,10 @@ func SplitFrameProofs(frames []Frame) ([]Frame, [][]byte) {
 	return split, proofs
 }
 
-// joinFrameProofs returns the frames with their proofs inline, given the frames
+// JoinFrameProofs returns the frames with their proofs inline, given the frames
 // in their SSZ form, whose proof frames hold a claim and their proof's length,
-// and the proofs of the proof frames in order.
-func joinFrameProofs(frames []Frame, proofs []hexutil.Bytes) ([]Frame, error) {
+// and the proofs of the proof frames in order. It reverses SplitFrameProofs.
+func JoinFrameProofs(frames []Frame, proofs [][]byte) ([]Frame, error) {
 	joined := make([]Frame, len(frames))
 	var n int
 	for i, frame := range frames {

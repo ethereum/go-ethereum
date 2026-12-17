@@ -35,6 +35,7 @@ func (s stTransaction) MarshalJSON() ([]byte, error) {
 		MaxFee               *stBig                `json:"maxFee,omitempty"`
 		NonceKeys            []*stBig              `json:"nonceKeys,omitempty"`
 		Frames               []stFrame             `json:"frames,omitempty"`
+		Proofs               []hexutil.Bytes       `json:"proofs,omitempty"`
 	}
 	var enc stTransaction
 	enc.GasPrice = (*math.HexOrDecimal256)(s.GasPrice)
@@ -65,6 +66,7 @@ func (s stTransaction) MarshalJSON() ([]byte, error) {
 		}
 	}
 	enc.Frames = s.Frames
+	enc.Proofs = s.Proofs
 	return json.Marshal(&enc)
 }
 
@@ -89,6 +91,7 @@ func (s *stTransaction) UnmarshalJSON(input []byte) error {
 		MaxFee               *stBig                `json:"maxFee,omitempty"`
 		NonceKeys            []*stBig              `json:"nonceKeys,omitempty"`
 		Frames               []stFrame             `json:"frames,omitempty"`
+		Proofs               []hexutil.Bytes       `json:"proofs,omitempty"`
 	}
 	var dec stTransaction
 	if err := json.Unmarshal(input, &dec); err != nil {
@@ -153,6 +156,9 @@ func (s *stTransaction) UnmarshalJSON(input []byte) error {
 	}
 	if dec.Frames != nil {
 		s.Frames = dec.Frames
+	}
+	if dec.Proofs != nil {
+		s.Proofs = dec.Proofs
 	}
 	return nil
 }

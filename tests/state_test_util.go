@@ -133,6 +133,10 @@ type stTransaction struct {
 	MaxFee    *big.Int   `json:"maxFee,omitempty"`
 	NonceKeys []*big.Int `json:"nonceKeys,omitempty"`
 	Frames    []stFrame  `json:"frames,omitempty"`
+	// Proofs are the proofs of the proof frames, whose data then holds the
+	// claim and the proof's length (the SSZ form). Without them, a proof
+	// frame's data holds its proof inline.
+	Proofs []hexutil.Bytes `json:"proofs,omitempty"`
 }
 
 type stTransactionMarshaling struct {
@@ -537,6 +541,15 @@ func (tx *stTransaction) toMessage(ps stPostState, baseFee *big.Int, signer type
 				GasLimits: types.Limits{Execution: execution, State: state},
 				Value:     value,
 				Data:      frame.Data,
+			}
+		}
+		if tx.Proofs != nil {
+			proofs := make([][]byte, len(tx.Proofs))
+			for i := range tx.Proofs {
+				proofs[i] = tx.Proofs[i]
+			}
+			if frames, err = types.JoinFrameProofs(frames, proofs); err != nil {
+				return nil, err
 			}
 		}
 		nonceKeys := make([]*uint256.Int, len(tx.NonceKeys))

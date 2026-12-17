@@ -564,7 +564,11 @@ func (tx *Transaction) UnmarshalJSON(input []byte) error {
 			return errors.New("missing required field 'frames' in transaction")
 		}
 		var err error
-		if itx.Frames, err = joinFrameProofs(dec.Frames, dec.Proofs); err != nil {
+		proofs := make([][]byte, len(dec.Proofs))
+		for i := range dec.Proofs {
+			proofs[i] = dec.Proofs[i]
+		}
+		if itx.Frames, err = JoinFrameProofs(dec.Frames, proofs); err != nil {
 			return err
 		}
 		itx.NonceKeys = make([]*uint256.Int, len(dec.NonceKeys))

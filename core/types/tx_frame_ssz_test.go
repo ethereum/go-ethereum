@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -179,5 +180,34 @@ func TestFrameReceiptSSZ(t *testing.T) {
 	Receipts{&dec}.EncodeIndex(0, &decTrieValue)
 	if !bytes.Equal(decTrieValue.Bytes(), want) || len(dec.Logs) != 2 || dec.Status != ReceiptStatusFailed {
 		t.Fatalf("receipt does not round-trip: %+v", dec)
+	}
+}
+
+// TestJoinFrameProofs checks that the SSZ form of frames joins back with its
+// proofs only if they match the proof frames.
+func TestJoinFrameProofs(t *testing.T) {
+	target := common.Address{0x81, 0xa1}
+	frames := []Frame{
+		{Mode: ModeProof, Target: &target, Data: append(common.Hash{1}.Bytes(), make([]byte, 32+3)...)},
+		{Mode: ModeSender, Data: []byte{1}},
+	}
+	split, proofs := SplitFrameProofs(frames)
+	joined, err := JoinFrameProofs(split, proofs)
+	if err != nil || !bytes.Equal(joined[0].Data, frames[0].Data) || !bytes.Equal(joined[1].Data, frames[1].Data) {
+		t.Fatalf("round trip failed: %v", err)
+	}
+	for name, proofs := range map[string][][]byte{
+		"missing proof": nil,
+		"extra proof":   {proofs[0], {}},
+		"longer proof":  {append(bytes.Clone(proofs[0]), 0)},
+	} {
+		if _, err := JoinFrameProofs(split, proofs); err == nil {
+			t.Errorf("%s: joined", name)
+		}
+	}
+	short := slices.Clone(split)
+	short[0].Data = short[0].Data[:64]
+	if _, err := JoinFrameProofs(short, proofs); err == nil {
+		t.Error("proof frame without a length: joined")
 	}
 }
