@@ -24,6 +24,7 @@ import (
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/types/frametx"
 	"github.com/ethereum/go-ethereum/rlp"
 )
 
@@ -79,12 +80,14 @@ func (r *Receipt) encodeForHash(bloomBuf *[6]byte, out *bytes.Buffer) {
 	// A frame receipt is held in the trie as its type byte and SSZ hash tree
 	// root (EIP-8141).
 	if r.TxType == types.FrameTxType {
-		receipt, err := decodeFramePayload(r.Payload)
+		receipt, err := frametx.DecodeReceipt(r.Payload)
 		if err != nil {
 			out.WriteByte(r.TxType) // malformed, the root will not match
 			return
 		}
-		types.Receipts{receipt}.EncodeIndex(0, out)
+		root := receipt.HashTreeRoot()
+		out.WriteByte(r.TxType)
+		out.Write(root[:])
 		return
 	}
 	// For typed receipts, add the tx type.
@@ -188,7 +191,7 @@ func (r *Receipt) decodeFrame(input []byte) (err error) {
 	if len(rest) != 0 {
 		return fmt.Errorf("junk at end of receipt")
 	}
-	if _, err := decodeFramePayload(payload); err != nil {
+	if _, err := frametx.DecodeReceipt(payload); err != nil {
 		return fmt.Errorf("invalid frame receipt: %w", err)
 	}
 	r.Payload = payload
@@ -207,13 +210,17 @@ func decodeFramePayload(payload []byte) (*types.Receipt, error) {
 // frameLogsSize returns the size of the logs of a frame transaction receipt
 // payload, as their RLP list content, the measure used for other receipts.
 func frameLogsSize(payload []byte) (uint64, error) {
-	receipt, err := decodeFramePayload(payload)
+	receipt, err := frametx.DecodeReceipt(payload)
 	if err != nil {
 		return 0, err
 	}
 	var size uint64
 	for _, fr := range receipt.FrameReceipts {
-		enc, err := rlp.EncodeToBytes(fr.Logs)
+		logs := make([]*types.Log, len(fr.Logs))
+		for i, log := range fr.Logs {
+			logs[i] = &types.Log{Address: log.Address, Topics: log.Topics, Data: log.Data}
+		}
+		enc, err := rlp.EncodeToBytes(logs)
 		if err != nil {
 			return 0, err
 		}
