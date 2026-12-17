@@ -17,11 +17,9 @@
 package tests
 
 import (
-	"math/rand"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/rawdb"
 )
 
 func TestBlockchain(t *testing.T) {
@@ -101,30 +99,12 @@ func TestExecutionSpecBlocktests(t *testing.T) {
 }
 
 func execBlockTest(t *testing.T, bt *testMatcher, test *BlockTest) {
-	// Define all the different flag combinations we should run the tests with,
-	// picking only one for short tests.
-	//
-	// Note, witness building and self-testing is always enabled as it's a very
-	// good test to ensure that we don't break it.
-	var (
-		snapshotConf = []bool{false, true}
-		dbschemeConf = []string{rawdb.HashScheme, rawdb.PathScheme}
-	)
-	if testing.Short() {
-		snapshotConf = []bool{snapshotConf[rand.Int()%2]}
-		dbschemeConf = []string{dbschemeConf[rand.Int()%2]}
-	}
-	// The binary tree exists in the path scheme only, without stateless support.
+	// Build and execute a witness for every test supported by the stateless executor.
 	witness := true
 	if config, ok := Forks[test.Network()]; ok && config.PBTTime != nil {
-		dbschemeConf, witness = []string{rawdb.PathScheme}, false
+		witness = false
 	}
-	for _, snapshot := range snapshotConf {
-		for _, dbscheme := range dbschemeConf {
-			if err := bt.checkFailure(t, test.Run(snapshot, dbscheme, witness, nil, RunConfig{}, nil)); err != nil {
-				t.Errorf("test with config {snapshotter:%v, scheme:%v} failed: %v", snapshot, dbscheme, err)
-				return
-			}
-		}
+	if err := bt.checkFailure(t, test.Run(witness, nil, RunConfig{}, nil)); err != nil {
+		t.Error(err)
 	}
 }

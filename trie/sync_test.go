@@ -33,10 +33,10 @@ import (
 )
 
 // makeTestTrie create a sample test trie to test node-wise reconstruction.
-func makeTestTrie(scheme string) (ethdb.Database, *testDb, *StateTrie, map[string][]byte) {
+func makeTestTrie() (ethdb.Database, *testDb, *StateTrie, map[string][]byte) {
 	// Create an empty trie
 	db := rawdb.NewMemoryDatabase()
-	triedb := newTestDatabase(db, scheme)
+	triedb := newTestDatabase(db)
 	trie, _ := NewStateTrie(TrieID(types.EmptyRootHash), triedb)
 
 	// Fill it with some arbitrary data
@@ -58,7 +58,7 @@ func makeTestTrie(scheme string) (ethdb.Database, *testDb, *StateTrie, map[strin
 			trie.MustUpdate(key, val)
 		}
 	}
-	root, nodes := trie.Commit(false)
+	root, nodes := trie.Commit()
 	if err := triedb.Update(root, types.EmptyRootHash, trienode.NewWithNodeSet(nodes)); err != nil {
 		panic(fmt.Errorf("failed to commit db %v", err))
 	}
@@ -72,10 +72,10 @@ func makeTestTrie(scheme string) (ethdb.Database, *testDb, *StateTrie, map[strin
 
 // checkTrieContents cross references a reconstructed trie with an expected data
 // content map.
-func checkTrieContents(t *testing.T, db ethdb.Database, scheme string, root []byte, content map[string][]byte, rawTrie bool) {
+func checkTrieContents(t *testing.T, db ethdb.Database, root []byte, content map[string][]byte, rawTrie bool) {
 	// Check root availability and trie contents
-	ndb := newTestDatabase(db, scheme)
-	if err := checkTrieConsistency(db, scheme, common.BytesToHash(root), rawTrie); err != nil {
+	ndb := newTestDatabase(db)
+	if err := checkTrieConsistency(db, common.BytesToHash(root), rawTrie); err != nil {
 		t.Fatalf("inconsistent trie at %x: %v", root, err)
 	}
 	type reader interface {
@@ -103,8 +103,8 @@ func checkTrieContents(t *testing.T, db ethdb.Database, scheme string, root []by
 }
 
 // checkTrieConsistency checks that all nodes in a trie are indeed present.
-func checkTrieConsistency(db ethdb.Database, scheme string, root common.Hash, rawTrie bool) error {
-	ndb := newTestDatabase(db, scheme)
+func checkTrieConsistency(db ethdb.Database, root common.Hash, rawTrie bool) error {
+	ndb := newTestDatabase(db)
 	var it NodeIterator
 	if rawTrie {
 		trie, err := New(TrieID(root), ndb)
@@ -133,18 +133,13 @@ type trieElement struct {
 
 // Tests that an empty trie is not scheduled for syncing.
 func TestEmptySync(t *testing.T) {
-	dbA := newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
-	dbB := newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
-	dbC := newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.PathScheme)
-	dbD := newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.PathScheme)
-
-	emptyA := NewEmpty(dbA)
-	emptyB, _ := New(TrieID(types.EmptyRootHash), dbB)
-	emptyC := NewEmpty(dbC)
-	emptyD, _ := New(TrieID(types.EmptyRootHash), dbD)
-
-	for i, trie := range []*Trie{emptyA, emptyB, emptyC, emptyD} {
-		sync := NewSync(trie.Hash(), memorydb.New(), nil, []*testDb{dbA, dbB, dbC, dbD}[i].Scheme())
+	db := newTestDatabase(rawdb.NewMemoryDatabase())
+	empty, err := New(TrieID(types.EmptyRootHash), db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, trie := range []*Trie{NewEmpty(db), empty} {
+		sync := NewSync(trie.Hash(), memorydb.New(), nil)
 		if paths, nodes, codes := sync.Missing(1); len(paths) != 0 || len(nodes) != 0 || len(codes) != 0 {
 			t.Errorf("test %d: content requested for empty trie: %v, %v, %v", i, paths, nodes, codes)
 		}
@@ -154,23 +149,22 @@ func TestEmptySync(t *testing.T) {
 // Tests that given a root hash, a trie can sync iteratively on a single thread,
 // requesting retrieval tasks and returning all of them in one go.
 func TestIterativeSync(t *testing.T) {
-	testIterativeSync(t, 1, false, rawdb.HashScheme)
-	testIterativeSync(t, 100, false, rawdb.HashScheme)
-	testIterativeSync(t, 1, true, rawdb.HashScheme)
-	testIterativeSync(t, 100, true, rawdb.HashScheme)
-	testIterativeSync(t, 1, false, rawdb.PathScheme)
-	testIterativeSync(t, 100, false, rawdb.PathScheme)
-	testIterativeSync(t, 1, true, rawdb.PathScheme)
-	testIterativeSync(t, 100, true, rawdb.PathScheme)
+	// Fetch nodes directly, individually and in batches.
+	testIterativeSync(t, 1, false)
+	testIterativeSync(t, 100, false)
+
+	// Fetch the same nodes by walking the trie from the root.
+	testIterativeSync(t, 1, true)
+	testIterativeSync(t, 100, true)
 }
 
-func testIterativeSync(t *testing.T, count int, bypath bool, scheme string) {
+func testIterativeSync(t *testing.T, count int, bypath bool) {
 	// Create a random trie to copy
-	_, srcDb, srcTrie, srcData := makeTestTrie(scheme)
+	_, srcDb, srcTrie, srcData := makeTestTrie()
 
 	// Create a destination trie and sync with the scheduler
 	diskdb := rawdb.NewMemoryDatabase()
-	sched := NewSync(srcTrie.Hash(), diskdb, nil, srcDb.Scheme())
+	sched := NewSync(srcTrie.Hash(), diskdb, nil)
 
 	// The code requests are ignored here since there is no code
 	// at the testing trie.
@@ -229,23 +223,18 @@ func testIterativeSync(t *testing.T, count int, bypath bool, scheme string) {
 		}
 	}
 	// Cross check that the two tries are in sync
-	checkTrieContents(t, diskdb, srcDb.Scheme(), srcTrie.Hash().Bytes(), srcData, false)
+	checkTrieContents(t, diskdb, srcTrie.Hash().Bytes(), srcData, false)
 }
 
 // Tests that the trie scheduler can correctly reconstruct the state even if only
 // partial results are returned, and the others sent only later.
 func TestIterativeDelayedSync(t *testing.T) {
-	testIterativeDelayedSync(t, rawdb.HashScheme)
-	testIterativeDelayedSync(t, rawdb.PathScheme)
-}
-
-func testIterativeDelayedSync(t *testing.T, scheme string) {
 	// Create a random trie to copy
-	_, srcDb, srcTrie, srcData := makeTestTrie(scheme)
+	_, srcDb, srcTrie, srcData := makeTestTrie()
 
 	// Create a destination trie and sync with the scheduler
 	diskdb := rawdb.NewMemoryDatabase()
-	sched := NewSync(srcTrie.Hash(), diskdb, nil, srcDb.Scheme())
+	sched := NewSync(srcTrie.Hash(), diskdb, nil)
 
 	// The code requests are ignored here since there is no code
 	// at the testing trie.
@@ -295,26 +284,27 @@ func testIterativeDelayedSync(t *testing.T, scheme string) {
 		}
 	}
 	// Cross check that the two tries are in sync
-	checkTrieContents(t, diskdb, srcDb.Scheme(), srcTrie.Hash().Bytes(), srcData, false)
+	checkTrieContents(t, diskdb, srcTrie.Hash().Bytes(), srcData, false)
 }
 
 // Tests that given a root hash, a trie can sync iteratively on a single thread,
 // requesting retrieval tasks and returning all of them in one go, however in a
 // random order.
 func TestIterativeRandomSyncIndividual(t *testing.T) {
-	testIterativeRandomSync(t, 1, rawdb.HashScheme)
-	testIterativeRandomSync(t, 100, rawdb.HashScheme)
-	testIterativeRandomSync(t, 1, rawdb.PathScheme)
-	testIterativeRandomSync(t, 100, rawdb.PathScheme)
+	// Deliver one node at a time.
+	testIterativeRandomSync(t, 1)
+
+	// Deliver a shuffled batch.
+	testIterativeRandomSync(t, 100)
 }
 
-func testIterativeRandomSync(t *testing.T, count int, scheme string) {
+func testIterativeRandomSync(t *testing.T, count int) {
 	// Create a random trie to copy
-	_, srcDb, srcTrie, srcData := makeTestTrie(scheme)
+	_, srcDb, srcTrie, srcData := makeTestTrie()
 
 	// Create a destination trie and sync with the scheduler
 	diskdb := rawdb.NewMemoryDatabase()
-	sched := NewSync(srcTrie.Hash(), diskdb, nil, srcDb.Scheme())
+	sched := NewSync(srcTrie.Hash(), diskdb, nil)
 
 	// The code requests are ignored here since there is no code
 	// at the testing trie.
@@ -365,23 +355,18 @@ func testIterativeRandomSync(t *testing.T, count int, scheme string) {
 		}
 	}
 	// Cross check that the two tries are in sync
-	checkTrieContents(t, diskdb, srcDb.Scheme(), srcTrie.Hash().Bytes(), srcData, false)
+	checkTrieContents(t, diskdb, srcTrie.Hash().Bytes(), srcData, false)
 }
 
 // Tests that the trie scheduler can correctly reconstruct the state even if only
 // partial results are returned (Even those randomly), others sent only later.
 func TestIterativeRandomDelayedSync(t *testing.T) {
-	testIterativeRandomDelayedSync(t, rawdb.HashScheme)
-	testIterativeRandomDelayedSync(t, rawdb.PathScheme)
-}
-
-func testIterativeRandomDelayedSync(t *testing.T, scheme string) {
 	// Create a random trie to copy
-	_, srcDb, srcTrie, srcData := makeTestTrie(scheme)
+	_, srcDb, srcTrie, srcData := makeTestTrie()
 
 	// Create a destination trie and sync with the scheduler
 	diskdb := rawdb.NewMemoryDatabase()
-	sched := NewSync(srcTrie.Hash(), diskdb, nil, srcDb.Scheme())
+	sched := NewSync(srcTrie.Hash(), diskdb, nil)
 
 	// The code requests are ignored here since there is no code
 	// at the testing trie.
@@ -437,23 +422,18 @@ func testIterativeRandomDelayedSync(t *testing.T, scheme string) {
 		}
 	}
 	// Cross check that the two tries are in sync
-	checkTrieContents(t, diskdb, srcDb.Scheme(), srcTrie.Hash().Bytes(), srcData, false)
+	checkTrieContents(t, diskdb, srcTrie.Hash().Bytes(), srcData, false)
 }
 
 // Tests that a trie sync will not request nodes multiple times, even if they
 // have such references.
 func TestDuplicateAvoidanceSync(t *testing.T) {
-	testDuplicateAvoidanceSync(t, rawdb.HashScheme)
-	testDuplicateAvoidanceSync(t, rawdb.PathScheme)
-}
-
-func testDuplicateAvoidanceSync(t *testing.T, scheme string) {
 	// Create a random trie to copy
-	_, srcDb, srcTrie, srcData := makeTestTrie(scheme)
+	_, srcDb, srcTrie, srcData := makeTestTrie()
 
 	// Create a destination trie and sync with the scheduler
 	diskdb := rawdb.NewMemoryDatabase()
-	sched := NewSync(srcTrie.Hash(), diskdb, nil, srcDb.Scheme())
+	sched := NewSync(srcTrie.Hash(), diskdb, nil)
 
 	// The code requests are ignored here since there is no code
 	// at the testing trie.
@@ -508,23 +488,18 @@ func testDuplicateAvoidanceSync(t *testing.T, scheme string) {
 		}
 	}
 	// Cross check that the two tries are in sync
-	checkTrieContents(t, diskdb, srcDb.Scheme(), srcTrie.Hash().Bytes(), srcData, false)
+	checkTrieContents(t, diskdb, srcTrie.Hash().Bytes(), srcData, false)
 }
 
 // Tests that at any point in time during a sync, only complete sub-tries are in
 // the database.
-func TestIncompleteSyncHash(t *testing.T) {
-	testIncompleteSync(t, rawdb.HashScheme)
-	testIncompleteSync(t, rawdb.PathScheme)
-}
-
-func testIncompleteSync(t *testing.T, scheme string) {
+func TestIncompleteSync(t *testing.T) {
 	// Create a random trie to copy
-	_, srcDb, srcTrie, _ := makeTestTrie(scheme)
+	_, srcDb, srcTrie, _ := makeTestTrie()
 
 	// Create a destination trie and sync with the scheduler
 	diskdb := rawdb.NewMemoryDatabase()
-	sched := NewSync(srcTrie.Hash(), diskdb, nil, srcDb.Scheme())
+	sched := NewSync(srcTrie.Hash(), diskdb, nil)
 
 	// The code requests are ignored here since there is no code
 	// at the testing trie.
@@ -595,29 +570,24 @@ func testIncompleteSync(t *testing.T, scheme string) {
 		}
 		owner, inner := ResolvePath([]byte(path))
 		nodeHash := addedHashes[i]
-		value := rawdb.ReadTrieNode(diskdb, owner, inner, nodeHash, scheme)
-		rawdb.DeleteTrieNode(diskdb, owner, inner, nodeHash, scheme)
-		if err := checkTrieConsistency(diskdb, srcDb.Scheme(), root, false); err == nil {
+		value := rawdb.ReadTrieNode(diskdb, owner, inner, nodeHash)
+		rawdb.DeleteTrieNode(diskdb, owner, inner)
+		if err := checkTrieConsistency(diskdb, root, false); err == nil {
 			t.Fatalf("trie inconsistency not caught, missing: %x", path)
 		}
-		rawdb.WriteTrieNode(diskdb, owner, inner, nodeHash, value, scheme)
+		rawdb.WriteTrieNode(diskdb, owner, inner, value)
 	}
 }
 
 // Tests that trie nodes get scheduled lexicographically when having the same
 // depth.
 func TestSyncOrdering(t *testing.T) {
-	testSyncOrdering(t, rawdb.HashScheme)
-	testSyncOrdering(t, rawdb.PathScheme)
-}
-
-func testSyncOrdering(t *testing.T, scheme string) {
 	// Create a random trie to copy
-	_, srcDb, srcTrie, srcData := makeTestTrie(scheme)
+	_, srcDb, srcTrie, srcData := makeTestTrie()
 
 	// Create a destination trie and sync with the scheduler, tracking the requests
 	diskdb := rawdb.NewMemoryDatabase()
-	sched := NewSync(srcTrie.Hash(), diskdb, nil, srcDb.Scheme())
+	sched := NewSync(srcTrie.Hash(), diskdb, nil)
 
 	// The code requests are ignored here since there is no code
 	// at the testing trie.
@@ -671,7 +641,7 @@ func testSyncOrdering(t *testing.T, scheme string) {
 		}
 	}
 	// Cross check that the two tries are in sync
-	checkTrieContents(t, diskdb, srcDb.Scheme(), srcTrie.Hash().Bytes(), srcData, false)
+	checkTrieContents(t, diskdb, srcTrie.Hash().Bytes(), srcData, false)
 
 	// Check that the trie nodes have been requested path-ordered
 	for i := 0; i < len(reqs)-1; i++ {
@@ -691,7 +661,7 @@ func syncWith(t *testing.T, root common.Hash, db ethdb.Database, srcDb *testDb) 
 
 func syncWithHookWriter(t *testing.T, root common.Hash, db ethdb.Database, srcDb *testDb, hookWriter ethdb.KeyValueWriter) {
 	// Create a destination trie and sync with the scheduler
-	sched := NewSync(root, db, nil, srcDb.Scheme())
+	sched := NewSync(root, db, nil)
 
 	// The code requests are ignored here since there is no code
 	// at the testing trie.
@@ -747,18 +717,13 @@ func syncWithHookWriter(t *testing.T, root common.Hash, db ethdb.Database, srcDb
 // Tests that the syncing target is keeping moving which may overwrite the stale
 // states synced in the last cycle.
 func TestSyncMovingTarget(t *testing.T) {
-	testSyncMovingTarget(t, rawdb.HashScheme)
-	testSyncMovingTarget(t, rawdb.PathScheme)
-}
-
-func testSyncMovingTarget(t *testing.T, scheme string) {
 	// Create a random trie to copy
-	_, srcDb, srcTrie, srcData := makeTestTrie(scheme)
+	_, srcDb, srcTrie, srcData := makeTestTrie()
 
 	// Create a destination trie and sync with the scheduler
 	diskdb := rawdb.NewMemoryDatabase()
 	syncWith(t, srcTrie.Hash(), diskdb, srcDb)
-	checkTrieContents(t, diskdb, srcDb.Scheme(), srcTrie.Hash().Bytes(), srcData, false)
+	checkTrieContents(t, diskdb, srcTrie.Hash().Bytes(), srcData, false)
 
 	// Push more modifications into the src trie, to see if dest trie can still
 	// sync with it(overwrite stale states)
@@ -771,7 +736,7 @@ func testSyncMovingTarget(t *testing.T, scheme string) {
 		srcTrie.MustUpdate(key, val)
 		diff[string(key)] = val
 	}
-	root, nodes := srcTrie.Commit(false)
+	root, nodes := srcTrie.Commit()
 	if err := srcDb.Update(root, preRoot, trienode.NewWithNodeSet(nodes)); err != nil {
 		panic(err)
 	}
@@ -782,7 +747,7 @@ func testSyncMovingTarget(t *testing.T, scheme string) {
 	srcTrie, _ = NewStateTrie(TrieID(root), srcDb)
 
 	syncWith(t, srcTrie.Hash(), diskdb, srcDb)
-	checkTrieContents(t, diskdb, srcDb.Scheme(), srcTrie.Hash().Bytes(), diff, false)
+	checkTrieContents(t, diskdb, srcTrie.Hash().Bytes(), diff, false)
 
 	// Revert added modifications from the src trie, to see if dest trie can still
 	// sync with it(overwrite reverted states)
@@ -796,7 +761,7 @@ func testSyncMovingTarget(t *testing.T, scheme string) {
 		srcTrie.MustUpdate([]byte(k), val)
 		reverted[k] = val
 	}
-	root, nodes = srcTrie.Commit(false)
+	root, nodes = srcTrie.Commit()
 	if err := srcDb.Update(root, preRoot, trienode.NewWithNodeSet(nodes)); err != nil {
 		panic(err)
 	}
@@ -806,21 +771,22 @@ func testSyncMovingTarget(t *testing.T, scheme string) {
 	srcTrie, _ = NewStateTrie(TrieID(root), srcDb)
 
 	syncWith(t, srcTrie.Hash(), diskdb, srcDb)
-	checkTrieContents(t, diskdb, srcDb.Scheme(), srcTrie.Hash().Bytes(), reverted, false)
+	checkTrieContents(t, diskdb, srcTrie.Hash().Bytes(), reverted, false)
 }
 
 // Tests if state syncer can correctly catch up the pivot move.
 func TestPivotMove(t *testing.T) {
-	testPivotMove(t, rawdb.HashScheme, true)
-	testPivotMove(t, rawdb.HashScheme, false)
-	testPivotMove(t, rawdb.PathScheme, true)
-	testPivotMove(t, rawdb.PathScheme, false)
+	// Small values allow embedded nodes.
+	testPivotMove(t, true)
+
+	// Larger values force independent trie nodes.
+	testPivotMove(t, false)
 }
 
-func testPivotMove(t *testing.T, scheme string, tiny bool) {
+func testPivotMove(t *testing.T, tiny bool) {
 	var (
 		srcDisk    = rawdb.NewMemoryDatabase()
-		srcTrieDB  = newTestDatabase(srcDisk, scheme)
+		srcTrieDB  = newTestDatabase(srcDisk)
 		srcTrie, _ = New(TrieID(types.EmptyRootHash), srcTrieDB)
 
 		deleteFn = func(key []byte, tr *Trie, states map[string][]byte) {
@@ -847,7 +813,7 @@ func testPivotMove(t *testing.T, scheme string, tiny bool) {
 	writeFn([]byte{0x02, 0x34}, nil, srcTrie, stateA)
 	writeFn([]byte{0x13, 0x44}, nil, srcTrie, stateA)
 
-	rootA, nodesA := srcTrie.Commit(false)
+	rootA, nodesA := srcTrie.Commit()
 	if err := srcTrieDB.Update(rootA, types.EmptyRootHash, trienode.NewWithNodeSet(nodesA)); err != nil {
 		panic(err)
 	}
@@ -857,7 +823,7 @@ func testPivotMove(t *testing.T, scheme string, tiny bool) {
 	// Create a destination trie and sync with the scheduler
 	destDisk := rawdb.NewMemoryDatabase()
 	syncWith(t, rootA, destDisk, srcTrieDB)
-	checkTrieContents(t, destDisk, scheme, srcTrie.Hash().Bytes(), stateA, true)
+	checkTrieContents(t, destDisk, srcTrie.Hash().Bytes(), stateA, true)
 
 	// Delete element to collapse trie
 	stateB := maps.Clone(stateA)
@@ -866,7 +832,7 @@ func testPivotMove(t *testing.T, scheme string, tiny bool) {
 	deleteFn([]byte{0x13, 0x44}, srcTrie, stateB)
 	writeFn([]byte{0x01, 0x24}, nil, srcTrie, stateB)
 
-	rootB, nodesB := srcTrie.Commit(false)
+	rootB, nodesB := srcTrie.Commit()
 	if err := srcTrieDB.Update(rootB, rootA, trienode.NewWithNodeSet(nodesB)); err != nil {
 		panic(err)
 	}
@@ -874,7 +840,7 @@ func testPivotMove(t *testing.T, scheme string, tiny bool) {
 		panic(err)
 	}
 	syncWith(t, rootB, destDisk, srcTrieDB)
-	checkTrieContents(t, destDisk, scheme, srcTrie.Hash().Bytes(), stateB, true)
+	checkTrieContents(t, destDisk, srcTrie.Hash().Bytes(), stateB, true)
 
 	// Add elements to expand trie
 	stateC := maps.Clone(stateB)
@@ -884,7 +850,7 @@ func testPivotMove(t *testing.T, scheme string, tiny bool) {
 	writeFn([]byte{0x02, 0x34}, nil, srcTrie, stateC)
 	writeFn([]byte{0x13, 0x44}, nil, srcTrie, stateC)
 
-	rootC, nodesC := srcTrie.Commit(false)
+	rootC, nodesC := srcTrie.Commit()
 	if err := srcTrieDB.Update(rootC, rootB, trienode.NewWithNodeSet(nodesC)); err != nil {
 		panic(err)
 	}
@@ -892,12 +858,7 @@ func testPivotMove(t *testing.T, scheme string, tiny bool) {
 		panic(err)
 	}
 	syncWith(t, rootC, destDisk, srcTrieDB)
-	checkTrieContents(t, destDisk, scheme, srcTrie.Hash().Bytes(), stateC, true)
-}
-
-func TestSyncAbort(t *testing.T) {
-	testSyncAbort(t, rawdb.PathScheme)
-	testSyncAbort(t, rawdb.HashScheme)
+	checkTrieContents(t, destDisk, srcTrie.Hash().Bytes(), stateC, true)
 }
 
 type hookWriter struct {
@@ -918,10 +879,10 @@ func (w *hookWriter) Delete(key []byte) error {
 	return w.db.Delete(key)
 }
 
-func testSyncAbort(t *testing.T, scheme string) {
+func TestSyncAbort(t *testing.T) {
 	var (
 		srcDisk    = rawdb.NewMemoryDatabase()
-		srcTrieDB  = newTestDatabase(srcDisk, scheme)
+		srcTrieDB  = newTestDatabase(srcDisk)
 		srcTrie, _ = New(TrieID(types.EmptyRootHash), srcTrieDB)
 
 		deleteFn = func(key []byte, tr *Trie, states map[string][]byte) {
@@ -946,7 +907,7 @@ func testSyncAbort(t *testing.T, scheme string) {
 	}
 	writeFn(key, val, srcTrie, stateA)
 
-	rootA, nodesA := srcTrie.Commit(false)
+	rootA, nodesA := srcTrie.Commit()
 	if err := srcTrieDB.Update(rootA, types.EmptyRootHash, trienode.NewWithNodeSet(nodesA)); err != nil {
 		panic(err)
 	}
@@ -956,14 +917,14 @@ func testSyncAbort(t *testing.T, scheme string) {
 	// Create a destination trie and sync with the scheduler
 	destDisk := rawdb.NewMemoryDatabase()
 	syncWith(t, rootA, destDisk, srcTrieDB)
-	checkTrieContents(t, destDisk, scheme, srcTrie.Hash().Bytes(), stateA, true)
+	checkTrieContents(t, destDisk, srcTrie.Hash().Bytes(), stateA, true)
 
 	// Delete the element from the trie
 	stateB := maps.Clone(stateA)
 	srcTrie, _ = New(TrieID(rootA), srcTrieDB)
 	deleteFn(key, srcTrie, stateB)
 
-	rootB, nodesB := srcTrie.Commit(false)
+	rootB, nodesB := srcTrie.Commit()
 	if err := srcTrieDB.Update(rootB, rootA, trienode.NewWithNodeSet(nodesB)); err != nil {
 		panic(err)
 	}
@@ -975,9 +936,6 @@ func testSyncAbort(t *testing.T, scheme string) {
 	// fix #28595, the original old root node will still be left in database
 	// which breaks the next healing cycle.
 	syncWithHookWriter(t, rootB, destDisk, srcTrieDB, &hookWriter{db: destDisk, filter: func(key []byte, value []byte) bool {
-		if scheme == rawdb.HashScheme {
-			return false
-		}
 		if len(value) == 0 {
 			return false
 		}
@@ -990,7 +948,7 @@ func testSyncAbort(t *testing.T, scheme string) {
 	srcTrie, _ = New(TrieID(rootB), srcTrieDB)
 
 	writeFn(key, val, srcTrie, stateC)
-	rootC, nodesC := srcTrie.Commit(false)
+	rootC, nodesC := srcTrie.Commit()
 	if err := srcTrieDB.Update(rootC, rootB, trienode.NewWithNodeSet(nodesC)); err != nil {
 		panic(err)
 	}
@@ -998,5 +956,5 @@ func testSyncAbort(t *testing.T, scheme string) {
 		panic(err)
 	}
 	syncWith(t, rootC, destDisk, srcTrieDB)
-	checkTrieContents(t, destDisk, scheme, srcTrie.Hash().Bytes(), stateC, true)
+	checkTrieContents(t, destDisk, srcTrie.Hash().Bytes(), stateC, true)
 }

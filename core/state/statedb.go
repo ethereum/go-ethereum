@@ -370,6 +370,31 @@ func (s *StateDB) GetStorageRoot(addr common.Address) common.Hash {
 	return common.Hash{}
 }
 
+// OpenStorageTrie returns a copy of the account's storage trie including
+// changes from finalized transactions, or nil for missing or empty storage.
+// Path lookups must use the original state root, even after transaction replay.
+func (s *StateDB) OpenStorageTrie(addr common.Address) (Trie, error) {
+	if s.db.Type() == TypePBT {
+		return nil, errors.New("PBT has no per-account storage trie")
+	}
+	obj := s.getStateObject(addr)
+	if obj == nil {
+		return nil, s.Error()
+	}
+	if obj.Root() == types.EmptyRootHash && len(obj.uncommittedStorage) == 0 {
+		return nil, nil
+	}
+	// Keep the copy independent of the live prefetcher and execution counters.
+	cpy := obj.deepCopy(&StateDB{
+		db:           s.db,
+		originalRoot: s.originalRoot,
+	})
+	if _, err := cpy.updateTrie(); err != nil {
+		return nil, err
+	}
+	return cpy.getTrie()
+}
+
 // TxIndex returns the current transaction index set by SetTxContext.
 func (s *StateDB) TxIndex() int {
 	return s.txIndex
@@ -1423,7 +1448,7 @@ func (s *StateDB) commit(rules params.Rules, blockNumber uint64) (*StateUpdate, 
 	// code didn't anticipate for.
 	workers.Go(func() error {
 		// Write the account trie changes, measuring the amount of wasted time
-		_, set := s.trie.Commit(true)
+		_, set := s.trie.Commit()
 		if err := merge(set); err != nil {
 			return err
 		}

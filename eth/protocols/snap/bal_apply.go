@@ -92,11 +92,9 @@ func (s *syncerV2) isStorageFetched(accountHash, storageHash common.Hash) bool {
 	return true // The account belongs to a completed account range.
 }
 
-// rawNodeDatabase serves trie nodes out of the key-value store the sync writes
-// to, in whichever scheme they were generated.
+// rawNodeDatabase serves trie nodes from the key-value store used by the syncer.
 type rawNodeDatabase struct {
-	db     ethdb.KeyValueReader
-	scheme string
+	db ethdb.KeyValueReader
 }
 
 // NodeReader implements database.NodeDatabase. The state root is ignored, the
@@ -107,7 +105,7 @@ func (r *rawNodeDatabase) NodeReader(common.Hash) (database.NodeReader, error) {
 
 // Node implements database.NodeReader.
 func (r *rawNodeDatabase) Node(owner common.Hash, path []byte, hash common.Hash) ([]byte, error) {
-	return rawdb.ReadTrieNode(r.db, owner, path, hash, r.scheme), nil
+	return rawdb.ReadTrieNode(r.db, owner, path, hash), nil
 }
 
 // stateTrie is the persistent trie in the disk.
@@ -120,10 +118,7 @@ type stateTrie struct {
 
 // openStateTrie opens the account trie at the given parent root.
 func (s *syncerV2) openStateTrie(root common.Hash, batch ethdb.KeyValueWriter) (*stateTrie, error) {
-	db := &rawNodeDatabase{
-		db:     s.db,
-		scheme: s.scheme,
-	}
+	db := &rawNodeDatabase{db: s.db}
 	tr, err := trie.New(trie.StateTrieID(root), db)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open account trie at %x: %w", root, err)
@@ -147,19 +142,15 @@ func (t *stateTrie) openStorage(owner common.Hash, root common.Hash) (*trie.Trie
 
 // commit hashes the trie and stages its dirty nodes into the batch.
 func (t *stateTrie) commit(tr *trie.Trie) common.Hash {
-	root, nodes := tr.Commit(false)
+	root, nodes := tr.Commit()
 	if nodes == nil {
 		return root
 	}
 	for path, n := range nodes.Nodes {
 		if n.IsDeleted() {
-			// Deleted nodes are only removed in the path scheme, hash scheme nodes
-			// are content addressed and never removed anywhere else either.
-			if t.db.scheme == rawdb.PathScheme {
-				rawdb.DeleteTrieNode(t.batch, nodes.Owner, []byte(path), common.Hash{}, t.db.scheme)
-			}
+			rawdb.DeleteTrieNode(t.batch, nodes.Owner, []byte(path))
 		} else {
-			rawdb.WriteTrieNode(t.batch, nodes.Owner, []byte(path), n.Hash, n.Blob, t.db.scheme)
+			rawdb.WriteTrieNode(t.batch, nodes.Owner, []byte(path), n.Blob)
 		}
 	}
 	return root

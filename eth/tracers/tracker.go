@@ -21,16 +21,13 @@ import (
 	"sync"
 )
 
-// stateTracker is an auxiliary tool used to cache the release functions of all
-// used trace states, and to determine whether the creation of trace state needs
-// to be paused in case there are too many states waiting for tracing.
+// stateTracker bounds the span of blocks being traced concurrently.
 type stateTracker struct {
-	limit    int                // Maximum number of states allowed waiting for tracing
-	oldest   uint64             // The number of the oldest state which is still using for trace
-	used     []bool             // List of flags indicating whether the trace state has been used up
-	releases []StateReleaseFunc // List of trace state release functions waiting to be called
-	cond     *sync.Cond
-	lock     *sync.RWMutex
+	limit  int    // Maximum number of states allowed waiting for tracing
+	oldest uint64 // The number of the oldest state which is still using for trace
+	used   []bool // List of flags indicating whether the trace state has been used up
+	cond   *sync.Cond
+	lock   *sync.RWMutex
 }
 
 // newStateTracker initializes the tracker with provided state limits and
@@ -46,9 +43,8 @@ func newStateTracker(limit int, oldest uint64) *stateTracker {
 	}
 }
 
-// releaseState marks the state specified by the number as released and caches
-// the corresponding release functions internally.
-func (t *stateTracker) releaseState(number uint64, release StateReleaseFunc) {
+// releaseState marks the trace of a parent state as complete.
+func (t *stateTracker) releaseState(number uint64) {
 	t.lock.Lock()
 	defer t.lock.Unlock()
 
@@ -77,18 +73,6 @@ func (t *stateTracker) releaseState(number uint64, release StateReleaseFunc) {
 		// Fire the signal to all waiters that oldest marker is updated.
 		t.cond.Broadcast()
 	}
-	t.releases = append(t.releases, release)
-}
-
-// callReleases invokes all cached release functions.
-func (t *stateTracker) callReleases() {
-	t.lock.Lock()
-	defer t.lock.Unlock()
-
-	for _, release := range t.releases {
-		release()
-	}
-	t.releases = t.releases[:0]
 }
 
 // wait blocks until the accumulated trace states are less than the limit.

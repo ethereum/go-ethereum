@@ -39,7 +39,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/eth/gasprice"
-	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/internal/ethapi"
@@ -72,15 +71,11 @@ func (b *EthAPIBackend) SetHead(number uint64) error {
 	if pivot := rawdb.ReadLastPivotNumber(b.eth.ChainDb()); pivot != nil && number < *pivot {
 		return fmt.Errorf("rewind target %d is before the snap-sync pivot %d", number, *pivot)
 	}
-	// In path mode the deepest reachable state is bounded by the amount of state
-	// histories retained. If the reverse diffs for the target have already been
-	// pruned, its state is no longer recoverable.
+	// The rewind target must be live or recoverable from retained reverse diffs.
 	bc := b.eth.blockchain
-	if bc.TrieDB().Scheme() == rawdb.PathScheme {
-		if header := bc.GetHeaderByNumber(number); header != nil {
-			if !bc.HasState(header.Root) && !bc.StateRecoverable(header.Root) {
-				return errors.New("rewind target is not recoverable")
-			}
+	if header := bc.GetHeaderByNumber(number); header != nil {
+		if !bc.HasState(header.Root) && !bc.StateRecoverable(header.Root) {
+			return errors.New("rewind target is not recoverable")
 		}
 	}
 	b.eth.handler.downloader.Cancel()
@@ -308,7 +303,6 @@ func (b *EthAPIBackend) HistoryRetention() ethapi.HistoryRetention {
 		StateHistory:     cfg.StateHistory,
 		TrienodeHistory:  cfg.TrienodeHistory,
 		StateArchive:     cfg.NoPruning,
-		StateScheme:      b.eth.blockchain.TrieDB().Scheme(),
 	}
 }
 
@@ -529,11 +523,11 @@ func (b *EthAPIBackend) CurrentHeader() *types.Header {
 	return b.eth.blockchain.CurrentHeader()
 }
 
-func (b *EthAPIBackend) StateAtBlock(ctx context.Context, block *types.Block, base *state.StateDB, readOnly bool, preferDisk bool) (*state.StateDB, tracers.StateReleaseFunc, error) {
-	return b.eth.stateAtBlock(ctx, block, base, readOnly, preferDisk)
+func (b *EthAPIBackend) StateAtBlock(ctx context.Context, block *types.Block) (*state.StateDB, error) {
+	return b.eth.stateAtBlock(ctx, block)
 }
 
-func (b *EthAPIBackend) StateAtTransaction(ctx context.Context, block *types.Block, txIndex int) (*types.Transaction, vm.BlockContext, *state.StateDB, tracers.StateReleaseFunc, error) {
+func (b *EthAPIBackend) StateAtTransaction(ctx context.Context, block *types.Block, txIndex int) (*types.Transaction, vm.BlockContext, *state.StateDB, error) {
 	return b.eth.stateAtTransaction(ctx, block, txIndex)
 }
 

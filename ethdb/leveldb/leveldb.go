@@ -338,9 +338,6 @@ func (db *Database) SyncKeyValue() error {
 	//
 	// In LevelDB, writes are blocked until the data is written to the WAL, meaning
 	// recent writes won't be lost unless a power failure or system crash occurs.
-	// Additionally, LevelDB is no longer the default database engine and is likely
-	// only used by hash-mode archive nodes. Given this, the durability guarantees
-	// without explicit sync are acceptable in the context of LevelDB.
 	return nil
 }
 

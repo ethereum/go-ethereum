@@ -33,7 +33,6 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
-	"github.com/ethereum/go-ethereum/core/state/snapshot"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
@@ -43,7 +42,6 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/triedb"
-	"github.com/ethereum/go-ethereum/triedb/hashdb"
 	"github.com/ethereum/go-ethereum/triedb/pathdb"
 	"github.com/holiman/uint256"
 )
@@ -219,9 +217,10 @@ func (t *StateTest) checkError(subtest StateSubtest, err error) error {
 	return nil
 }
 
-// Run executes a specific subtest and verifies the post-state and logs
-func (t *StateTest) Run(subtest StateSubtest, vmconfig vm.Config, snapshotter bool, scheme string, postCheck func(err error, st *StateTestState)) (result error) {
-	st, root, _, err := t.RunNoVerify(subtest, vmconfig, snapshotter, scheme)
+// Run executes a subtest and verifies the post-state and logs. Disabling the
+// snapshotter forces MPT reads through the trie instead of the flat state.
+func (t *StateTest) Run(subtest StateSubtest, vmconfig vm.Config, snapshotter bool, postCheck func(err error, st *StateTestState)) (result error) {
+	st, root, _, err := t.RunNoVerify(subtest, vmconfig, snapshotter)
 	// Invoke the callback at the end of function for further analysis.
 	defer func() {
 		postCheck(result, &st)
@@ -269,7 +268,7 @@ func (t *StateTest) Run(subtest StateSubtest, vmconfig vm.Config, snapshotter bo
 
 // RunNoVerify runs a specific subtest and returns the statedb and post-state root.
 // Remember to call state.Close after verifying the test result!
-func (t *StateTest) RunNoVerify(subtest StateSubtest, vmconfig vm.Config, snapshotter bool, scheme string) (st StateTestState, root common.Hash, gasUsed uint64, err error) {
+func (t *StateTest) RunNoVerify(subtest StateSubtest, vmconfig vm.Config, snapshotter bool) (st StateTestState, root common.Hash, gasUsed uint64, err error) {
 	config, eips, err := GetChainConfig(subtest.Fork)
 	if err != nil {
 		return st, common.Hash{}, 0, UnsupportedForkError{subtest.Fork}
@@ -282,10 +281,16 @@ func (t *StateTest) RunNoVerify(subtest StateSubtest, vmconfig vm.Config, snapsh
 	isMerge := config.IsLondon(new(big.Int)) && t.json.Env.Random != nil
 	rules := config.Rules(block.Number(), isMerge, block.Time())
 	pbt := config.IsPBT(block.Number(), block.Time())
-	if pbt {
-		scheme = rawdb.PathScheme
-	}
-	st = makePreState(rawdb.NewMemoryDatabase(), t.json.Pre, snapshotter, scheme, pbt)
+	st = makePreState(rawdb.NewMemoryDatabase(), t.json.Pre, &triedb.Config{
+		Preimages: true,
+		IsPBT:     pbt,
+		PathDB: &pathdb.Config{
+			SnapshotNoBuild:   !snapshotter && !pbt,
+			NoAsyncGeneration: true,
+			NoAsyncFlush:      true,
+			TrienodeHistory:   -1,
+		},
+	})
 
 	var baseFee *big.Int
 	if config.IsLondon(new(big.Int)) {
@@ -526,27 +531,20 @@ func vmTestBlockHash(n uint64) common.Hash {
 
 // StateTestState groups all the state database objects together for use in tests.
 type StateTestState struct {
-	StateDB   *state.StateDB
-	TrieDB    *triedb.Database
-	Snapshots *snapshot.Tree
+	StateDB *state.StateDB
+	TrieDB  *triedb.Database
 }
 
 // MakePreState creates a state containing the given allocation.
-func MakePreState(db ethdb.Database, accounts types.GenesisAlloc, snapshotter bool, scheme string) StateTestState {
-	return makePreState(db, accounts, snapshotter, scheme, false)
+func MakePreState(db ethdb.Database, accounts types.GenesisAlloc) StateTestState {
+	return makePreState(db, accounts, &triedb.Config{Preimages: true})
 }
 
-func makePreState(db ethdb.Database, accounts types.GenesisAlloc, snapshotter bool, scheme string, pbt bool) StateTestState {
-	tconf := &triedb.Config{Preimages: true, IsPBT: pbt}
-	if scheme == rawdb.HashScheme {
-		tconf.HashDB = hashdb.Defaults
-	} else {
-		tconf.PathDB = pathdb.Defaults
-	}
+func makePreState(db ethdb.Database, accounts types.GenesisAlloc, tconf *triedb.Config) StateTestState {
 	triedb := triedb.NewDatabase(db, tconf)
 	sdb := state.NewDatabase(triedb, nil)
 	root := types.EmptyRootHash
-	if pbt {
+	if tconf.IsPBT {
 		root = types.EmptyBinaryHash
 	}
 	statedb, _ := state.New(root, sdb)
@@ -562,22 +560,17 @@ func makePreState(db ethdb.Database, accounts types.GenesisAlloc, snapshotter bo
 	// Materialising the alloc is not a fork-governed state transition.
 	root, _ = statedb.Commit(params.Rules{}, 0)
 
-	// If snapshot is requested, initialize the snapshotter and use it in state.
-	var snaps *snapshot.Tree
-	if snapshotter && scheme == rawdb.HashScheme {
-		snapconfig := snapshot.Config{
-			CacheSize:  1,
-			Recovery:   false,
-			NoBuild:    false,
-			AsyncBuild: false,
+	// Flush the diff without a snapshot to exercise reads from the trie.
+	if tconf.PathDB != nil && tconf.PathDB.SnapshotNoBuild && root != types.EmptyRootHash {
+		if err := triedb.Commit(root, false); err != nil {
+			panic(err)
 		}
-		snaps, _ = snapshot.New(snapconfig, db, triedb, root)
-	}
-	if !pbt {
-		sdb = state.NewMPTDatabase(triedb, nil).WithSnapshot(snaps)
 	}
 	statedb, _ = state.New(root, sdb)
-	return StateTestState{statedb, triedb, snaps}
+	return StateTestState{
+		StateDB: statedb,
+		TrieDB:  triedb,
+	}
 }
 
 // Close should be called when the state is no longer needed, ie. after running the test.
@@ -585,12 +578,6 @@ func (st *StateTestState) Close() {
 	if st.TrieDB != nil {
 		st.TrieDB.Close()
 		st.TrieDB = nil
-	}
-	if st.Snapshots != nil {
-		// Need to call Disable here to quit the snapshot generator goroutine.
-		st.Snapshots.Disable()
-		st.Snapshots.Release()
-		st.Snapshots = nil
 	}
 }
 

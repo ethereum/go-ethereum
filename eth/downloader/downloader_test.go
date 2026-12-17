@@ -647,8 +647,8 @@ func TestCanonicalSynchronisationSnapV2(t *testing.T) {
 	if pivot := rawdb.ReadLastPivotNumber(tester.db); pivot != nil {
 		t.Fatalf("unexpected pivot marker while waiting for a pivot: %d", *pivot)
 	}
-	if rawdb.ReadSnapshotDisabled(tester.db) {
-		t.Fatal("state sync disabled the snapshot while waiting for a pivot")
+	if rawdb.ReadSnapSyncStatusFlag(tester.db) == rawdb.StateSyncRunning {
+		t.Fatal("state sync disabled the trie database while waiting for a pivot")
 	}
 
 	// Extending the head by one block moves the pivot to the first Amsterdam block.

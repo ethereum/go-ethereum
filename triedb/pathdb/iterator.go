@@ -24,14 +24,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/ethdb"
-	"github.com/ethereum/go-ethereum/triedb/internal"
-)
-
-// Type aliases for the iterator interfaces defined in triedb/internal.
-type (
-	Iterator        = internal.Iterator
-	AccountIterator = internal.AccountIterator
-	StorageIterator = internal.StorageIterator
+	"github.com/ethereum/go-ethereum/triedb/database"
 )
 
 type (
@@ -58,7 +51,7 @@ type diffAccountIterator struct {
 }
 
 // newDiffAccountIterator creates an account iterator over the given state set.
-func newDiffAccountIterator(seek common.Hash, accountList []common.Hash, fn loadAccount) AccountIterator {
+func newDiffAccountIterator(seek common.Hash, accountList []common.Hash, fn loadAccount) database.AccountIterator {
 	// Seek out the requested starting account
 	index := sort.Search(len(accountList), func(i int) bool {
 		return bytes.Compare(seek[:], accountList[i][:]) <= 0
@@ -132,7 +125,7 @@ type diskAccountIterator struct {
 }
 
 // newDiskAccountIterator creates an account iterator over the persistent state.
-func newDiskAccountIterator(db ethdb.KeyValueStore, seek common.Hash) AccountIterator {
+func newDiskAccountIterator(db ethdb.KeyValueStore, seek common.Hash) database.AccountIterator {
 	pos := common.TrimRightZeroes(seek[:])
 	return &diskAccountIterator{
 		it: db.NewIterator(rawdb.SnapshotAccountPrefix, pos),
@@ -202,7 +195,7 @@ type diffStorageIterator struct {
 }
 
 // newDiffStorageIterator creates a storage iterator over a single diff layer.
-func newDiffStorageIterator(account common.Hash, seek common.Hash, storageList []common.Hash, fn loadStorage) StorageIterator {
+func newDiffStorageIterator(account common.Hash, seek common.Hash, storageList []common.Hash, fn loadStorage) database.StorageIterator {
 	index := sort.Search(len(storageList), func(i int) bool {
 		return bytes.Compare(seek[:], storageList[i][:]) <= 0
 	})
@@ -277,7 +270,7 @@ type diskStorageIterator struct {
 }
 
 // newDiskStorageIterator creates a storage iterator over the persistent state.
-func newDiskStorageIterator(db ethdb.KeyValueStore, account common.Hash, seek common.Hash) StorageIterator {
+func newDiskStorageIterator(db ethdb.KeyValueStore, account common.Hash, seek common.Hash) database.StorageIterator {
 	pos := common.TrimRightZeroes(seek[:])
 	return &diskStorageIterator{
 		account: account,

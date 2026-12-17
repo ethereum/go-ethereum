@@ -115,9 +115,9 @@ func testCallTracer(tracerName string, dirPath string, t *testing.T) {
 			var (
 				signer  = types.MakeSigner(test.Genesis.Config, new(big.Int).SetUint64(uint64(test.Context.Number)), uint64(test.Context.Time))
 				context = test.Context.toBlockContext(test.Genesis)
-				st      = tests.MakePreState(rawdb.NewMemoryDatabase(), test.Genesis.Alloc, false, rawdb.HashScheme)
+				st      = tests.MakePreState(rawdb.NewMemoryDatabase(), test.Genesis.Alloc)
 			)
-			st.Close()
+			defer st.Close()
 
 			tracer, err := tracers.DefaultDirectory.New(tracerName, new(tracers.Context), test.TracerConfig, test.Genesis.Config)
 			if err != nil {
@@ -209,7 +209,7 @@ func benchTracer(tracerName string, test *callTracerTest, b *testing.B) {
 	if err != nil {
 		b.Fatalf("failed to prepare transaction for tracing: %v", err)
 	}
-	state := tests.MakePreState(rawdb.NewMemoryDatabase(), test.Genesis.Alloc, false, rawdb.HashScheme)
+	state := tests.MakePreState(rawdb.NewMemoryDatabase(), test.Genesis.Alloc)
 	defer state.Close()
 
 	b.ReportAllocs()
@@ -352,7 +352,7 @@ func TestInternals(t *testing.T) {
 					origin: types.Account{
 						Balance: big.NewInt(500000000000000),
 					},
-				}, false, rawdb.HashScheme)
+				})
 			defer st.Close()
 
 			logState := vm.StateDB(st.StateDB)
@@ -422,7 +422,7 @@ func TestCallTracerGasDimensionsAmsterdam(t *testing.T) {
 		{nil, `{"from":"0x71562b71999873db5b286df957af199ec94617f7","gas":"0x40000","gasUsed":"0x31f38","to":"0x00000000000000000000000000000000000c0ffe","input":"0x","value":"0x1","regularGasUsed":"0x5208","stateGasUsed":"0x2cd30","gasRefund":"0x0","stateGasReservoir":"0x0","type":"CALL"}`},
 		{bytes.Repeat([]byte{0xff}, 64), `{"from":"0x71562b71999873db5b286df957af199ec94617f7","gas":"0x40000","gasUsed":"0x32338","to":"0x00000000000000000000000000000000000c0ffe","input":"0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","value":"0x1","regularGasUsed":"0x6208","stateGasUsed":"0x2cd30","gasRefund":"0x0","stateGasReservoir":"0x0","type":"CALL"}`},
 	} {
-		st := tests.MakePreState(rawdb.NewMemoryDatabase(), types.GenesisAlloc{origin: {Balance: big.NewInt(params.Ether)}}, false, rawdb.HashScheme)
+		st := tests.MakePreState(rawdb.NewMemoryDatabase(), types.GenesisAlloc{origin: {Balance: big.NewInt(params.Ether)}})
 		tracer, err := tracers.DefaultDirectory.New("callTracer", new(tracers.Context), nil, &config)
 		if err != nil {
 			t.Fatalf("failed to create call tracer: %v", err)

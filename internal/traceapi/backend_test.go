@@ -30,7 +30,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
-	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
@@ -61,7 +60,6 @@ func newTestBackend(t *testing.T, n int, gspec *core.Genesis, generator func(i i
 	options := &core.BlockChainConfig{
 		TrieCleanLimit: 256,
 		TrieDirtyLimit: 256,
-		TrieTimeLimit:  5 * time.Minute,
 		SnapshotLimit:  0,
 		ArchiveMode:    true, // Archive mode
 	}
@@ -132,22 +130,22 @@ func (b *testBackend) Pending() (*types.Block, types.Receipts, *state.StateDB) {
 	return nil, nil, nil
 }
 
-func (b *testBackend) StateAtBlock(ctx context.Context, block *types.Block, base *state.StateDB, readOnly bool, preferDisk bool) (*state.StateDB, tracers.StateReleaseFunc, error) {
+func (b *testBackend) StateAtBlock(ctx context.Context, block *types.Block) (*state.StateDB, error) {
 	statedb, err := b.chain.StateAt(block.Root(), block.Number(), block.Time())
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", database.ErrStateUnavailable, err)
+		return nil, fmt.Errorf("%w: %v", database.ErrStateUnavailable, err)
 	}
-	return statedb, func() {}, nil
+	return statedb, nil
 }
 
-func (b *testBackend) StateAtTransaction(ctx context.Context, block *types.Block, txIndex int) (*types.Transaction, vm.BlockContext, *state.StateDB, tracers.StateReleaseFunc, error) {
+func (b *testBackend) StateAtTransaction(ctx context.Context, block *types.Block, txIndex int) (*types.Transaction, vm.BlockContext, *state.StateDB, error) {
 	parent := b.chain.GetBlock(block.ParentHash(), block.NumberU64()-1)
 	if parent == nil {
-		return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("%w: parent %#x not found", database.ErrStateUnavailable, block.ParentHash())
+		return nil, vm.BlockContext{}, nil, fmt.Errorf("%w: parent %#x not found", database.ErrStateUnavailable, block.ParentHash())
 	}
-	statedb, release, err := b.StateAtBlock(ctx, parent, nil, true, false)
+	statedb, err := b.StateAtBlock(ctx, parent)
 	if err != nil {
-		return nil, vm.BlockContext{}, nil, nil, err
+		return nil, vm.BlockContext{}, nil, err
 	}
 	vmctx := core.NewEVMBlockContext(block.Header(), b.chain, nil)
 	evm := vm.NewEVM(vmctx, statedb, b.chainConfig, vm.Config{})
@@ -156,22 +154,22 @@ func (b *testBackend) StateAtTransaction(ctx context.Context, block *types.Block
 	signer := types.MakeSigner(b.chainConfig, block.Number(), block.Time())
 	for idx, tx := range block.Transactions() {
 		if idx == txIndex {
-			return tx, vmctx, statedb, release, nil
+			return tx, vmctx, statedb, nil
 		}
 		msg, err := core.TransactionToMessage(tx, signer, block.BaseFee())
 		if err != nil {
-			return nil, vm.BlockContext{}, nil, nil, err
+			return nil, vm.BlockContext{}, nil, err
 		}
 		statedb.SetTxContext(tx.Hash(), idx, uint32(idx+1))
 		if _, err := core.ApplyMessage(evm, msg, nil); err != nil {
-			return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction %#x failed: %w", tx.Hash(), err)
+			return nil, vm.BlockContext{}, nil, fmt.Errorf("transaction %#x failed: %w", tx.Hash(), err)
 		}
 		statedb.Finalise(evm.GetRules())
 	}
 	if txIndex == 0 {
-		return nil, vmctx, statedb, release, nil
+		return nil, vmctx, statedb, nil
 	}
-	return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction index %d out of range for block %#x", txIndex, block.Hash())
+	return nil, vm.BlockContext{}, nil, fmt.Errorf("transaction index %d out of range for block %#x", txIndex, block.Hash())
 }
 
 func (b *testBackend) RPCEVMTimeout() time.Duration {

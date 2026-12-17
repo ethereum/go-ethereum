@@ -37,7 +37,6 @@ import (
 	"github.com/ethereum/go-ethereum/internal/era/onedb"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/trie"
-	"github.com/ethereum/go-ethereum/triedb"
 )
 
 var (
@@ -67,7 +66,7 @@ func TestHistoryImportAndExport(t *testing.T) {
 			)
 
 			// Generate chain.
-			db, blocks, _ := core.GenerateChainWithGenesis(genesis, ethash.NewFaker(), int(count), func(i int, g *core.BlockGen) {
+			_, blocks, _ := core.GenerateChainWithGenesis(genesis, ethash.NewFaker(), int(count), func(i int, g *core.BlockGen) {
 				if i == 0 {
 					return
 				}
@@ -89,10 +88,11 @@ func TestHistoryImportAndExport(t *testing.T) {
 			})
 
 			// Initialize BlockChain.
-			chain, err := core.NewBlockChain(db, genesis, ethash.NewFaker(), nil)
+			chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), genesis, ethash.NewFaker(), nil)
 			if err != nil {
 				t.Fatalf("unable to initialize chain: %v", err)
 			}
+			defer chain.Stop()
 			if _, err := chain.InsertChain(blocks); err != nil {
 				t.Fatalf("error inserting chain: %v", err)
 			}
@@ -181,11 +181,11 @@ func TestHistoryImportAndExport(t *testing.T) {
 				db2.Close()
 			})
 
-			genesis.MustCommit(db2, triedb.NewDatabase(db2, triedb.HashDefaults))
 			imported, err := core.NewBlockChain(db2, genesis, ethash.NewFaker(), nil)
 			if err != nil {
 				t.Fatalf("unable to initialize chain: %v", err)
 			}
+			defer imported.Stop()
 			if err := ImportHistory(imported, dir, "mainnet", tt.from); err != nil {
 				t.Fatalf("failed to import chain: %v", err)
 			}

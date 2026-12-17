@@ -75,7 +75,6 @@ type FilterMaps struct {
 	closeCh        chan struct{}
 	closeWg        sync.WaitGroup
 	history        uint64
-	hashScheme     bool // use hashdb-safe delete range method
 	exportFileName string
 	Params
 
@@ -226,10 +225,6 @@ type Config struct {
 	// This option enables the checkpoint JSON file generator.
 	// If set, the given file will be updated with checkpoint information.
 	ExportFileName string
-
-	// expect trie nodes of hash based state scheme in the filtermaps key range;
-	// use safe iterator based implementation of DeleteRange that skips them
-	HashScheme bool
 }
 
 // NewFilterMaps creates a new FilterMaps and starts the indexer.
@@ -250,7 +245,6 @@ func NewFilterMaps(db ethdb.KeyValueStore, initView *ChainView, historyCutoff, f
 		blockProcessingCh: make(chan bool, 1),
 		history:           config.History,
 		disabled:          config.Disabled,
-		hashScheme:        config.HashScheme,
 		disabledCh:        make(chan struct{}),
 		exportFileName:    config.ExportFileName,
 		Params:            params,
@@ -456,14 +450,14 @@ func (f *FilterMaps) removeBloomBits() {
 // safeDeleteWithLogs is a wrapper for a function that performs a safe range
 // delete operation using rawdb.SafeDeleteRange. It emits log messages if the
 // process takes long enough to call the stop callback.
-func (f *FilterMaps) safeDeleteWithLogs(deleteFn func(db ethdb.KeyValueStore, hashScheme bool, stopCb func(bool) bool) error, action string, stopCb func() bool) error {
+func (f *FilterMaps) safeDeleteWithLogs(deleteFn func(db ethdb.KeyValueStore, stopCb func() bool) error, action string, stopCb func() bool) error {
 	var (
 		start          = time.Now()
 		logPrinted     bool
 		lastLogPrinted = start
 	)
-	switch err := deleteFn(f.db, f.hashScheme, func(deleted bool) bool {
-		if deleted && (!logPrinted || time.Since(lastLogPrinted) > time.Second*10) {
+	switch err := deleteFn(f.db, func() bool {
+		if !logPrinted || time.Since(lastLogPrinted) > time.Second*10 {
 			log.Info(action+" in progress...", "elapsed", common.PrettyDuration(time.Since(start)))
 			logPrinted, lastLogPrinted = true, time.Now()
 		}
@@ -851,24 +845,24 @@ func (f *FilterMaps) deleteTailEpoch(epoch uint32) (bool, error) {
 		return false, errors.New("invalid tail epoch number")
 	}
 	// remove index data
-	deleteFn := func(db ethdb.KeyValueStore, hashScheme bool, stopCb func(bool) bool) error {
+	deleteFn := func(db ethdb.KeyValueStore, stopCb func() bool) error {
 		first := f.mapRowIndex(firstMap, 0)
 		count := f.mapRowIndex(firstMap+f.mapsPerEpoch, 0) - first
-		if err := rawdb.DeleteFilterMapRows(f.db, common.NewRange(first, count), hashScheme, stopCb); err != nil {
+		if err := rawdb.DeleteFilterMapRows(f.db, common.NewRange(first, count), stopCb); err != nil {
 			return err
 		}
 		for mapIndex := firstMap; mapIndex < firstMap+f.mapsPerEpoch; mapIndex++ {
 			f.filterMapCache.Remove(mapIndex)
 		}
 		delMapRange := common.NewRange(firstMap, f.mapsPerEpoch-1) // keep last entry
-		if err := rawdb.DeleteFilterMapLastBlocks(f.db, delMapRange, hashScheme, stopCb); err != nil {
+		if err := rawdb.DeleteFilterMapLastBlocks(f.db, delMapRange, stopCb); err != nil {
 			return err
 		}
 		for mapIndex := firstMap; mapIndex < firstMap+f.mapsPerEpoch-1; mapIndex++ {
 			f.lastBlockCache.Remove(mapIndex)
 		}
 		delBlockRange := common.NewRange(firstBlock, lastBlock-firstBlock) // keep last entry
-		if err := rawdb.DeleteBlockLvPointers(f.db, delBlockRange, hashScheme, stopCb); err != nil {
+		if err := rawdb.DeleteBlockLvPointers(f.db, delBlockRange, stopCb); err != nil {
 			return err
 		}
 		for blockNumber := firstBlock; blockNumber < lastBlock; blockNumber++ {

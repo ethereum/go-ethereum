@@ -201,20 +201,18 @@ func TestBlockTagNotFound(t *testing.T) {
 }
 
 func TestStateAtBlockUnavailable(t *testing.T) {
-	for _, scheme := range []string{rawdb.HashScheme, rawdb.PathScheme} {
-		db := rawdb.NewMemoryDatabase()
-		chain, err := core.NewBlockChain(db, gspec, beacon.New(ethash.NewFaker()), core.DefaultConfig().WithStateScheme(scheme))
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(chain.Stop)
-		b := &EthAPIBackend{eth: &Ethereum{blockchain: chain, chainDb: db}}
+	db := rawdb.NewMemoryDatabase()
+	chain, err := core.NewBlockChain(db, gspec, beacon.New(ethash.NewFaker()), core.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(chain.Stop)
+	b := &EthAPIBackend{eth: &Ethereum{blockchain: chain, chainDb: db}}
 
-		// Neither the state of this block nor its parent is known.
-		block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(1), ParentHash: common.Hash{1}, Root: common.Hash{2}})
-		if _, _, err := b.StateAtBlock(context.Background(), block, nil, true, false); !errors.Is(err, database.ErrStateUnavailable) {
-			t.Errorf("%s: have %v, want %v", scheme, err, database.ErrStateUnavailable)
-		}
+	// Neither the state of this block nor its parent is known.
+	block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(1), ParentHash: common.Hash{1}, Root: common.Hash{2}})
+	if _, err := b.StateAtBlock(context.Background(), block); !errors.Is(err, database.ErrStateUnavailable) {
+		t.Errorf("have %v, want %v", err, database.ErrStateUnavailable)
 	}
 }
 
@@ -244,10 +242,11 @@ func TestBlobBaseFeeNextBlock(t *testing.T) {
 
 	// Assemble the block that will be built on top of the head and read the blob
 	// base fee the consensus rules assign to it.
-	db, blocks, _ := core.GenerateChainWithGenesis(genesis, engine, 1, nil)
+	_, blocks, _ := core.GenerateChainWithGenesis(genesis, engine, 1, nil)
 	if len(blocks) != 1 {
 		t.Fatalf("generated %d blocks", len(blocks))
 	}
+	db := rawdb.NewMemoryDatabase()
 	chain, err := core.NewBlockChain(db, genesis, engine, nil)
 	if err != nil {
 		t.Fatal(err)

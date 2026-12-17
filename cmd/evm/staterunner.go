@@ -25,7 +25,6 @@ import (
 	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/internal/flags"
 	"github.com/ethereum/go-ethereum/params"
@@ -130,7 +129,7 @@ func runStateTest(ctx *cli.Context, fname string) ([]testResult, error) {
 			}
 			// Run the test and aggregate the result
 			result := &testResult{Name: key, Fork: st.Fork, Pass: true}
-			test.Run(st, cfg, false, rawdb.HashScheme, func(err error, state *tests.StateTestState) {
+			test.Run(st, cfg, true, func(err error, state *tests.StateTestState) {
 				var root common.Hash
 				if state.StateDB != nil {
 					root = state.StateDB.IntermediateRoot(params.Rules{})
@@ -144,7 +143,8 @@ func runStateTest(ctx *cli.Context, fname string) ([]testResult, error) {
 				// Collect bench stats if requested.
 				if ctx.Bool(BenchFlag.Name) {
 					_, stats, _ := timedExec(true, func() ([]byte, uint64, error) {
-						_, _, gasUsed, _ := test.RunNoVerify(st, cfg, false, rawdb.HashScheme)
+						statedb, _, gasUsed, _ := test.RunNoVerify(st, cfg, true)
+						statedb.Close()
 						return nil, gasUsed, nil
 					})
 					result.Stats = &stats

@@ -15,8 +15,7 @@
 // along with the go-ethereum library. If not, see <http://www.gnu.org/licenses/>.
 
 // Package internal contains shared trie generation utilities used by both
-// triedb and triedb/pathdb. All code is ported from
-// core/state/snapshot/conversion.go (with exported names) unless noted.
+// triedb and triedb/pathdb.
 package internal
 
 import (
@@ -35,52 +34,12 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/trie"
+	"github.com/ethereum/go-ethereum/triedb/database"
 )
 
 // ErrCancelled is returned by GenerateTrieRoot when the cancel channel is
 // closed mid-run.
 var ErrCancelled = errors.New("cancelled")
-
-// Iterator is an iterator to step over all the accounts or the specific
-// storage in a snapshot which may or may not be composed of multiple layers.
-type Iterator interface {
-	// Next steps the iterator forward one element, returning false if exhausted,
-	// or an error if iteration failed for some reason (e.g. root being iterated
-	// becomes stale and garbage collected).
-	Next() bool
-
-	// Error returns any failure that occurred during iteration, which might have
-	// caused a premature iteration exit (e.g. snapshot stack becoming stale).
-	Error() error
-
-	// Hash returns the hash of the account or storage slot the iterator is
-	// currently at.
-	Hash() common.Hash
-
-	// Release releases associated resources. Release should always succeed and
-	// can be called multiple times without causing error.
-	Release()
-}
-
-// AccountIterator is an iterator to step over all the accounts in a snapshot,
-// which may or may not be composed of multiple layers.
-type AccountIterator interface {
-	Iterator
-
-	// Account returns the RLP encoded slim account the iterator is currently at.
-	// An error will be returned if the iterator becomes invalid
-	Account() []byte
-}
-
-// StorageIterator is an iterator to step over the specific storage in a snapshot,
-// which may or may not be composed of multiple layers.
-type StorageIterator interface {
-	Iterator
-
-	// Slot returns the storage slot the iterator is currently at. An error will
-	// be returned if the iterator becomes invalid
-	Slot() []byte
-}
 
 // TrieKV represents a trie key-value pair.
 type TrieKV struct {
@@ -91,7 +50,7 @@ type TrieKV struct {
 type (
 	// TrieGeneratorFn is the interface of trie generation which can
 	// be implemented by different trie algorithm.
-	TrieGeneratorFn func(db ethdb.KeyValueWriter, scheme string, owner common.Hash, in chan (TrieKV), out chan (common.Hash))
+	TrieGeneratorFn func(db ethdb.KeyValueWriter, owner common.Hash, in chan (TrieKV), out chan (common.Hash))
 
 	// LeafCallbackFn is the callback invoked at the leaves of the trie,
 	// returns the subtrie root with the specified subtrie identifier.
@@ -233,7 +192,7 @@ func RunReport(stats *GenerateStats, stop chan bool) {
 // GenerateTrieRoot generates the trie hash based on the snapshot iterator.
 // It can be used for generating account trie, storage trie or even the
 // whole state which connects the accounts and the corresponding storages.
-func GenerateTrieRoot(db ethdb.KeyValueWriter, scheme string, it Iterator, account common.Hash, generatorFn TrieGeneratorFn, leafCallback LeafCallbackFn, stats *GenerateStats, report bool, cancel <-chan struct{}) (common.Hash, error) {
+func GenerateTrieRoot(db ethdb.KeyValueWriter, it database.Iterator, account common.Hash, generatorFn TrieGeneratorFn, leafCallback LeafCallbackFn, stats *GenerateStats, report bool, cancel <-chan struct{}) (common.Hash, error) {
 	var (
 		in      = make(chan TrieKV)         // chan to pass leaves
 		out     = make(chan common.Hash, 1) // chan to collect result
@@ -244,7 +203,7 @@ func GenerateTrieRoot(db ethdb.KeyValueWriter, scheme string, it Iterator, accou
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		generatorFn(db, scheme, account, in, out)
+		generatorFn(db, account, in, out)
 	}()
 	// Spin up a go-routine for progress logging
 	if report && stats != nil {
@@ -298,7 +257,7 @@ func GenerateTrieRoot(db ethdb.KeyValueWriter, scheme string, it Iterator, accou
 				fullData []byte
 			)
 			if leafCallback == nil {
-				fullData, err = types.FullAccountRLP(it.(AccountIterator).Account())
+				fullData, err = types.FullAccountRLP(it.(database.AccountIterator).Account())
 				if err != nil {
 					return stop(err)
 				}
@@ -316,7 +275,7 @@ func GenerateTrieRoot(db ethdb.KeyValueWriter, scheme string, it Iterator, accou
 					return stop(err)
 				}
 				// Fetch the next account and process it concurrently
-				account, err := types.FullAccount(it.(AccountIterator).Account())
+				account, err := types.FullAccount(it.(database.AccountIterator).Account())
 				if err != nil {
 					return stop(err)
 				}
@@ -339,7 +298,7 @@ func GenerateTrieRoot(db ethdb.KeyValueWriter, scheme string, it Iterator, accou
 			}
 			leaf = TrieKV{it.Hash(), fullData}
 		} else {
-			leaf = TrieKV{it.Hash(), common.CopyBytes(it.(StorageIterator).Slot())}
+			leaf = TrieKV{it.Hash(), common.CopyBytes(it.(database.StorageIterator).Slot())}
 		}
 		// Escape on cancel so we don't deadlock if the generator goroutine is slow
 		// and the caller gave up.
@@ -373,11 +332,11 @@ func GenerateTrieRoot(db ethdb.KeyValueWriter, scheme string, it Iterator, accou
 
 // StackTrieGenerate is the trie generation function that creates a StackTrie
 // and persists nodes via rawdb.WriteTrieNode.
-func StackTrieGenerate(db ethdb.KeyValueWriter, scheme string, owner common.Hash, in chan TrieKV, out chan common.Hash) {
+func StackTrieGenerate(db ethdb.KeyValueWriter, owner common.Hash, in chan TrieKV, out chan common.Hash) {
 	var onTrieNode trie.OnTrieNode
 	if db != nil {
 		onTrieNode = func(path []byte, hash common.Hash, blob []byte) {
-			rawdb.WriteTrieNode(db, owner, path, hash, blob, scheme)
+			rawdb.WriteTrieNode(db, owner, path, blob)
 		}
 	}
 	t := trie.NewStackTrie(onTrieNode)

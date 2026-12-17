@@ -469,17 +469,12 @@ func noProofStorageRequestHandlerV2(t *testPeerV2, requestId uint64, root common
 // the remote side does not do any follow-up requests
 func TestSyncBloatedProofV2(t *testing.T) {
 	t.Parallel()
-	testSyncBloatedProofV2(t, rawdb.HashScheme)
-	testSyncBloatedProofV2(t, rawdb.PathScheme)
-}
-
-func testSyncBloatedProofV2(t *testing.T, scheme string) {
 	var (
 		once   sync.Once
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	nodeScheme, sourceAccountTrie, elems := makeAccountTrieNoStorage(100, scheme)
+	sourceAccountTrie, elems := makeAccountTrieNoStorage(t, 100)
 	source := newTestPeerV2("source", t, term)
 	source.accountTrie = sourceAccountTrie.Copy()
 	source.accountValues = elems
@@ -523,15 +518,15 @@ func testSyncBloatedProofV2(t *testing.T, scheme string) {
 		}
 		return nil
 	}
-	syncer := setupSyncerV2(nodeScheme, source)
+	syncer := setupSyncerV2(source)
 	if err := syncer.Sync(mkPivot(0, sourceAccountTrie.Hash()), cancel); err == nil {
 		t.Fatal("No error returned from incomplete/cancelled sync")
 	}
 }
 
-func setupSyncerV2(scheme string, peers ...*testPeerV2) *syncerV2 {
+func setupSyncerV2(peers ...*testPeerV2) *syncerV2 {
 	stateDb := rawdb.NewMemoryDatabase()
-	syncer := newSyncerV2(stateDb, scheme)
+	syncer := newSyncerV2(stateDb)
 	for _, peer := range peers {
 		syncer.Register(peer)
 		peer.remote = syncer
@@ -569,17 +564,12 @@ func makeAccessListHeaders(bals map[common.Hash]rlp.RawValue) map[common.Hash]*t
 // TestSyncV2 tests a basic sync with one peer
 func TestSyncV2(t *testing.T) {
 	t.Parallel()
-	testSyncV2(t, rawdb.HashScheme)
-	testSyncV2(t, rawdb.PathScheme)
-}
-
-func testSyncV2(t *testing.T, scheme string) {
 	var (
 		once   sync.Once
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	nodeScheme, sourceAccountTrie, elems := makeAccountTrieNoStorage(100, scheme)
+	sourceAccountTrie, elems := makeAccountTrieNoStorage(t, 100)
 
 	mkSource := func(name string) *testPeerV2 {
 		source := newTestPeerV2(name, t, term)
@@ -587,12 +577,12 @@ func testSyncV2(t *testing.T, scheme string) {
 		source.accountValues = elems
 		return source
 	}
-	syncer := setupSyncerV2(nodeScheme, mkSource("source"))
+	syncer := setupSyncerV2(mkSource("source"))
 	if err := syncer.Sync(mkPivot(0, sourceAccountTrie.Hash()), cancel); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
-	verifyTrie(scheme, syncer.db, sourceAccountTrie.Hash(), t)
-	verifyAdoptedSyncedState(scheme, syncer.db, sourceAccountTrie.Hash(), elems, t)
+	verifyTrie(syncer.db, sourceAccountTrie.Hash(), t)
+	verifyAdoptedSyncedState(syncer.db, sourceAccountTrie.Hash(), elems, t)
 }
 
 // TestSyncV2FullAccountRangeNoProof tests sync against a peer that omits the proof for the
@@ -600,18 +590,13 @@ func testSyncV2(t *testing.T, scheme string) {
 func TestSyncV2FullAccountRangeNoProof(t *testing.T) {
 	t.Parallel()
 
-	testSyncV2FullAccountRangeNoProof(t, rawdb.HashScheme)
-	testSyncV2FullAccountRangeNoProof(t, rawdb.PathScheme)
-}
-
-func testSyncV2FullAccountRangeNoProof(t *testing.T, scheme string) {
 	var (
 		once   sync.Once
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
 	// key32(i) puts i in the top key byte, so keys 1..15 sit below the first chunk.
-	nodeScheme, sourceAccountTrie, elems := makeAccountTrieNoStorage(15, scheme)
+	sourceAccountTrie, elems := makeAccountTrieNoStorage(t, 15)
 
 	mkSource := func(name string) *testPeerV2 {
 		source := newTestPeerV2(name, t, term)
@@ -620,12 +605,12 @@ func testSyncV2FullAccountRangeNoProof(t *testing.T, scheme string) {
 		source.accountRequestV2Handler = fullAccountRangeRequestHandlerV2
 		return source
 	}
-	syncer := setupSyncerV2(nodeScheme, mkSource("source"))
+	syncer := setupSyncerV2(mkSource("source"))
 	if err := syncer.Sync(mkPivot(0, sourceAccountTrie.Hash()), cancel); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
-	verifyTrie(scheme, syncer.db, sourceAccountTrie.Hash(), t)
-	verifyAdoptedSyncedState(scheme, syncer.db, sourceAccountTrie.Hash(), elems, t)
+	verifyTrie(syncer.db, sourceAccountTrie.Hash(), t)
+	verifyAdoptedSyncedState(syncer.db, sourceAccountTrie.Hash(), elems, t)
 }
 
 // TestSyncV2AccountRangeNoProofNonZeroOrigin tests sync against a peer that omits the proof
@@ -633,17 +618,12 @@ func testSyncV2FullAccountRangeNoProof(t *testing.T, scheme string) {
 func TestSyncV2AccountRangeNoProofNonZeroOrigin(t *testing.T) {
 	t.Parallel()
 
-	testSyncV2AccountRangeNoProofNonZeroOrigin(t, rawdb.HashScheme)
-	testSyncV2AccountRangeNoProofNonZeroOrigin(t, rawdb.PathScheme)
-}
-
-func testSyncV2AccountRangeNoProofNonZeroOrigin(t *testing.T, scheme string) {
 	var (
 		once   sync.Once
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	nodeScheme, sourceAccountTrie, elems := makeAccountTrieNoStorage(100, scheme)
+	sourceAccountTrie, elems := makeAccountTrieNoStorage(t, 100)
 
 	var delivered, rejected atomic.Bool
 
@@ -658,7 +638,7 @@ func testSyncV2AccountRangeNoProofNonZeroOrigin(t *testing.T, scheme string) {
 		rejected.Store(t.remote.OnAccounts(t, id, keys, vals, nil) != nil)
 		return nil
 	}
-	syncer := setupSyncerV2(nodeScheme, source)
+	syncer := setupSyncerV2(source)
 	done := checkStall(t, term)
 	if err := syncer.Sync(mkPivot(0, sourceAccountTrie.Hash()), cancel); err != nil {
 		t.Fatalf("sync failed: %v", err)
@@ -671,8 +651,8 @@ func testSyncV2AccountRangeNoProofNonZeroOrigin(t *testing.T, scheme string) {
 	if !rejected.Load() {
 		t.Fatal("proof-less account range with a non-zero origin was accepted")
 	}
-	verifyTrie(scheme, syncer.db, sourceAccountTrie.Hash(), t)
-	verifyAdoptedSyncedState(scheme, syncer.db, sourceAccountTrie.Hash(), elems, t)
+	verifyTrie(syncer.db, sourceAccountTrie.Hash(), t)
+	verifyAdoptedSyncedState(syncer.db, sourceAccountTrie.Hash(), elems, t)
 }
 
 // TestSyncV2FrozenPivot checks the pivot freeze signal around the sync
@@ -682,23 +662,18 @@ func testSyncV2AccountRangeNoProofNonZeroOrigin(t *testing.T, scheme string) {
 // locally, as well as after a state reset.
 func TestSyncV2FrozenPivot(t *testing.T) {
 	t.Parallel()
-	testSyncV2FrozenPivot(t, rawdb.HashScheme)
-	testSyncV2FrozenPivot(t, rawdb.PathScheme)
-}
-
-func testSyncV2FrozenPivot(t *testing.T, scheme string) {
 	var (
 		once   sync.Once
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	nodeScheme, sourceAccountTrie, elems := makeAccountTrieNoStorage(100, scheme)
+	sourceAccountTrie, elems := makeAccountTrieNoStorage(t, 100)
 
 	source := newTestPeerV2("source", t, term)
 	source.accountTrie = sourceAccountTrie.Copy()
 	source.accountValues = elems
 
-	syncer := setupSyncerV2(nodeScheme, source)
+	syncer := setupSyncerV2(source)
 	pivot := mkPivot(0, sourceAccountTrie.Hash())
 
 	// The handler runs while account ranges are still being served, so it
@@ -726,7 +701,7 @@ func testSyncV2FrozenPivot(t *testing.T, scheme string) {
 	// journal, before any Sync call, so a restart doesn't lose it.
 	syncer.setPhase(phaseGenerate)
 	syncer.saveSyncStatus()
-	restarted := newSyncerV2(syncer.db, nodeScheme)
+	restarted := newSyncerV2(syncer.db)
 	if frozen := restarted.FrozenPivot(); frozen == nil || frozen.Hash() != pivot.Hash() {
 		t.Fatal("pivot not frozen at the journaled header during trie generation")
 	}
@@ -735,7 +710,7 @@ func testSyncV2FrozenPivot(t *testing.T, scheme string) {
 		t.Fatal("pivot still frozen after state reset")
 	}
 	// The reset deletes the journal, so a restarted instance is unfrozen too.
-	if restarted := newSyncerV2(syncer.db, nodeScheme); restarted.FrozenPivot() != nil {
+	if restarted := newSyncerV2(syncer.db); restarted.FrozenPivot() != nil {
 		t.Fatal("pivot still frozen after restart following a state reset")
 	}
 }
@@ -744,12 +719,9 @@ func testSyncV2FrozenPivot(t *testing.T, scheme string) {
 // after a real sync, opening a fresh triedb and calling AdoptSyncedState must
 // (a) succeed and (b) leave flat-state reads serving immediately, with no
 // background regeneration gating them.
-func verifyAdoptedSyncedState(scheme string, db ethdb.KeyValueStore, root common.Hash, elems []*kv, t *testing.T) {
+func verifyAdoptedSyncedState(db ethdb.KeyValueStore, root common.Hash, elems []*kv, t *testing.T) {
 	t.Helper()
-	if scheme != rawdb.PathScheme {
-		return
-	}
-	tdb := triedb.NewDatabase(rawdb.NewDatabase(db), newDbConfig(scheme))
+	tdb := triedb.NewDatabase(rawdb.NewDatabase(db), newDbConfig())
 	defer tdb.Close()
 
 	if err := tdb.AdoptSyncedState(root); err != nil {
@@ -778,17 +750,12 @@ func verifyAdoptedSyncedState(scheme string, db ethdb.KeyValueStore, root common
 // panic within the prover
 func TestSyncTinyTriePanicV2(t *testing.T) {
 	t.Parallel()
-	testSyncTinyTriePanicV2(t, rawdb.HashScheme)
-	testSyncTinyTriePanicV2(t, rawdb.PathScheme)
-}
-
-func testSyncTinyTriePanicV2(t *testing.T, scheme string) {
 	var (
 		once   sync.Once
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	nodeScheme, sourceAccountTrie, elems := makeAccountTrieNoStorage(1, scheme)
+	sourceAccountTrie, elems := makeAccountTrieNoStorage(t, 1)
 
 	mkSource := func(name string) *testPeerV2 {
 		source := newTestPeerV2(name, t, term)
@@ -796,29 +763,24 @@ func testSyncTinyTriePanicV2(t *testing.T, scheme string) {
 		source.accountValues = elems
 		return source
 	}
-	syncer := setupSyncerV2(nodeScheme, mkSource("source"))
+	syncer := setupSyncerV2(mkSource("source"))
 	done := checkStall(t, term)
 	if err := syncer.Sync(mkPivot(0, sourceAccountTrie.Hash()), cancel); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	close(done)
-	verifyTrie(scheme, syncer.db, sourceAccountTrie.Hash(), t)
+	verifyTrie(syncer.db, sourceAccountTrie.Hash(), t)
 }
 
 // TestMultiSyncV2 tests a basic sync with multiple peers
 func TestMultiSyncV2(t *testing.T) {
 	t.Parallel()
-	testMultiSyncV2(t, rawdb.HashScheme)
-	testMultiSyncV2(t, rawdb.PathScheme)
-}
-
-func testMultiSyncV2(t *testing.T, scheme string) {
 	var (
 		once   sync.Once
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	nodeScheme, sourceAccountTrie, elems := makeAccountTrieNoStorage(100, scheme)
+	sourceAccountTrie, elems := makeAccountTrieNoStorage(t, 100)
 
 	mkSource := func(name string) *testPeerV2 {
 		source := newTestPeerV2(name, t, term)
@@ -826,29 +788,24 @@ func testMultiSyncV2(t *testing.T, scheme string) {
 		source.accountValues = elems
 		return source
 	}
-	syncer := setupSyncerV2(nodeScheme, mkSource("sourceA"), mkSource("sourceB"))
+	syncer := setupSyncerV2(mkSource("sourceA"), mkSource("sourceB"))
 	done := checkStall(t, term)
 	if err := syncer.Sync(mkPivot(0, sourceAccountTrie.Hash()), cancel); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	close(done)
-	verifyTrie(scheme, syncer.db, sourceAccountTrie.Hash(), t)
+	verifyTrie(syncer.db, sourceAccountTrie.Hash(), t)
 }
 
 // TestSyncWithStorageV2 tests  basic sync using accounts + storage + code
 func TestSyncWithStorageV2(t *testing.T) {
 	t.Parallel()
-	testSyncWithStorageV2(t, rawdb.HashScheme)
-	testSyncWithStorageV2(t, rawdb.PathScheme)
-}
-
-func testSyncWithStorageV2(t *testing.T, scheme string) {
 	var (
 		once   sync.Once
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	sourceAccountTrie, elems, storageTries, storageElems := makeAccountTrieWithStorage(scheme, 3, 3000, true, false, false)
+	sourceAccountTrie, elems, storageTries, storageElems := makeAccountTrieWithStorage(t, 3, 3000, true, false, false)
 
 	mkSource := func(name string) *testPeerV2 {
 		source := newTestPeerV2(name, t, term)
@@ -858,29 +815,24 @@ func testSyncWithStorageV2(t *testing.T, scheme string) {
 		source.storageValues = storageElems
 		return source
 	}
-	syncer := setupSyncerV2(scheme, mkSource("sourceA"))
+	syncer := setupSyncerV2(mkSource("sourceA"))
 	done := checkStall(t, term)
 	if err := syncer.Sync(mkPivot(0, sourceAccountTrie.Hash()), cancel); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	close(done)
-	verifyTrie(scheme, syncer.db, sourceAccountTrie.Hash(), t)
+	verifyTrie(syncer.db, sourceAccountTrie.Hash(), t)
 }
 
 // TestMultiSyncManyUselessV2 contains one good peer, and many which doesn't return anything valuable at all
 func TestMultiSyncManyUselessV2(t *testing.T) {
 	t.Parallel()
-	testMultiSyncManyUselessV2(t, rawdb.HashScheme)
-	testMultiSyncManyUselessV2(t, rawdb.PathScheme)
-}
-
-func testMultiSyncManyUselessV2(t *testing.T, scheme string) {
 	var (
 		once   sync.Once
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	sourceAccountTrie, elems, storageTries, storageElems := makeAccountTrieWithStorage(scheme, 100, 300, true, false, false)
+	sourceAccountTrie, elems, storageTries, storageElems := makeAccountTrieWithStorage(t, 100, 300, true, false, false)
 
 	mkSource := func(name string, noAccount, noStorage bool) *testPeerV2 {
 		source := newTestPeerV2(name, t, term)
@@ -897,7 +849,7 @@ func testMultiSyncManyUselessV2(t *testing.T, scheme string) {
 		return source
 	}
 	syncer := setupSyncerV2(
-		scheme,
+
 		mkSource("full", true, true),
 		mkSource("noAccounts", false, true),
 		mkSource("noStorage", true, false),
@@ -907,23 +859,18 @@ func testMultiSyncManyUselessV2(t *testing.T, scheme string) {
 		t.Fatalf("sync failed: %v", err)
 	}
 	close(done)
-	verifyTrie(scheme, syncer.db, sourceAccountTrie.Hash(), t)
+	verifyTrie(syncer.db, sourceAccountTrie.Hash(), t)
 }
 
 // TestMultiSyncManyUselessWithLowTimeoutV2 contains one good peer, and many which doesn't return anything valuable at all
 func TestMultiSyncManyUselessWithLowTimeoutV2(t *testing.T) {
 	t.Parallel()
-	testMultiSyncManyUselessWithLowTimeoutV2(t, rawdb.HashScheme)
-	testMultiSyncManyUselessWithLowTimeoutV2(t, rawdb.PathScheme)
-}
-
-func testMultiSyncManyUselessWithLowTimeoutV2(t *testing.T, scheme string) {
 	var (
 		once   sync.Once
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	sourceAccountTrie, elems, storageTries, storageElems := makeAccountTrieWithStorage(scheme, 100, 300, true, false, false)
+	sourceAccountTrie, elems, storageTries, storageElems := makeAccountTrieWithStorage(t, 100, 300, true, false, false)
 
 	mkSource := func(name string, noAccount, noStorage bool) *testPeerV2 {
 		source := newTestPeerV2(name, t, term)
@@ -940,7 +887,7 @@ func testMultiSyncManyUselessWithLowTimeoutV2(t *testing.T, scheme string) {
 		return source
 	}
 	syncer := setupSyncerV2(
-		scheme,
+
 		mkSource("full", true, true),
 		mkSource("noAccounts", false, true),
 		mkSource("noStorage", true, false),
@@ -952,23 +899,18 @@ func testMultiSyncManyUselessWithLowTimeoutV2(t *testing.T, scheme string) {
 		t.Fatalf("sync failed: %v", err)
 	}
 	close(done)
-	verifyTrie(scheme, syncer.db, sourceAccountTrie.Hash(), t)
+	verifyTrie(syncer.db, sourceAccountTrie.Hash(), t)
 }
 
 // TestMultiSyncManyUnresponsiveV2 contains one good peer, and many which doesn't respond at all
 func TestMultiSyncManyUnresponsiveV2(t *testing.T) {
 	t.Parallel()
-	testMultiSyncManyUnresponsiveV2(t, rawdb.HashScheme)
-	testMultiSyncManyUnresponsiveV2(t, rawdb.PathScheme)
-}
-
-func testMultiSyncManyUnresponsiveV2(t *testing.T, scheme string) {
 	var (
 		once   sync.Once
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	sourceAccountTrie, elems, storageTries, storageElems := makeAccountTrieWithStorage(scheme, 100, 300, true, false, false)
+	sourceAccountTrie, elems, storageTries, storageElems := makeAccountTrieWithStorage(t, 100, 300, true, false, false)
 
 	mkSource := func(name string, noAccount, noStorage bool) *testPeerV2 {
 		source := newTestPeerV2(name, t, term)
@@ -985,7 +927,7 @@ func testMultiSyncManyUnresponsiveV2(t *testing.T, scheme string) {
 		return source
 	}
 	syncer := setupSyncerV2(
-		scheme,
+
 		mkSource("full", true, true),
 		mkSource("noAccounts", false, true),
 		mkSource("noStorage", true, false),
@@ -997,24 +939,19 @@ func testMultiSyncManyUnresponsiveV2(t *testing.T, scheme string) {
 		t.Fatalf("sync failed: %v", err)
 	}
 	close(done)
-	verifyTrie(scheme, syncer.db, sourceAccountTrie.Hash(), t)
+	verifyTrie(syncer.db, sourceAccountTrie.Hash(), t)
 }
 
 // TestSyncBoundaryAccountTrieV2 tests sync against a few normal peers, but the
 // account trie has a few boundary elements.
 func TestSyncBoundaryAccountTrieV2(t *testing.T) {
 	t.Parallel()
-	testSyncBoundaryAccountTrieV2(t, rawdb.HashScheme)
-	testSyncBoundaryAccountTrieV2(t, rawdb.PathScheme)
-}
-
-func testSyncBoundaryAccountTrieV2(t *testing.T, scheme string) {
 	var (
 		once   sync.Once
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	nodeScheme, sourceAccountTrie, elems := makeBoundaryAccountTrie(scheme, 3000)
+	sourceAccountTrie, elems := makeBoundaryAccountTrie(t, 3000)
 
 	mkSource := func(name string) *testPeerV2 {
 		source := newTestPeerV2(name, t, term)
@@ -1023,7 +960,7 @@ func testSyncBoundaryAccountTrieV2(t *testing.T, scheme string) {
 		return source
 	}
 	syncer := setupSyncerV2(
-		nodeScheme,
+
 		mkSource("peer-a"),
 		mkSource("peer-b"),
 	)
@@ -1032,24 +969,19 @@ func testSyncBoundaryAccountTrieV2(t *testing.T, scheme string) {
 		t.Fatalf("sync failed: %v", err)
 	}
 	close(done)
-	verifyTrie(scheme, syncer.db, sourceAccountTrie.Hash(), t)
+	verifyTrie(syncer.db, sourceAccountTrie.Hash(), t)
 }
 
 // TestSyncNoStorageAndOneCappedPeerV2 tests sync using accounts and no storage, where one peer is
 // consistently returning very small results
 func TestSyncNoStorageAndOneCappedPeerV2(t *testing.T) {
 	t.Parallel()
-	testSyncNoStorageAndOneCappedPeerV2(t, rawdb.HashScheme)
-	testSyncNoStorageAndOneCappedPeerV2(t, rawdb.PathScheme)
-}
-
-func testSyncNoStorageAndOneCappedPeerV2(t *testing.T, scheme string) {
 	var (
 		once   sync.Once
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	nodeScheme, sourceAccountTrie, elems := makeAccountTrieNoStorage(3000, scheme)
+	sourceAccountTrie, elems := makeAccountTrieNoStorage(t, 3000)
 
 	mkSource := func(name string, slow bool) *testPeerV2 {
 		source := newTestPeerV2(name, t, term)
@@ -1062,7 +994,7 @@ func testSyncNoStorageAndOneCappedPeerV2(t *testing.T, scheme string) {
 	}
 
 	syncer := setupSyncerV2(
-		nodeScheme,
+
 		mkSource("nice-a", false),
 		mkSource("nice-b", false),
 		mkSource("nice-c", false),
@@ -1073,24 +1005,19 @@ func testSyncNoStorageAndOneCappedPeerV2(t *testing.T, scheme string) {
 		t.Fatalf("sync failed: %v", err)
 	}
 	close(done)
-	verifyTrie(scheme, syncer.db, sourceAccountTrie.Hash(), t)
+	verifyTrie(syncer.db, sourceAccountTrie.Hash(), t)
 }
 
 // TestSyncNoStorageAndOneCodeCorruptPeerV2 has one peer which doesn't deliver
 // code requests properly.
 func TestSyncNoStorageAndOneCodeCorruptPeerV2(t *testing.T) {
 	t.Parallel()
-	testSyncNoStorageAndOneCodeCorruptPeerV2(t, rawdb.HashScheme)
-	testSyncNoStorageAndOneCodeCorruptPeerV2(t, rawdb.PathScheme)
-}
-
-func testSyncNoStorageAndOneCodeCorruptPeerV2(t *testing.T, scheme string) {
 	var (
 		once   sync.Once
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	nodeScheme, sourceAccountTrie, elems := makeAccountTrieNoStorage(3000, scheme)
+	sourceAccountTrie, elems := makeAccountTrieNoStorage(t, 3000)
 
 	mkSource := func(name string, codeFn codeHandlerFuncV2) *testPeerV2 {
 		source := newTestPeerV2(name, t, term)
@@ -1100,7 +1027,7 @@ func testSyncNoStorageAndOneCodeCorruptPeerV2(t *testing.T, scheme string) {
 		return source
 	}
 	syncer := setupSyncerV2(
-		nodeScheme,
+
 		mkSource("capped", cappedCodeRequestHandlerV2),
 		mkSource("corrupt", corruptCodeRequestHandlerV2),
 	)
@@ -1109,22 +1036,17 @@ func testSyncNoStorageAndOneCodeCorruptPeerV2(t *testing.T, scheme string) {
 		t.Fatalf("sync failed: %v", err)
 	}
 	close(done)
-	verifyTrie(scheme, syncer.db, sourceAccountTrie.Hash(), t)
+	verifyTrie(syncer.db, sourceAccountTrie.Hash(), t)
 }
 
 func TestSyncNoStorageAndOneAccountCorruptPeerV2(t *testing.T) {
 	t.Parallel()
-	testSyncNoStorageAndOneAccountCorruptPeerV2(t, rawdb.HashScheme)
-	testSyncNoStorageAndOneAccountCorruptPeerV2(t, rawdb.PathScheme)
-}
-
-func testSyncNoStorageAndOneAccountCorruptPeerV2(t *testing.T, scheme string) {
 	var (
 		once   sync.Once
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	nodeScheme, sourceAccountTrie, elems := makeAccountTrieNoStorage(3000, scheme)
+	sourceAccountTrie, elems := makeAccountTrieNoStorage(t, 3000)
 
 	mkSource := func(name string, accFn accountHandlerFuncV2) *testPeerV2 {
 		source := newTestPeerV2(name, t, term)
@@ -1134,7 +1056,7 @@ func testSyncNoStorageAndOneAccountCorruptPeerV2(t *testing.T, scheme string) {
 		return source
 	}
 	syncer := setupSyncerV2(
-		nodeScheme,
+
 		mkSource("capped", defaultAccountRequestHandlerV2),
 		mkSource("corrupt", corruptAccountRequestHandlerV2),
 	)
@@ -1143,24 +1065,19 @@ func testSyncNoStorageAndOneAccountCorruptPeerV2(t *testing.T, scheme string) {
 		t.Fatalf("sync failed: %v", err)
 	}
 	close(done)
-	verifyTrie(scheme, syncer.db, sourceAccountTrie.Hash(), t)
+	verifyTrie(syncer.db, sourceAccountTrie.Hash(), t)
 }
 
 // TestSyncNoStorageAndOneCodeCappedPeerV2 has one peer which delivers code hashes
 // one by one
 func TestSyncNoStorageAndOneCodeCappedPeerV2(t *testing.T) {
 	t.Parallel()
-	testSyncNoStorageAndOneCodeCappedPeerV2(t, rawdb.HashScheme)
-	testSyncNoStorageAndOneCodeCappedPeerV2(t, rawdb.PathScheme)
-}
-
-func testSyncNoStorageAndOneCodeCappedPeerV2(t *testing.T, scheme string) {
 	var (
 		once   sync.Once
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	nodeScheme, sourceAccountTrie, elems := makeAccountTrieNoStorage(3000, scheme)
+	sourceAccountTrie, elems := makeAccountTrieNoStorage(t, 3000)
 
 	mkSource := func(name string, codeFn codeHandlerFuncV2) *testPeerV2 {
 		source := newTestPeerV2(name, t, term)
@@ -1171,7 +1088,7 @@ func testSyncNoStorageAndOneCodeCappedPeerV2(t *testing.T, scheme string) {
 	}
 	var counter int
 	syncer := setupSyncerV2(
-		nodeScheme,
+
 		mkSource("capped", func(t *testPeerV2, id uint64, hashes []common.Hash, max int) error {
 			counter++
 			return cappedCodeRequestHandlerV2(t, id, hashes, max)
@@ -1186,24 +1103,19 @@ func testSyncNoStorageAndOneCodeCappedPeerV2(t *testing.T, scheme string) {
 	if threshold := 100; counter > threshold {
 		t.Logf("Error, expected < %d invocations, got %d", threshold, counter)
 	}
-	verifyTrie(scheme, syncer.db, sourceAccountTrie.Hash(), t)
+	verifyTrie(syncer.db, sourceAccountTrie.Hash(), t)
 }
 
 // TestSyncBoundaryStorageTrieV2 tests sync against a few normal peers, but the
 // storage trie has a few boundary elements.
 func TestSyncBoundaryStorageTrieV2(t *testing.T) {
 	t.Parallel()
-	testSyncBoundaryStorageTrieV2(t, rawdb.HashScheme)
-	testSyncBoundaryStorageTrieV2(t, rawdb.PathScheme)
-}
-
-func testSyncBoundaryStorageTrieV2(t *testing.T, scheme string) {
 	var (
 		once   sync.Once
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	sourceAccountTrie, elems, storageTries, storageElems := makeAccountTrieWithStorage(scheme, 10, 1000, false, true, false)
+	sourceAccountTrie, elems, storageTries, storageElems := makeAccountTrieWithStorage(t, 10, 1000, false, true, false)
 
 	mkSource := func(name string) *testPeerV2 {
 		source := newTestPeerV2(name, t, term)
@@ -1214,7 +1126,7 @@ func testSyncBoundaryStorageTrieV2(t *testing.T, scheme string) {
 		return source
 	}
 	syncer := setupSyncerV2(
-		scheme,
+
 		mkSource("peer-a"),
 		mkSource("peer-b"),
 	)
@@ -1223,24 +1135,19 @@ func testSyncBoundaryStorageTrieV2(t *testing.T, scheme string) {
 		t.Fatalf("sync failed: %v", err)
 	}
 	close(done)
-	verifyTrie(scheme, syncer.db, sourceAccountTrie.Hash(), t)
+	verifyTrie(syncer.db, sourceAccountTrie.Hash(), t)
 }
 
 // TestSyncWithStorageAndOneCappedPeerV2 tests sync using accounts + storage, where one peer is
 // consistently returning very small results
 func TestSyncWithStorageAndOneCappedPeerV2(t *testing.T) {
 	t.Parallel()
-	testSyncWithStorageAndOneCappedPeerV2(t, rawdb.HashScheme)
-	testSyncWithStorageAndOneCappedPeerV2(t, rawdb.PathScheme)
-}
-
-func testSyncWithStorageAndOneCappedPeerV2(t *testing.T, scheme string) {
 	var (
 		once   sync.Once
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	sourceAccountTrie, elems, storageTries, storageElems := makeAccountTrieWithStorage(scheme, 300, 100, false, false, false)
+	sourceAccountTrie, elems, storageTries, storageElems := makeAccountTrieWithStorage(t, 300, 100, false, false, false)
 
 	mkSource := func(name string, slow bool) *testPeerV2 {
 		source := newTestPeerV2(name, t, term)
@@ -1254,7 +1161,7 @@ func testSyncWithStorageAndOneCappedPeerV2(t *testing.T, scheme string) {
 		return source
 	}
 	syncer := setupSyncerV2(
-		scheme,
+
 		mkSource("nice-a", false),
 		mkSource("slow", true),
 	)
@@ -1263,24 +1170,19 @@ func testSyncWithStorageAndOneCappedPeerV2(t *testing.T, scheme string) {
 		t.Fatalf("sync failed: %v", err)
 	}
 	close(done)
-	verifyTrie(scheme, syncer.db, sourceAccountTrie.Hash(), t)
+	verifyTrie(syncer.db, sourceAccountTrie.Hash(), t)
 }
 
 // TestSyncWithStorageAndCorruptPeerV2 tests sync using accounts + storage, where one peer is
 // sometimes sending bad proofs
 func TestSyncWithStorageAndCorruptPeerV2(t *testing.T) {
 	t.Parallel()
-	testSyncWithStorageAndCorruptPeerV2(t, rawdb.HashScheme)
-	testSyncWithStorageAndCorruptPeerV2(t, rawdb.PathScheme)
-}
-
-func testSyncWithStorageAndCorruptPeerV2(t *testing.T, scheme string) {
 	var (
 		once   sync.Once
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	sourceAccountTrie, elems, storageTries, storageElems := makeAccountTrieWithStorage(scheme, 100, 300, true, false, false)
+	sourceAccountTrie, elems, storageTries, storageElems := makeAccountTrieWithStorage(t, 100, 300, true, false, false)
 
 	mkSource := func(name string, handler storageHandlerFuncV2) *testPeerV2 {
 		source := newTestPeerV2(name, t, term)
@@ -1292,7 +1194,7 @@ func testSyncWithStorageAndCorruptPeerV2(t *testing.T, scheme string) {
 		return source
 	}
 	syncer := setupSyncerV2(
-		scheme,
+
 		mkSource("nice-a", defaultStorageRequestHandlerV2),
 		mkSource("nice-b", defaultStorageRequestHandlerV2),
 		mkSource("nice-c", defaultStorageRequestHandlerV2),
@@ -1303,22 +1205,17 @@ func testSyncWithStorageAndCorruptPeerV2(t *testing.T, scheme string) {
 		t.Fatalf("sync failed: %v", err)
 	}
 	close(done)
-	verifyTrie(scheme, syncer.db, sourceAccountTrie.Hash(), t)
+	verifyTrie(syncer.db, sourceAccountTrie.Hash(), t)
 }
 
 func TestSyncWithStorageAndNonProvingPeerV2(t *testing.T) {
 	t.Parallel()
-	testSyncWithStorageAndNonProvingPeerV2(t, rawdb.HashScheme)
-	testSyncWithStorageAndNonProvingPeerV2(t, rawdb.PathScheme)
-}
-
-func testSyncWithStorageAndNonProvingPeerV2(t *testing.T, scheme string) {
 	var (
 		once   sync.Once
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	sourceAccountTrie, elems, storageTries, storageElems := makeAccountTrieWithStorage(scheme, 100, 300, true, false, false)
+	sourceAccountTrie, elems, storageTries, storageElems := makeAccountTrieWithStorage(t, 100, 300, true, false, false)
 
 	mkSource := func(name string, handler storageHandlerFuncV2) *testPeerV2 {
 		source := newTestPeerV2(name, t, term)
@@ -1330,7 +1227,7 @@ func testSyncWithStorageAndNonProvingPeerV2(t *testing.T, scheme string) {
 		return source
 	}
 	syncer := setupSyncerV2(
-		scheme,
+
 		mkSource("nice-a", defaultStorageRequestHandlerV2),
 		mkSource("nice-b", defaultStorageRequestHandlerV2),
 		mkSource("nice-c", defaultStorageRequestHandlerV2),
@@ -1341,7 +1238,7 @@ func testSyncWithStorageAndNonProvingPeerV2(t *testing.T, scheme string) {
 		t.Fatalf("sync failed: %v", err)
 	}
 	close(done)
-	verifyTrie(scheme, syncer.db, sourceAccountTrie.Hash(), t)
+	verifyTrie(syncer.db, sourceAccountTrie.Hash(), t)
 }
 
 // TestSyncWithStorageMisbehavingProveV2 tests  basic sync using accounts + storage + code, against
@@ -1350,17 +1247,12 @@ func testSyncWithStorageAndNonProvingPeerV2(t *testing.T, scheme string) {
 // did not mark the account for healing.
 func TestSyncWithStorageMisbehavingProveV2(t *testing.T) {
 	t.Parallel()
-	testSyncWithStorageMisbehavingProveV2(t, rawdb.HashScheme)
-	testSyncWithStorageMisbehavingProveV2(t, rawdb.PathScheme)
-}
-
-func testSyncWithStorageMisbehavingProveV2(t *testing.T, scheme string) {
 	var (
 		once   sync.Once
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	nodeScheme, sourceAccountTrie, elems, storageTries, storageElems := makeAccountTrieWithStorageWithUniqueStorage(scheme, 10, 30, false)
+	sourceAccountTrie, elems, storageTries, storageElems := makeAccountTrieWithStorageWithUniqueStorage(t, 10, 30, false)
 
 	mkSource := func(name string) *testPeerV2 {
 		source := newTestPeerV2(name, t, term)
@@ -1371,28 +1263,23 @@ func testSyncWithStorageMisbehavingProveV2(t *testing.T, scheme string) {
 		source.storageRequestV2Handler = proofHappyStorageRequestHandlerV2
 		return source
 	}
-	syncer := setupSyncerV2(nodeScheme, mkSource("sourceA"))
+	syncer := setupSyncerV2(mkSource("sourceA"))
 	if err := syncer.Sync(mkPivot(0, sourceAccountTrie.Hash()), cancel); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
-	verifyTrie(scheme, syncer.db, sourceAccountTrie.Hash(), t)
+	verifyTrie(syncer.db, sourceAccountTrie.Hash(), t)
 }
 
 // TestSyncWithUnevenStorageV2 tests sync where the storage trie is not even
 // and with a few empty ranges.
 func TestSyncWithUnevenStorageV2(t *testing.T) {
 	t.Parallel()
-	testSyncWithUnevenStorageV2(t, rawdb.HashScheme)
-	testSyncWithUnevenStorageV2(t, rawdb.PathScheme)
-}
-
-func testSyncWithUnevenStorageV2(t *testing.T, scheme string) {
 	var (
 		once   sync.Once
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	accountTrie, accounts, storageTries, storageElems := makeAccountTrieWithStorage(scheme, 3, 256, false, false, true)
+	accountTrie, accounts, storageTries, storageElems := makeAccountTrieWithStorage(t, 3, 256, false, false, true)
 
 	mkSource := func(name string) *testPeerV2 {
 		source := newTestPeerV2(name, t, term)
@@ -1405,20 +1292,20 @@ func testSyncWithUnevenStorageV2(t *testing.T, scheme string) {
 		}
 		return source
 	}
-	syncer := setupSyncerV2(scheme, mkSource("source"))
+	syncer := setupSyncerV2(mkSource("source"))
 	if err := syncer.Sync(mkPivot(0, accountTrie.Hash()), cancel); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
-	verifyTrie(scheme, syncer.db, accountTrie.Hash(), t)
+	verifyTrie(syncer.db, accountTrie.Hash(), t)
 }
 
 // makeAccountTrieWithAddresses creates an account trie keyed by keccak(address),
 // matching production behavior. Returns the trie, sorted entries, and the
 // addresses used. This allows BAL-based tests to target specific addresses and
 // have applyAccessList write to the same snapshot keys as the download.
-func makeAccountTrieWithAddresses(n int, scheme string) (string, *trie.Trie, []*kv, []common.Address) {
+func makeAccountTrieWithAddresses(t *testing.T, n int) (*trie.Trie, []*kv, []common.Address) {
 	var (
-		db      = triedb.NewDatabase(rawdb.NewMemoryDatabase(), newDbConfig(scheme))
+		db      = newSourceTrieDB(t)
 		accTrie = trie.NewEmpty(db)
 		entries []*kv
 		addrs   []common.Address
@@ -1441,16 +1328,16 @@ func makeAccountTrieWithAddresses(n int, scheme string) (string, *trie.Trie, []*
 	}
 	slices.SortFunc(entries, (*kv).cmp)
 
-	root, nodes := accTrie.Commit(false)
+	root, nodes := accTrie.Commit()
 	db.Update(root, types.EmptyRootHash, 0, trienode.NewWithNodeSet(nodes), triedb.NewStateSet())
 
 	accTrie, _ = trie.New(trie.StateTrieID(root), db)
-	return db.Scheme(), accTrie, entries, addrs
+	return accTrie, entries, addrs
 }
 
 // accountTrieRoot computes the account trie root of the given leaves.
 func accountTrieRoot(elems []*kv) common.Hash {
-	tr := trie.NewEmpty(triedb.NewDatabase(rawdb.NewMemoryDatabase(), nil))
+	tr := trie.NewEmpty(nil)
 	for _, e := range elems {
 		tr.MustUpdate(e.k, e.v)
 	}
@@ -1505,7 +1392,7 @@ func TestIsPivotReorged(t *testing.T) {
 
 	// The new pivot is at or below the old one, nothing to roll forward.
 	t.Run("NonAdvancingPivot", func(t *testing.T) {
-		s := newSyncerV2(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
+		s := newSyncerV2(rawdb.NewMemoryDatabase())
 		if !s.isPivotReorged(prev, mkPivot(95, common.HexToHash("0xcccc"))) {
 			t.Fatal("expected reorg detection when new pivot is at or below the old one")
 		}
@@ -1519,7 +1406,7 @@ func TestIsPivotReorged(t *testing.T) {
 		for _, h := range headers {
 			rawdb.WriteSkeletonHeader(db, h)
 		}
-		s := newSyncerV2(db, rawdb.HashScheme)
+		s := newSyncerV2(db)
 		if !s.isPivotReorged(prev, headers[4]) {
 			t.Fatal("expected reorg detection when the new pivot descends from another block")
 		}
@@ -1532,7 +1419,7 @@ func TestIsPivotReorged(t *testing.T) {
 		for _, h := range headers[1:] {
 			rawdb.WriteSkeletonHeader(db, h)
 		}
-		s := newSyncerV2(db, rawdb.HashScheme)
+		s := newSyncerV2(db)
 		if !s.isPivotReorged(prev, headers[4]) {
 			t.Fatal("expected reorg detection when the header chain is broken")
 		}
@@ -1547,7 +1434,7 @@ func TestIsPivotReorged(t *testing.T) {
 		for _, h := range headers {
 			rawdb.WriteSkeletonHeader(db, h)
 		}
-		s := newSyncerV2(db, rawdb.HashScheme)
+		s := newSyncerV2(db)
 		if s.isPivotReorged(prev, headers[4]) {
 			t.Fatal("should not detect reorg when the old pivot is an unindexed ancestor")
 		}
@@ -1565,7 +1452,7 @@ func TestIsPivotReorged(t *testing.T) {
 		for _, h := range headers[2:] {
 			rawdb.WriteSkeletonHeader(db, h)
 		}
-		s := newSyncerV2(db, rawdb.HashScheme)
+		s := newSyncerV2(db)
 		if s.isPivotReorged(prev, headers[4]) {
 			t.Fatal("should not detect reorg when the old pivot is an ancestor")
 		}
@@ -1590,7 +1477,7 @@ func TestIsPivotReorged(t *testing.T) {
 func TestSyncDetectsPivotReorged(t *testing.T) {
 	t.Parallel()
 
-	nodeScheme, sourceAccountTrie, elems := makeAccountTrieNoStorage(100, rawdb.HashScheme)
+	sourceAccountTrie, elems := makeAccountTrieNoStorage(t, 100)
 	root := sourceAccountTrie.Hash()
 
 	db := rawdb.NewMemoryDatabase()
@@ -1599,7 +1486,7 @@ func TestSyncDetectsPivotReorged(t *testing.T) {
 	// canonical pivot we'll sync to, different hash. Populate a partial task
 	// and non-zero counter so the reset path has something to clean up.
 	orphanPivot := mkPivot(100, common.HexToHash("0xdead"))
-	seed := newSyncerV2(db, nodeScheme)
+	seed := newSyncerV2(db)
 	// pivot reflects where flat state matches and it is what saveSyncStatus
 	// persists. Set it to simulate a prior sync reaching orphanPivot.
 	seed.pivot = orphanPivot
@@ -1631,7 +1518,7 @@ func TestSyncDetectsPivotReorged(t *testing.T) {
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	syncer := newSyncerV2(db, nodeScheme)
+	syncer := newSyncerV2(db)
 	src := newTestPeerV2("source", t, term)
 	src.accountTrie = sourceAccountTrie.Copy()
 	src.accountValues = elems
@@ -1643,7 +1530,7 @@ func TestSyncDetectsPivotReorged(t *testing.T) {
 	}
 	// After successful completion, status should reach the complete phase
 	// against the new (canonical) pivot.
-	loader := newSyncerV2(db, nodeScheme)
+	loader := newSyncerV2(db)
 	loader.loadSyncStatus()
 	if loader.getPhase() != phaseComplete {
 		t.Fatal("sync status should reach the complete phase after successful completion")
@@ -1663,12 +1550,7 @@ func TestSyncDetectsPivotReorged(t *testing.T) {
 // state is persisted and resumed on restart.
 func TestInterruptedDownloadRecovery(t *testing.T) {
 	t.Parallel()
-	testInterruptedDownloadRecovery(t, rawdb.HashScheme)
-	testInterruptedDownloadRecovery(t, rawdb.PathScheme)
-}
-
-func testInterruptedDownloadRecovery(t *testing.T, scheme string) {
-	nodeScheme, sourceAccountTrie, elems := makeAccountTrieNoStorage(100, scheme)
+	sourceAccountTrie, elems := makeAccountTrieNoStorage(t, 100)
 	root := sourceAccountTrie.Hash()
 
 	// Cancel after exactly 2 account range responses, guaranteeing partial
@@ -1687,7 +1569,7 @@ func testInterruptedDownloadRecovery(t *testing.T, scheme string) {
 		return defaultAccountRequestHandlerV2(tp, id, root, origin, limit, cap)
 	}
 	db := rawdb.NewMemoryDatabase()
-	syncer1 := newSyncerV2(db, nodeScheme)
+	syncer1 := newSyncerV2(db)
 	src1 := newTestPeerV2("source1", t, term1)
 	src1.accountTrie = sourceAccountTrie.Copy()
 	src1.accountValues = elems
@@ -1725,7 +1607,7 @@ func testInterruptedDownloadRecovery(t *testing.T, scheme string) {
 		cancel2 = make(chan struct{})
 		term2   = func() { once2.Do(func() { close(cancel2) }) }
 	)
-	syncer2 := newSyncerV2(db, nodeScheme)
+	syncer2 := newSyncerV2(db)
 	src2 := newTestPeerV2("source2", t, term2)
 	src2.accountTrie = sourceAccountTrie.Copy()
 	src2.accountValues = elems
@@ -1753,7 +1635,7 @@ func testInterruptedDownloadRecovery(t *testing.T, scheme string) {
 // old-pivot accounts with new-pivot data.
 func TestSyncPersistsPivotDuringDownload(t *testing.T) {
 	t.Parallel()
-	nodeScheme, sourceAccountTrie, elems := makeAccountTrieNoStorage(100, rawdb.HashScheme)
+	sourceAccountTrie, elems := makeAccountTrieNoStorage(t, 100)
 
 	var (
 		once      sync.Once
@@ -1762,7 +1644,7 @@ func TestSyncPersistsPivotDuringDownload(t *testing.T) {
 		responses atomic.Int32
 	)
 	db := rawdb.NewMemoryDatabase()
-	syncer := newSyncerV2(db, nodeScheme)
+	syncer := newSyncerV2(db)
 	src := newTestPeerV2("source", t, term)
 	src.accountTrie = sourceAccountTrie.Copy()
 	src.accountValues = elems
@@ -1782,7 +1664,7 @@ func TestSyncPersistsPivotDuringDownload(t *testing.T) {
 
 	// Persisted pivot must equal the pivot, so a follow-up Sync at a different
 	// pivot can recognize the partial flat state belongs to this one.
-	loader := newSyncerV2(db, nodeScheme)
+	loader := newSyncerV2(db)
 	loader.loadSyncStatus()
 	if loader.pivot == nil {
 		t.Fatal("expected persisted pivot to be set after interrupted download, got nil")
@@ -1798,21 +1680,19 @@ func TestSyncPersistsPivotDuringDownload(t *testing.T) {
 // the skeleton, as in a real sync where the block download trails the pivot.
 func TestPivotMovement(t *testing.T) {
 	t.Parallel()
-	testPivotMovement(t, rawdb.HashScheme, 1)
-	testPivotMovement(t, rawdb.PathScheme, 1)
+	testPivotMovement(t, 1)
 }
 
 // TestPivotMovementRepeated verifies that multiple pivot moves work correctly.
 func TestPivotMovementRepeated(t *testing.T) {
 	t.Parallel()
-	testPivotMovement(t, rawdb.HashScheme, 2)
-	testPivotMovement(t, rawdb.PathScheme, 2)
+	testPivotMovement(t, 2)
 }
 
-func testPivotMovement(t *testing.T, scheme string, pivotMoves int) {
+func testPivotMovement(t *testing.T, pivotMoves int) {
 	// Use makeAccountTrieWithAddresses so trie keys are keccak(addr),
 	// matching what applyAccessList writes to the snapshot DB.
-	nodeScheme, sourceAccountTrie, elems, addrs := makeAccountTrieWithAddresses(100, scheme)
+	sourceAccountTrie, elems, addrs := makeAccountTrieWithAddresses(t, 100)
 	numA := uint64(100)
 
 	// Target account 50 for BAL changes
@@ -1841,7 +1721,7 @@ func testPivotMovement(t *testing.T, scheme string, pivotMoves int) {
 		balance := uint256.NewInt(uint64(1000 * (m + 1)))
 
 		// Build updated trie with new balance for account 50
-		trieDB := triedb.NewDatabase(rawdb.NewMemoryDatabase(), newDbConfig(scheme))
+		trieDB := newSourceTrieDB(t)
 		newTrie := trie.NewEmpty(trieDB)
 		newElems := make([]*kv, len(currentElems))
 		for i, entry := range currentElems {
@@ -1856,7 +1736,7 @@ func testPivotMovement(t *testing.T, scheme string, pivotMoves int) {
 			}
 			newTrie.MustUpdate(newElems[i].k, newElems[i].v)
 		}
-		newRoot, nodes := newTrie.Commit(false)
+		newRoot, nodes := newTrie.Commit()
 		trieDB.Update(newRoot, types.EmptyRootHash, 0, trienode.NewWithNodeSet(nodes), triedb.NewStateSet())
 		resultTrie, _ := trie.New(trie.StateTrieID(newRoot), trieDB)
 
@@ -1901,7 +1781,7 @@ func testPivotMovement(t *testing.T, scheme string, pivotMoves int) {
 		term1     = func() { once1.Do(func() { close(cancel1) }) }
 		responses atomic.Int32
 	)
-	syncer1 := newSyncerV2(db, nodeScheme)
+	syncer1 := newSyncerV2(db)
 	src1 := newTestPeerV2("source1", t, term1)
 	src1.accountTrie = sourceAccountTrie.Copy()
 	src1.accountValues = elems
@@ -1923,7 +1803,7 @@ func testPivotMovement(t *testing.T, scheme string, pivotMoves int) {
 			cancel = make(chan struct{})
 			term   = func() { once.Do(func() { close(cancel) }) }
 		)
-		syncer := newSyncerV2(db, nodeScheme)
+		syncer := newSyncerV2(db)
 		src := newTestPeerV2(fmt.Sprintf("source-%d", i+2), t, term)
 		src.accountTrie = move.trie.Copy()
 		src.accountValues = move.elems
@@ -1959,12 +1839,7 @@ func testPivotMovement(t *testing.T, scheme string, pivotMoves int) {
 // so a follow-up Sync can resume from there rather than reapplying everything.
 func TestCatchUpPersistsIncrementally(t *testing.T) {
 	t.Parallel()
-	testCatchUpPersistsIncrementally(t, rawdb.HashScheme)
-	testCatchUpPersistsIncrementally(t, rawdb.PathScheme)
-}
-
-func testCatchUpPersistsIncrementally(t *testing.T, scheme string) {
-	nodeScheme, sourceAccountTrie, elems, addrs := makeAccountTrieWithAddresses(100, scheme)
+	sourceAccountTrie, elems, addrs := makeAccountTrieWithAddresses(t, 100)
 	rootA := sourceAccountTrie.Hash()
 	numA := uint64(100)
 
@@ -2039,7 +1914,7 @@ func testCatchUpPersistsIncrementally(t *testing.T, scheme string) {
 			cancel = make(chan struct{})
 			term   = func() { once.Do(func() { close(cancel) }) }
 		)
-		syncer := newSyncerV2(db, nodeScheme)
+		syncer := newSyncerV2(db)
 		src := newTestPeerV2("seed", t, term)
 		src.accountTrie = sourceAccountTrie.Copy()
 		src.accountValues = elems
@@ -2069,7 +1944,7 @@ func testCatchUpPersistsIncrementally(t *testing.T, scheme string) {
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	syncer := newSyncerV2(db, nodeScheme)
+	syncer := newSyncerV2(db)
 	src := newTestPeerV2("catchup", t, term)
 	src.accountTrie = sourceAccountTrie.Copy()
 	src.accountValues = elems
@@ -2083,7 +1958,7 @@ func testCatchUpPersistsIncrementally(t *testing.T, scheme string) {
 
 	// Persisted pivot should now reflect the last successfully applied
 	// block (A+2). Without per-iteration saves, it would still be at A.
-	loader := newSyncerV2(db, nodeScheme)
+	loader := newSyncerV2(db)
 	loader.loadSyncStatus()
 	if loader.pivot == nil {
 		t.Fatal("expected persisted pivot to be set after partial catchUp")
@@ -2102,12 +1977,7 @@ func testCatchUpPersistsIncrementally(t *testing.T, scheme string) {
 // applied, and the final pivot must reach the target.
 func TestCatchUpWindowed(t *testing.T) {
 	t.Parallel()
-	testCatchUpWindowed(t, rawdb.HashScheme)
-	testCatchUpWindowed(t, rawdb.PathScheme)
-}
-
-func testCatchUpWindowed(t *testing.T, scheme string) {
-	nodeScheme, sourceAccountTrie, elems, addrs := makeAccountTrieWithAddresses(100, scheme)
+	sourceAccountTrie, elems, addrs := makeAccountTrieWithAddresses(t, 100)
 	rootA := sourceAccountTrie.Hash()
 	numA := uint64(100)
 
@@ -2181,7 +2051,7 @@ func testCatchUpWindowed(t *testing.T, scheme string) {
 			cancel = make(chan struct{})
 			term   = func() { once.Do(func() { close(cancel) }) }
 		)
-		syncer := newSyncerV2(db, nodeScheme)
+		syncer := newSyncerV2(db)
 		src := newTestPeerV2("seed", t, term)
 		src.accountTrie = sourceAccountTrie.Copy()
 		src.accountValues = elems
@@ -2200,7 +2070,7 @@ func testCatchUpWindowed(t *testing.T, scheme string) {
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	syncer := newSyncerV2(db, nodeScheme)
+	syncer := newSyncerV2(db)
 	syncer.loadSyncStatus() // restores pivot=A from the seed sync
 	if syncer.pivot == nil || syncer.pivot.Number.Uint64() != numA {
 		t.Fatalf("expected restored pivot at block %d, got %v", numA, syncer.pivot)
@@ -2231,13 +2101,13 @@ func testCatchUpWindowed(t *testing.T, scheme string) {
 	}
 
 	// The persisted pivot must have advanced all the way to the target.
-	loader := newSyncerV2(db, nodeScheme)
+	loader := newSyncerV2(db)
 	loader.loadSyncStatus()
 	if loader.pivot == nil || loader.pivot.Hash() != lastHeader.Hash() {
 		t.Errorf("persisted pivot did not reach target after windowed catch-up")
 	}
 	// The seed sync was complete, so the catch-up carried the trie along.
-	verifyTrie(scheme, db, lastHeader.Root, t)
+	verifyTrie(db, lastHeader.Root, t)
 }
 
 // TestSyncStatusMarkedCompleteAfterCompletion verifies that after a full sync
@@ -2245,17 +2115,12 @@ func testCatchUpWindowed(t *testing.T, scheme string) {
 // subsequent Sync call distinguish "already done" from "fresh node" and skip.
 func TestSyncStatusMarkedCompleteAfterCompletion(t *testing.T) {
 	t.Parallel()
-	testSyncStatusMarkedCompleteAfterCompletion(t, rawdb.HashScheme)
-	testSyncStatusMarkedCompleteAfterCompletion(t, rawdb.PathScheme)
-}
-
-func testSyncStatusMarkedCompleteAfterCompletion(t *testing.T, scheme string) {
 	var (
 		once   sync.Once
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	nodeScheme, sourceAccountTrie, elems := makeAccountTrieNoStorage(100, scheme)
+	sourceAccountTrie, elems := makeAccountTrieNoStorage(t, 100)
 
 	mkSource := func(name string) *testPeerV2 {
 		source := newTestPeerV2(name, t, term)
@@ -2263,7 +2128,7 @@ func testSyncStatusMarkedCompleteAfterCompletion(t *testing.T, scheme string) {
 		source.accountValues = elems
 		return source
 	}
-	syncer := setupSyncerV2(nodeScheme, mkSource("source"))
+	syncer := setupSyncerV2(mkSource("source"))
 	pivot := mkPivot(0, sourceAccountTrie.Hash())
 	if err := syncer.Sync(pivot, cancel); err != nil {
 		t.Fatalf("sync failed: %v", err)
@@ -2271,7 +2136,7 @@ func testSyncStatusMarkedCompleteAfterCompletion(t *testing.T, scheme string) {
 
 	// After successful sync, persisted status should be present with
 	// the complete phase and the pivot we synced to.
-	loader := newSyncerV2(syncer.db, nodeScheme)
+	loader := newSyncerV2(syncer.db)
 	loader.loadSyncStatus()
 	if loader.getPhase() != phaseComplete {
 		t.Fatal("expected persisted status to reach the complete phase after successful sync")
@@ -2290,7 +2155,7 @@ func testSyncStatusMarkedCompleteAfterCompletion(t *testing.T, scheme string) {
 func TestSyncSkipsIfAlreadyComplete(t *testing.T) {
 	t.Parallel()
 
-	nodeScheme, sourceAccountTrie, elems := makeAccountTrieNoStorage(100, rawdb.HashScheme)
+	sourceAccountTrie, elems := makeAccountTrieNoStorage(t, 100)
 	pivot := mkPivot(0, sourceAccountTrie.Hash())
 
 	var (
@@ -2301,7 +2166,7 @@ func TestSyncSkipsIfAlreadyComplete(t *testing.T) {
 	src1 := newTestPeerV2("source1", t, term1)
 	src1.accountTrie = sourceAccountTrie.Copy()
 	src1.accountValues = elems
-	syncer := setupSyncerV2(nodeScheme, src1)
+	syncer := setupSyncerV2(src1)
 	if err := syncer.Sync(pivot, cancel1); err != nil {
 		t.Fatalf("first sync failed: %v", err)
 	}
@@ -2325,23 +2190,23 @@ func TestSyncSkipsIfAlreadyComplete(t *testing.T) {
 // reenableFixture is a completed snap sync at pivot 100 with its journal
 // still on disk, plus the pieces for a follow-up sync at block 102.
 type reenableFixture struct {
-	db         ethdb.Database
-	nodeScheme string
-	pivotA     *types.Header
-	trieA      *trie.Trie
-	elemsA     []*kv
-	header102  *types.Header
-	trie102    *trie.Trie
-	elems102   []*kv
-	bals       map[common.Hash]rlp.RawValue
-	hashX      common.Hash // account untouched by the BALs of blocks 101 and 102
-	hashY      common.Hash // account moved by the BALs of blocks 101 and 102
-	mkHeader   func(num uint64, root common.Hash, balHash *common.Hash) *types.Header
+	db ethdb.Database
+
+	pivotA    *types.Header
+	trieA     *trie.Trie
+	elemsA    []*kv
+	header102 *types.Header
+	trie102   *trie.Trie
+	elems102  []*kv
+	bals      map[common.Hash]rlp.RawValue
+	hashX     common.Hash // account untouched by the BALs of blocks 101 and 102
+	hashY     common.Hash // account moved by the BALs of blocks 101 and 102
+	mkHeader  func(num uint64, root common.Hash, balHash *common.Hash) *types.Header
 }
 
-func seedCompletedSync(t *testing.T, scheme string) *reenableFixture {
+func seedCompletedSync(t *testing.T) *reenableFixture {
 	t.Helper()
-	nodeScheme, sourceAccountTrie, elems, addrs := makeAccountTrieWithAddresses(100, scheme)
+	sourceAccountTrie, elems, addrs := makeAccountTrieWithAddresses(t, 100)
 	rootA := sourceAccountTrie.Hash()
 
 	db := rawdb.NewMemoryDatabase()
@@ -2367,7 +2232,7 @@ func seedCompletedSync(t *testing.T, scheme string) *reenableFixture {
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	syncer := newSyncerV2(db, nodeScheme)
+	syncer := newSyncerV2(db)
 	src := newTestPeerV2("seed", t, term)
 	src.accountTrie = sourceAccountTrie.Copy()
 	src.accountValues = elems
@@ -2419,7 +2284,7 @@ func seedCompletedSync(t *testing.T, scheme string) *reenableFixture {
 	// rolls its tries forward through the catch-up and checks the root of
 	// every block it applies.
 	mkTrie := func(balance uint64) (*trie.Trie, []*kv, common.Hash) {
-		trieDB := triedb.NewDatabase(rawdb.NewMemoryDatabase(), newDbConfig(scheme))
+		trieDB := newSourceTrieDB(t)
 		newTrie := trie.NewEmpty(trieDB)
 		newElems := make([]*kv, len(elems))
 		for i, entry := range elems {
@@ -2434,7 +2299,7 @@ func seedCompletedSync(t *testing.T, scheme string) *reenableFixture {
 			}
 			newTrie.MustUpdate(newElems[i].k, newElems[i].v)
 		}
-		root, nodes := newTrie.Commit(false)
+		root, nodes := newTrie.Commit()
 		trieDB.Update(root, types.EmptyRootHash, 0, trienode.NewWithNodeSet(nodes), triedb.NewStateSet())
 		tr, err := trie.New(trie.StateTrieID(root), trieDB)
 		if err != nil {
@@ -2448,18 +2313,18 @@ func seedCompletedSync(t *testing.T, scheme string) *reenableFixture {
 	header102 := mkBALHeader(102, root102, 2000)
 
 	return &reenableFixture{
-		db:         db,
-		nodeScheme: nodeScheme,
-		pivotA:     pivotA,
-		trieA:      sourceAccountTrie,
-		elemsA:     elems,
-		header102:  header102,
-		trie102:    trie102,
-		elems102:   elems102,
-		bals:       bals,
-		hashX:      hashX,
-		hashY:      hashY,
-		mkHeader:   mkHeader,
+		db: db,
+
+		pivotA:    pivotA,
+		trieA:     sourceAccountTrie,
+		elemsA:    elems,
+		header102: header102,
+		trie102:   trie102,
+		elems102:  elems102,
+		bals:      bals,
+		hashX:     hashX,
+		hashY:     hashY,
+		mkHeader:  mkHeader,
 	}
 }
 
@@ -2506,14 +2371,16 @@ func assertAccountBalance(t *testing.T, db ethdb.Database, hash common.Hash, wan
 // head block at the old pivot, the commit just happened, and past it.
 func TestReenableAfterCommitCatchesUp(t *testing.T) {
 	t.Parallel()
-	testReenableAfterCommitCatchesUp(t, rawdb.HashScheme, 100)
-	testReenableAfterCommitCatchesUp(t, rawdb.HashScheme, 101)
-	testReenableAfterCommitCatchesUp(t, rawdb.PathScheme, 100)
-	testReenableAfterCommitCatchesUp(t, rawdb.PathScheme, 101)
+
+	// The head has just reached the committed pivot.
+	testReenableAfterCommitCatchesUp(t, 100)
+
+	// The head has advanced beyond the committed pivot.
+	testReenableAfterCommitCatchesUp(t, 101)
 }
 
-func testReenableAfterCommitCatchesUp(t *testing.T, scheme string, headNum uint64) {
-	fix := seedCompletedSync(t, scheme)
+func testReenableAfterCommitCatchesUp(t *testing.T, headNum uint64) {
+	fix := seedCompletedSync(t)
 
 	// Commit the pivot: the head block reaches it, or gets past it. The
 	// flat state and the tries stay as the completed sync left them.
@@ -2524,7 +2391,7 @@ func testReenableAfterCommitCatchesUp(t *testing.T, scheme string, headNum uint6
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	syncer := newSyncerV2(fix.db, fix.nodeScheme)
+	syncer := newSyncerV2(fix.db)
 	src := newTestPeerV2("source2", t, term)
 	src.accountTrie = fix.trie102.Copy()
 	src.accountValues = fix.elems102
@@ -2553,7 +2420,7 @@ func testReenableAfterCommitCatchesUp(t *testing.T, scheme string, headNum uint6
 	}
 	assertAccountBalance(t, fix.db, fix.hashX, 10)
 	assertAccountBalance(t, fix.db, fix.hashY, 2000)
-	verifyTrie(scheme, fix.db, fix.header102.Root, t)
+	verifyTrie(fix.db, fix.header102.Root, t)
 }
 
 // TestCommittedPivotRetrySkips guards the retry after a commit. If the
@@ -2562,15 +2429,10 @@ func testReenableAfterCommitCatchesUp(t *testing.T, scheme string, headNum uint6
 // without any work being redone.
 func TestCommittedPivotRetrySkips(t *testing.T) {
 	t.Parallel()
-	testCommittedPivotRetrySkips(t, rawdb.HashScheme)
-	testCommittedPivotRetrySkips(t, rawdb.PathScheme)
-}
-
-func testCommittedPivotRetrySkips(t *testing.T, scheme string) {
-	fix := seedCompletedSync(t, scheme)
+	fix := seedCompletedSync(t)
 
 	// Same process, the constructor never saw a committed journal.
-	syncer := newSyncerV2(fix.db, fix.nodeScheme)
+	syncer := newSyncerV2(fix.db)
 
 	header103 := fix.mkHeader(103, common.HexToHash("0x67"), nil)
 	rawdb.WriteHeadBlockHash(fix.db, header103.Hash())
@@ -2615,18 +2477,13 @@ func testCommittedPivotRetrySkips(t *testing.T, scheme string) {
 // on disk either way, the next Sync cleans it.
 func TestCommittedPivotNotFrozen(t *testing.T) {
 	t.Parallel()
-	testCommittedPivotNotFrozen(t, rawdb.HashScheme)
-	testCommittedPivotNotFrozen(t, rawdb.PathScheme)
-}
-
-func testCommittedPivotNotFrozen(t *testing.T, scheme string) {
-	fix := seedCompletedSync(t, scheme)
+	fix := seedCompletedSync(t)
 
 	// Crash before the commit, the head never reached the pivot. The sync
 	// is complete, so the downloader is free to pick a fresh pivot.
 	head50 := fix.mkHeader(50, common.HexToHash("0x50"), nil)
 	rawdb.WriteHeadBlockHash(fix.db, head50.Hash())
-	syncer := newSyncerV2(fix.db, fix.nodeScheme)
+	syncer := newSyncerV2(fix.db)
 	if frozen := syncer.FrozenPivot(); frozen != nil {
 		t.Fatalf("expected the completed pivot to be unfrozen before the commit, got %v", frozen.Number)
 	}
@@ -2635,7 +2492,7 @@ func testCommittedPivotNotFrozen(t *testing.T, scheme string) {
 	// leftover and must not be reported as frozen.
 	header103 := fix.mkHeader(103, common.HexToHash("0x67"), nil)
 	rawdb.WriteHeadBlockHash(fix.db, header103.Hash())
-	syncer = newSyncerV2(fix.db, fix.nodeScheme)
+	syncer = newSyncerV2(fix.db)
 	if frozen := syncer.FrozenPivot(); frozen != nil {
 		t.Fatalf("expected the committed pivot to be unfrozen, got %v", frozen.Number)
 	}
@@ -2653,12 +2510,7 @@ func testCommittedPivotNotFrozen(t *testing.T, scheme string) {
 // target must catch up cheaply, not purge and re-download.
 func TestCompletedSyncResumesBeforeCommit(t *testing.T) {
 	t.Parallel()
-	testCompletedSyncResumesBeforeCommit(t, rawdb.HashScheme)
-	testCompletedSyncResumesBeforeCommit(t, rawdb.PathScheme)
-}
-
-func testCompletedSyncResumesBeforeCommit(t *testing.T, scheme string) {
-	fix := seedCompletedSync(t, scheme)
+	fix := seedCompletedSync(t)
 
 	// The head block is an old block well below the never committed pivot.
 	// The head header is already past the target, as usual during a sync,
@@ -2672,7 +2524,7 @@ func testCompletedSyncResumesBeforeCommit(t *testing.T, scheme string) {
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	syncer := newSyncerV2(fix.db, fix.nodeScheme)
+	syncer := newSyncerV2(fix.db)
 	src := newTestPeerV2("source2", t, term)
 	src.accountTrie = fix.trie102.Copy()
 	src.accountValues = fix.elems102
@@ -2708,7 +2560,7 @@ func testCompletedSyncResumesBeforeCommit(t *testing.T, scheme string) {
 func TestInterruptedGenerationRecovery(t *testing.T) {
 	t.Parallel()
 
-	nodeScheme, sourceAccountTrie, elems := makeAccountTrieNoStorage(100, rawdb.HashScheme)
+	sourceAccountTrie, elems := makeAccountTrieNoStorage(t, 100)
 	root := sourceAccountTrie.Hash()
 
 	// First run: complete download, save status, simulate interruption
@@ -2719,7 +2571,7 @@ func TestInterruptedGenerationRecovery(t *testing.T) {
 		term1   = func() { once1.Do(func() { close(cancel1) }) }
 	)
 	db := rawdb.NewMemoryDatabase()
-	syncer1 := newSyncerV2(db, nodeScheme)
+	syncer1 := newSyncerV2(db)
 	src1 := newTestPeerV2("source1", t, term1)
 	src1.accountTrie = sourceAccountTrie.Copy()
 	src1.accountValues = elems
@@ -2749,7 +2601,7 @@ func TestInterruptedGenerationRecovery(t *testing.T) {
 		cancel2 = make(chan struct{})
 		term2   = func() { once2.Do(func() { close(cancel2) }) }
 	)
-	syncer2 := newSyncerV2(db, nodeScheme)
+	syncer2 := newSyncerV2(db)
 	src2 := newTestPeerV2("source2", t, term2)
 	src2.accountTrie = sourceAccountTrie.Copy()
 	src2.accountValues = elems
@@ -2765,7 +2617,7 @@ func TestInterruptedGenerationRecovery(t *testing.T) {
 		t.Fatalf("pivot frozen after resumed sync completed, got %v", frozen.Number)
 	}
 	// After generation completes, status should reach the complete phase.
-	loader := newSyncerV2(db, nodeScheme)
+	loader := newSyncerV2(db)
 	loader.loadSyncStatus()
 	if loader.getPhase() != phaseComplete {
 		t.Fatal("sync status should reach the complete phase after generation completes")
@@ -2775,7 +2627,6 @@ func TestInterruptedGenerationRecovery(t *testing.T) {
 func TestInterruptedIngestGenerationRecovery(t *testing.T) {
 	t.Parallel()
 
-	const scheme = rawdb.PathScheme
 	dir := t.TempDir()
 	open := func(t *testing.T) *pebble.Database {
 		t.Helper()
@@ -2790,10 +2641,10 @@ func TestInterruptedIngestGenerationRecovery(t *testing.T) {
 		})
 		return store
 	}
-	_, _, plain, _ := makeAccountTrieWithAddresses(24, scheme)
+	_, plain, _ := makeAccountTrieWithAddresses(t, 24)
 	contract := common.Address{0x42}
 	owner := crypto.Keccak256Hash(contract[:])
-	_, accounts, _, storage, root := makeStateWithStorageContract(scheme, plain, contract, *types.NewEmptyStateAccount(), map[common.Hash]common.Hash{
+	_, accounts, _, storage, root := makeStateWithStorageContract(t, plain, contract, *types.NewEmptyStateAccount(), map[common.Hash]common.Hash{
 		{1}: {1},
 		{2}: {2},
 	})
@@ -2816,7 +2667,7 @@ func TestInterruptedIngestGenerationRecovery(t *testing.T) {
 		for _, entry := range storage {
 			rawdb.WriteStorageSnapshot(db, owner, common.BytesToHash(entry.k), entry.v)
 		}
-		s := newSyncerV2(db, scheme)
+		s := newSyncerV2(db)
 		s.pivot = pivot
 		s.setPhase(phaseGenerate)
 		s.saveSyncStatus()
@@ -2837,7 +2688,7 @@ func TestInterruptedIngestGenerationRecovery(t *testing.T) {
 	if !rawdb.HasAccountTrieNode(db, stalePath) || !rawdb.HasStorageTrieNode(db, owner, stalePath) {
 		t.Fatal("missing ingested nodes after reopening the database")
 	}
-	s := newSyncerV2(db, scheme)
+	s := newSyncerV2(db)
 	if frozen := s.FrozenPivot(); frozen == nil || frozen.Hash() != pivot.Hash() {
 		t.Fatalf("reopened syncer has wrong frozen pivot %v", frozen)
 	}
@@ -2853,7 +2704,7 @@ func TestInterruptedIngestGenerationRecovery(t *testing.T) {
 	if journal := decodeJournal(t, db); journal.Phase != phaseComplete || journal.Pivot == nil || journal.Pivot.Hash() != pivot.Hash() {
 		t.Fatal("regeneration did not persist generation completion for the pivot")
 	}
-	verifyTrie(scheme, db, root, t)
+	verifyTrie(db, root, t)
 }
 
 // TestPruneStaleState verifies that resuming a sync wipes exactly the flat
@@ -2866,7 +2717,7 @@ func TestPruneStaleState(t *testing.T) {
 
 	var (
 		db     = rawdb.NewMemoryDatabase()
-		syncer = newSyncerV2(db, rawdb.HashScheme)
+		syncer = newSyncerV2(db)
 
 		fetched   = common.Hash{0x20} // below the cursor, journal-covered
 		next      = common.Hash{0x40} // task cursor
@@ -2964,12 +2815,7 @@ func TestPruneStaleState(t *testing.T) {
 // would survive the re-download untouched and corrupt the generated trie.
 func TestResumeWipesUncoveredState(t *testing.T) {
 	t.Parallel()
-	testResumeWipesUncoveredState(t, rawdb.HashScheme)
-	testResumeWipesUncoveredState(t, rawdb.PathScheme)
-}
-
-func testResumeWipesUncoveredState(t *testing.T, scheme string) {
-	nodeScheme, sourceAccountTrie, elems := makeAccountTrieNoStorage(100, scheme)
+	sourceAccountTrie, elems := makeAccountTrieNoStorage(t, 100)
 	root := sourceAccountTrie.Hash()
 	db := rawdb.NewMemoryDatabase()
 	pivot := mkPivot(0, root)
@@ -2982,7 +2828,7 @@ func testResumeWipesUncoveredState(t *testing.T, scheme string) {
 		term1     = func() { once1.Do(func() { close(cancel1) }) }
 		responses atomic.Int32
 	)
-	syncer1 := newSyncerV2(db, nodeScheme)
+	syncer1 := newSyncerV2(db)
 	src1 := newTestPeerV2("source1", t, term1)
 	src1.accountTrie = sourceAccountTrie.Copy()
 	src1.accountValues = elems
@@ -3002,7 +2848,7 @@ func testResumeWipesUncoveredState(t *testing.T, scheme string) {
 	// was flushed after the journal was last saved. The account is not part
 	// of the source trie, so the re-download would never overwrite it and
 	// trie generation would fail the root check if it survived.
-	loader := newSyncerV2(db, nodeScheme)
+	loader := newSyncerV2(db)
 	loader.loadSyncStatus()
 	if len(loader.tasks) == 0 {
 		t.Fatal("expected unfinished tasks in the journal")
@@ -3020,7 +2866,7 @@ func testResumeWipesUncoveredState(t *testing.T, scheme string) {
 		cancel2 = make(chan struct{})
 		term2   = func() { once2.Do(func() { close(cancel2) }) }
 	)
-	syncer2 := newSyncerV2(db, nodeScheme)
+	syncer2 := newSyncerV2(db)
 	src2 := newTestPeerV2("source2", t, term2)
 	src2.accountTrie = sourceAccountTrie.Copy()
 	src2.accountValues = elems
@@ -3033,7 +2879,7 @@ func testResumeWipesUncoveredState(t *testing.T, scheme string) {
 	if len(rawdb.ReadAccountSnapshot(db, bogus)) != 0 {
 		t.Fatal("uncovered account entry should have been pruned on resume")
 	}
-	verifyTrie(scheme, db, root, t)
+	verifyTrie(db, root, t)
 }
 
 // TestFetchAccessListsMultiplePeers verifies that fetch distributes work
@@ -3065,7 +2911,7 @@ func TestFetchAccessListsMultiplePeers(t *testing.T) {
 		source.accessLists = bals
 		return source
 	}
-	syncer := setupSyncerV2(rawdb.HashScheme, mkSource("peer-a"), mkSource("peer-b"), mkSource("peer-c"))
+	syncer := setupSyncerV2(mkSource("peer-a"), mkSource("peer-b"), mkSource("peer-c"))
 	results, err := syncer.fetchAccessLists(hashes, makeAccessListHeaders(bals), cancel)
 	if err != nil {
 		t.Fatalf("fetchAccessLists failed: %v", err)
@@ -3110,7 +2956,7 @@ func TestFetchAccessListsPeerTimeout(t *testing.T) {
 	// Second peer serves correctly
 	good := newTestPeerV2("good", t, term)
 	good.accessLists = bals
-	syncer := setupSyncerV2(rawdb.HashScheme, nonResponsive, good)
+	syncer := setupSyncerV2(nonResponsive, good)
 	syncer.rates.OverrideTTLLimit = time.Millisecond // Fast timeout
 	results, err := syncer.fetchAccessLists(hashes, makeAccessListHeaders(bals), cancel)
 	if err != nil {
@@ -3147,7 +2993,7 @@ func TestFetchAccessListsPeerRejection(t *testing.T) {
 	// Second peer serves correctly
 	good := newTestPeerV2("good", t, term)
 	good.accessLists = bals
-	syncer := setupSyncerV2(rawdb.HashScheme, rejector, good)
+	syncer := setupSyncerV2(rejector, good)
 	results, err := syncer.fetchAccessLists(hashes, makeAccessListHeaders(bals), cancel)
 	if err != nil {
 		t.Fatalf("fetchAccessLists failed: %v", err)
@@ -3168,7 +3014,7 @@ func TestFetchAccessListsCancel(t *testing.T) {
 	nonResponsive.accessListRequestHandler = func(t *testPeerV2, id uint64, hashes []common.Hash, max int) error {
 		return nil // never deliver
 	}
-	syncer := setupSyncerV2(rawdb.HashScheme, nonResponsive)
+	syncer := setupSyncerV2(nonResponsive)
 	hashes := []common.Hash{common.HexToHash("0x01")}
 
 	// Cancel after a short delay
@@ -3212,7 +3058,7 @@ func TestFetchAccessListsPeerDrop(t *testing.T) {
 	// Second peer serves correctly
 	good := newTestPeerV2("good", t, term)
 	good.accessLists = bals
-	syncer := setupSyncerV2(rawdb.HashScheme, dropped, good)
+	syncer := setupSyncerV2(dropped, good)
 	results, err := syncer.fetchAccessLists(hashes, makeAccessListHeaders(bals), cancel)
 	if err != nil {
 		t.Fatalf("fetchAccessLists failed: %v", err)
@@ -3272,7 +3118,7 @@ func TestFetchAccessListsShortResponse(t *testing.T) {
 		}
 		return nil
 	}
-	syncer := setupSyncerV2(rawdb.HashScheme, shortPeer)
+	syncer := setupSyncerV2(shortPeer)
 
 	// Pre-seed the rate tracker so the peer's capacity for AccessListsMsg is
 	// high enough to get all 4 hashes assigned in a single request. Without
@@ -3363,7 +3209,7 @@ func TestFetchAccessListsEmptyPlaceholder(t *testing.T) {
 	// fullPeer has all BALs
 	fullPeer := newTestPeerV2("full", t, term)
 	fullPeer.accessLists = allBALs
-	syncer := setupSyncerV2(rawdb.HashScheme, partialPeer, fullPeer)
+	syncer := setupSyncerV2(partialPeer, fullPeer)
 
 	// Pre-seed capacity so partialPeer gets all 3 hashes
 	syncer.rates.Update(partialPeer.id, AccessListsMsg, time.Millisecond, 100)
@@ -3429,7 +3275,7 @@ func TestFetchAccessListsRejectsBadBAL(t *testing.T) {
 
 	peer := newTestPeerV2("liar", t, term)
 	peer.accessLists = map[common.Hash]rlp.RawValue{hash: served}
-	syncer := setupSyncerV2(rawdb.HashScheme, peer)
+	syncer := setupSyncerV2(peer)
 
 	results, err := syncer.fetchAccessLists(hashes, headers, cancel)
 	if !errors.Is(err, errAccessListPeersExhausted) {
@@ -3484,7 +3330,7 @@ func TestCatchUpRetriesOnBadBAL(t *testing.T) {
 	honest := newTestPeerV2("honest", t, term)
 	honest.accessLists = map[common.Hash]rlp.RawValue{hash: good}
 
-	syncer := setupSyncerV2(rawdb.HashScheme, liar, honest)
+	syncer := setupSyncerV2(liar, honest)
 	// Bias the capacity sort so the liar is asked first, exercising the
 	// reject-and-retry path rather than getting lucky on assignment order.
 	syncer.rates.Update(liar.id, AccessListsMsg, time.Millisecond, 1000)
@@ -3527,7 +3373,7 @@ func makeStorageTrieFromSlots(db *triedb.Database, owner common.Hash, slots map[
 		entries = append(entries, &kv{slotHash[:], enc})
 	}
 	slices.SortFunc(entries, (*kv).cmp)
-	root, nodes := st.Commit(false)
+	root, nodes := st.Commit()
 	return root, nodes, entries
 }
 
@@ -3537,8 +3383,8 @@ func makeStorageTrieFromSlots(db *triedb.Database, owner common.Hash, slots map[
 // can be served by a test peer. It returns the recreated account trie, the
 // sorted account leaves, the recreated contract storage trie, the sorted
 // storage leaves, and the resulting state root.
-func makeStateWithStorageContract(scheme string, plain []*kv, contractAddr common.Address, contract types.StateAccount, slots map[common.Hash]common.Hash) (*trie.Trie, []*kv, *trie.Trie, []*kv, common.Hash) {
-	db := triedb.NewDatabase(rawdb.NewMemoryDatabase(), newDbConfig(scheme))
+func makeStateWithStorageContract(t *testing.T, plain []*kv, contractAddr common.Address, contract types.StateAccount, slots map[common.Hash]common.Hash) (*trie.Trie, []*kv, *trie.Trie, []*kv, common.Hash) {
+	db := newSourceTrieDB(t)
 	accTrie := trie.NewEmpty(db)
 	merged := trienode.NewMergedNodeSet()
 
@@ -3563,7 +3409,7 @@ func makeStateWithStorageContract(scheme string, plain []*kv, contractAddr commo
 	slices.SortFunc(accEntries, (*kv).cmp)
 
 	// Commit account + storage nodes together, then re-open for serving.
-	root, set := accTrie.Commit(true)
+	root, set := accTrie.Commit()
 	merged.Merge(set)
 	db.Update(root, types.EmptyRootHash, 0, merged, triedb.NewStateSet())
 
@@ -3586,11 +3432,6 @@ func makeStateWithStorageContract(scheme string, plain []*kv, contractAddr commo
 // independent confirmation.
 func TestCatchUpAppliesStorageBALs(t *testing.T) {
 	t.Parallel()
-	testCatchUpAppliesStorageBALs(t, rawdb.HashScheme)
-	testCatchUpAppliesStorageBALs(t, rawdb.PathScheme)
-}
-
-func testCatchUpAppliesStorageBALs(t *testing.T, scheme string) {
 	// The contract whose storage the A+1 BAL mutates.
 	contractAddr := common.HexToAddress("0x00000000000000000000000000000000c0ffee01")
 	contractHash := crypto.Keccak256Hash(contractAddr[:])
@@ -3637,12 +3478,12 @@ func testCatchUpAppliesStorageBALs(t *testing.T, scheme string) {
 	}
 
 	// Storage-less filler accounts, identical in A and A+1.
-	_, _, plain, _ := makeAccountTrieWithAddresses(20, scheme)
+	_, plain, _ := makeAccountTrieWithAddresses(t, 20)
 
 	// Build the state at pivot A (served by the seed peer) and the expected
 	// state at pivot A+1 (only its root is needed).
-	accTrieA, accElemsA, stTrieA, stElemsA, rootA := makeStateWithStorageContract(scheme, plain, contractAddr, contractTmpl, slotsA)
-	_, _, _, _, rootB := makeStateWithStorageContract(scheme, plain, contractAddr, contractTmpl, slotsB)
+	accTrieA, accElemsA, stTrieA, stElemsA, rootA := makeStateWithStorageContract(t, plain, contractAddr, contractTmpl, slotsA)
+	_, _, _, _, rootB := makeStateWithStorageContract(t, plain, contractAddr, contractTmpl, slotsB)
 	if rootA == rootB {
 		t.Fatal("test bug: pivot A and A+1 must have different state roots")
 	}
@@ -3700,7 +3541,7 @@ func testCatchUpAppliesStorageBALs(t *testing.T, scheme string) {
 			cancel = make(chan struct{})
 			term   = func() { once.Do(func() { close(cancel) }) }
 		)
-		syncer := newSyncerV2(db, scheme)
+		syncer := newSyncerV2(db)
 		src := newTestPeerV2("seed", t, term)
 		src.accountTrie = accTrieA.Copy()
 		src.accountValues = accElemsA
@@ -3716,7 +3557,7 @@ func testCatchUpAppliesStorageBALs(t *testing.T, scheme string) {
 	}
 	// Sanity: the generated trie for pivot A is complete and matches rootA. This
 	// also confirms the test fixture itself is internally consistent.
-	verifyTrie(scheme, db, rootA, t)
+	verifyTrie(db, rootA, t)
 
 	// Sync 2: the pivot moves to A+1, exercising the BAL catch-up path.
 	{
@@ -3725,7 +3566,7 @@ func testCatchUpAppliesStorageBALs(t *testing.T, scheme string) {
 			cancel = make(chan struct{})
 			term   = func() { once.Do(func() { close(cancel) }) }
 		)
-		syncer := newSyncerV2(db, scheme)
+		syncer := newSyncerV2(db)
 		src := newTestPeerV2("catchup", t, term)
 		// Pivot A is fully synced, so no download tasks remain; the peer only
 		// needs to serve the A+1 BAL. The trie data is provided defensively in
@@ -3750,7 +3591,7 @@ func testCatchUpAppliesStorageBALs(t *testing.T, scheme string) {
 	// A successful Sync already means GenerateTrie reproduced rootB from the
 	// BAL-updated flat state (it errors on root mismatch). Re-walk the trie as
 	// an independent confirmation that rootB is fully materialized.
-	verifyTrie(scheme, db, rootB, t)
+	verifyTrie(db, rootB, t)
 
 	// Spot-check each storage mutation landed in the flat snapshot in the
 	// canonical encoding.
@@ -3781,7 +3622,7 @@ func testCatchUpAppliesStorageBALs(t *testing.T, scheme string) {
 // subtask continuation request, leaving suspended SubTasks in the journal and
 // a partially downloaded storage prefix on disk. Both are asserted before
 // returning.
-func suspendChunkedContractSync(t *testing.T, db ethdb.Database, scheme string, pivot *types.Header, accTrie *trie.Trie, accElems []*kv, stTrie *trie.Trie, stElems []*kv, contractHash common.Hash) {
+func suspendChunkedContractSync(t *testing.T, db ethdb.Database, pivot *types.Header, accTrie *trie.Trie, accElems []*kv, stTrie *trie.Trie, stElems []*kv, contractHash common.Hash) {
 	t.Helper()
 
 	var (
@@ -3789,7 +3630,7 @@ func suspendChunkedContractSync(t *testing.T, db ethdb.Database, scheme string, 
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	syncer := newSyncerV2(db, scheme)
+	syncer := newSyncerV2(db)
 	src := newTestPeerV2("suspend-seed", t, term)
 	src.accountTrie = accTrie.Copy()
 	src.accountValues = accElems
@@ -3817,7 +3658,7 @@ func suspendChunkedContractSync(t *testing.T, db ethdb.Database, scheme string, 
 
 	// The journal must carry the suspended subtasks and a partial storage
 	// prefix must be on disk, otherwise the fixture proves nothing.
-	loaded := newSyncerV2(db, scheme)
+	loaded := newSyncerV2(db)
 	loaded.loadSyncStatus()
 	suspended := false
 	for _, task := range loaded.tasks {
@@ -3847,11 +3688,6 @@ func suspendChunkedContractSync(t *testing.T, db ethdb.Database, scheme string, 
 // returns with an empty root, and complete against the exact new state root.
 func TestPivotMoveAbortsEmptiedStorage(t *testing.T) {
 	t.Parallel()
-	testPivotMoveAbortsEmptiedStorage(t, rawdb.HashScheme)
-	testPivotMoveAbortsEmptiedStorage(t, rawdb.PathScheme)
-}
-
-func testPivotMoveAbortsEmptiedStorage(t *testing.T, scheme string) {
 	contractAddr := common.HexToAddress("0x00000000000000000000000000000000c0ffee02")
 	contractHash := crypto.Keccak256Hash(contractAddr[:])
 
@@ -3866,11 +3702,11 @@ func testPivotMoveAbortsEmptiedStorage(t *testing.T, scheme string) {
 		CodeHash: types.EmptyCodeHash[:],
 	}
 	// Storage-less filler accounts, identical at A and A+1.
-	_, _, plain, _ := makeAccountTrieWithAddresses(20, scheme)
+	_, plain, _ := makeAccountTrieWithAddresses(t, 20)
 
 	// State at pivot A (contract populated) and at A+1 (contract emptied).
-	accTrieA, accElemsA, stTrieA, stElemsA, rootA := makeStateWithStorageContract(scheme, plain, contractAddr, contractTmpl, slotsA)
-	accTrieB, accElemsB, _, _, rootB := makeStateWithStorageContract(scheme, plain, contractAddr, contractTmpl, nil)
+	accTrieA, accElemsA, stTrieA, stElemsA, rootA := makeStateWithStorageContract(t, plain, contractAddr, contractTmpl, slotsA)
+	accTrieB, accElemsB, _, _, rootB := makeStateWithStorageContract(t, plain, contractAddr, contractTmpl, nil)
 
 	// The A+1 BAL zeroes every slot: post EIP-6780 an emptied storage is
 	// always visible as per-slot writes.
@@ -3923,7 +3759,7 @@ func testPivotMoveAbortsEmptiedStorage(t *testing.T, scheme string) {
 	rawdb.WriteCanonicalHash(db, hdrB.Hash(), numA+1)
 
 	// Cycle 1: interrupted download at pivot A with suspended contract subtasks.
-	suspendChunkedContractSync(t, db, scheme, hdrA, accTrieA, accElemsA, stTrieA, stElemsA, contractHash)
+	suspendChunkedContractSync(t, db, hdrA, accTrieA, accElemsA, stTrieA, stElemsA, contractHash)
 
 	// Cycle 2: the pivot moves to A+1. Catch-up must delete the downloaded
 	// slots, the account response (empty root) must abort the suspended
@@ -3933,7 +3769,7 @@ func testPivotMoveAbortsEmptiedStorage(t *testing.T, scheme string) {
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	syncer := newSyncerV2(db, scheme)
+	syncer := newSyncerV2(db)
 	src := newTestPeerV2("emptied-serve", t, term)
 	src.accountTrie = accTrieB.Copy()
 	src.accountValues = accElemsB
@@ -3953,7 +3789,7 @@ func testPivotMoveAbortsEmptiedStorage(t *testing.T, scheme string) {
 		t.Errorf("unexpected storage requests for emptied contract: %d", n)
 	}
 	// The generation inside Sync already verified rootB; re-walk independently.
-	verifyTrie(scheme, db, rootB, t)
+	verifyTrie(db, rootB, t)
 
 	// Not a single downloaded slot may survive.
 	for _, entry := range stElemsA {
@@ -3970,11 +3806,6 @@ func testPivotMoveAbortsEmptiedStorage(t *testing.T, scheme string) {
 // covers the contract.
 func TestShortAccountResponseKeepsSuspendedStorage(t *testing.T) {
 	t.Parallel()
-	testShortAccountResponseKeepsSuspendedStorage(t, rawdb.HashScheme)
-	testShortAccountResponseKeepsSuspendedStorage(t, rawdb.PathScheme)
-}
-
-func testShortAccountResponseKeepsSuspendedStorage(t *testing.T, scheme string) {
 	contractAddr := common.HexToAddress("0x00000000000000000000000000000000c0ffee03")
 	contractHash := crypto.Keccak256Hash(contractAddr[:])
 
@@ -4011,13 +3842,13 @@ func testShortAccountResponseKeepsSuspendedStorage(t *testing.T, scheme string) 
 		Balance:  uint256.NewInt(123456),
 		CodeHash: types.EmptyCodeHash[:],
 	}
-	accTrie, accElems, stTrie, stElems, root := makeStateWithStorageContract(scheme, plain, contractAddr, contractTmpl, slots)
+	accTrie, accElems, stTrie, stElems, root := makeStateWithStorageContract(t, plain, contractAddr, contractTmpl, slots)
 
 	db := rawdb.NewMemoryDatabase()
 	pivot := mkPivot(0, root)
 
 	// Cycle 1: interrupted download with suspended contract subtasks.
-	suspendChunkedContractSync(t, db, scheme, pivot, accTrie, accElems, stTrie, stElems, contractHash)
+	suspendChunkedContractSync(t, db, pivot, accTrie, accElems, stTrie, stElems, contractHash)
 
 	// Cycle 2: resume at the same pivot. The first response of the contract's
 	// task is truncated below the contract; the follow-up wave serves it in
@@ -4031,7 +3862,7 @@ func testShortAccountResponseKeepsSuspendedStorage(t *testing.T, scheme string) 
 		freshFetch atomic.Bool
 		resumed    atomic.Bool
 	)
-	syncer := newSyncerV2(db, scheme)
+	syncer := newSyncerV2(db)
 	src := newTestPeerV2("resume-serve", t, term)
 	src.accountTrie = accTrie.Copy()
 	src.accountValues = accElems
@@ -4110,7 +3941,7 @@ func testShortAccountResponseKeepsSuspendedStorage(t *testing.T, scheme string) 
 	if !resumed.Load() {
 		t.Error("suspended subtasks never resumed")
 	}
-	verifyTrie(scheme, db, root, t)
+	verifyTrie(db, root, t)
 
 	for _, entry := range stElems {
 		if len(rawdb.ReadStorageSnapshot(db, contractHash, common.BytesToHash(entry.k))) == 0 {

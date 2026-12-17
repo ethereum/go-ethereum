@@ -21,39 +21,16 @@ import (
 	"fmt"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/state/snapshot"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/trie"
-	"github.com/ethereum/go-ethereum/triedb"
 	"github.com/ethereum/go-ethereum/triedb/database"
 )
-
-// Iterator is an iterator to step over all the accounts or the specific
-// storage in the specific state.
-type Iterator interface {
-	// Next steps the iterator forward one element. It returns false if the iterator
-	// is exhausted or if an error occurs. Any error encountered is retained and
-	// can be retrieved via Error().
-	Next() bool
-
-	// Error returns any failure that occurred during iteration, which might have
-	// caused a premature iteration exit.
-	Error() error
-
-	// Hash returns the hash of the account or storage slot the iterator is
-	// currently at.
-	Hash() common.Hash
-
-	// Release releases associated resources. Release should always succeed and
-	// can be called multiple times without causing error.
-	Release()
-}
 
 // AccountIterator is an iterator to step over all the accounts in the
 // specific state.
 type AccountIterator interface {
-	Iterator
+	database.Iterator
 
 	// Address returns the raw account address the iterator is currently at.
 	// An error will be returned if the preimage is not available.
@@ -67,7 +44,7 @@ type AccountIterator interface {
 // StorageIterator is an iterator to step over the specific storage in the
 // specific state.
 type StorageIterator interface {
-	Iterator
+	database.Iterator
 
 	// Key returns the raw storage slot key the iterator is currently at.
 	// An error will be returned if the preimage is not available.
@@ -110,13 +87,13 @@ type PreimageReader interface {
 // to bridge the slim encoding with the full encoding format.
 type flatAccountIterator struct {
 	err      error
-	it       snapshot.AccountIterator
+	it       database.AccountIterator
 	preimage PreimageReader
 }
 
 // newFlatAccountIterator constructs the account iterator with the provided
 // flat state iterator.
-func newFlatAccountIterator(it snapshot.AccountIterator, preimage PreimageReader) *flatAccountIterator {
+func newFlatAccountIterator(it database.AccountIterator, preimage PreimageReader) *flatAccountIterator {
 	return &flatAccountIterator{it: it, preimage: preimage}
 }
 
@@ -176,13 +153,13 @@ func (ai *flatAccountIterator) Account() *types.StateAccount {
 // flatStorageIterator is a wrapper around the underlying flat state iterator.
 type flatStorageIterator struct {
 	err      error
-	it       snapshot.StorageIterator
+	it       database.StorageIterator
 	preimage PreimageReader
 }
 
 // newFlatStorageIterator constructs the storage iterator with the provided
 // flat state iterator.
-func newFlatStorageIterator(it snapshot.StorageIterator, preimage PreimageReader) *flatStorageIterator {
+func newFlatStorageIterator(it database.StorageIterator, preimage PreimageReader) *flatStorageIterator {
 	return &flatStorageIterator{it: it, preimage: preimage}
 }
 
@@ -344,25 +321,26 @@ func (ti *merkleIterator) Slot() common.Hash {
 	return value
 }
 
-// stateIteratee implements Iteratee interface, providing the state traversal
-// functionalities of a specific state.
+// flatIteratee provides the flat state and key preimages used by state iterators.
+type flatIteratee interface {
+	database.Iteratee
+	PreimageReader
+}
+
+// stateIteratee binds flat state iteration to a root. The fallback is nil
+// when the underlying trie does not support iteration.
 type stateIteratee struct {
 	root     common.Hash
-	triedb   *triedb.Database
-	snap     *snapshot.Tree
+	triedb   flatIteratee
 	fallback Iteratee
 }
 
-func newStateIteratee(merkle bool, root common.Hash, triedb *triedb.Database, snap *snapshot.Tree) (*stateIteratee, error) {
-	si := &stateIteratee{
-		root:   root,
-		triedb: triedb,
-		snap:   snap,
+func newStateIteratee(root common.Hash, triedb flatIteratee, fallback Iteratee) *stateIteratee {
+	return &stateIteratee{
+		root:     root,
+		triedb:   triedb,
+		fallback: fallback,
 	}
-	if merkle {
-		si.fallback = NewMPTTrieIteratee(root, triedb)
-	}
-	return si, nil
 }
 
 // NewAccountIterator creates an account iterator for the state specified by
@@ -372,16 +350,6 @@ func newStateIteratee(merkle bool, root common.Hash, triedb *triedb.Database, sn
 //
 // The starting position here refers to the hash of the account address.
 func (si *stateIteratee) NewAccountIterator(start common.Hash) (AccountIterator, error) {
-	// If the external snapshot is available (hash scheme), try to initialize
-	// the account iterator from there first.
-	if si.snap != nil {
-		it, err := si.snap.AccountIterator(si.root, start)
-		if err == nil {
-			return newFlatAccountIterator(it, si.triedb), nil
-		}
-	}
-	// If the external snapshot is not available, try to initialize the
-	// account iterator from the trie database (path scheme)
 	it, err := si.triedb.AccountIterator(si.root, start)
 	if err == nil {
 		return newFlatAccountIterator(it, si.triedb), nil
@@ -398,16 +366,6 @@ func (si *stateIteratee) NewAccountIterator(start common.Hash) (AccountIterator,
 //
 // The starting position here refers to the hash of the slot key.
 func (si *stateIteratee) NewStorageIterator(addressHash common.Hash, start common.Hash) (StorageIterator, error) {
-	// If the external snapshot is available (hash scheme), try to initialize
-	// the storage iterator from there first.
-	if si.snap != nil {
-		it, err := si.snap.StorageIterator(si.root, addressHash, start)
-		if err == nil {
-			return newFlatStorageIterator(it, si.triedb), nil
-		}
-	}
-	// If the external snapshot is not available, try to initialize the
-	// storage iterator from the trie database (path scheme)
 	it, err := si.triedb.StorageIterator(si.root, addressHash, start)
 	if err == nil {
 		return newFlatStorageIterator(it, si.triedb), nil

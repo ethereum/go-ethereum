@@ -81,7 +81,6 @@ var (
 		utils.SyncTargetFlag,
 		utils.ExitWhenSyncedFlag,
 		utils.GCModeFlag,
-		utils.SnapshotFlag,
 		utils.SnapV2Flag,
 		utils.TransactionHistoryFlag,
 		utils.ChainHistoryFlag,
@@ -152,6 +151,7 @@ var (
 		utils.BeaconCheckpointFlag,
 		utils.BeaconCheckpointFileFlag,
 		utils.LogSlowBlockFlag,
+		utils.SnapshotFlag,          // deprecated
 		utils.StateSizeTrackingFlag, // deprecated
 	}, utils.NetworkFlags, utils.DatabaseFlags)
 

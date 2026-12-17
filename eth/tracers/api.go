@@ -51,13 +51,6 @@ const (
 	// by default before being forcefully aborted.
 	defaultTraceTimeout = 5 * time.Second
 
-	// defaultTracechainMemLimit is the size of the triedb, at which traceChain
-	// switches over and tries to use a disk-backed database instead of building
-	// on top of memory.
-	// For non-archive nodes, this limit _will_ be overblown, as disk-backed tries
-	// will only be found every ~15K blocks or so.
-	defaultTracechainMemLimit = common.StorageSize(500 * 1024 * 1024)
-
 	// maximumPendingTraceStates is the maximum number of states allowed waiting
 	// for tracing. The creation of trace state will be paused if the unused
 	// trace states exceed this limit.
@@ -65,10 +58,6 @@ const (
 )
 
 var errTxNotFound = errors.New("transaction not found")
-
-// StateReleaseFunc is used to deallocate resources held by constructing a
-// historical state for tracing purposes.
-type StateReleaseFunc func()
 
 // Backend interface provides the common API services (that are provided by
 // both full and light clients) with access to necessary functions.
@@ -84,8 +73,8 @@ type Backend interface {
 	ChainConfig() *params.ChainConfig
 	Engine() consensus.Engine
 	ChainDb() ethdb.Database
-	StateAtBlock(ctx context.Context, block *types.Block, base *state.StateDB, readOnly bool, preferDisk bool) (*state.StateDB, StateReleaseFunc, error)
-	StateAtTransaction(ctx context.Context, block *types.Block, txIndex int) (*types.Transaction, vm.BlockContext, *state.StateDB, StateReleaseFunc, error)
+	StateAtBlock(ctx context.Context, block *types.Block) (*state.StateDB, error)
+	StateAtTransaction(ctx context.Context, block *types.Block, txIndex int) (*types.Transaction, vm.BlockContext, *state.StateDB, error)
 }
 
 // API is the collection of tracing APIs exposed over the private debugging endpoint.
@@ -183,7 +172,6 @@ type txTraceResult struct {
 type blockTraceTask struct {
 	statedb *state.StateDB   // Intermediate state prepped for tracing
 	block   *types.Block     // Block to trace the transactions from
-	release StateReleaseFunc // The function to release the held resource for this task
 	results []*txTraceResult // Trace results produced by the task
 }
 
@@ -278,10 +266,7 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 					}
 					task.results[i] = &txTraceResult{TxHash: tx.Hash(), Result: res}
 				}
-				// Tracing state is used up, queue it for de-referencing. Note the
-				// state is the parent state of trace block, use block.number-1 as
-				// the state number.
-				tracker.releaseState(task.block.NumberU64()-1, task.release)
+				tracker.releaseState(task.block.NumberU64() - 1)
 
 				// Stream the result back to the result catcher or abort on teardown
 				select {
@@ -295,21 +280,16 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 	// Start a goroutine to feed all the blocks into the tracers
 	go func() {
 		var (
-			logged  time.Time
-			begin   = time.Now()
-			number  uint64
-			traced  uint64
-			failed  error
-			statedb *state.StateDB
-			release StateReleaseFunc
+			logged time.Time
+			begin  = time.Now()
+			number uint64
+			traced uint64
+			failed error
 		)
 		// Ensure everything is properly cleaned up on any exit path
 		defer func() {
 			close(taskCh)
 			pend.Wait()
-
-			// Clean out any pending release functions of trace states.
-			tracker.callReleases()
 
 			// Log the chain result
 			switch {
@@ -322,7 +302,7 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 			}
 			close(resCh)
 		}()
-		// Feed all the blocks both into the tracer, as well as fast process concurrently
+		// Feed the blocks to the trace workers.
 		for number = start.NumberU64(); number < end.NumberU64(); number++ {
 			// Stop tracing if interruption was requested
 			select {
@@ -346,24 +326,12 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 				failed = err
 				break
 			}
-			// Make sure the state creator doesn't go too far. Too many unprocessed
-			// trace state may cause the oldest state to become stale(e.g. in
-			// path-based scheme).
+			// Bound the number of outstanding blocks if an early trace is slow.
 			if err = tracker.wait(number); err != nil {
 				failed = err
 				break
 			}
-			// Prepare the statedb for tracing. Don't use the live database for
-			// tracing to avoid persisting state junks into the database. Switch
-			// over to `preferDisk` mode only if the memory usage exceeds the
-			// limit, the trie database will be reconstructed from scratch only
-			// if the relevant state is available in disk.
-			var preferDisk bool
-			if statedb != nil {
-				s1, s2, s3 := statedb.Database().TrieDB().Size()
-				preferDisk = s1+s2+s3 > defaultTracechainMemLimit
-			}
-			statedb, release, err = api.backend.StateAtBlock(ctx, block, statedb, false, preferDisk)
+			statedb, err := api.backend.StateAtBlock(ctx, block)
 			if err != nil {
 				failed = err
 				break
@@ -375,18 +343,17 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 
 			core.PreExecution(ctx, next.BeaconRoot(), block.Header(), api.backend.ChainConfig(), evm, next.Number(), next.Time())
 			evm.Release()
-			// Clean out any pending release functions of trace state. Note this
-			// step must be done after constructing tracing state, because the
-			// tracing state of block next depends on the parent state and construction
-			// may fail if we release too early.
-			tracker.callReleases()
 
-			// Send the block over to the concurrent tracers (if not in the fast-forward phase)
+			// Each task owns its parent state.
 			txs := next.Transactions()
+			task := &blockTraceTask{
+				statedb: statedb,
+				block:   next,
+				results: make([]*txTraceResult, len(txs)),
+			}
 			select {
-			case taskCh <- &blockTraceTask{statedb: statedb.Copy(), block: next, release: release, results: make([]*txTraceResult, len(txs))}:
+			case taskCh <- task:
 			case <-closed:
-				tracker.releaseState(number, release)
 				return
 			}
 			traced += uint64(len(txs))
@@ -507,11 +474,10 @@ func (api *API) IntermediateRoots(ctx context.Context, hash common.Hash, config 
 	if err != nil {
 		return nil, err
 	}
-	statedb, release, err := api.backend.StateAtBlock(ctx, parent, nil, true, false)
+	statedb, err := api.backend.StateAtBlock(ctx, parent)
 	if err != nil {
 		return nil, err
 	}
-	defer release()
 
 	var (
 		roots       []common.Hash
@@ -571,11 +537,10 @@ func (api *API) traceBlock(ctx context.Context, block *types.Block, config *Trac
 	if err != nil {
 		return nil, err
 	}
-	statedb, release, err := api.backend.StateAtBlock(ctx, parent, nil, true, false)
+	statedb, err := api.backend.StateAtBlock(ctx, parent)
 	if err != nil {
 		return nil, err
 	}
-	defer release()
 
 	blockCtx := core.NewEVMBlockContext(block.Header(), api.chainContext(ctx), nil)
 	evm := vm.NewEVM(blockCtx, statedb, api.backend.ChainConfig(), vm.Config{})
@@ -717,11 +682,10 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 	if err != nil {
 		return nil, err
 	}
-	statedb, release, err := api.backend.StateAtBlock(ctx, parent, nil, true, false)
+	statedb, err := api.backend.StateAtBlock(ctx, parent)
 	if err != nil {
 		return nil, err
 	}
-	defer release()
 	// Retrieve the tracing configurations, or use default values
 	var (
 		logConfig logger.Config
@@ -849,11 +813,10 @@ func (api *API) TraceTransaction(ctx context.Context, hash common.Hash, config *
 	if err != nil {
 		return nil, err
 	}
-	tx, vmctx, statedb, release, err := api.backend.StateAtTransaction(ctx, block, int(index))
+	tx, vmctx, statedb, err := api.backend.StateAtTransaction(ctx, block, int(index))
 	if err != nil {
 		return nil, err
 	}
-	defer release()
 
 	msg, err := core.TransactionToMessage(tx, types.MakeSigner(api.backend.ChainConfig(), block.Number(), block.Time()), block.BaseFee())
 	if err != nil {
@@ -886,7 +849,6 @@ func (api *API) TraceCall(ctx context.Context, args ethapi.TransactionArgs, bloc
 		err         error
 		block       *types.Block
 		statedb     *state.StateDB
-		release     StateReleaseFunc
 		precompiles vm.PrecompiledContracts
 	)
 	if hash, ok := blockNrOrHash.Hash(); ok {
@@ -909,14 +871,13 @@ func (api *API) TraceCall(ctx context.Context, args ethapi.TransactionArgs, bloc
 	}
 	// try to recompute the state
 	if config != nil && config.TxIndex != nil {
-		_, _, statedb, release, err = api.backend.StateAtTransaction(ctx, block, int(*config.TxIndex))
+		_, _, statedb, err = api.backend.StateAtTransaction(ctx, block, int(*config.TxIndex))
 	} else {
-		statedb, release, err = api.backend.StateAtBlock(ctx, block, nil, true, false)
+		statedb, err = api.backend.StateAtBlock(ctx, block)
 	}
 	if err != nil {
 		return nil, err
 	}
-	defer release()
 
 	h := block.Header()
 	blockContext := core.NewEVMBlockContext(h, api.chainContext(ctx), nil)

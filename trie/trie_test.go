@@ -49,7 +49,7 @@ func init() {
 }
 
 func TestEmptyTrie(t *testing.T) {
-	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase()))
 	res := trie.Hash()
 	exp := types.EmptyRootHash
 	if res != exp {
@@ -58,7 +58,7 @@ func TestEmptyTrie(t *testing.T) {
 }
 
 func TestNull(t *testing.T) {
-	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase()))
 	key := make([]byte, 32)
 	value := []byte("test")
 	trie.MustUpdate(key, value)
@@ -68,13 +68,8 @@ func TestNull(t *testing.T) {
 }
 
 func TestMissingRoot(t *testing.T) {
-	testMissingRoot(t, rawdb.HashScheme)
-	testMissingRoot(t, rawdb.PathScheme)
-}
-
-func testMissingRoot(t *testing.T, scheme string) {
 	root := common.HexToHash("0beec7b5ea3f0fdbc95d0dd47f3c5bc275da8a33")
-	trie, err := New(TrieID(root), newTestDatabase(rawdb.NewMemoryDatabase(), scheme))
+	trie, err := New(TrieID(root), newTestDatabase(rawdb.NewMemoryDatabase()))
 	if trie != nil {
 		t.Error("New returned non-nil trie for invalid root")
 	}
@@ -84,20 +79,18 @@ func testMissingRoot(t *testing.T, scheme string) {
 }
 
 func TestMissingNode(t *testing.T) {
-	testMissingNode(t, false, rawdb.HashScheme)
-	testMissingNode(t, false, rawdb.PathScheme)
-	testMissingNode(t, true, rawdb.HashScheme)
-	testMissingNode(t, true, rawdb.PathScheme)
+	testMissingNode(t, false)
+	testMissingNode(t, true)
 }
 
-func testMissingNode(t *testing.T, memonly bool, scheme string) {
+func testMissingNode(t *testing.T, memonly bool) {
 	diskdb := rawdb.NewMemoryDatabase()
-	triedb := newTestDatabase(diskdb, scheme)
+	triedb := newTestDatabase(diskdb)
 
 	trie := NewEmpty(triedb)
 	updateString(trie, "120000", "qwerqwerqwerqwerqwerqwerqwerqwer")
 	updateString(trie, "123456", "asdfasdfasdfasdfasdfasdfasdfasdf")
-	root, nodes := trie.Commit(false)
+	root, nodes := trie.Commit()
 	triedb.Update(root, types.EmptyRootHash, trienode.NewWithNodeSet(nodes))
 
 	if !memonly {
@@ -144,7 +137,7 @@ func testMissingNode(t *testing.T, memonly bool, scheme string) {
 	if memonly {
 		trie.reader.banned = map[string]struct{}{string(path): {}}
 	} else {
-		rawdb.DeleteTrieNode(diskdb, common.Hash{}, path, hash, scheme)
+		rawdb.DeleteTrieNode(diskdb, common.Hash{}, path)
 	}
 
 	_, err = trie.Get([]byte("120000"))
@@ -170,7 +163,7 @@ func testMissingNode(t *testing.T, memonly bool, scheme string) {
 }
 
 func TestInsert(t *testing.T) {
-	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase()))
 
 	updateString(trie, "doe", "reindeer")
 	updateString(trie, "dog", "puppy")
@@ -182,18 +175,18 @@ func TestInsert(t *testing.T) {
 		t.Errorf("case 1: exp %x got %x", exp, root)
 	}
 
-	trie = NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	trie = NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase()))
 	updateString(trie, "A", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
 	exp = common.HexToHash("d23786fb4a010da3ce639d66d5e904a11dbc02746d1ce25029e53290cabf28ab")
-	root, _ = trie.Commit(false)
+	root, _ = trie.Commit()
 	if root != exp {
 		t.Errorf("case 2: exp %x got %x", exp, root)
 	}
 }
 
 func TestGet(t *testing.T) {
-	db := newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
+	db := newTestDatabase(rawdb.NewMemoryDatabase())
 	trie := NewEmpty(db)
 	updateString(trie, "doe", "reindeer")
 	updateString(trie, "dog", "puppy")
@@ -211,14 +204,14 @@ func TestGet(t *testing.T) {
 		if i == 1 {
 			return
 		}
-		root, nodes := trie.Commit(false)
+		root, nodes := trie.Commit()
 		db.Update(root, types.EmptyRootHash, trienode.NewWithNodeSet(nodes))
 		trie, _ = New(TrieID(root), db)
 	}
 }
 
 func TestDelete(t *testing.T) {
-	db := newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
+	db := newTestDatabase(rawdb.NewMemoryDatabase())
 	trie := NewEmpty(db)
 	vals := []struct{ k, v string }{
 		{"do", "verb"},
@@ -246,7 +239,7 @@ func TestDelete(t *testing.T) {
 }
 
 func TestEmptyValues(t *testing.T) {
-	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase()))
 
 	vals := []struct{ k, v string }{
 		{"do", "verb"},
@@ -270,7 +263,7 @@ func TestEmptyValues(t *testing.T) {
 }
 
 func TestReplication(t *testing.T) {
-	db := newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
+	db := newTestDatabase(rawdb.NewMemoryDatabase())
 	trie := NewEmpty(db)
 	vals := []struct{ k, v string }{
 		{"do", "verb"},
@@ -284,7 +277,7 @@ func TestReplication(t *testing.T) {
 	for _, val := range vals {
 		updateString(trie, val.k, val.v)
 	}
-	root, nodes := trie.Commit(false)
+	root, nodes := trie.Commit()
 	db.Update(root, types.EmptyRootHash, trienode.NewWithNodeSet(nodes))
 
 	// create a new trie on top of the database and check that lookups work.
@@ -297,7 +290,7 @@ func TestReplication(t *testing.T) {
 			t.Errorf("trie2 doesn't have %q => %q", kv.k, kv.v)
 		}
 	}
-	hash, nodes := trie2.Commit(false)
+	hash, nodes := trie2.Commit()
 	if hash != root {
 		t.Errorf("root failure. expected %x got %x", root, hash)
 	}
@@ -331,7 +324,7 @@ func TestReplication(t *testing.T) {
 }
 
 func TestLargeValue(t *testing.T) {
-	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase()))
 	trie.MustUpdate([]byte("key1"), []byte{99, 99, 99, 99})
 	trie.MustUpdate([]byte("key2"), bytes.Repeat([]byte{1}, 32))
 	trie.Hash()
@@ -488,13 +481,9 @@ func runRandTestBool(rt randTest) bool {
 }
 
 func runRandTest(rt randTest) error {
-	var scheme = rawdb.HashScheme
-	if rand.Intn(2) == 0 {
-		scheme = rawdb.PathScheme
-	}
 	var (
 		origin   = types.EmptyRootHash
-		triedb   = newTestDatabase(rawdb.NewMemoryDatabase(), scheme)
+		triedb   = newTestDatabase(rawdb.NewMemoryDatabase())
 		tr       = NewEmpty(triedb)
 		values   = make(map[string]string) // tracks content of the trie
 		origTrie = NewEmpty(triedb)
@@ -533,7 +522,7 @@ func runRandTest(rt randTest) error {
 		case opHash:
 			tr.Hash()
 		case opCommit:
-			root, nodes := tr.Commit(true)
+			root, nodes := tr.Commit()
 			if nodes != nil {
 				triedb.Update(root, origin, trienode.NewWithNodeSet(nodes))
 			}
@@ -636,7 +625,7 @@ func BenchmarkUpdateLE(b *testing.B) { benchUpdate(b, binary.LittleEndian) }
 const benchElemCount = 20000
 
 func benchGet(b *testing.B) {
-	triedb := newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
+	triedb := newTestDatabase(rawdb.NewMemoryDatabase())
 	trie := NewEmpty(triedb)
 	k := make([]byte, 32)
 	for i := 0; i < benchElemCount; i++ {
@@ -655,7 +644,7 @@ func benchGet(b *testing.B) {
 }
 
 func benchUpdate(b *testing.B, e binary.ByteOrder) *Trie {
-	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase()))
 	k := make([]byte, 32)
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
@@ -687,7 +676,7 @@ func BenchmarkHash(b *testing.B) {
 	// entries, then adding N more.
 	addresses, accounts := makeAccounts(2 * b.N)
 	// Insert the accounts into the trie and hash it
-	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase()))
 	i := 0
 	for ; i < len(addresses)/2; i++ {
 		trie.MustUpdate(crypto.Keccak256(addresses[i][:]), accounts[i])
@@ -707,18 +696,9 @@ func BenchmarkHash(b *testing.B) {
 // the first one will be NOOP. As such, we'll use b.N as the number of account to
 // insert into the trie before measuring the hashing.
 func BenchmarkCommitAfterHash(b *testing.B) {
-	b.Run("no-onleaf", func(b *testing.B) {
-		benchmarkCommitAfterHash(b, false)
-	})
-	b.Run("with-onleaf", func(b *testing.B) {
-		benchmarkCommitAfterHash(b, true)
-	})
-}
-
-func benchmarkCommitAfterHash(b *testing.B, collectLeaf bool) {
 	// Make the random benchmark deterministic
 	addresses, accounts := makeAccounts(b.N)
-	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase()))
 	for i := 0; i < len(addresses); i++ {
 		trie.MustUpdate(crypto.Keccak256(addresses[i][:]), accounts[i])
 	}
@@ -726,13 +706,13 @@ func benchmarkCommitAfterHash(b *testing.B, collectLeaf bool) {
 	trie.Hash()
 	b.ResetTimer()
 	b.ReportAllocs()
-	trie.Commit(collectLeaf)
+	trie.Commit()
 }
 
 func TestTinyTrie(t *testing.T) {
 	// Create a realistic account trie to hash
 	_, accounts := makeAccounts(5)
-	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase()))
 	trie.MustUpdate(common.Hex2Bytes("0000000000000000000000000000000000000000000000000000000000001337"), accounts[3])
 	if exp, root := common.HexToHash("8c6a85a4d9fda98feff88450299e574e5378e32391f75a055d470ac0653f1005"), trie.Hash(); exp != root {
 		t.Errorf("1: got %x, exp %x", root, exp)
@@ -745,7 +725,7 @@ func TestTinyTrie(t *testing.T) {
 	if exp, root := common.HexToHash("0608c1d1dc3905fa22204c7a0e43644831c3b6d3def0f274be623a948197e64a"), trie.Hash(); exp != root {
 		t.Errorf("3: got %x, exp %x", root, exp)
 	}
-	checktr := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	checktr := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase()))
 	it := NewIterator(trie.MustNodeIterator(nil))
 	for it.Next() {
 		checktr.MustUpdate(it.Key, it.Value)
@@ -758,19 +738,19 @@ func TestTinyTrie(t *testing.T) {
 func TestCommitAfterHash(t *testing.T) {
 	// Create a realistic account trie to hash
 	addresses, accounts := makeAccounts(1000)
-	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase()))
 	for i := 0; i < len(addresses); i++ {
 		trie.MustUpdate(crypto.Keccak256(addresses[i][:]), accounts[i])
 	}
 	// Insert the accounts into the trie and hash it
 	trie.Hash()
-	trie.Commit(false)
+	trie.Commit()
 	root := trie.Hash()
 	exp := common.HexToHash("72f9d3f3fe1e1dd7b8936442e7642aef76371472d94319900790053c493f3fe6")
 	if exp != root {
 		t.Errorf("got %x, exp %x", root, exp)
 	}
-	root, _ = trie.Commit(false)
+	root, _ = trie.Commit()
 	if exp != root {
 		t.Errorf("got %x, exp %x", root, exp)
 	}
@@ -885,23 +865,21 @@ func (b *spongeBatch) Close()                              {}
 // TestCommitSequence tests that the trie.Commit operation writes the elements
 // of the trie in the expected order.
 //
-// The test data was based on the 'master' code, and is basically random.
-// It can be used to check whether changes to the trie modifies the write order
-// or data in any way.
+// The digest covers the path keys and encoded nodes in disk write order.
 func TestCommitSequence(t *testing.T) {
 	for i, tc := range []struct {
 		count           int
 		expWriteSeqHash []byte
 	}{
-		{20, common.FromHex("330b0afae2853d96b9f015791fbe0fb7f239bf65f335f16dfc04b76c7536276d")},
-		{200, common.FromHex("5162b3735c06b5d606b043a3ee8adbdbbb408543f4966bca9dcc63da82684eeb")},
-		{2000, common.FromHex("4574cd8e6b17f3fe8ad89140d1d0bf4f1bd7a87a8ac3fb623b33550544c77635")},
+		{20, common.FromHex("d4ffd701ee144f5d5467a0a82b82c182b99115197419d523e6022a98553e56ab")},
+		{200, common.FromHex("0a4695ef5238b124a1cf8bc57a3ca4dbd0d979cc6553330cf0c2605cfd4364dc")},
+		{2000, common.FromHex("361fc40df2cd01ae7b6da85e05e93f4c4f0129f28f02d591dd880a6924e6a815")},
 	} {
 		addresses, accounts := makeAccounts(tc.count)
 
 		// This spongeDb is used to check the sequence of disk-db-writes
 		s := &spongeDb{sponge: crypto.NewKeccakState()}
-		db := newTestDatabase(rawdb.NewDatabase(s), rawdb.HashScheme)
+		db := newTestDatabase(rawdb.NewDatabase(s))
 
 		// Fill the trie with elements
 		trie := NewEmpty(db)
@@ -909,7 +887,7 @@ func TestCommitSequence(t *testing.T) {
 			trie.MustUpdate(crypto.Keccak256(addresses[i][:]), accounts[i])
 		}
 		// Flush trie -> database
-		root, nodes := trie.Commit(false)
+		root, nodes := trie.Commit()
 		db.Update(root, types.EmptyRootHash, trienode.NewWithNodeSet(nodes))
 
 		// Flush memdb -> disk (sponge)
@@ -928,14 +906,14 @@ func TestCommitSequenceRandomBlobs(t *testing.T) {
 		count           int
 		expWriteSeqHash []byte
 	}{
-		{20, common.FromHex("8016650c7a50cf88485fd06cde52d634a89711051107f00d21fae98234f2f13d")},
-		{200, common.FromHex("dde92ca9812e068e6982d04b40846dc65a61a9fd4996fc0f55f2fde172a8e13c")},
-		{2000, common.FromHex("ab553a7f9aff82e3929c382908e30ef7dd17a332933e92ba3fe873fc661ef382")},
+		{20, common.FromHex("044777dd3c4d1cfe6929c433fb33af5c8a28c6dfc4d8f2be337ed4f255fe6765")},
+		{200, common.FromHex("622d0c2f644293e342ba0a34add8b2465f6f699da98aae6fc212d8a3ccce5baa")},
+		{2000, common.FromHex("7b7a0d48255b8e0e1fd4c74e3481dab171b329565054630e6311f7d7a12ab276")},
 	} {
 		// This spongeDb is used to check the sequence of disk-db-writes
 		prng := rand.New(rand.NewSource(int64(i)))
 		s := &spongeDb{sponge: crypto.NewKeccakState()}
-		db := newTestDatabase(rawdb.NewDatabase(s), rawdb.HashScheme)
+		db := newTestDatabase(rawdb.NewDatabase(s))
 
 		// Fill the trie with elements
 		trie := NewEmpty(db)
@@ -953,7 +931,7 @@ func TestCommitSequenceRandomBlobs(t *testing.T) {
 			trie.MustUpdate(key, val)
 		}
 		// Flush trie -> database
-		root, nodes := trie.Commit(false)
+		root, nodes := trie.Commit()
 		db.Update(root, types.EmptyRootHash, trienode.NewWithNodeSet(nodes))
 
 		// Flush memdb -> disk (sponge)
@@ -973,7 +951,7 @@ func TestCommitSequenceStackTrie(t *testing.T) {
 			id:     "a",
 			values: make(map[string]string),
 		}
-		db := newTestDatabase(rawdb.NewDatabase(s), rawdb.HashScheme)
+		db := newTestDatabase(rawdb.NewDatabase(s))
 		trie := NewEmpty(db)
 
 		// Another sponge is used for the stacktrie commits
@@ -983,7 +961,7 @@ func TestCommitSequenceStackTrie(t *testing.T) {
 			values: make(map[string]string),
 		}
 		stTrie := NewStackTrie(func(path []byte, hash common.Hash, blob []byte) {
-			rawdb.WriteTrieNode(stackTrieSponge, common.Hash{}, path, hash, blob, db.Scheme())
+			rawdb.WriteTrieNode(stackTrieSponge, common.Hash{}, path, blob)
 		})
 
 		// Fill the trie with elements
@@ -1005,7 +983,7 @@ func TestCommitSequenceStackTrie(t *testing.T) {
 			stTrie.Update(key, val)
 		}
 		// Flush trie -> database
-		root, nodes := trie.Commit(false)
+		root, nodes := trie.Commit()
 
 		// Flush memdb -> disk (sponge)
 		db.Update(root, types.EmptyRootHash, trienode.NewWithNodeSet(nodes))
@@ -1028,7 +1006,7 @@ func TestCommitSequenceStackTrie(t *testing.T) {
 			for i, v := range stackTrieSponge.journal {
 				t.Logf("op %d: %v", i, v)
 			}
-			t.Fatalf("test %d, disk write sequence wrong:\ngot %x exp %x\n", count, got, exp)
+			t.Errorf("test %d, disk write sequence wrong:\ngot %x exp %x\n", count, got, exp)
 		}
 	}
 }
@@ -1045,7 +1023,7 @@ func TestCommitSequenceSmallRoot(t *testing.T) {
 		id:     "a",
 		values: make(map[string]string),
 	}
-	db := newTestDatabase(rawdb.NewDatabase(s), rawdb.HashScheme)
+	db := newTestDatabase(rawdb.NewDatabase(s))
 	trie := NewEmpty(db)
 
 	// Another sponge is used for the stacktrie commits
@@ -1055,7 +1033,7 @@ func TestCommitSequenceSmallRoot(t *testing.T) {
 		values: make(map[string]string),
 	}
 	stTrie := NewStackTrie(func(path []byte, hash common.Hash, blob []byte) {
-		rawdb.WriteTrieNode(stackTrieSponge, common.Hash{}, path, hash, blob, db.Scheme())
+		rawdb.WriteTrieNode(stackTrieSponge, common.Hash{}, path, blob)
 	})
 	// Add a single small-element to the trie(s)
 	key := make([]byte, 5)
@@ -1064,7 +1042,7 @@ func TestCommitSequenceSmallRoot(t *testing.T) {
 	stTrie.Update(key, []byte{0x1})
 
 	// Flush trie -> database
-	root, nodes := trie.Commit(false)
+	root, nodes := trie.Commit()
 
 	// Flush memdb -> disk (sponge)
 	db.Update(root, types.EmptyRootHash, trienode.NewWithNodeSet(nodes))
@@ -1129,7 +1107,7 @@ func BenchmarkHashFixedSize(b *testing.B) {
 
 func benchmarkHashFixedSize(b *testing.B, addresses [][20]byte, accounts [][]byte) {
 	b.ReportAllocs()
-	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase()))
 	for i := 0; i < len(addresses); i++ {
 		trie.MustUpdate(crypto.Keccak256(addresses[i][:]), accounts[i])
 	}
@@ -1180,14 +1158,14 @@ func BenchmarkCommitAfterHashFixedSize(b *testing.B) {
 
 func benchmarkCommitAfterHashFixedSize(b *testing.B, addresses [][20]byte, accounts [][]byte) {
 	b.ReportAllocs()
-	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase()))
 	for i := 0; i < len(addresses); i++ {
 		trie.MustUpdate(crypto.Keccak256(addresses[i][:]), accounts[i])
 	}
 	// Insert the accounts into the trie and hash it
 	trie.Hash()
 	b.StartTimer()
-	trie.Commit(false)
+	trie.Commit()
 	b.StopTimer()
 }
 
@@ -1264,7 +1242,7 @@ func testCommit(b *testing.B, n int, parallel bool) {
 	b.ResetTimer()
 	b.ReportAllocs()
 	for i := 0; i < len(tries); i++ {
-		tries[i].Commit(true)
+		tries[i].Commit()
 	}
 }
 
@@ -1282,8 +1260,8 @@ func TestCommitCorrect(t *testing.T) {
 	refTrie.Hash()
 	refTrie.uncommitted = 0
 
-	haveRoot, haveNodes := paraTrie.Commit(true)
-	wantRoot, wantNodes := refTrie.Commit(true)
+	haveRoot, haveNodes := paraTrie.Commit()
+	wantRoot, wantNodes := refTrie.Commit()
 
 	if haveRoot != wantRoot {
 		t.Fatalf("have %x want %x", haveRoot, wantRoot)
@@ -1321,14 +1299,6 @@ func printSet(set *trienode.NodeSet) string {
 		}
 		// Insertion or update
 		fmt.Fprintf(out, "  [+/*]: %x -> %v \n", path, n.Hash)
-	}
-	sort.Slice(set.Leaves, func(i, j int) bool {
-		a := set.Leaves[i]
-		b := set.Leaves[j]
-		return bytes.Compare(a.Parent[:], b.Parent[:]) < 0
-	})
-	for _, n := range set.Leaves {
-		fmt.Fprintf(out, "[leaf]: %v\n", n)
 	}
 	return out.String()
 }
@@ -1382,8 +1352,8 @@ func testTrieCopy(t *testing.T, entries []kv) {
 	}
 
 	// Check commit
-	root, nodes := tr.Commit(false)
-	rootCpy, nodesCpy := trCpy.Commit(false)
+	root, nodes := tr.Commit()
+	rootCpy, nodesCpy := trCpy.Commit()
 	if root != rootCpy {
 		t.Fatal("root mismatch")
 	}
@@ -1437,7 +1407,7 @@ func testTrieCopyOldTrie(t *testing.T, entries []kv) {
 		trCpy.Update(testrand.Bytes(32), testrand.Bytes(32))
 	}
 	trCpy.Hash()
-	trCpy.Commit(false)
+	trCpy.Commit()
 
 	// Traverse the original tree, the changes made on the copy one shouldn't
 	// affect the old one
@@ -1508,7 +1478,7 @@ func testTrieCopyNewTrie(t *testing.T, entries []kv) {
 // BenchmarkTriePrefetch
 // BenchmarkTriePrefetch-8   	    9961	    100706 ns/op
 func BenchmarkTriePrefetch(b *testing.B) {
-	db := newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
+	db := newTestDatabase(rawdb.NewMemoryDatabase())
 	tr := NewEmpty(db)
 	vals := make(map[string]*kv)
 	for i := 0; i < 3000; i++ {
@@ -1520,7 +1490,7 @@ func BenchmarkTriePrefetch(b *testing.B) {
 		tr.MustUpdate(value.k, value.v)
 		vals[string(value.k)] = value
 	}
-	root, nodes := tr.Commit(false)
+	root, nodes := tr.Commit()
 	db.Update(root, types.EmptyRootHash, trienode.NewWithNodeSet(nodes))
 	b.ResetTimer()
 
@@ -1547,7 +1517,7 @@ func BenchmarkTriePrefetch(b *testing.B) {
 // BenchmarkTrieSeqPrefetch
 // BenchmarkTrieSeqPrefetch-8   	   12879	     96710 ns/op
 func BenchmarkTrieSeqPrefetch(b *testing.B) {
-	db := newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
+	db := newTestDatabase(rawdb.NewMemoryDatabase())
 	tr := NewEmpty(db)
 	vals := make(map[string]*kv)
 	for i := 0; i < 3000; i++ {
@@ -1559,7 +1529,7 @@ func BenchmarkTrieSeqPrefetch(b *testing.B) {
 		tr.MustUpdate(value.k, value.v)
 		vals[string(value.k)] = value
 	}
-	root, nodes := tr.Commit(false)
+	root, nodes := tr.Commit()
 	db.Update(root, types.EmptyRootHash, trienode.NewWithNodeSet(nodes))
 	b.ResetTimer()
 

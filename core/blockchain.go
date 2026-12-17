@@ -34,13 +34,11 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/lru"
 	"github.com/ethereum/go-ethereum/common/mclock"
-	"github.com/ethereum/go-ethereum/common/prque"
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core/history"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
-	"github.com/ethereum/go-ethereum/core/state/snapshot"
 	"github.com/ethereum/go-ethereum/core/stateless"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -55,7 +53,6 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/triedb"
-	"github.com/ethereum/go-ethereum/triedb/hashdb"
 	"github.com/ethereum/go-ethereum/triedb/pathdb"
 )
 
@@ -183,15 +180,13 @@ const (
 // BlockChainConfig contains the configuration of the BlockChain object.
 type BlockChainConfig struct {
 	// Trie database related options
-	TrieCleanLimit       int           // Memory allowance (MB) to use for caching trie nodes in memory
-	TrieDirtyLimit       int           // Memory limit (MB) at which to start flushing dirty trie nodes to disk
-	TrieTimeLimit        time.Duration // Time limit after which to flush the current in-memory trie to disk
-	TrieNoAsyncFlush     bool          // Whether the asynchronous buffer flushing is disallowed
-	TrieJournalDirectory string        // Directory path to the journal used for persisting trie data across node restarts
+	TrieCleanLimit       int    // Memory allowance (MB) to use for caching trie nodes in memory
+	TrieDirtyLimit       int    // Memory limit (MB) at which to start flushing dirty trie nodes to disk
+	TrieNoAsyncFlush     bool   // Whether the asynchronous buffer flushing is disallowed
+	TrieJournalDirectory string // Directory path to the journal used for persisting trie data across node restarts
 
-	Preimages   bool   // Whether to store preimage of trie key to the disk
-	StateScheme string // Scheme used to store ethereum states and merkle tree nodes on top
-	ArchiveMode bool   // Whether to enable the archive mode
+	Preimages   bool // Whether to store preimage of trie key to the disk
+	ArchiveMode bool // Whether to enable the archive mode
 
 	// Number of blocks from the chain head for which state histories are retained.
 	// If set to 0, all state histories across the entire chain will be retained;
@@ -209,9 +204,7 @@ type BlockChainConfig struct {
 	NodeFullValueCheckpoint uint32
 
 	// State snapshot related options
-	SnapshotLimit   int  // Memory allowance (MB) to use for caching snapshot entries in memory
-	SnapshotNoBuild bool // Whether the background generation is allowed
-	SnapshotWait    bool // Wait for snapshot construction on startup. TODO(karalabe): This is a dirty hack for testing, nuke it
+	SnapshotLimit int // Memory allowance (MB) to use for caching snapshot entries in memory
 
 	// HistoryPolicy defines the chain history pruning intent.
 	HistoryPolicy history.HistoryPolicy
@@ -245,10 +238,7 @@ func DefaultConfig() *BlockChainConfig {
 	return &BlockChainConfig{
 		TrieCleanLimit: 256,
 		TrieDirtyLimit: 256,
-		TrieTimeLimit:  5 * time.Minute,
-		StateScheme:    rawdb.HashScheme,
 		SnapshotLimit:  256,
-		SnapshotWait:   true,
 		HistoryPolicy:  history.HistoryPolicy{Mode: history.KeepAll},
 		// Transaction indexing is disabled by default.
 		// This is appropriate for most unit tests.
@@ -262,31 +252,18 @@ func (cfg BlockChainConfig) WithArchive(on bool) *BlockChainConfig {
 	return &cfg
 }
 
-// WithStateScheme sets the state storage scheme on the config.
-func (cfg BlockChainConfig) WithStateScheme(scheme string) *BlockChainConfig {
-	cfg.StateScheme = scheme
-	return &cfg
-}
-
 // WithNoAsyncFlush enables/disables asynchronous buffer flushing mode on the config.
 func (cfg BlockChainConfig) WithNoAsyncFlush(on bool) *BlockChainConfig {
 	cfg.TrieNoAsyncFlush = on
 	return &cfg
 }
 
-// triedbConfig derives the configures for trie database.
+// triedbConfig derives the trie database configuration.
 func (cfg *BlockChainConfig) triedbConfig(isPBT bool) *triedb.Config {
-	config := &triedb.Config{
+	return &triedb.Config{
 		Preimages: cfg.Preimages,
 		IsPBT:     isPBT,
-	}
-	if cfg.StateScheme == rawdb.HashScheme {
-		config.HashDB = &hashdb.Config{
-			CleanCacheSize: cfg.TrieCleanLimit * 1024 * 1024,
-		}
-	}
-	if cfg.StateScheme == rawdb.PathScheme {
-		config.PathDB = &pathdb.Config{
+		PathDB: &pathdb.Config{
 			TrieCleanSize:  cfg.TrieCleanLimit * 1024 * 1024,
 			StateCleanSize: cfg.SnapshotLimit * 1024 * 1024,
 			// TODO(rjl493456442): The write buffer represents the memory limit used
@@ -303,9 +280,8 @@ func (cfg *BlockChainConfig) triedbConfig(isPBT bool) *triedb.Config {
 
 			// Testing configurations
 			NoAsyncFlush: cfg.TrieNoAsyncFlush,
-		}
+		},
 	}
-	return config
 }
 
 // txLookup is wrapper over transaction lookup along with the corresponding
@@ -333,17 +309,12 @@ type BlockChain struct {
 	chainConfig *params.ChainConfig // Chain & network configuration
 	cfg         *BlockChainConfig   // Blockchain configuration
 
-	db              ethdb.Database                   // Low level persistent database to store final content in
-	snaps           *snapshot.Tree                   // Snapshot tree for fast trie leaf access
-	triegc          *prque.Prque[int64, common.Hash] // Priority queue mapping block numbers to tries to gc
-	gcproc          time.Duration                    // Accumulates canonical block processing for trie dumping
-	lastWrite       uint64                           // Last block when the state was flushed
-	flushInterval   atomic.Int64                     // Time interval (processing time) after which to flush a state
-	triedb          *triedb.Database                 // The database handler for maintaining trie nodes.
-	codedb          *state.CodeDB                    // The database handler for maintaining contract codes.
-	jumpDestCache   vm.JumpDestCache                 // Shared JUMPDEST analysis cache for block processing
-	precompileCache *vm.PrecompileCache              // Shared precompile result cache for block processing, nil when disabled
-	txIndexer       *txIndexer                       // Transaction indexer, might be nil if not enabled
+	db              ethdb.Database      // Low level persistent database to store final content in
+	triedb          *triedb.Database    // The database handler for maintaining trie nodes.
+	codedb          *state.CodeDB       // The database handler for maintaining contract codes.
+	jumpDestCache   vm.JumpDestCache    // Shared JUMPDEST analysis cache for block processing
+	precompileCache *vm.PrecompileCache // Shared precompile result cache for block processing, nil when disabled
+	txIndexer       *txIndexer          // Transaction indexer, might be nil if not enabled
 
 	hc               *HeaderChain
 	rmLogsFeed       event.Feed
@@ -398,6 +369,10 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 		cfg = DefaultConfig()
 	}
 
+	// Reject legacy state before opening the path database or writing genesis.
+	if _, err := rawdb.ParseStateScheme("", db); err != nil {
+		return nil, err
+	}
 	// Open trie database with provided config
 	enablePBT, err := pbtAtGenesis(db, genesis)
 	if err != nil {
@@ -437,7 +412,6 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 		codedb:             state.NewCodeDB(db),
 		jumpDestCache:      NewJumpDestCache(),
 		precompileCache:    pcache,
-		triegc:             prque.New[int64, common.Hash](nil),
 		chainmu:            syncx.NewClosableMutex(),
 		bodyCache:          lru.NewCache[common.Hash, *types.Body](bodyCacheLimit),
 		bodyRLPCache:       lru.NewCache[common.Hash, rlp.RawValue](bodyCacheLimit),
@@ -452,7 +426,6 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 	if err != nil {
 		return nil, err
 	}
-	bc.flushInterval.Store(int64(cfg.TrieTimeLimit))
 	bc.validator = NewBlockValidator(chainConfig, bc)
 	bc.prefetcher = newStatePrefetcher(chainConfig, bc.hc)
 	bc.processor = NewStateProcessor(bc.hc)
@@ -486,39 +459,13 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 	head := bc.CurrentBlock()
 	if !bc.HasState(head.Root) {
 		if head.Number.Uint64() == 0 {
-			// The genesis state is missing, which is only possible in the path-based
-			// scheme. This situation occurs when the initial state sync is not finished
-			// yet, or the chain head is rewound below the pivot point. In both scenarios,
-			// there is no possible recovery approach except for rerunning a snap sync.
-			// Do nothing here until the state syncer picks it up.
+			// The initial state sync is incomplete or we rewound below the pivot.
+			// Only a new snap sync can restore the missing state.
 			log.Info("Genesis state is missing, wait state sync")
 		} else {
-			// Head state is missing, before the state recovery, find out the disk
-			// layer point of snapshot(if it's enabled). Make sure the rewound point
-			// is lower than disk layer.
-			//
-			// Note it's unnecessary in path mode which always keep trie data and
-			// state data consistent.
-			var diskRoot common.Hash
-			if bc.cfg.SnapshotLimit > 0 && bc.cfg.StateScheme == rawdb.HashScheme {
-				diskRoot = rawdb.ReadSnapshotRoot(bc.db)
-			}
-			if diskRoot != (common.Hash{}) {
-				log.Warn("Head state missing, repairing", "number", head.Number, "hash", head.Hash(), "snaproot", diskRoot)
-
-				snapDisk, err := bc.setHeadBeyondRoot(head.Number.Uint64(), 0, diskRoot, true)
-				if err != nil {
-					return nil, err
-				}
-				// Chain rewound, persist old snapshot number to indicate recovery procedure
-				if snapDisk != 0 {
-					rawdb.WriteSnapshotRecoveryNumber(bc.db, snapDisk)
-				}
-			} else {
-				log.Warn("Head state missing, repairing", "number", head.Number, "hash", head.Hash())
-				if _, err := bc.setHeadBeyondRoot(head.Number.Uint64(), 0, common.Hash{}, true); err != nil {
-					return nil, err
-				}
+			log.Warn("Head state missing, repairing", "number", head.Number, "hash", head.Hash())
+			if err := bc.setHead(head.Number.Uint64(), 0, true); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -573,7 +520,6 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 			bc.logger.OnGenesisBlock(bc.genesisBlock, alloc)
 		}
 	}
-	bc.setupSnapshot()
 
 	// Rewind the chain in case of an incompatible config upgrade.
 	if compatErr != nil {
@@ -591,34 +537,6 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 		bc.txIndexer = newTxIndexer(uint64(bc.cfg.TxLookupLimit), bc)
 	}
 	return bc, nil
-}
-
-func (bc *BlockChain) setupSnapshot() {
-	// Short circuit if the chain is established with path scheme, as the
-	// state snapshot has been integrated into path database natively.
-	if bc.cfg.StateScheme == rawdb.PathScheme {
-		return
-	}
-	// Load any existing snapshot, regenerating it if loading failed
-	if bc.cfg.SnapshotLimit > 0 {
-		// If the chain was rewound past the snapshot persistent layer (causing
-		// a recovery block number to be persisted to disk), check if we're still
-		// in recovery mode and in that case, don't invalidate the snapshot on a
-		// head mismatch.
-		var recover bool
-		head := bc.CurrentBlock()
-		if layer := rawdb.ReadSnapshotRecoveryNumber(bc.db); layer != nil && *layer >= head.Number.Uint64() {
-			log.Warn("Enabling snapshot recovery", "chainhead", head.Number, "diskbase", *layer)
-			recover = true
-		}
-		snapconfig := snapshot.Config{
-			CacheSize:  bc.cfg.SnapshotLimit,
-			Recovery:   recover,
-			NoBuild:    bc.cfg.SnapshotNoBuild,
-			AsyncBuild: !bc.cfg.SnapshotWait,
-		}
-		bc.snaps, _ = snapshot.New(snapconfig, bc.db, bc.triedb, head.Root)
-	}
 }
 
 // empty returns an indicator whether the blockchain is empty.
@@ -834,7 +752,7 @@ func (bc *BlockChain) historyPruningRequired(policy history.HistoryPolicy, tail,
 // was snap synced or full synced and in which state, the method will try to
 // delete minimal data from disk whilst retaining chain consistency.
 func (bc *BlockChain) SetHead(head uint64) error {
-	if _, err := bc.setHeadBeyondRoot(head, 0, common.Hash{}, false); err != nil {
+	if err := bc.setHead(head, 0, false); err != nil {
 		return err
 	}
 	return bc.sendChainHeadEvent()
@@ -845,7 +763,7 @@ func (bc *BlockChain) SetHead(head uint64) error {
 // synced and in which state, the method will try to delete minimal data from
 // disk whilst retaining chain consistency.
 func (bc *BlockChain) SetHeadWithTimestamp(timestamp uint64) error {
-	if _, err := bc.setHeadBeyondRoot(0, timestamp, common.Hash{}, false); err != nil {
+	if err := bc.setHead(0, timestamp, false); err != nil {
 		return err
 	}
 	return bc.sendChainHeadEvent()
@@ -892,34 +810,14 @@ func (bc *BlockChain) SetSafe(header *types.Header) {
 	}
 }
 
-// rewindHashHead implements the logic of rewindHead in the context of hash scheme.
-func (bc *BlockChain) rewindHashHead(head *types.Header, root common.Hash) (*types.Header, uint64) {
+// rewindHead searches for the latest block at or below head with an available
+// or recoverable state. It falls back to genesis if no such block is found.
+func (bc *BlockChain) rewindHead(head *types.Header) *types.Header {
 	var (
-		limit      uint64                             // The oldest block that will be searched for this rewinding
-		beyondRoot = root == common.Hash{}            // Flag whether we're beyond the requested root (no root, always true)
-		pivot      = rawdb.ReadLastPivotNumber(bc.db) // Associated block number of pivot point state
-		rootNumber uint64                             // Associated block number of requested root
-
+		pivot  = rawdb.ReadLastPivotNumber(bc.db)
 		start  = time.Now() // Timestamp the rewinding is restarted
 		logged = time.Now() // Timestamp last progress log was printed
 	)
-	// The oldest block to be searched is determined by the pivot block or a constant
-	// searching threshold. The rationale behind this is as follows:
-	//
-	// - Snap sync is selected if the pivot block is available. The earliest available
-	//   state is the pivot block itself, so there is no sense in going further back.
-	//
-	// - Full sync is selected if the pivot block does not exist. The hash database
-	//   periodically flushes the state to disk, and the used searching threshold is
-	//   considered sufficient to find a persistent state, even for the testnet. It
-	//   might be not enough for a chain that is nearly empty. In the worst case,
-	//   the entire chain is reset to genesis, and snap sync is re-enabled on top,
-	//   which is still acceptable.
-	if pivot != nil {
-		limit = *pivot
-	} else if head.Number.Uint64() > params.FullImmutabilityThreshold {
-		limit = head.Number.Uint64() - params.FullImmutabilityThreshold
-	}
 	for {
 		logger := log.Trace
 		if time.Since(logged) > time.Second*8 {
@@ -928,86 +826,7 @@ func (bc *BlockChain) rewindHashHead(head *types.Header, root common.Hash) (*typ
 		}
 		logger("Block state missing, rewinding further", "number", head.Number, "hash", head.Hash(), "elapsed", common.PrettyDuration(time.Since(start)))
 
-		// If a root threshold was requested but not yet crossed, check
-		if !beyondRoot && head.Root == root {
-			beyondRoot, rootNumber = true, head.Number.Uint64()
-		}
-		// If search limit is reached, return the genesis block as the
-		// new chain head.
-		if head.Number.Uint64() < limit {
-			log.Info("Rewinding limit reached, resetting to genesis", "number", head.Number, "hash", head.Hash(), "limit", limit)
-			return bc.genesisBlock.Header(), rootNumber
-		}
-		// If the associated state is not reachable, continue searching
-		// backwards until an available state is found.
-		if !bc.HasState(head.Root) {
-			// If the chain is gapped in the middle, return the genesis
-			// block as the new chain head.
-			parent := bc.GetHeader(head.ParentHash, head.Number.Uint64()-1)
-			if parent == nil {
-				log.Error("Missing block in the middle, resetting to genesis", "number", head.Number.Uint64()-1, "hash", head.ParentHash)
-				return bc.genesisBlock.Header(), rootNumber
-			}
-			head = parent
-
-			// If the genesis block is reached, stop searching.
-			if head.Number.Uint64() == 0 {
-				log.Info("Genesis block reached", "number", head.Number, "hash", head.Hash())
-				return head, rootNumber
-			}
-			continue // keep rewinding
-		}
-		// Once the available state is found, ensure that the requested root
-		// has already been crossed. If not, continue rewinding.
-		if beyondRoot || head.Number.Uint64() == 0 {
-			log.Info("Rewound to block with state", "number", head.Number, "hash", head.Hash())
-			return head, rootNumber
-		}
-		log.Debug("Skipping block with threshold state", "number", head.Number, "hash", head.Hash(), "root", head.Root)
-		head = bc.GetHeader(head.ParentHash, head.Number.Uint64()-1) // Keep rewinding
-	}
-}
-
-// rewindPathHead implements the logic of rewindHead in the context of path scheme.
-func (bc *BlockChain) rewindPathHead(head *types.Header, root common.Hash) (*types.Header, uint64) {
-	var (
-		pivot      = rawdb.ReadLastPivotNumber(bc.db) // Associated block number of pivot block
-		rootNumber uint64                             // Associated block number of requested root
-
-		// BeyondRoot represents whether the requested root is already
-		// crossed. The flag value is set to true if the root is empty.
-		beyondRoot = root == common.Hash{}
-
-		// noState represents if the target state requested for search
-		// is unavailable and impossible to be recovered.
-		noState = !bc.HasState(root) && !bc.StateRecoverable(root)
-
-		start  = time.Now() // Timestamp the rewinding is restarted
-		logged = time.Now() // Timestamp last progress log was printed
-	)
-	// Rewind the head block tag until an available state is found.
-	for {
-		logger := log.Trace
-		if time.Since(logged) > time.Second*8 {
-			logged = time.Now()
-			logger = log.Info
-		}
-		logger("Block state missing, rewinding further", "number", head.Number, "hash", head.Hash(), "elapsed", common.PrettyDuration(time.Since(start)))
-
-		// If a root threshold was requested but not yet crossed, check
-		if !beyondRoot && head.Root == root {
-			beyondRoot, rootNumber = true, head.Number.Uint64()
-		}
-		// If the root threshold hasn't been crossed but the available
-		// state is reached, quickly determine if the target state is
-		// possible to be reached or not.
-		if !beyondRoot && noState && bc.HasState(head.Root) {
-			beyondRoot = true
-			log.Info("Disable the search for unattainable state", "root", root)
-		}
-		// Check if the associated state is available or recoverable if
-		// the requested root has already been crossed.
-		if beyondRoot && (bc.HasState(head.Root) || bc.StateRecoverable(head.Root)) {
+		if bc.HasState(head.Root) || bc.StateRecoverable(head.Root) {
 			break
 		}
 		// If pivot block is reached, return the genesis block as the
@@ -1016,21 +835,21 @@ func (bc *BlockChain) rewindPathHead(head *types.Header, root common.Hash) (*typ
 		// towards the genesis just in case.
 		if pivot != nil && *pivot >= head.Number.Uint64() {
 			log.Info("Pivot block reached, resetting to genesis", "number", head.Number, "hash", head.Hash())
-			return bc.genesisBlock.Header(), rootNumber
+			return bc.genesisBlock.Header()
 		}
 		// If the chain is gapped in the middle, return the genesis
 		// block as the new chain head
 		parent := bc.GetHeader(head.ParentHash, head.Number.Uint64()-1) // Keep rewinding
 		if parent == nil {
 			log.Error("Missing block in the middle, resetting to genesis", "number", head.Number.Uint64()-1, "hash", head.ParentHash)
-			return bc.genesisBlock.Header(), rootNumber
+			return bc.genesisBlock.Header()
 		}
 		head = parent
 
 		// If the genesis block is reached, stop searching.
 		if head.Number.Uint64() == 0 {
 			log.Info("Genesis block reached", "number", head.Number, "hash", head.Hash())
-			return head, rootNumber
+			return head
 		}
 	}
 	// Note, the state of the located head may not be physically present yet if
@@ -1038,57 +857,25 @@ func (bc *BlockChain) rewindPathHead(head *types.Header, root common.Hash) (*typ
 	// the new head is finalized, so that a deep rewind rolls the state back in
 	// one shot.
 	log.Info("Rewound to block with available state", "number", head.Number, "hash", head.Hash())
-	return head, rootNumber
+	return head
 }
 
-// rewindHead searches the available states in the database and returns the associated
-// block as the new head block.
-//
-// If the given root is not empty, then the rewind should attempt to pass the specified
-// state root and return the associated block number as well. If the root, typically
-// representing the state corresponding to snapshot disk layer, is deemed impassable,
-// then block number zero is returned, indicating that snapshot recovery is disabled
-// and the whole snapshot should be auto-generated in case of head mismatch.
-func (bc *BlockChain) rewindHead(head *types.Header, root common.Hash) (*types.Header, uint64) {
-	if bc.triedb.Scheme() == rawdb.PathScheme {
-		return bc.rewindPathHead(head, root)
-	}
-	return bc.rewindHashHead(head, root)
-}
-
-// setHeadBeyondRoot rewinds the local chain to a new head with the extra condition
-// that the rewind must pass the specified state root. This method is meant to be
-// used when rewinding with snapshots enabled to ensure that we go back further than
-// persistent disk layer. Depending on whether the node was snap synced or full, and
-// in which state, the method will try to delete minimal data from disk whilst
-// retaining chain consistency.
-//
-// The method also works in timestamp mode if `head == 0` but `time != 0`. In that
-// case blocks are rolled back until the new head becomes older or equal to the
-// requested time. If both `head` and `time` is 0, the chain is rewound to genesis.
-//
-// The method returns the block number where the requested root cap was found.
-func (bc *BlockChain) setHeadBeyondRoot(head uint64, time uint64, root common.Hash, repair bool) (uint64, error) {
+// setHead rewinds the local chain to a block number or, if time is nonzero,
+// a timestamp. In repair mode only the full block head is rewound unless
+// the freezer requires the header chain to be truncated as well.
+func (bc *BlockChain) setHead(head uint64, time uint64, repair bool) error {
 	if !bc.chainmu.TryLock() {
-		return 0, errChainStopped
+		return errChainStopped
 	}
 	defer bc.chainmu.Unlock()
 
-	var (
-		// Track the block number of the requested root hash
-		rootNumber uint64 // (no root == always 0)
-
-		// Retrieve the last pivot block to short circuit rollbacks beyond it
-		// and the current freezer limit to start nuking it's underflown.
-		pivot = rawdb.ReadLastPivotNumber(bc.db)
-	)
+	pivot := rawdb.ReadLastPivotNumber(bc.db)
 	updateFn := func(db ethdb.KeyValueWriter, header *types.Header) (*types.Header, bool) {
 		// Rewind the blockchain, ensuring we don't end up with a stateless head
 		// block. Note, depth equality is permitted to allow using SetHead as a
 		// chain reparation mechanism without deleting any data!
 		if currentBlock := bc.CurrentBlock(); currentBlock != nil && header.Number.Uint64() <= currentBlock.Number.Uint64() {
-			var newHeadBlock *types.Header
-			newHeadBlock, rootNumber = bc.rewindHead(header, root)
+			newHeadBlock := bc.rewindHead(header)
 			rawdb.WriteHeadBlockHash(db, newHeadBlock.Hash())
 
 			// Degrade the chain markers if they are explicitly reverted.
@@ -1097,10 +884,6 @@ func (bc *BlockChain) setHeadBeyondRoot(head uint64, time uint64, root common.Ha
 			// to low, so it's safe to update in-memory markers directly.
 			bc.currentBlock.Store(newHeadBlock)
 			headBlockGauge.Update(int64(newHeadBlock.Number.Uint64()))
-
-			// Note, the located head state might not be physically present yet; in
-			// the path-based scheme a recoverable state is materialized in a single
-			// shot once the rewind is finalized.
 		}
 		// Rewind the snap block in a simpleton way to the target head
 		if currentSnapBlock := bc.CurrentSnapBlock(); currentSnapBlock != nil && header.Number.Uint64() < currentSnapBlock.Number.Uint64() {
@@ -1170,7 +953,7 @@ func (bc *BlockChain) setHeadBeyondRoot(head uint64, time uint64, root common.Ha
 			bc.hc.SetHead(head, updateFn, delFn)
 		}
 	}
-	// In the path-based scheme, the rewind loop above only locates the new head
+	// The rewind loop above only locates the new head
 	// without materializing its state, so the potentially deep rollback is done
 	// here in a single shot. This rolls back the whole rewound range at once,
 	// performing a single fsync rather than one per block, which is critical when
@@ -1212,34 +995,18 @@ func (bc *BlockChain) setHeadBeyondRoot(head uint64, time uint64, root common.Ha
 		log.Error("SetHead invalidated finalized block")
 		bc.SetFinalized(nil)
 	}
-	return rootNumber, bc.loadLastState()
+	return bc.loadLastState()
 }
 
-// SnapSyncStart disables the underlying databases (such as the trie DB and the
-// optional state snapshot) to prevent potential concurrent mutations between
-// snap sync and other chain operations.
+// SnapSyncStart disables the trie database to prevent concurrent access
+// while snap sync modifies the persistent state.
 func (bc *BlockChain) SnapSyncStart() error {
 	if !bc.chainmu.TryLock() {
 		return errChainStopped
 	}
 	defer bc.chainmu.Unlock()
 
-	// Snap sync will directly modify the persistent state, making the entire
-	// trie database unusable until the state is fully synced. To prevent any
-	// subsequent state reads, explicitly disable the trie database and state
-	// syncer is responsible to address and correct any state missing.
-	if bc.TrieDB().Scheme() == rawdb.PathScheme {
-		if err := bc.TrieDB().Disable(); err != nil {
-			return err
-		}
-	}
-	// Snap sync uses the snapshot namespace to store potentially flaky data until
-	// sync completely heals and finishes. Pause snapshot maintenance in the mean-
-	// time to prevent access.
-	if snapshots := bc.Snapshots(); snapshots != nil { // Only nil in tests
-		snapshots.Disable()
-	}
-	return nil
+	return bc.triedb.Disable()
 }
 
 // SnapSyncComplete sets the current head block to the block identified by the
@@ -1261,28 +1028,15 @@ func (bc *BlockChain) SnapSyncComplete(hash common.Hash, isSnapV2 bool) error {
 	// a full trie-to-flat regeneration; snap/2 adopts the already-consistent
 	// flat state and skips that work.
 	root := block.Root()
-	if bc.triedb.Scheme() == rawdb.PathScheme {
-		if isSnapV2 {
-			if err := bc.triedb.AdoptSyncedState(root); err != nil {
-				return err
-			}
-		} else {
-			if err := bc.triedb.Enable(root); err != nil {
-				return err
-			}
+	if isSnapV2 {
+		if err := bc.triedb.AdoptSyncedState(root); err != nil {
+			return err
 		}
+	} else if err := bc.triedb.Enable(root); err != nil {
+		return err
 	}
 	if !bc.HasState(root) {
 		return fmt.Errorf("non existent state [%x..]", root[:4])
-	}
-
-	// The legacy snapshot tree (hash scheme only) was persistently disabled
-	// before the sync, re-enables it explicitly.
-	//
-	// For snap/2 the downloaded flat state is already complete and root-verified,
-	// so the background generation is unnecessary.
-	if bc.snaps != nil {
-		bc.snaps.Rebuild(root, !isSnapV2)
 	}
 
 	// If all checks out, manually set the head block.
@@ -1439,52 +1193,9 @@ func (bc *BlockChain) stopWithoutSaving() {
 func (bc *BlockChain) Stop() {
 	bc.stopWithoutSaving()
 
-	// Ensure that the entirety of the state snapshot is journaled to disk.
-	var snapBase common.Hash
-	if bc.snaps != nil {
-		var err error
-		if snapBase, err = bc.snaps.Journal(bc.CurrentBlock().Root); err != nil {
-			log.Error("Failed to journal state snapshot", "err", err)
-		}
-		bc.snaps.Release()
-	}
-	if bc.triedb.Scheme() == rawdb.PathScheme {
-		// Ensure that the in-memory trie nodes are journaled to disk properly.
-		if err := bc.triedb.Journal(bc.CurrentBlock().Root); err != nil {
-			log.Info("Failed to journal in-memory trie nodes", "err", err)
-		}
-	} else {
-		// Ensure the state of a recent block is also stored to disk before exiting.
-		// We're writing three different states to catch different restart scenarios:
-		//  - HEAD:     So we don't need to reprocess any blocks in the general case
-		//  - HEAD-1:   So we don't do large reorgs if our HEAD becomes an uncle
-		//  - HEAD-127: So we have a hard limit on the number of blocks reexecuted
-		if !bc.cfg.ArchiveMode {
-			triedb := bc.triedb
-
-			for _, offset := range []uint64{0, 1, state.TriesInMemory - 1} {
-				if number := bc.CurrentBlock().Number.Uint64(); number > offset {
-					recent := bc.GetBlockByNumber(number - offset)
-
-					log.Info("Writing cached state to disk", "block", recent.Number(), "hash", recent.Hash(), "root", recent.Root())
-					if err := triedb.Commit(recent.Root(), true); err != nil {
-						log.Error("Failed to commit recent state trie", "err", err)
-					}
-				}
-			}
-			if snapBase != (common.Hash{}) {
-				log.Info("Writing snapshot state to disk", "root", snapBase)
-				if err := triedb.Commit(snapBase, true); err != nil {
-					log.Error("Failed to commit recent state trie", "err", err)
-				}
-			}
-			for !bc.triegc.Empty() {
-				triedb.Dereference(bc.triegc.PopItem())
-			}
-			if _, nodes, _ := triedb.Size(); nodes != 0 { // all memory is contained within the nodes return for hashdb
-				log.Error("Dangling trie nodes after full cleanup")
-			}
-		}
+	// Ensure that the in-memory trie nodes are journaled to disk properly.
+	if err := bc.triedb.Journal(bc.CurrentBlock().Root); err != nil {
+		log.Info("Failed to journal in-memory trie nodes", "err", err)
 	}
 	// Allow tracers to clean-up and release resources.
 	if bc.logger != nil && bc.logger.OnClose != nil {
@@ -1771,13 +1482,11 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 	defer func() { <-blockWrite }()
 
 	var (
-		err          error
-		root         common.Hash
 		hasStateHook = bc.logger != nil && bc.logger.OnStateUpdate != nil
 		rules        = bc.chainConfig.Rules(block.Number(), block.Difficulty().Sign() == 0, block.Time())
 	)
 	if hasStateHook {
-		r, update, err := statedb.CommitWithUpdate(rules, block.NumberU64())
+		_, update, err := statedb.CommitWithUpdate(rules, block.NumberU64())
 		if err != nil {
 			return err
 		}
@@ -1786,71 +1495,10 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 			return err
 		}
 		bc.logger.OnStateUpdate(trUpdate)
-		root = r
-	} else {
-		root, err = statedb.Commit(rules, block.NumberU64())
-		if err != nil {
-			return err
-		}
-	}
-	// If node is running in path mode, skip explicit gc operation
-	// which is unnecessary in this mode.
-	if bc.triedb.Scheme() == rawdb.PathScheme {
 		return nil
 	}
-	// If we're running an archive node, always flush
-	if bc.cfg.ArchiveMode {
-		return bc.triedb.Commit(root, false)
-	}
-	// Full but not archive node, do proper garbage collection
-	bc.triedb.Reference(root, common.Hash{}) // metadata reference to keep trie alive
-	bc.triegc.Push(root, -int64(block.NumberU64()))
-
-	// Flush limits are not considered for the first TriesInMemory blocks.
-	current := block.NumberU64()
-	if current <= state.TriesInMemory {
-		return nil
-	}
-	// If we exceeded our memory allowance, flush matured singleton nodes to disk
-	var (
-		_, nodes, imgs = bc.triedb.Size() // all memory is contained within the nodes return for hashdb
-		limit          = common.StorageSize(bc.cfg.TrieDirtyLimit) * 1024 * 1024
-	)
-	if nodes > limit || imgs > 4*1024*1024 {
-		bc.triedb.Cap(limit - ethdb.IdealBatchSize)
-	}
-	// Find the next state trie we need to commit
-	chosen := current - state.TriesInMemory
-	flushInterval := time.Duration(bc.flushInterval.Load())
-	// If we exceeded time allowance, flush an entire trie to disk
-	if bc.gcproc > flushInterval {
-		// If the header is missing (canonical chain behind), we're reorging a low
-		// diff sidechain. Suspend committing until this operation is completed.
-		header := bc.GetHeaderByNumber(chosen)
-		if header == nil {
-			log.Warn("Reorg in progress, trie commit postponed", "number", chosen)
-		} else {
-			// If we're exceeding limits but haven't reached a large enough memory gap,
-			// warn the user that the system is becoming unstable.
-			if chosen < bc.lastWrite+state.TriesInMemory && bc.gcproc >= 2*flushInterval {
-				log.Info("State in memory for too long, committing", "time", bc.gcproc, "allowance", flushInterval, "optimum", float64(chosen-bc.lastWrite)/state.TriesInMemory)
-			}
-			// Flush an entire trie and restart the counters
-			bc.triedb.Commit(header.Root, true)
-			bc.lastWrite = chosen
-			bc.gcproc = 0
-		}
-	}
-	// Garbage collect anything below our required write retention
-	for !bc.triegc.Empty() {
-		root, number := bc.triegc.Pop()
-		if uint64(-number) > chosen {
-			bc.triegc.Push(root, number)
-			break
-		}
-		bc.triedb.Dereference(root)
-	}
-	return nil
+	_, err := statedb.Commit(rules, block.NumberU64())
+	return err
 }
 
 // writeBlockAndSetHead is the internal implementation of WriteBlockAndSetHead.
@@ -1976,15 +1624,15 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 	it := newInsertIterator(chain, results, bc.validator)
 	block, err := it.next()
 
-	// Left-trim all the known blocks that don't need to build snapshot
-	if bc.skipBlock(err, it) {
+	// Left-trim all the known blocks.
+	if errors.Is(err, ErrKnownBlock) {
 		// First block (and state) is known
 		//   1. We did a roll-back, and should now do a re-import
 		//   2. The block is stored as a sidechain, and is lying about it's stateroot, and passes a stateroot
 		//      from the canonical chain, which has not been verified.
 		// Skip all known blocks that are behind us.
 		current := bc.CurrentBlock()
-		for block != nil && bc.skipBlock(err, it) {
+		for block != nil && errors.Is(err, ErrKnownBlock) {
 			if block.NumberU64() > current.Number.Uint64() || bc.GetCanonicalHash(block.NumberU64()) != block.Hash() {
 				break
 			}
@@ -2001,7 +1649,7 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 		// When node runs a snap sync again, it can re-import a batch of known blocks via
 		// `insertChain` while a part of them have higher total difficulty than current
 		// head full block(new pivot point).
-		for block != nil && bc.skipBlock(err, it) {
+		for block != nil && errors.Is(err, ErrKnownBlock) {
 			log.Debug("Writing previously known block", "number", block.Number(), "hash", block.Hash())
 			if err := bc.writeKnownBlock(block); err != nil {
 				return nil, it.index, err
@@ -2025,10 +1673,7 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 			_, err := bc.recoverAncestors(ctx, block, makeWitness)
 			return nil, it.index, err
 		}
-	// Some other error(except ErrKnownBlock) occurred, abort.
-	// ErrKnownBlock is allowed here since some known blocks
-	// still need re-execution to generate snapshots that are missing
-	case err != nil && !errors.Is(err, ErrKnownBlock):
+	case err != nil:
 		stats.ignored += len(it.chain)
 		bc.reportBadBlock(block, nil, err)
 		return nil, it.index, err
@@ -2036,7 +1681,7 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 	// Track the singleton witness from this chain insertion (if any)
 	var witness *stateless.Witness
 
-	for ; block != nil && err == nil || errors.Is(err, ErrKnownBlock); block, err = it.next() {
+	for ; block != nil && (err == nil || errors.Is(err, ErrKnownBlock)); block, err = it.next() {
 		// If the chain is terminating, stop processing blocks
 		if bc.insertStopped() {
 			log.Debug("Abort during block processing")
@@ -2046,9 +1691,8 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 		// Clique blocks where they can share state among each other, so importing an
 		// older block might complete the state of the subsequent one. In this case,
 		// just skip the block (we already validated it once fully (and crashed), since
-		// its header and body was already in the database). But if the corresponding
-		// snapshot layer is missing, forcibly rerun the execution to build it.
-		if bc.skipBlock(err, it) {
+		// its header and body was already in the database).
+		if errors.Is(err, ErrKnownBlock) {
 			logger := log.Debug
 			if bc.chainConfig.Clique == nil {
 				logger = log.Warn
@@ -2119,20 +1763,13 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 		stats.usedGas += res.usedGas
 		witness = res.witness
 
-		var snapDiffItems, snapBufItems common.StorageSize
-		if bc.snaps != nil {
-			snapDiffItems, snapBufItems = bc.snaps.Size()
-		}
 		trieDiffNodes, trieBufNodes, _ := bc.triedb.Size()
-		stats.report(chain, it.index, snapDiffItems, snapBufItems, trieDiffNodes, trieBufNodes, setHead)
+		stats.report(chain, it.index, trieDiffNodes, trieBufNodes, setHead)
 
 		// Print confirmation that a future fork is scheduled, but not yet active.
 		bc.logForkReadiness(block)
 
 		if !setHead {
-			// After merge we expect few side chains. Simply count
-			// all blocks the CL gives us for GC processing time
-			bc.gcproc += res.procTime
 			return witness, it.index, nil // Direct block insertion of a single block
 		}
 		switch res.status {
@@ -2143,10 +1780,6 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 				"root", block.Root())
 
 			lastCanon = block
-
-			// Only count canonical blocks for GC processing time
-			bc.gcproc += res.procTime
-
 		case SideStatTy:
 			log.Debug("Inserted forked block", "number", block.Number(), "hash", block.Hash(),
 				"diff", block.Difficulty(), "elapsed", common.PrettyDuration(time.Since(start)),
@@ -2170,11 +1803,10 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 // blockProcessingResult is a summary of block processing
 // used for updating the stats.
 type blockProcessingResult struct {
-	usedGas  uint64
-	procTime time.Duration
-	status   WriteStatus
-	witness  *stateless.Witness
-	stats    *ExecuteStats
+	usedGas uint64
+	status  WriteStatus
+	witness *stateless.Witness
+	stats   *ExecuteStats
 }
 
 func (bpr *blockProcessingResult) Witness() *stateless.Witness {
@@ -2247,7 +1879,7 @@ func (bc *BlockChain) setupExecutionState(parentRoot common.Hash, block *types.B
 	if bc.chainConfig.IsPBT(block.Number(), block.Time()) {
 		sdb = state.NewPBTDatabase(bc.triedb, bc.codedb)
 	} else {
-		sdb = state.NewMPTDatabase(bc.triedb, bc.codedb).WithSnapshot(bc.snaps)
+		sdb = state.NewMPTDatabase(bc.triedb, bc.codedb)
 	}
 	type prewarmReader interface {
 		// ReadersWithCacheStats creates a pair of state readers that share the
@@ -2456,7 +2088,6 @@ func (bc *BlockChain) ProcessBlock(ctx context.Context, parentRoot common.Hash, 
 		}
 	}
 	stats.CrossValidation = time.Since(xvstart)
-	proctime := time.Since(startTime) // processing + validation + cross validation
 
 	// Attach the computed block access list so it gets persisted alongside the
 	// block. The validator has already verified the hash matches the header.
@@ -2489,11 +2120,10 @@ func (bc *BlockChain) ProcessBlock(ctx context.Context, parentRoot common.Hash, 
 	}
 
 	return &blockProcessingResult{
-		usedGas:  res.GasUsed,
-		procTime: proctime,
-		status:   status,
-		witness:  witness,
-		stats:    stats,
+		usedGas: res.GasUsed,
+		status:  status,
+		witness: witness,
+		stats:   stats,
 	}, nil
 }
 
@@ -2554,7 +2184,9 @@ func (bc *BlockChain) insertSideChain(ctx context.Context, block *types.Block, i
 	)
 	parent := it.previous()
 	for parent != nil && !bc.HasState(parent.Root) {
-		if bc.StateRecoverable(parent.Root) {
+		// Empty fork blocks can share a pruned canonical ancestor's root.
+		// Recover at the ancestor so the fork is still imported.
+		if bc.GetCanonicalHash(parent.Number.Uint64()) == parent.Hash() && bc.StateRecoverable(parent.Root) {
 			if err := bc.triedb.Recover(parent.Root); err != nil {
 				return nil, 0, err
 			}
@@ -2944,47 +2576,6 @@ func (bc *BlockChain) SetCanonical(head *types.Block) (common.Hash, error) {
 	return head.Hash(), nil
 }
 
-// skipBlock returns 'true', if the block being imported can be skipped over, meaning
-// that the block does not need to be processed but can be considered already fully 'done'.
-func (bc *BlockChain) skipBlock(err error, it *insertIterator) bool {
-	// We can only ever bypass processing if the only error returned by the validator
-	// is ErrKnownBlock, which means all checks passed, but we already have the block
-	// and state.
-	if !errors.Is(err, ErrKnownBlock) {
-		return false
-	}
-	// If we're not using snapshots, we can skip this, since we have both block
-	// and (trie-) state
-	if bc.snaps == nil {
-		return true
-	}
-	var (
-		header     = it.current() // header can't be nil
-		parentRoot common.Hash
-	)
-	// If we also have the snapshot-state, we can skip the processing.
-	if bc.snaps.Snapshot(header.Root) != nil {
-		return true
-	}
-	// In this case, we have the trie-state but not snapshot-state. If the parent
-	// snapshot-state exists, we need to process this in order to not get a gap
-	// in the snapshot layers.
-	// Resolve parent block
-	if parent := it.previous(); parent != nil {
-		parentRoot = parent.Root
-	} else if parent = bc.GetHeaderByHash(header.ParentHash); parent != nil {
-		parentRoot = parent.Root
-	}
-	if parentRoot == (common.Hash{}) {
-		return false // Theoretically impossible case
-	}
-	// Parent is also missing snapshot: we can skip this. Otherwise process.
-	if bc.snaps.Snapshot(parentRoot) == nil {
-		return true
-	}
-	return false
-}
-
 // reportBadBlock logs a bad block error.
 func (bc *BlockChain) reportBadBlock(block *types.Block, res *ProcessResult, err error) {
 	var receipts types.Receipts
@@ -3142,16 +2733,4 @@ func (bc *BlockChain) InsertHeadersBeforeCutoff(headers []*types.Header) (int, e
 func (bc *BlockChain) SetBlockValidatorAndProcessorForTesting(v Validator, p Processor) {
 	bc.validator = v
 	bc.processor = p
-}
-
-// SetTrieFlushInterval configures how often in-memory tries are persisted to disk.
-// The interval is in terms of block processing time, not wall clock.
-// It is thread-safe and can be called repeatedly without side effects.
-func (bc *BlockChain) SetTrieFlushInterval(interval time.Duration) {
-	bc.flushInterval.Store(int64(interval))
-}
-
-// GetTrieFlushInterval gets the in-memory tries flushAlloc interval
-func (bc *BlockChain) GetTrieFlushInterval() time.Duration {
-	return time.Duration(bc.flushInterval.Load())
 }

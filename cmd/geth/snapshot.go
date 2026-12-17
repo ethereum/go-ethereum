@@ -35,8 +35,6 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
-	"github.com/ethereum/go-ethereum/core/state/pruner"
-	"github.com/ethereum/go-ethereum/core/state/snapshot"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -54,26 +52,6 @@ var (
 		Usage:       "A set of commands based on the snapshot",
 		Description: "",
 		Subcommands: []*cli.Command{
-			{
-				Name:      "prune-state",
-				Usage:     "Prune stale ethereum state data based on the snapshot",
-				ArgsUsage: "<root>",
-				Action:    pruneState,
-				Flags: slices.Concat([]cli.Flag{
-					utils.BloomFilterSizeFlag,
-				}, utils.NetworkFlags, utils.DatabaseFlags),
-				Description: `
-geth snapshot prune-state <state-root>
-will prune historical state data with the help of the state snapshot.
-All trie nodes and contract codes that do not belong to the specified
-version state will be deleted from the database. After pruning, only
-two version states are available: genesis and the specific one.
-
-The default pruning target is the HEAD-127 state.
-
-WARNING: it's only supported in hash mode(--state.scheme=hash)".
-`,
-			},
 			{
 				Name:      "verify-state",
 				Usage:     "Recalculate state hash based on the snapshot for verification",
@@ -104,7 +82,7 @@ In other words, this command does the snapshot to trie conversion.
 					},
 					&cli.BoolFlag{
 						Name:  "ingest",
-						Usage: "Use SST ingestion for path-scheme trie generation",
+						Usage: "Use SST ingestion for trie generation",
 						Value: true,
 					},
 					&cli.BoolFlag{
@@ -123,25 +101,24 @@ Use --ingest=false to benchmark ordinary batch writes for trie generation.
 `,
 			},
 			{
-				Name:      "check-dangling-storage",
-				Usage:     "Check that there is no 'dangling' snap storage",
-				ArgsUsage: "<root>",
-				Action:    checkDanglingStorage,
-				Flags:     slices.Concat(utils.NetworkFlags, utils.DatabaseFlags),
+				Name:   "check-dangling-storage",
+				Usage:  "Check for dangling storage in the persistent snapshot",
+				Action: checkDanglingStorage,
+				Flags:  slices.Concat(utils.NetworkFlags, utils.DatabaseFlags),
 				Description: `
-geth snapshot check-dangling-storage <state-root> traverses the snap storage
-data, and verifies that all snapshot storage data has a corresponding account.
+geth snapshot check-dangling-storage verifies that all storage in the persistent
+snapshot has a corresponding account.
 `,
 			},
 			{
 				Name:      "inspect-account",
-				Usage:     "Check all snapshot layers for the specific account",
+				Usage:     "Inspect an account in the persistent snapshot",
 				ArgsUsage: "<address | hash>",
 				Action:    checkAccount,
 				Flags:     slices.Concat(utils.NetworkFlags, utils.DatabaseFlags),
 				Description: `
-geth snapshot inspect-account <address | hash> checks all snapshot layers and prints out
-information about the specified address.
+geth snapshot inspect-account <address | hash> displays the account and storage
+from the persistent snapshot.
 `,
 			},
 			{
@@ -157,8 +134,6 @@ geth snapshot traverse-state <state-root>
 will traverse the whole state from the given state root and will abort if any
 referenced trie node or contract code is missing. This command can be used for
 state integrity verification. The default checking target is the HEAD state.
-
-It's also usable without snapshot enabled.
 
 If --account is specified, only the storage trie of that account is traversed.
 `,
@@ -177,8 +152,6 @@ will traverse the whole state from the given root and will abort if any referenc
 trie node or contract code is missing. This command can be used for state integrity
 verification. The default checking target is the HEAD state. It's basically identical
 to traverse-state, but the check granularity is smaller.
-
-It's also usable without snapshot enabled.
 
 If --account is specified, only the storage trie of that account is traversed.
 `,
@@ -217,46 +190,6 @@ the expected order for the overlay tree migration.
 	}
 )
 
-// Deprecation: this command should be deprecated once the hash-based
-// scheme is deprecated.
-func pruneState(ctx *cli.Context) error {
-	stack, _ := makeConfigNode(ctx)
-	defer stack.Close()
-
-	chaindb := utils.MakeChainDatabase(ctx, stack, false)
-	defer chaindb.Close()
-
-	if rawdb.ReadStateScheme(chaindb) != rawdb.HashScheme {
-		log.Crit("Offline pruning is not required for path scheme")
-	}
-	prunerconfig := pruner.Config{
-		Datadir:   stack.ResolvePath(""),
-		BloomSize: ctx.Uint64(utils.BloomFilterSizeFlag.Name),
-	}
-	pruner, err := pruner.NewPruner(chaindb, prunerconfig)
-	if err != nil {
-		log.Error("Failed to open snapshot tree", "err", err)
-		return err
-	}
-	if ctx.NArg() > 1 {
-		log.Error("Too many arguments given")
-		return errors.New("too many arguments")
-	}
-	var targetRoot common.Hash
-	if ctx.NArg() == 1 {
-		targetRoot, err = parseRoot(ctx.Args().First())
-		if err != nil {
-			log.Error("Failed to resolve state root", "err", err)
-			return err
-		}
-	}
-	if err = pruner.Prune(targetRoot); err != nil {
-		log.Error("Failed to prune state", "err", err)
-		return err
-	}
-	return nil
-}
-
 func verifyState(ctx *cli.Context) error {
 	stack, _ := makeConfigNode(ctx)
 	defer stack.Close()
@@ -283,34 +216,12 @@ func verifyState(ctx *cli.Context) error {
 			return err
 		}
 	}
-	if triedb.Scheme() == rawdb.PathScheme {
-		if err := triedb.VerifyState(root); err != nil {
-			log.Error("Failed to verify state", "root", root, "err", err)
-			return err
-		}
-		log.Info("Verified the state", "root", root)
-
-		// TODO(rjl493456442) implement dangling checks in pathdb.
-		return nil
-	} else {
-		snapConfig := snapshot.Config{
-			CacheSize:  256,
-			Recovery:   false,
-			NoBuild:    true,
-			AsyncBuild: false,
-		}
-		snaptree, err := snapshot.New(snapConfig, chaindb, triedb, headBlock.Root())
-		if err != nil {
-			log.Error("Failed to open snapshot tree", "err", err)
-			return err
-		}
-		if err := snaptree.Verify(root); err != nil {
-			log.Error("Failed to verify state", "root", root, "err", err)
-			return err
-		}
-		log.Info("Verified the state", "root", root)
-		return snapshot.CheckDanglingStorage(chaindb)
+	if err := triedb.VerifyState(root); err != nil {
+		log.Error("Failed to verify state", "root", root, "err", err)
+		return err
 	}
+	log.Info("Verified the state", "root", root)
+	return nil
 }
 
 // benchGenerateTrie imports flat state, then times generation in the new database.
@@ -388,10 +299,6 @@ func benchGenerateTrie(ctx *cli.Context) error {
 	db := rawdb.NewDatabase(disk)
 	defer db.Close()
 
-	scheme, err := rawdb.ParseStateScheme(ctx.String(utils.StateSchemeFlag.Name), db)
-	if err != nil {
-		return err
-	}
 	log.Info("Importing benchmark flat state", "src", srcDir, "dst", outDir)
 	importStart := time.Now()
 	imported, err := importBenchmarkFlatState(runCtx, source, disk)
@@ -404,38 +311,35 @@ func benchGenerateTrie(ctx *cli.Context) error {
 	}
 	source = nil
 
-	if scheme == rawdb.PathScheme {
-		// Match the SNAP2 reset so ingest sees the same pending range
-		// tombstones, even when the output has no existing trie nodes.
-		batch := db.NewBatch()
-		defer batch.Close()
+	// Match the SNAP2 reset so ingest sees the same pending range
+	// tombstones, even when the output has no existing trie nodes.
+	batch := db.NewBatch()
+	defer batch.Close()
 
-		for _, prefix := range [][]byte{rawdb.TrieNodeAccountPrefix, rawdb.TrieNodeStoragePrefix} {
-			if err := batch.DeleteRange(prefix, []byte{prefix[0] + 1}); err != nil {
-				return fmt.Errorf("queue trie node reset for prefix %q: %w", prefix, err)
-			}
-		}
-		if err := batch.Write(); err != nil {
-			return fmt.Errorf("reset benchmark trie nodes: %w", err)
+	for _, prefix := range [][]byte{rawdb.TrieNodeAccountPrefix, rawdb.TrieNodeStoragePrefix} {
+		if err := batch.DeleteRange(prefix, []byte{prefix[0] + 1}); err != nil {
+			return fmt.Errorf("queue trie node reset for prefix %q: %w", prefix, err)
 		}
 	}
+	if err := batch.Write(); err != nil {
+		return fmt.Errorf("reset benchmark trie nodes: %w", err)
+	}
 
-	writer := "batch"
+	writer := "ingest"
 	if !ctx.Bool("ingest") {
+		writer = "batch"
 		// Expose only the standard database methods to the generator.
 		db = struct {
 			ethdb.Database
 		}{
 			Database: db,
 		}
-	} else if scheme == rawdb.PathScheme {
-		writer = "ingest"
 	}
-	log.Info("running GenerateTrie", "src", srcDir, "dst", outDir, "scheme", scheme, "writer", writer, "root", root, "import-elapsed", common.PrettyDuration(importElapsed))
+	log.Info("running GenerateTrie", "src", srcDir, "dst", outDir, "writer", writer, "root", root, "import-elapsed", common.PrettyDuration(importElapsed))
 
 	before := readTrieBenchmarkMetrics(disk)
 	runStart := time.Now()
-	stats, err := triedb.GenerateTrie(db, scheme, root, runCtx.Done())
+	stats, err := triedb.GenerateTrie(db, root, runCtx.Done())
 	if err == nil && writer == "batch" {
 		if syncErr := db.SyncKeyValue(); syncErr != nil {
 			err = fmt.Errorf("sync generated trie: %w", syncErr)
@@ -453,7 +357,6 @@ func benchGenerateTrie(ctx *cli.Context) error {
 	fmt.Println("\n=== generate-trie benchmark ===")
 	fmt.Printf("source:      %s\n", srcDir)
 	fmt.Printf("output:      %s\n", outDir)
-	fmt.Printf("scheme:      %s\n", scheme)
 	fmt.Printf("writer:      %s\n", writer)
 	fmt.Printf("root:        %s\n", root.Hex())
 	fmt.Printf("status:      %s\n", status)
@@ -473,7 +376,36 @@ func checkDanglingStorage(ctx *cli.Context) error {
 
 	db := utils.MakeChainDatabase(ctx, stack, true)
 	defer db.Close()
-	return snapshot.CheckDanglingStorage(db)
+
+	var (
+		start      = time.Now()
+		lastReport = start
+		lastKey    []byte
+		prefix     = rawdb.SnapshotStoragePrefix
+		it         = rawdb.NewKeyLengthIterator(db.NewIterator(prefix, nil), len(prefix)+2*common.HashLength)
+	)
+	defer it.Release()
+
+	log.Info("Checking dangling snapshot disk storage")
+	for it.Next() {
+		key := it.Key()[len(prefix) : len(prefix)+common.HashLength]
+		if bytes.Equal(key, lastKey) {
+			continue
+		}
+		lastKey = append(lastKey[:0], key...)
+		if time.Since(lastReport) > time.Second*8 {
+			log.Info("Iterating snap storage", "at", common.BytesToHash(key), "elapsed", common.PrettyDuration(time.Since(start)))
+			lastReport = time.Now()
+		}
+		if len(rawdb.ReadAccountSnapshot(db, common.BytesToHash(key))) == 0 {
+			return fmt.Errorf("dangling snapshot storage account %#x", key)
+		}
+	}
+	if err := it.Error(); err != nil {
+		return err
+	}
+	log.Info("Verified the snapshot disk storage", "time", common.PrettyDuration(time.Since(start)))
+	return nil
 }
 
 // parseAccount parses the account flag value as either an address (20 bytes)
@@ -871,11 +803,7 @@ func dumpState(ctx *cli.Context) error {
 	triedb := utils.MakeTrieDatabase(ctx, stack, db, false, true, false)
 	defer triedb.Close()
 
-	stateIt, err := utils.NewStateIterator(triedb, db, root)
-	if err != nil {
-		return err
-	}
-	accIt, err := stateIt.AccountIterator(root, common.BytesToHash(conf.Start))
+	accIt, err := triedb.AccountIterator(root, common.BytesToHash(conf.Start))
 	if err != nil {
 		return err
 	}
@@ -909,7 +837,7 @@ func dumpState(ctx *cli.Context) error {
 		if !conf.SkipStorage {
 			da.Storage = make(map[common.Hash]string)
 
-			stIt, err := stateIt.StorageIterator(root, accIt.Hash(), common.Hash{})
+			stIt, err := triedb.StorageIterator(root, accIt.Hash(), common.Hash{})
 			if err != nil {
 				return err
 			}
@@ -963,41 +891,42 @@ func snapshotExportPreimages(ctx *cli.Context) error {
 		}
 		root = headBlock.Root()
 	}
-	stateIt, err := utils.NewStateIterator(triedb, chaindb, root)
-	if err != nil {
-		return err
-	}
-	return utils.ExportSnapshotPreimages(chaindb, stateIt, ctx.Args().First(), root)
+	return utils.ExportSnapshotPreimages(chaindb, triedb, ctx.Args().First(), root)
 }
 
-// checkAccount iterates the snap data layers, and looks up the given account
-// across all layers.
+// checkAccount prints the account and its storage in the persistent snapshot.
 func checkAccount(ctx *cli.Context) error {
 	if ctx.NArg() != 1 {
 		return errors.New("need <address|hash> arg")
 	}
-	var (
-		hash common.Hash
-		addr common.Address
-	)
-	switch arg := ctx.Args().First(); len(arg) {
-	case 40, 42:
-		addr = common.HexToAddress(arg)
-		hash = crypto.Keccak256Hash(addr.Bytes())
-	case 64, 66:
-		hash = common.HexToHash(arg)
-	default:
-		return errors.New("malformed address or hash")
+	hash, err := parseAccount(ctx.Args().First())
+	if err != nil {
+		return err
 	}
 	stack, _ := makeConfigNode(ctx)
 	defer stack.Close()
-	chaindb := utils.MakeChainDatabase(ctx, stack, true)
-	defer chaindb.Close()
-	start := time.Now()
-	log.Info("Checking difflayer journal", "address", addr, "hash", hash)
-	if err := snapshot.CheckJournalAccount(chaindb, hash); err != nil {
-		return err
+
+	db := utils.MakeChainDatabase(ctx, stack, true)
+	defer db.Close()
+
+	fmt.Printf("Disklayer: Root: %x\n", rawdb.ReadSnapshotRoot(db))
+	if data := rawdb.ReadAccountSnapshot(db, hash); data != nil {
+		account, err := types.FullAccount(data)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("\taccount.nonce: %d\n", account.Nonce)
+		fmt.Printf("\taccount.balance: %x\n", account.Balance)
+		fmt.Printf("\taccount.root: %x\n", account.Root)
+		fmt.Printf("\taccount.codehash: %x\n", account.CodeHash)
 	}
-	log.Info("Checked the snapshot journalled storage", "time", common.PrettyDuration(time.Since(start)))
-	return nil
+	it := rawdb.IterateStorageSnapshots(db, hash)
+	defer it.Release()
+
+	fmt.Printf("\tStorage:\n")
+	for it.Next() {
+		slot := it.Key()[len(rawdb.SnapshotStoragePrefix)+common.HashLength:]
+		fmt.Printf("\t\t%x: %x\n", slot, it.Value())
+	}
+	return it.Error()
 }

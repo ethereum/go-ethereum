@@ -18,10 +18,7 @@ package state
 
 import (
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/rawdb"
-	"github.com/ethereum/go-ethereum/core/state/snapshot"
 	"github.com/ethereum/go-ethereum/crypto"
-	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/trie"
 	"github.com/ethereum/go-ethereum/triedb"
 )
@@ -32,7 +29,6 @@ import (
 type MPTDatabase struct {
 	triedb *triedb.Database
 	codedb *CodeDB
-	snap   *snapshot.Tree
 }
 
 // Type returns Merkle, indicating this database is backed by a Merkle Patricia Trie.
@@ -49,35 +45,13 @@ func NewMPTDatabase(tdb *triedb.Database, codedb *CodeDB) *MPTDatabase {
 	}
 }
 
-// WithSnapshot configures the provided state snapshot. Note that this
-// registration must be performed before the MPTDatabase is used.
-func (db *MPTDatabase) WithSnapshot(snapshot *snapshot.Tree) Database {
-	db.snap = snapshot
-	return db
-}
-
 // StateReader returns a state reader associated with the specified state root.
 func (db *MPTDatabase) StateReader(stateRoot common.Hash) (StateReader, error) {
 	var readers []StateReader
 
-	// Configure the state reader using the standalone snapshot in hash mode.
-	// This reader offers improved performance but is optional and only
-	// partially useful if the snapshot is not fully generated.
-	if db.TrieDB().Scheme() == rawdb.HashScheme && db.snap != nil {
-		snap := db.snap.Snapshot(stateRoot)
-		if snap != nil {
-			readers = append(readers, newFlatReader(snap))
-		}
-	}
-	// Configure the state reader using the path database in path mode.
-	// This reader offers improved performance but is optional and only
-	// partially useful if the snapshot data in path database is not
-	// fully generated.
-	if db.TrieDB().Scheme() == rawdb.PathScheme {
-		reader, err := db.triedb.StateReader(stateRoot)
-		if err == nil {
-			readers = append(readers, newFlatReader(reader))
-		}
+	// Flat state may be incomplete while the background generator is running.
+	if reader, err := db.triedb.StateReader(stateRoot); err == nil {
+		readers = append(readers, newFlatReader(reader))
 	}
 	// Configure the trie reader, which is expected to be available as the
 	// gatekeeper unless the state is corrupted.
@@ -158,19 +132,6 @@ func (db *MPTDatabase) Commit(update *StateUpdate) error {
 	// Encode the state mutations in the MPT format
 	accounts, accountOrigin, storages, storageOrigin := update.EncodeMPTState()
 
-	// If snapshotting is enabled, update the snapshot tree with this new version
-	if db.snap != nil && db.snap.Snapshot(update.OriginRoot) != nil {
-		if err := db.snap.Update(update.Root, update.OriginRoot, accounts, storages); err != nil {
-			log.Warn("Failed to update snapshot tree", "from", update.OriginRoot, "to", update.Root, "err", err)
-		}
-		// Keep 128 diff layers in the memory, persistent layer is 129th.
-		// - head layer is paired with HEAD state
-		// - head-1 layer is paired with HEAD-1 state
-		// - head-127 layer(bottom-most diff layer) is paired with HEAD-127 state
-		if err := db.snap.Cap(update.Root, TriesInMemory); err != nil {
-			log.Warn("Failed to cap snapshot tree", "root", update.Root, "layers", TriesInMemory, "err", err)
-		}
-	}
 	return db.triedb.Update(update.Root, update.OriginRoot, update.BlockNumber, update.Nodes, &triedb.StateSet{
 		Accounts:       accounts,
 		AccountsOrigin: accountOrigin,
@@ -183,5 +144,5 @@ func (db *MPTDatabase) Commit(update *StateUpdate) error {
 // Iteratee returns a state iteratee associated with the specified state root,
 // through which the account iterator and storage iterator can be created.
 func (db *MPTDatabase) Iteratee(root common.Hash) (Iteratee, error) {
-	return newStateIteratee(true, root, db.triedb, db.snap)
+	return newStateIteratee(root, db.triedb, NewMPTTrieIteratee(root, db.triedb)), nil
 }

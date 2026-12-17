@@ -22,7 +22,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/core/rawdb"
 	corestate "github.com/ethereum/go-ethereum/core/state"
 )
 
@@ -46,7 +45,6 @@ func TestBuildCapabilities(t *testing.T) {
 			cutoff:  0,
 			ret: HistoryRetention{
 				StateArchive: true,
-				StateScheme:  rawdb.PathScheme,
 			},
 			expected: map[string]CapabilityResource{
 				"blocks":      {OldestBlock: hexUintPtr(0)},
@@ -61,9 +59,7 @@ func TestBuildCapabilities(t *testing.T) {
 			name:    "post-merge pruned chain",
 			headNum: archiveHead,
 			cutoff:  postmerge,
-			ret: HistoryRetention{
-				StateScheme: rawdb.PathScheme,
-			},
+			ret:     HistoryRetention{},
 			expected: map[string]CapabilityResource{
 				// blocks/receipts honor the absolute cutoff with no
 				// sliding window.
@@ -76,7 +72,6 @@ func TestBuildCapabilities(t *testing.T) {
 			headNum: 5_000_000,
 			cutoff:  0,
 			ret: HistoryRetention{
-				StateScheme:     rawdb.PathScheme,
 				TxIndexHistory:  2_350_000,
 				LogIndexHistory: 2_350_000,
 			},
@@ -97,7 +92,6 @@ func TestBuildCapabilities(t *testing.T) {
 			headNum: 100,
 			cutoff:  0,
 			ret: HistoryRetention{
-				StateScheme:    rawdb.PathScheme,
 				TxIndexHistory: 2_350_000,
 			},
 			expected: map[string]CapabilityResource{
@@ -112,7 +106,6 @@ func TestBuildCapabilities(t *testing.T) {
 			headNum: 5_000_000,
 			cutoff:  4_000_000,
 			ret: HistoryRetention{
-				StateScheme:    rawdb.PathScheme,
 				TxIndexHistory: 2_350_000, // would otherwise reach back to 2.65M
 			},
 			expected: map[string]CapabilityResource{
@@ -128,7 +121,6 @@ func TestBuildCapabilities(t *testing.T) {
 			headNum: 5_000_000,
 			cutoff:  0,
 			ret: HistoryRetention{
-				StateScheme:    rawdb.PathScheme,
 				TxIndexHistory: 2_350_000,
 			},
 			expected: map[string]CapabilityResource{
@@ -144,7 +136,6 @@ func TestBuildCapabilities(t *testing.T) {
 			cutoff:  4_950_000,
 			ret: HistoryRetention{
 				StateArchive:    true,
-				StateScheme:     rawdb.PathScheme,
 				StateHistory:    90_000,
 				TrienodeHistory: 100_000,
 			},
@@ -164,7 +155,6 @@ func TestBuildCapabilities(t *testing.T) {
 			headNum: 5_000_000,
 			cutoff:  0,
 			ret: HistoryRetention{
-				StateScheme:      rawdb.PathScheme,
 				LogIndexHistory:  2_350_000,
 				LogIndexDisabled: true,
 			},
@@ -180,7 +170,6 @@ func TestBuildCapabilities(t *testing.T) {
 			cutoff:  0,
 			ret: HistoryRetention{
 				StateArchive:    true,
-				StateScheme:     rawdb.PathScheme,
 				StateHistory:    90_000,
 				TrienodeHistory: 50_000,
 			},
@@ -201,7 +190,6 @@ func TestBuildCapabilities(t *testing.T) {
 			cutoff:  0,
 			ret: HistoryRetention{
 				StateArchive:    true,
-				StateScheme:     rawdb.PathScheme,
 				StateHistory:    90_000,
 				TrienodeHistory: -1,
 			},
@@ -217,44 +205,10 @@ func TestBuildCapabilities(t *testing.T) {
 			},
 		},
 		{
-			name:    "hash scheme archive ignores StateHistory",
-			headNum: 5_000_000,
-			cutoff:  0,
-			ret: HistoryRetention{
-				StateArchive: true,
-				StateScheme:  rawdb.HashScheme,
-				StateHistory: 90_000,
-			},
-			expected: map[string]CapabilityResource{
-				"state":       {OldestBlock: hexUintPtr(0)},
-				"stateproofs": {OldestBlock: hexUintPtr(0)},
-			},
-		},
-		{
-			name:    "full mode hash scheme retains in-memory state window",
-			headNum: 5_000_000,
-			cutoff:  0,
-			ret: HistoryRetention{
-				StateScheme:  rawdb.HashScheme,
-				StateHistory: 90_000, // ignored under hash scheme
-			},
-			expected: map[string]CapabilityResource{
-				"state": {
-					OldestBlock:    hexUintPtr(5_000_000 - corestate.TriesInMemory + 1),
-					DeleteStrategy: windowStrategy(corestate.TriesInMemory),
-				},
-				"stateproofs": {
-					OldestBlock:    hexUintPtr(5_000_000 - corestate.TriesInMemory + 1),
-					DeleteStrategy: windowStrategy(corestate.TriesInMemory),
-				},
-			},
-		},
-		{
 			name:    "full mode path scheme ignores StateHistory",
 			headNum: 5_000_000,
 			cutoff:  0,
 			ret: HistoryRetention{
-				StateScheme:  rawdb.PathScheme,
 				StateHistory: 90_000,
 			},
 			expected: map[string]CapabilityResource{
@@ -345,7 +299,6 @@ func TestCapabilitiesJSONShape(t *testing.T) {
 		common.HexToHash("0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"),
 		0,
 		HistoryRetention{
-			StateScheme:      rawdb.PathScheme,
 			TxIndexHistory:   2_350_000,
 			LogIndexHistory:  2_350_000,
 			LogIndexDisabled: true,

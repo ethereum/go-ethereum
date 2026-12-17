@@ -31,7 +31,6 @@ import (
 	"github.com/dchest/siphash"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
-	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/txpool/blobpool"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -215,10 +214,6 @@ func newHandler(config *handlerConfig) (*handler, error) {
 		log.Info("Selected snap sync state syncer", "version", h.downloader.SnapSyncVersion())
 	}
 
-	// If snap sync is requested but snapshots are disabled, fail loudly
-	if h.downloader.ConfigSyncMode() == ethconfig.SnapSync && (config.Chain.Snapshots() == nil && config.Chain.TrieDB().Scheme() == rawdb.HashScheme) {
-		return nil, errors.New("snap sync not supported with snapshots disabled")
-	}
 	fetchTx := func(peer string, hashes []common.Hash) error {
 		p := h.peers.peer(peer)
 		if p == nil {

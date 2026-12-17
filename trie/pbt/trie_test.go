@@ -45,7 +45,7 @@ func (db *memNodeDB) Node(_ common.Hash, path []byte, _ common.Hash) ([]byte, er
 
 // commit commits t and applies its node set, returning the new root.
 func (db *memNodeDB) commit(t *PartitionedTrie) common.Hash {
-	root, set := t.Commit(false)
+	root, set := t.Commit()
 	if set != nil {
 		set.ForEachWithOrder(func(path string, n *trienode.Node) {
 			if n.IsDeleted() {

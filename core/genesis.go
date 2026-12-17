@@ -131,36 +131,21 @@ func ReadGenesis(db ethdb.Database) (*Genesis, error) {
 
 // hashAlloc computes the state root according to the genesis specification.
 func hashAlloc(ga *types.GenesisAlloc, isPBT bool) (common.Hash, error) {
-	// If a genesis-time partitioned binary tree is requested, create a trie
-	// config with the binary tree enabled so that the tree can be initialized
-	// as such.
-	var config *triedb.Config
-	if isPBT {
-		config = &triedb.Config{PathDB: pathdb.Defaults, IsPBT: true}
-	}
-	// Create an ephemeral in-memory database for computing hash,
-	// all the derived states will be discarded to not pollute disk.
+	// The temporary database is discarded after computing the root.
+	tdb := triedb.NewDatabase(rawdb.NewMemoryDatabase(), &triedb.Config{
+		IsPBT: isPBT,
+		PathDB: &pathdb.Config{
+			SnapshotNoBuild: true,
+			TrienodeHistory: -1,
+		},
+	})
+	defer tdb.Close()
+
 	emptyRoot := types.EmptyRootHash
 	if isPBT {
 		emptyRoot = types.EmptyBinaryHash
 	}
-	db := rawdb.NewMemoryDatabase()
-
-	statedb, err := state.New(emptyRoot, state.NewDatabase(triedb.NewDatabase(db, config), nil))
-	if err != nil {
-		return common.Hash{}, err
-	}
-	for addr, account := range *ga {
-		if account.Balance != nil {
-			statedb.AddBalance(addr, uint256.MustFromBig(account.Balance), tracing.BalanceIncreaseGenesisBalance)
-		}
-		statedb.SetCode(addr, account.Code, tracing.CodeChangeGenesis)
-		statedb.SetNonce(addr, account.Nonce, tracing.NonceChangeGenesis)
-		for key, value := range account.Storage {
-			statedb.SetState(addr, key, value)
-		}
-	}
-	return statedb.Commit(params.Rules{}, 0)
+	return commitGenesisAlloc(ga, emptyRoot, state.NewDatabase(tdb, nil), nil)
 }
 
 // flushAlloc is very similar with hash, but the main difference is all the

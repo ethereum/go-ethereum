@@ -25,7 +25,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
@@ -34,8 +33,6 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/triedb"
-	"github.com/ethereum/go-ethereum/triedb/hashdb"
-	"github.com/ethereum/go-ethereum/triedb/pathdb"
 )
 
 // rewindTest is a test case for chain rollback upon user request.
@@ -154,10 +151,7 @@ func (tt *rewindTest) dump(crash bool) string {
 // chain to be rolled back to the committed block. Everything above the sethead
 // point should be deleted. In between the committed block and the requested head
 // the data can remain as "fast sync" data to avoid redownloading it.
-func TestShortSetHead(t *testing.T)              { testShortSetHead(t, false) }
-func TestShortSetHeadWithSnapshots(t *testing.T) { testShortSetHead(t, true) }
-
-func testShortSetHead(t *testing.T, snapshots bool) {
+func TestShortSetHead(t *testing.T) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8 (HEAD)
 	//
@@ -188,7 +182,7 @@ func testShortSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      7,
 		expHeadFastBlock:   7,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a short canonical chain where the fast sync pivot point was
@@ -197,10 +191,7 @@ func testShortSetHead(t *testing.T, snapshots bool) {
 // Everything above the sethead point should be deleted. In between the committed
 // block and the requested head the data can remain as "fast sync" data to avoid
 // redownloading it.
-func TestShortSnapSyncedSetHead(t *testing.T)              { testShortSnapSyncedSetHead(t, false) }
-func TestShortSnapSyncedSetHeadWithSnapshots(t *testing.T) { testShortSnapSyncedSetHead(t, true) }
-
-func testShortSnapSyncedSetHead(t *testing.T, snapshots bool) {
+func TestShortSnapSyncedSetHead(t *testing.T) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8 (HEAD)
 	//
@@ -231,7 +222,7 @@ func testShortSnapSyncedSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      7,
 		expHeadFastBlock:   7,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a short canonical chain where the fast sync pivot point was
@@ -239,10 +230,7 @@ func testShortSnapSyncedSetHead(t *testing.T, snapshots bool) {
 // detect that it was fast syncing and delete everything from the new head, since
 // we can just pick up fast syncing from there. The head full block should be set
 // to the genesis.
-func TestShortSnapSyncingSetHead(t *testing.T)              { testShortSnapSyncingSetHead(t, false) }
-func TestShortSnapSyncingSetHeadWithSnapshots(t *testing.T) { testShortSnapSyncingSetHead(t, true) }
-
-func testShortSnapSyncingSetHead(t *testing.T, snapshots bool) {
+func TestShortSnapSyncingSetHead(t *testing.T) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8 (HEAD)
 	//
@@ -273,7 +261,7 @@ func testShortSnapSyncingSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      7,
 		expHeadFastBlock:   7,
 		expHeadBlock:       0,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a short canonical chain and a shorter side chain, where a
@@ -283,10 +271,7 @@ func testShortSnapSyncingSetHead(t *testing.T, snapshots bool) {
 // above the sethead point should be deleted. In between the committed block and
 // the requested head the data can remain as "fast sync" data to avoid redownloading
 // it. The side chain should be left alone as it was shorter.
-func TestShortOldForkedSetHead(t *testing.T)              { testShortOldForkedSetHead(t, false) }
-func TestShortOldForkedSetHeadWithSnapshots(t *testing.T) { testShortOldForkedSetHead(t, true) }
-
-func testShortOldForkedSetHead(t *testing.T, snapshots bool) {
+func TestShortOldForkedSetHead(t *testing.T) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8 (HEAD)
 	//   └->S1->S2->S3
@@ -319,7 +304,7 @@ func testShortOldForkedSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      7,
 		expHeadFastBlock:   7,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a short canonical chain and a shorter side chain, where
@@ -330,13 +315,6 @@ func testShortOldForkedSetHead(t *testing.T, snapshots bool) {
 // committed block and the requested head the data can remain as "fast sync" data
 // to avoid redownloading it. The side chain should be left alone as it was shorter.
 func TestShortOldForkedSnapSyncedSetHead(t *testing.T) {
-	testShortOldForkedSnapSyncedSetHead(t, false)
-}
-func TestShortOldForkedSnapSyncedSetHeadWithSnapshots(t *testing.T) {
-	testShortOldForkedSnapSyncedSetHead(t, true)
-}
-
-func testShortOldForkedSnapSyncedSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8 (HEAD)
 	//   └->S1->S2->S3
@@ -369,7 +347,7 @@ func testShortOldForkedSnapSyncedSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      7,
 		expHeadFastBlock:   7,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a short canonical chain and a shorter side chain, where
@@ -379,13 +357,6 @@ func testShortOldForkedSnapSyncedSetHead(t *testing.T, snapshots bool) {
 // head, since we can just pick up fast syncing from there. The head full block
 // should be set to the genesis.
 func TestShortOldForkedSnapSyncingSetHead(t *testing.T) {
-	testShortOldForkedSnapSyncingSetHead(t, false)
-}
-func TestShortOldForkedSnapSyncingSetHeadWithSnapshots(t *testing.T) {
-	testShortOldForkedSnapSyncingSetHead(t, true)
-}
-
-func testShortOldForkedSnapSyncingSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8 (HEAD)
 	//   └->S1->S2->S3
@@ -418,7 +389,7 @@ func testShortOldForkedSnapSyncingSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      7,
 		expHeadFastBlock:   7,
 		expHeadBlock:       0,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a short canonical chain and a shorter side chain, where a
@@ -432,10 +403,7 @@ func testShortOldForkedSnapSyncingSetHead(t *testing.T, snapshots bool) {
 // The side chain could be left to be if the fork point was before the new head
 // we are deleting to, but it would be exceedingly hard to detect that case and
 // properly handle it, so we'll trade extra work in exchange for simpler code.
-func TestShortNewlyForkedSetHead(t *testing.T)              { testShortNewlyForkedSetHead(t, false) }
-func TestShortNewlyForkedSetHeadWithSnapshots(t *testing.T) { testShortNewlyForkedSetHead(t, true) }
-
-func testShortNewlyForkedSetHead(t *testing.T, snapshots bool) {
+func TestShortNewlyForkedSetHead(t *testing.T) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10 (HEAD)
 	//   └->S1->S2->S3->S4->S5->S6->S7->S8
@@ -468,7 +436,7 @@ func testShortNewlyForkedSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      7,
 		expHeadFastBlock:   7,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a short canonical chain and a shorter side chain, where
@@ -482,13 +450,6 @@ func testShortNewlyForkedSetHead(t *testing.T, snapshots bool) {
 // we are deleting to, but it would be exceedingly hard to detect that case and
 // properly handle it, so we'll trade extra work in exchange for simpler code.
 func TestShortNewlyForkedSnapSyncedSetHead(t *testing.T) {
-	testShortNewlyForkedSnapSyncedSetHead(t, false)
-}
-func TestShortNewlyForkedSnapSyncedSetHeadWithSnapshots(t *testing.T) {
-	testShortNewlyForkedSnapSyncedSetHead(t, true)
-}
-
-func testShortNewlyForkedSnapSyncedSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10 (HEAD)
 	//   └->S1->S2->S3->S4->S5->S6->S7->S8
@@ -521,7 +482,7 @@ func testShortNewlyForkedSnapSyncedSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      7,
 		expHeadFastBlock:   7,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a short canonical chain and a shorter side chain, where
@@ -535,13 +496,6 @@ func testShortNewlyForkedSnapSyncedSetHead(t *testing.T, snapshots bool) {
 // we are deleting to, but it would be exceedingly hard to detect that case and
 // properly handle it, so we'll trade extra work in exchange for simpler code.
 func TestShortNewlyForkedSnapSyncingSetHead(t *testing.T) {
-	testShortNewlyForkedSnapSyncingSetHead(t, false)
-}
-func TestShortNewlyForkedSnapSyncingSetHeadWithSnapshots(t *testing.T) {
-	testShortNewlyForkedSnapSyncingSetHead(t, true)
-}
-
-func testShortNewlyForkedSnapSyncingSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10 (HEAD)
 	//   └->S1->S2->S3->S4->S5->S6->S7->S8
@@ -574,7 +528,7 @@ func testShortNewlyForkedSnapSyncingSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      7,
 		expHeadFastBlock:   7,
 		expHeadBlock:       0,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a short canonical chain and a longer side chain, where a
@@ -587,10 +541,7 @@ func testShortNewlyForkedSnapSyncingSetHead(t *testing.T, snapshots bool) {
 // The side chain could be left to be if the fork point was before the new head
 // we are deleting to, but it would be exceedingly hard to detect that case and
 // properly handle it, so we'll trade extra work in exchange for simpler code.
-func TestShortReorgedSetHead(t *testing.T)              { testShortReorgedSetHead(t, false) }
-func TestShortReorgedSetHeadWithSnapshots(t *testing.T) { testShortReorgedSetHead(t, true) }
-
-func testShortReorgedSetHead(t *testing.T, snapshots bool) {
+func TestShortReorgedSetHead(t *testing.T) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8 (HEAD)
 	//   └->S1->S2->S3->S4->S5->S6->S7->S8->S9->S10
@@ -623,7 +574,7 @@ func testShortReorgedSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      7,
 		expHeadFastBlock:   7,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a short canonical chain and a longer side chain, where
@@ -638,13 +589,6 @@ func testShortReorgedSetHead(t *testing.T, snapshots bool) {
 // we are deleting to, but it would be exceedingly hard to detect that case and
 // properly handle it, so we'll trade extra work in exchange for simpler code.
 func TestShortReorgedSnapSyncedSetHead(t *testing.T) {
-	testShortReorgedSnapSyncedSetHead(t, false)
-}
-func TestShortReorgedSnapSyncedSetHeadWithSnapshots(t *testing.T) {
-	testShortReorgedSnapSyncedSetHead(t, true)
-}
-
-func testShortReorgedSnapSyncedSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8 (HEAD)
 	//   └->S1->S2->S3->S4->S5->S6->S7->S8->S9->S10
@@ -677,7 +621,7 @@ func testShortReorgedSnapSyncedSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      7,
 		expHeadFastBlock:   7,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a short canonical chain and a longer side chain, where
@@ -690,13 +634,6 @@ func testShortReorgedSnapSyncedSetHead(t *testing.T, snapshots bool) {
 // we are deleting to, but it would be exceedingly hard to detect that case and
 // properly handle it, so we'll trade extra work in exchange for simpler code.
 func TestShortReorgedSnapSyncingSetHead(t *testing.T) {
-	testShortReorgedSnapSyncingSetHead(t, false)
-}
-func TestShortReorgedSnapSyncingSetHeadWithSnapshots(t *testing.T) {
-	testShortReorgedSnapSyncingSetHead(t, true)
-}
-
-func testShortReorgedSnapSyncingSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8 (HEAD)
 	//   └->S1->S2->S3->S4->S5->S6->S7->S8->S9->S10
@@ -729,7 +666,7 @@ func testShortReorgedSnapSyncingSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      7,
 		expHeadFastBlock:   7,
 		expHeadBlock:       0,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks where a recent
@@ -738,10 +675,7 @@ func testShortReorgedSnapSyncingSetHead(t *testing.T, snapshots bool) {
 // to the committed block. Everything above the sethead point should be deleted.
 // In between the committed block and the requested head the data can remain as
 // "fast sync" data to avoid redownloading it.
-func TestLongShallowSetHead(t *testing.T)              { testLongShallowSetHead(t, false) }
-func TestLongShallowSetHeadWithSnapshots(t *testing.T) { testLongShallowSetHead(t, true) }
-
-func testLongShallowSetHead(t *testing.T, snapshots bool) {
+func TestLongShallowSetHead(t *testing.T) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18 (HEAD)
 	//
@@ -777,7 +711,7 @@ func testLongShallowSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      6,
 		expHeadFastBlock:   6,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks where a recent
@@ -785,10 +719,7 @@ func testLongShallowSetHead(t *testing.T, snapshots bool) {
 // sethead was called. In this case we expect the full chain to be rolled back
 // to the committed block. Since the ancient limit was underflown, everything
 // needs to be deleted onwards to avoid creating a gap.
-func TestLongDeepSetHead(t *testing.T)              { testLongDeepSetHead(t, false) }
-func TestLongDeepSetHeadWithSnapshots(t *testing.T) { testLongDeepSetHead(t, true) }
-
-func testLongDeepSetHead(t *testing.T, snapshots bool) {
+func TestLongDeepSetHead(t *testing.T) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18->C19->C20->C21->C22->C23->C24 (HEAD)
 	//
@@ -823,7 +754,7 @@ func testLongDeepSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      4,
 		expHeadFastBlock:   4,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks where the fast
@@ -833,13 +764,6 @@ func testLongDeepSetHead(t *testing.T, snapshots bool) {
 // deleted. In between the committed block and the requested head the data can
 // remain as "fast sync" data to avoid redownloading it.
 func TestLongSnapSyncedShallowSetHead(t *testing.T) {
-	testLongSnapSyncedShallowSetHead(t, false)
-}
-func TestLongSnapSyncedShallowSetHeadWithSnapshots(t *testing.T) {
-	testLongSnapSyncedShallowSetHead(t, true)
-}
-
-func testLongSnapSyncedShallowSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18 (HEAD)
 	//
@@ -875,7 +799,7 @@ func testLongSnapSyncedShallowSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      6,
 		expHeadFastBlock:   6,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks where the fast
@@ -883,10 +807,7 @@ func testLongSnapSyncedShallowSetHead(t *testing.T, snapshots bool) {
 // which sethead was called. In this case we expect the full chain to be rolled
 // back to the committed block. Since the ancient limit was underflown, everything
 // needs to be deleted onwards to avoid creating a gap.
-func TestLongSnapSyncedDeepSetHead(t *testing.T)              { testLongSnapSyncedDeepSetHead(t, false) }
-func TestLongSnapSyncedDeepSetHeadWithSnapshots(t *testing.T) { testLongSnapSyncedDeepSetHead(t, true) }
-
-func testLongSnapSyncedDeepSetHead(t *testing.T, snapshots bool) {
+func TestLongSnapSyncedDeepSetHead(t *testing.T) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18->C19->C20->C21->C22->C23->C24 (HEAD)
 	//
@@ -921,7 +842,7 @@ func testLongSnapSyncedDeepSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      4,
 		expHeadFastBlock:   4,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks where the fast
@@ -930,13 +851,6 @@ func testLongSnapSyncedDeepSetHead(t *testing.T, snapshots bool) {
 // syncing and delete everything from the new head, since we can just pick up fast
 // syncing from there.
 func TestLongSnapSyncingShallowSetHead(t *testing.T) {
-	testLongSnapSyncingShallowSetHead(t, false)
-}
-func TestLongSnapSyncingShallowSetHeadWithSnapshots(t *testing.T) {
-	testLongSnapSyncingShallowSetHead(t, true)
-}
-
-func testLongSnapSyncingShallowSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18 (HEAD)
 	//
@@ -972,7 +886,7 @@ func testLongSnapSyncingShallowSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      6,
 		expHeadFastBlock:   6,
 		expHeadBlock:       0,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks where the fast
@@ -981,13 +895,6 @@ func testLongSnapSyncingShallowSetHead(t *testing.T, snapshots bool) {
 // syncing and delete everything from the new head, since we can just pick up fast
 // syncing from there.
 func TestLongSnapSyncingDeepSetHead(t *testing.T) {
-	testLongSnapSyncingDeepSetHead(t, false)
-}
-func TestLongSnapSyncingDeepSetHeadWithSnapshots(t *testing.T) {
-	testLongSnapSyncingDeepSetHead(t, true)
-}
-
-func testLongSnapSyncingDeepSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18->C19->C20->C21->C22->C23->C24 (HEAD)
 	//
@@ -1022,7 +929,7 @@ func testLongSnapSyncingDeepSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      6,
 		expHeadFastBlock:   6,
 		expHeadBlock:       0,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks and a shorter side
@@ -1033,13 +940,6 @@ func testLongSnapSyncingDeepSetHead(t *testing.T, snapshots bool) {
 // can remain as "fast sync" data to avoid redownloading it. The side chain is nuked
 // by the freezer.
 func TestLongOldForkedShallowSetHead(t *testing.T) {
-	testLongOldForkedShallowSetHead(t, false)
-}
-func TestLongOldForkedShallowSetHeadWithSnapshots(t *testing.T) {
-	testLongOldForkedShallowSetHead(t, true)
-}
-
-func testLongOldForkedShallowSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18 (HEAD)
 	//   └->S1->S2->S3
@@ -1076,7 +976,7 @@ func testLongOldForkedShallowSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      6,
 		expHeadFastBlock:   6,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks and a shorter side
@@ -1085,10 +985,7 @@ func testLongOldForkedShallowSetHead(t *testing.T, snapshots bool) {
 // chain to be rolled back to the committed block. Since the ancient limit was
 // underflown, everything needs to be deleted onwards to avoid creating a gap. The
 // side chain is nuked by the freezer.
-func TestLongOldForkedDeepSetHead(t *testing.T)              { testLongOldForkedDeepSetHead(t, false) }
-func TestLongOldForkedDeepSetHeadWithSnapshots(t *testing.T) { testLongOldForkedDeepSetHead(t, true) }
-
-func testLongOldForkedDeepSetHead(t *testing.T, snapshots bool) {
+func TestLongOldForkedDeepSetHead(t *testing.T) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18->C19->C20->C21->C22->C23->C24 (HEAD)
 	//   └->S1->S2->S3
@@ -1124,7 +1021,7 @@ func testLongOldForkedDeepSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      4,
 		expHeadFastBlock:   4,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks and a shorter
@@ -1136,13 +1033,6 @@ func testLongOldForkedDeepSetHead(t *testing.T, snapshots bool) {
 // requested head the data can remain as "fast sync" data to avoid redownloading
 // it. The side chain is nuked by the freezer.
 func TestLongOldForkedSnapSyncedShallowSetHead(t *testing.T) {
-	testLongOldForkedSnapSyncedShallowSetHead(t, false)
-}
-func TestLongOldForkedSnapSyncedShallowSetHeadWithSnapshots(t *testing.T) {
-	testLongOldForkedSnapSyncedShallowSetHead(t, true)
-}
-
-func testLongOldForkedSnapSyncedShallowSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18 (HEAD)
 	//   └->S1->S2->S3
@@ -1179,7 +1069,7 @@ func testLongOldForkedSnapSyncedShallowSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      6,
 		expHeadFastBlock:   6,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks and a shorter
@@ -1190,13 +1080,6 @@ func testLongOldForkedSnapSyncedShallowSetHead(t *testing.T, snapshots bool) {
 // underflown, everything needs to be deleted onwards to avoid creating a gap. The
 // side chain is nuked by the freezer.
 func TestLongOldForkedSnapSyncedDeepSetHead(t *testing.T) {
-	testLongOldForkedSnapSyncedDeepSetHead(t, false)
-}
-func TestLongOldForkedSnapSyncedDeepSetHeadWithSnapshots(t *testing.T) {
-	testLongOldForkedSnapSyncedDeepSetHead(t, true)
-}
-
-func testLongOldForkedSnapSyncedDeepSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18->C19->C20->C21->C22->C23->C24 (HEAD)
 	//   └->S1->S2->S3
@@ -1232,7 +1115,7 @@ func testLongOldForkedSnapSyncedDeepSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      4,
 		expHeadFastBlock:   4,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks and a shorter
@@ -1243,13 +1126,6 @@ func testLongOldForkedSnapSyncedDeepSetHead(t *testing.T, snapshots bool) {
 // just pick up fast syncing from there. The side chain is completely nuked by the
 // freezer.
 func TestLongOldForkedSnapSyncingShallowSetHead(t *testing.T) {
-	testLongOldForkedSnapSyncingShallowSetHead(t, false)
-}
-func TestLongOldForkedSnapSyncingShallowSetHeadWithSnapshots(t *testing.T) {
-	testLongOldForkedSnapSyncingShallowSetHead(t, true)
-}
-
-func testLongOldForkedSnapSyncingShallowSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18 (HEAD)
 	//   └->S1->S2->S3
@@ -1286,7 +1162,7 @@ func testLongOldForkedSnapSyncingShallowSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      6,
 		expHeadFastBlock:   6,
 		expHeadBlock:       0,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks and a shorter
@@ -1297,13 +1173,6 @@ func testLongOldForkedSnapSyncingShallowSetHead(t *testing.T, snapshots bool) {
 // just pick up fast syncing from there. The side chain is completely nuked by the
 // freezer.
 func TestLongOldForkedSnapSyncingDeepSetHead(t *testing.T) {
-	testLongOldForkedSnapSyncingDeepSetHead(t, false)
-}
-func TestLongOldForkedSnapSyncingDeepSetHeadWithSnapshots(t *testing.T) {
-	testLongOldForkedSnapSyncingDeepSetHead(t, true)
-}
-
-func testLongOldForkedSnapSyncingDeepSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18->C19->C20->C21->C22->C23->C24 (HEAD)
 	//   └->S1->S2->S3
@@ -1339,7 +1208,7 @@ func testLongOldForkedSnapSyncingDeepSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      6,
 		expHeadFastBlock:   6,
 		expHeadBlock:       0,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks and a shorter
@@ -1348,13 +1217,6 @@ func testLongOldForkedSnapSyncingDeepSetHead(t *testing.T, snapshots bool) {
 // chain is above the committed block. In this case the freezer will delete the
 // sidechain since it's dangling, reverting to TestLongShallowSetHead.
 func TestLongNewerForkedShallowSetHead(t *testing.T) {
-	testLongNewerForkedShallowSetHead(t, false)
-}
-func TestLongNewerForkedShallowSetHeadWithSnapshots(t *testing.T) {
-	testLongNewerForkedShallowSetHead(t, true)
-}
-
-func testLongNewerForkedShallowSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18 (HEAD)
 	//   └->S1->S2->S3->S4->S5->S6->S7->S8->S9->S10->S11->S12
@@ -1391,7 +1253,7 @@ func testLongNewerForkedShallowSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      6,
 		expHeadFastBlock:   6,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks and a shorter
@@ -1400,13 +1262,6 @@ func testLongNewerForkedShallowSetHead(t *testing.T, snapshots bool) {
 // chain is above the committed block. In this case the freezer will delete the
 // sidechain since it's dangling, reverting to TestLongDeepSetHead.
 func TestLongNewerForkedDeepSetHead(t *testing.T) {
-	testLongNewerForkedDeepSetHead(t, false)
-}
-func TestLongNewerForkedDeepSetHeadWithSnapshots(t *testing.T) {
-	testLongNewerForkedDeepSetHead(t, true)
-}
-
-func testLongNewerForkedDeepSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18->C19->C20->C21->C22->C23->C24 (HEAD)
 	//   └->S1->S2->S3->S4->S5->S6->S7->S8->S9->S10->S11->S12
@@ -1442,7 +1297,7 @@ func testLongNewerForkedDeepSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      4,
 		expHeadFastBlock:   4,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks and a shorter
@@ -1451,13 +1306,6 @@ func testLongNewerForkedDeepSetHead(t *testing.T, snapshots bool) {
 // the side chain is above the committed block. In this case the freezer will delete
 // the sidechain since it's dangling, reverting to TestLongSnapSyncedShallowSetHead.
 func TestLongNewerForkedSnapSyncedShallowSetHead(t *testing.T) {
-	testLongNewerForkedSnapSyncedShallowSetHead(t, false)
-}
-func TestLongNewerForkedSnapSyncedShallowSetHeadWithSnapshots(t *testing.T) {
-	testLongNewerForkedSnapSyncedShallowSetHead(t, true)
-}
-
-func testLongNewerForkedSnapSyncedShallowSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18 (HEAD)
 	//   └->S1->S2->S3->S4->S5->S6->S7->S8->S9->S10->S11->S12
@@ -1494,7 +1342,7 @@ func testLongNewerForkedSnapSyncedShallowSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      6,
 		expHeadFastBlock:   6,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks and a shorter
@@ -1503,13 +1351,6 @@ func testLongNewerForkedSnapSyncedShallowSetHead(t *testing.T, snapshots bool) {
 // the side chain is above the committed block. In this case the freezer will delete
 // the sidechain since it's dangling, reverting to TestLongSnapSyncedDeepSetHead.
 func TestLongNewerForkedSnapSyncedDeepSetHead(t *testing.T) {
-	testLongNewerForkedSnapSyncedDeepSetHead(t, false)
-}
-func TestLongNewerForkedSnapSyncedDeepSetHeadWithSnapshots(t *testing.T) {
-	testLongNewerForkedSnapSyncedDeepSetHead(t, true)
-}
-
-func testLongNewerForkedSnapSyncedDeepSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18->C19->C20->C21->C22->C23->C24 (HEAD)
 	//   └->S1->S2->S3->S4->S5->S6->S7->S8->S9->S10->S11->S12
@@ -1545,7 +1386,7 @@ func testLongNewerForkedSnapSyncedDeepSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      4,
 		expHeadFastBlock:   4,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks and a shorter
@@ -1554,13 +1395,6 @@ func testLongNewerForkedSnapSyncedDeepSetHead(t *testing.T, snapshots bool) {
 // chain is above the committed block. In this case the freezer will delete the
 // sidechain since it's dangling, reverting to TestLongSnapSyncinghallowSetHead.
 func TestLongNewerForkedSnapSyncingShallowSetHead(t *testing.T) {
-	testLongNewerForkedSnapSyncingShallowSetHead(t, false)
-}
-func TestLongNewerForkedSnapSyncingShallowSetHeadWithSnapshots(t *testing.T) {
-	testLongNewerForkedSnapSyncingShallowSetHead(t, true)
-}
-
-func testLongNewerForkedSnapSyncingShallowSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18 (HEAD)
 	//   └->S1->S2->S3->S4->S5->S6->S7->S8->S9->S10->S11->S12
@@ -1597,7 +1431,7 @@ func testLongNewerForkedSnapSyncingShallowSetHead(t *testing.T, snapshots bool) 
 		expHeadHeader:      6,
 		expHeadFastBlock:   6,
 		expHeadBlock:       0,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks and a shorter
@@ -1606,13 +1440,6 @@ func testLongNewerForkedSnapSyncingShallowSetHead(t *testing.T, snapshots bool) 
 // chain is above the committed block. In this case the freezer will delete the
 // sidechain since it's dangling, reverting to TestLongSnapSyncingDeepSetHead.
 func TestLongNewerForkedSnapSyncingDeepSetHead(t *testing.T) {
-	testLongNewerForkedSnapSyncingDeepSetHead(t, false)
-}
-func TestLongNewerForkedSnapSyncingDeepSetHeadWithSnapshots(t *testing.T) {
-	testLongNewerForkedSnapSyncingDeepSetHead(t, true)
-}
-
-func testLongNewerForkedSnapSyncingDeepSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18->C19->C20->C21->C22->C23->C24 (HEAD)
 	//   └->S1->S2->S3->S4->S5->S6->S7->S8->S9->S10->S11->S12
@@ -1648,17 +1475,14 @@ func testLongNewerForkedSnapSyncingDeepSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      6,
 		expHeadFastBlock:   6,
 		expHeadBlock:       0,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks and a longer side
 // chain, where a recent block - newer than the ancient limit - was already committed
 // to disk and then sethead was called. In this case the freezer will delete the
 // sidechain since it's dangling, reverting to TestLongShallowSetHead.
-func TestLongReorgedShallowSetHead(t *testing.T)              { testLongReorgedShallowSetHead(t, false) }
-func TestLongReorgedShallowSetHeadWithSnapshots(t *testing.T) { testLongReorgedShallowSetHead(t, true) }
-
-func testLongReorgedShallowSetHead(t *testing.T, snapshots bool) {
+func TestLongReorgedShallowSetHead(t *testing.T) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18 (HEAD)
 	//   └->S1->S2->S3->S4->S5->S6->S7->S8->S9->S10->S11->S12->S13->S14->S15->S16->S17->S18->S19->S20->S21->S22->S23->S24->S25->S26
@@ -1695,17 +1519,14 @@ func testLongReorgedShallowSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      6,
 		expHeadFastBlock:   6,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks and a longer side
 // chain, where a recent block - older than the ancient limit - was already committed
 // to disk and then sethead was called. In this case the freezer will delete the
 // sidechain since it's dangling, reverting to TestLongDeepSetHead.
-func TestLongReorgedDeepSetHead(t *testing.T)              { testLongReorgedDeepSetHead(t, false) }
-func TestLongReorgedDeepSetHeadWithSnapshots(t *testing.T) { testLongReorgedDeepSetHead(t, true) }
-
-func testLongReorgedDeepSetHead(t *testing.T, snapshots bool) {
+func TestLongReorgedDeepSetHead(t *testing.T) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18->C19->C20->C21->C22->C23->C24 (HEAD)
 	//   └->S1->S2->S3->S4->S5->S6->S7->S8->S9->S10->S11->S12->S13->S14->S15->S16->S17->S18->S19->S20->S21->S22->S23->S24->S25->S26
@@ -1741,7 +1562,7 @@ func testLongReorgedDeepSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      4,
 		expHeadFastBlock:   4,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks and a longer
@@ -1750,13 +1571,6 @@ func testLongReorgedDeepSetHead(t *testing.T, snapshots bool) {
 // freezer will delete the sidechain since it's dangling, reverting to
 // TestLongSnapSyncedShallowSetHead.
 func TestLongReorgedSnapSyncedShallowSetHead(t *testing.T) {
-	testLongReorgedSnapSyncedShallowSetHead(t, false)
-}
-func TestLongReorgedSnapSyncedShallowSetHeadWithSnapshots(t *testing.T) {
-	testLongReorgedSnapSyncedShallowSetHead(t, true)
-}
-
-func testLongReorgedSnapSyncedShallowSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18 (HEAD)
 	//   └->S1->S2->S3->S4->S5->S6->S7->S8->S9->S10->S11->S12->S13->S14->S15->S16->S17->S18->S19->S20->S21->S22->S23->S24->S25->S26
@@ -1793,7 +1607,7 @@ func testLongReorgedSnapSyncedShallowSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      6,
 		expHeadFastBlock:   6,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks and a longer
@@ -1802,13 +1616,6 @@ func testLongReorgedSnapSyncedShallowSetHead(t *testing.T, snapshots bool) {
 // freezer will delete the sidechain since it's dangling, reverting to
 // TestLongSnapSyncedDeepSetHead.
 func TestLongReorgedSnapSyncedDeepSetHead(t *testing.T) {
-	testLongReorgedSnapSyncedDeepSetHead(t, false)
-}
-func TestLongReorgedSnapSyncedDeepSetHeadWithSnapshots(t *testing.T) {
-	testLongReorgedSnapSyncedDeepSetHead(t, true)
-}
-
-func testLongReorgedSnapSyncedDeepSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18->C19->C20->C21->C22->C23->C24 (HEAD)
 	//   └->S1->S2->S3->S4->S5->S6->S7->S8->S9->S10->S11->S12->S13->S14->S15->S16->S17->S18->S19->S20->S21->S22->S23->S24->S25->S26
@@ -1844,7 +1651,7 @@ func testLongReorgedSnapSyncedDeepSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      4,
 		expHeadFastBlock:   4,
 		expHeadBlock:       4,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks and a longer
@@ -1854,13 +1661,6 @@ func testLongReorgedSnapSyncedDeepSetHead(t *testing.T, snapshots bool) {
 // head, since we can just pick up fast syncing from there. The side chain is
 // completely nuked by the freezer.
 func TestLongReorgedSnapSyncingShallowSetHead(t *testing.T) {
-	testLongReorgedSnapSyncingShallowSetHead(t, false)
-}
-func TestLongReorgedSnapSyncingShallowSetHeadWithSnapshots(t *testing.T) {
-	testLongReorgedSnapSyncingShallowSetHead(t, true)
-}
-
-func testLongReorgedSnapSyncingShallowSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18 (HEAD)
 	//   └->S1->S2->S3->S4->S5->S6->S7->S8->S9->S10->S11->S12->S13->S14->S15->S16->S17->S18->S19->S20->S21->S22->S23->S24->S25->S26
@@ -1897,7 +1697,7 @@ func testLongReorgedSnapSyncingShallowSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      6,
 		expHeadFastBlock:   6,
 		expHeadBlock:       0,
-	}, snapshots)
+	})
 }
 
 // Tests a sethead for a long canonical chain with frozen blocks and a longer
@@ -1907,13 +1707,6 @@ func testLongReorgedSnapSyncingShallowSetHead(t *testing.T, snapshots bool) {
 // head, since we can just pick up fast syncing from there. The side chain is
 // completely nuked by the freezer.
 func TestLongReorgedSnapSyncingDeepSetHead(t *testing.T) {
-	testLongReorgedSnapSyncingDeepSetHead(t, false)
-}
-func TestLongReorgedSnapSyncingDeepSetHeadWithSnapshots(t *testing.T) {
-	testLongReorgedSnapSyncingDeepSetHead(t, true)
-}
-
-func testLongReorgedSnapSyncingDeepSetHead(t *testing.T, snapshots bool) {
 	// Chain:
 	//   G->C1->C2->C3->C4->C5->C6->C7->C8->C9->C10->C11->C12->C13->C14->C15->C16->C17->C18->C19->C20->C21->C22->C23->C24 (HEAD)
 	//   └->S1->S2->S3->S4->S5->S6->S7->S8->S9->S10->S11->S12->S13->S14->S15->S16->S17->S18->S19->S20->S21->S22->S23->S24->S25->S26
@@ -1949,16 +1742,10 @@ func testLongReorgedSnapSyncingDeepSetHead(t *testing.T, snapshots bool) {
 		expHeadHeader:      6,
 		expHeadFastBlock:   6,
 		expHeadBlock:       0,
-	}, snapshots)
+	})
 }
 
-func testSetHead(t *testing.T, tt *rewindTest, snapshots bool) {
-	for _, scheme := range []string{rawdb.HashScheme, rawdb.PathScheme} {
-		testSetHeadWithScheme(t, tt, snapshots, scheme)
-	}
-}
-
-func testSetHeadWithScheme(t *testing.T, tt *rewindTest, snapshots bool, scheme string) {
+func testSetHead(t *testing.T, tt *rewindTest) {
 	// It's hard to follow the test case, visualize the input
 	// log.SetDefault(log.NewLogger(log.NewTerminalHandlerWithLevel(os.Stderr, log.LevelInfo, true)))
 	// fmt.Println(tt.dump(false))
@@ -1984,19 +1771,8 @@ func testSetHeadWithScheme(t *testing.T, tt *rewindTest, snapshots bool, scheme 
 			Config:  params.AllEthashProtocolChanges,
 		}
 		engine  = ethash.NewFullFaker()
-		options = &BlockChainConfig{
-			TrieCleanLimit: 256,
-			TrieDirtyLimit: 256,
-			TrieTimeLimit:  5 * time.Minute,
-			SnapshotLimit:  0,  // disable snapshot
-			TxLookupLimit:  -1, // disable tx indexing
-			StateScheme:    scheme,
-		}
+		options = DefaultConfig()
 	)
-	if snapshots {
-		options.SnapshotLimit = 256
-		options.SnapshotWait = true
-	}
 	chain, err := NewBlockChain(db, gspec, engine, options)
 	if err != nil {
 		t.Fatalf("Failed to create chain: %v", err)
@@ -2021,11 +1797,8 @@ func testSetHeadWithScheme(t *testing.T, tt *rewindTest, snapshots bool, scheme 
 		t.Fatalf("Failed to import canonical chain start: %v", err)
 	}
 	if tt.commitBlock > 0 {
-		chain.triedb.Commit(canonblocks[tt.commitBlock-1].Root(), false)
-		if snapshots && scheme == rawdb.HashScheme {
-			if err := chain.snaps.Cap(canonblocks[tt.commitBlock-1].Root(), 0); err != nil {
-				t.Fatalf("Failed to flatten snapshots: %v", err)
-			}
+		if err := chain.triedb.Commit(canonblocks[tt.commitBlock-1].Root(), false); err != nil {
+			t.Fatalf("Failed to flush trie state: %v", err)
 		}
 	}
 	if _, err := chain.InsertChain(canonblocks[tt.commitBlock:]); err != nil {
@@ -2033,13 +1806,7 @@ func testSetHeadWithScheme(t *testing.T, tt *rewindTest, snapshots bool, scheme 
 	}
 	// Reopen the trie database without persisting in-memory dirty nodes.
 	chain.triedb.Close()
-	dbconfig := &triedb.Config{}
-	if scheme == rawdb.PathScheme {
-		dbconfig.PathDB = pathdb.Defaults
-	} else {
-		dbconfig.HashDB = hashdb.Defaults
-	}
-	chain.triedb = triedb.NewDatabase(chain.db, dbconfig)
+	chain.triedb = triedb.NewDatabase(chain.db, nil)
 
 	// Force run a freeze cycle
 	type freezer interface {

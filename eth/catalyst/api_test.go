@@ -458,7 +458,6 @@ func startEthService(t testing.TB, genesis *core.Genesis, blocks []*types.Block,
 	ethcfg := &ethconfig.Config{
 		Genesis:        genesis,
 		SyncMode:       ethconfig.FullSync,
-		TrieTimeout:    time.Minute,
 		TrieDirtyCache: 256,
 		TrieCleanCache: 256,
 		Miner:          miner.DefaultConfig,

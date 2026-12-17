@@ -151,7 +151,7 @@ func tracedChain(t *testing.T, config *params.ChainConfig) (*BlockChain, *types.
 		t.Fatalf("test block carries %d transactions, want 1", got)
 	}
 	recorder := new(hookRecorder)
-	options := DefaultConfig().WithStateScheme(rawdb.HashScheme)
+	options := DefaultConfig()
 	options.VmConfig = vm.Config{Tracer: recorder.hooks()}
 
 	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), gspec, engine, options)

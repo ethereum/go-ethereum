@@ -33,6 +33,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethdb/memorydb"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/ethereum/go-ethereum/triedb"
@@ -99,7 +100,9 @@ func benchmarkFilters(b *testing.B, history uint64, noHistory bool) {
 	// The test txs are not properly signed, can't simply create a chain
 	// and then import blocks. TODO(rjl493456442) try to get rid of the
 	// manual database writes.
-	gspec.MustCommit(db, triedb.NewDatabase(db, triedb.HashDefaults))
+	tdb := triedb.NewDatabase(db, nil)
+	defer tdb.Close()
+	gspec.MustCommit(db, tdb)
 
 	for i, block := range chain {
 		rawdb.WriteBlock(db, block)
@@ -204,13 +207,7 @@ func testFilters(t *testing.T, history uint64, noHistory bool) {
 		t.Fatal(err)
 	}
 
-	// Hack: GenerateChainWithGenesis creates a new db.
-	// Commit the genesis manually and use GenerateChain.
-	_, err = gspec.Commit(db, triedb.NewDatabase(db, nil), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	chain, _ := core.GenerateChain(gspec.Config, gspec.ToBlock(), ethash.NewFaker(), db, 1000, func(i int, gen *core.BlockGen) {
+	genDB, chain, _ := core.GenerateChainWithGenesis(gspec, ethash.NewFaker(), 1000, func(i int, gen *core.BlockGen) {
 		switch i {
 		case 1:
 			data, err := contractABI.Pack("log1", hash1.Big())
@@ -274,12 +271,13 @@ func testFilters(t *testing.T, history uint64, noHistory bool) {
 			gen.AddTx(tx)
 		}
 	})
-	options := core.DefaultConfig().WithStateScheme(rawdb.HashScheme)
+	options := core.DefaultConfig()
 	options.TxLookupLimit = 0 // index all txs
 	bc, err := core.NewBlockChain(db, gspec, ethash.NewFaker(), options)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer bc.Stop()
 	_, err = bc.InsertChain(chain)
 	if err != nil {
 		t.Fatal(err)
@@ -289,7 +287,7 @@ func testFilters(t *testing.T, history uint64, noHistory bool) {
 	bc.SetFinalized(chain[998].Header())
 
 	// Generate pending block
-	pchain, preceipts := core.GenerateChain(gspec.Config, chain[len(chain)-1], ethash.NewFaker(), db, 1, func(i int, gen *core.BlockGen) {
+	pchain, preceipts := core.GenerateChain(gspec.Config, chain[len(chain)-1], ethash.NewFaker(), genDB, 1, func(i int, gen *core.BlockGen) {
 		data, err := contractABI.Pack("log1", hash5.Big())
 		if err != nil {
 			t.Fatal(err)
@@ -419,8 +417,14 @@ func testFilters(t *testing.T, history uint64, noHistory bool) {
 }
 
 func TestRangeLogs(t *testing.T) {
+	// Rewinding beyond the live state window requires state history.
+	db, err := rawdb.Open(memorydb.New(), rawdb.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
 	var (
-		db           = rawdb.NewMemoryDatabase()
 		backend, sys = newTestFilterSystem(db, Config{})
 		gspec        = &core.Genesis{
 			Config:  params.TestChainConfig,
@@ -428,18 +432,15 @@ func TestRangeLogs(t *testing.T) {
 			BaseFee: big.NewInt(params.InitialBaseFee),
 		}
 	)
-	_, err := gspec.Commit(db, triedb.NewDatabase(db, nil), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	chain, _ := core.GenerateChain(gspec.Config, gspec.ToBlock(), ethash.NewFaker(), db, 1000, func(i int, gen *core.BlockGen) {})
+	_, chain, _ := core.GenerateChainWithGenesis(gspec, ethash.NewFaker(), 1000, nil)
 
-	options := core.DefaultConfig().WithStateScheme(rawdb.HashScheme)
+	options := core.DefaultConfig()
 	options.TxLookupLimit = 0 // index all txs
 	bc, err := core.NewBlockChain(db, gspec, ethash.NewFaker(), options)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer bc.Stop()
 	_, err = bc.InsertChain(chain[:600])
 	if err != nil {
 		t.Fatal(err)
@@ -614,17 +615,14 @@ func TestRangeLimit(t *testing.T) {
 		Alloc:   types.GenesisAlloc{},
 		BaseFee: big.NewInt(params.InitialBaseFee),
 	}
-	_, err := gspec.Commit(db, triedb.NewDatabase(db, nil), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	chain, _ := core.GenerateChain(gspec.Config, gspec.ToBlock(), ethash.NewFaker(), db, 10, func(i int, gen *core.BlockGen) {})
-	options := core.DefaultConfig().WithStateScheme(rawdb.HashScheme)
+	_, chain, _ := core.GenerateChainWithGenesis(gspec, ethash.NewFaker(), 10, nil)
+	options := core.DefaultConfig()
 	options.TxLookupLimit = 0
 	bc, err := core.NewBlockChain(db, gspec, ethash.NewFaker(), options)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer bc.Stop()
 	_, err = bc.InsertChain(chain)
 	if err != nil {
 		t.Fatal(err)

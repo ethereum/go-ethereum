@@ -55,7 +55,7 @@ func TestTracker(t *testing.T) {
 	for _, c := range cases {
 		tracker := newStateTracker(c.limit, 0)
 		for _, call := range c.calls {
-			tracker.releaseState(call, func() {})
+			tracker.releaseState(call)
 		}
 		tracker.lock.RLock()
 		head := tracker.oldest
@@ -105,7 +105,7 @@ func TestTracker(t *testing.T) {
 	}
 	tracker := newStateTracker(5, 0) // limit = 5, oldest = 0
 	for _, call := range calls {
-		tracker.releaseState(call.number, nil)
+		tracker.releaseState(call.number)
 		tracker.lock.RLock()
 		if !reflect.DeepEqual(tracker.used, call.expUsed) {
 			t.Fatalf("Unexpected used array")
@@ -154,7 +154,7 @@ func TestTrackerWait(t *testing.T) {
 	checkWait()
 
 	// States [1, 6) are available
-	tracker.releaseState(0, nil)
+	tracker.releaseState(0)
 	checkNoWait()
 
 	// States [1, 6) are available
@@ -162,10 +162,10 @@ func TestTrackerWait(t *testing.T) {
 	checkWait()
 
 	// States [2, 7) are available
-	tracker.releaseState(1, nil)
+	tracker.releaseState(1)
 	checkWait()
 
 	// States [3, 8) are available
-	tracker.releaseState(2, nil)
+	tracker.releaseState(2)
 	checkNoWait()
 }

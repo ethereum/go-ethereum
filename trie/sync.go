@@ -112,9 +112,8 @@ func NewSyncPath(path []byte) SyncPath {
 // bytes are converted to the hexary nibbles and composited with the parent path
 // if the trie node is in a layered trie.
 //
-// It's used by state sync and commit to allow handling external references
-// between account and storage tries. And also it's used in the state healing
-// for extracting the raw states(leaf nodes) with corresponding paths.
+// State sync uses this callback to schedule storage tries and contract code
+// and to recover flat state during healing.
 type LeafCallback func(keys [][]byte, path []byte, leaf []byte, parent common.Hash, parentPath []byte) error
 
 // nodeRequest represents a scheduled or already in-flight trie node retrieval request.
@@ -155,7 +154,6 @@ type nodeOp struct {
 	owner common.Hash // identifier of the trie (empty for account trie)
 	path  []byte      // path from the root to the specified node.
 	blob  []byte      // the content of the node (nil for deletion)
-	hash  common.Hash // hash of the node content (empty for node deletion)
 }
 
 // valid checks whether the node operation is valid.
@@ -184,25 +182,23 @@ func (op *nodeOp) string() string {
 		blobHex = hexutil.Encode(op.blob)
 	}
 	if op.del {
-		return fmt.Sprintf("del %s %s %s", node, blobHex, op.hash.Hex())
+		return fmt.Sprintf("del %s %s", node, blobHex)
 	}
-	return fmt.Sprintf("write %s %s %s", node, blobHex, op.hash.Hex())
+	return fmt.Sprintf("write %s %s", node, blobHex)
 }
 
 // syncMemBatch is an in-memory buffer of successfully downloaded but not yet
 // persisted data items.
 type syncMemBatch struct {
-	scheme string                 // State scheme identifier
-	codes  map[common.Hash][]byte // In-memory batch of recently completed codes
-	nodes  []nodeOp               // In-memory batch of recently completed/deleted nodes
-	size   uint64                 // Estimated batch-size of in-memory data.
+	codes map[common.Hash][]byte // In-memory batch of recently completed codes
+	nodes []nodeOp               // In-memory batch of recently completed/deleted nodes
+	size  uint64                 // Estimated batch-size of in-memory data.
 }
 
 // newSyncMemBatch allocates a new memory-buffer for not-yet persisted trie nodes.
-func newSyncMemBatch(scheme string) *syncMemBatch {
+func newSyncMemBatch() *syncMemBatch {
 	return &syncMemBatch{
-		scheme: scheme,
-		codes:  make(map[common.Hash][]byte),
+		codes: make(map[common.Hash][]byte),
 	}
 }
 
@@ -219,34 +215,23 @@ func (batch *syncMemBatch) addCode(hash common.Hash, code []byte) {
 }
 
 // addNode caches a node database write operation.
-func (batch *syncMemBatch) addNode(owner common.Hash, path []byte, blob []byte, hash common.Hash) {
-	if batch.scheme == rawdb.PathScheme {
-		if owner == (common.Hash{}) {
-			batch.size += uint64(len(path) + len(blob))
-		} else {
-			batch.size += common.HashLength + uint64(len(path)+len(blob))
-		}
-	} else {
-		batch.size += common.HashLength + uint64(len(blob))
+func (batch *syncMemBatch) addNode(owner common.Hash, path []byte, blob []byte) {
+	batch.size += uint64(len(path) + len(blob))
+	if owner != (common.Hash{}) {
+		batch.size += common.HashLength
 	}
 	batch.nodes = append(batch.nodes, nodeOp{
 		owner: owner,
 		path:  path,
 		blob:  blob,
-		hash:  hash,
 	})
 }
 
 // delNode caches a node database delete operation.
 func (batch *syncMemBatch) delNode(owner common.Hash, path []byte) {
-	if batch.scheme != rawdb.PathScheme {
-		log.Error("Unexpected node deletion", "owner", owner, "path", path, "scheme", batch.scheme)
-		return // deletion is not supported in hash mode.
-	}
-	if owner == (common.Hash{}) {
-		batch.size += uint64(len(path))
-	} else {
-		batch.size += common.HashLength + uint64(len(path))
+	batch.size += uint64(len(path))
+	if owner != (common.Hash{}) {
+		batch.size += common.HashLength
 	}
 	batch.nodes = append(batch.nodes, nodeOp{
 		del:   true,
@@ -259,7 +244,6 @@ func (batch *syncMemBatch) delNode(owner common.Hash, path []byte) {
 // unknown trie hashes to retrieve, accepts node data associated with said hashes
 // and reconstructs the trie step by step until all is done.
 type Sync struct {
-	scheme   string                       // Node scheme descriptor used in database.
 	database ethdb.KeyValueReader         // Persistent database to check for existing entries
 	membatch *syncMemBatch                // Memory buffer to avoid frequent database writes
 	nodeReqs map[string]*nodeRequest      // Pending requests pertaining to a trie node path
@@ -269,11 +253,10 @@ type Sync struct {
 }
 
 // NewSync creates a new trie data download scheduler.
-func NewSync(root common.Hash, database ethdb.KeyValueReader, callback LeafCallback, scheme string) *Sync {
+func NewSync(root common.Hash, database ethdb.KeyValueReader, callback LeafCallback) *Sync {
 	ts := &Sync{
-		scheme:   scheme,
 		database: database,
-		membatch: newSyncMemBatch(scheme),
+		membatch: newSyncMemBatch(),
 		nodeReqs: make(map[string]*nodeRequest),
 		codeReqs: make(map[common.Hash]*codeRequest),
 		queue:    prque.New[int64, any](nil), // Ugh, can contain both string and hash, whyyy
@@ -462,12 +445,7 @@ func (s *Sync) Commit(dbw ethdb.Batch) error {
 			return fmt.Errorf("invalid op, %s", op.string())
 		}
 		if op.del {
-			// node deletion is only supported in path mode.
-			if op.owner == (common.Hash{}) {
-				rawdb.DeleteAccountTrieNode(dbw, op.path)
-			} else {
-				rawdb.DeleteStorageTrieNode(dbw, op.owner, op.path)
-			}
+			rawdb.DeleteTrieNode(dbw, op.owner, op.path)
 			deletionGauge.Inc(1)
 		} else {
 			if op.owner == (common.Hash{}) {
@@ -475,7 +453,7 @@ func (s *Sync) Commit(dbw ethdb.Batch) error {
 			} else {
 				storage += 1
 			}
-			rawdb.WriteTrieNode(dbw, op.owner, op.path, op.hash, op.blob, s.scheme)
+			rawdb.WriteTrieNode(dbw, op.owner, op.path, op.blob)
 		}
 	}
 	accountNodeSyncedGauge.Inc(int64(account))
@@ -487,7 +465,7 @@ func (s *Sync) Commit(dbw ethdb.Batch) error {
 	}
 	codeSyncedGauge.Inc(int64(len(s.membatch.codes)))
 
-	s.membatch = newSyncMemBatch(s.scheme) // reset the batch
+	s.membatch = newSyncMemBatch() // reset the batch
 	return nil
 }
 
@@ -556,23 +534,10 @@ func (s *Sync) children(req *nodeRequest, object node) ([]*nodeRequest, error) {
 			node: node.Val,
 			path: slices.Concat(req.path, key),
 		}}
-		// Mark all internal nodes between shortNode and its **in disk**
-		// child as invalid. This is essential in the case of path mode
-		// scheme; otherwise, state healing might overwrite existing child
-		// nodes silently while leaving a dangling parent node within the
-		// range of this internal path on disk and the persistent state
-		// ends up with a very weird situation that nodes on the same path
-		// are not inconsistent while they all present in disk. This property
-		// would break the guarantee for state healing.
-		//
-		// While it's possible for this shortNode to overwrite a previously
-		// existing full node, the other branches of the fullNode can be
-		// retained as they are not accessible with the new shortNode, and
-		// also the whole sub-trie is still untouched and complete.
-		//
-		// This step is only necessary for path mode, as there is no deletion
-		// in hash mode at all.
-		if _, ok := node.Val.(hashNode); ok && s.scheme == rawdb.PathScheme {
+		// Clear stale ancestors between a short node and its on-disk child.
+		// Otherwise healing could reuse a dangling parent after overwriting
+		// its child. Other branches remain intact and can be reused.
+		if _, ok := node.Val.(hashNode); ok {
 			owner, inner := ResolvePath(req.path)
 			for i := 1; i < len(key); i++ {
 				// While checking for a non-existent item in Pebble can be less efficient
@@ -673,7 +638,7 @@ func (s *Sync) children(req *nodeRequest, object node) ([]*nodeRequest, error) {
 func (s *Sync) commitNodeRequest(req *nodeRequest) error {
 	// Write the node content to the membatch
 	owner, path := ResolvePath(req.path)
-	s.membatch.addNode(owner, path, req.data, req.hash)
+	s.membatch.addNode(owner, path, req.data)
 
 	// Removed the completed node request
 	delete(s.nodeReqs, string(req.path))
@@ -719,11 +684,6 @@ func (s *Sync) commitCodeRequest(req *codeRequest) error {
 // hash. The 'inconsistent' return value is true when the node exists but does not
 // match the expected hash.
 func (s *Sync) hasNode(owner common.Hash, path []byte, hash common.Hash) (exists bool, inconsistent bool) {
-	// If node is running with hash scheme, check the presence with node hash.
-	if s.scheme == rawdb.HashScheme {
-		return rawdb.HasLegacyTrieNode(s.database, hash), false
-	}
-	// If node is running with path scheme, check the presence with node path.
 	var blob []byte
 	if owner == (common.Hash{}) {
 		blob = rawdb.ReadAccountTrieNode(s.database, path)

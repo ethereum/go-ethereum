@@ -125,10 +125,8 @@ func getChain() *core.BlockChain {
 	options := &core.BlockChainConfig{
 		TrieCleanLimit: 0,
 		TrieDirtyLimit: 0,
-		TrieTimeLimit:  5 * time.Minute,
 		NoPrefetch:     true,
 		SnapshotLimit:  100,
-		SnapshotWait:   true,
 	}
 	trieRoot = blocks[len(blocks)-1].Root()
 	bc, _ := core.NewBlockChain(rawdb.NewMemoryDatabase(), gspec, ethash.NewFaker(), options)

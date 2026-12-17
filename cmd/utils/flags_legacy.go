@@ -32,10 +32,28 @@ var ShowDeprecated = &cli.Command{
 }
 
 var DeprecatedFlags = []cli.Flag{
+	SnapshotFlag,
+	StateSchemeFlag,
 	StateSizeTrackingFlag,
 }
 
 var (
+	SnapshotFlag = &cli.BoolFlag{
+		Name:     "snapshot",
+		Hidden:   true,
+		Usage:    "Deprecated and ignored. Path-based storage maintains flat state by default",
+		Value:    true,
+		Category: flags.DeprecatedCategory,
+	}
+
+	// Keep accepting explicit path mode in existing startup scripts.
+	StateSchemeFlag = &cli.StringFlag{
+		Name:     "state.scheme",
+		Hidden:   true,
+		Usage:    "State storage scheme (deprecated, only 'path' is supported)",
+		Category: flags.DeprecatedCategory,
+	}
+
 	// Deprecated August 2026, state size tracking was removed along with the
 	// debug_stateSize endpoint it fed. Kept registered so that nodes carrying
 	// the flag in their startup scripts do not fail to boot.

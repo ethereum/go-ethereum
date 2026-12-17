@@ -162,14 +162,8 @@ func (s *syncer) executeStorageJob(job *storageJob) {
 	// during the sync, but it can be fixed later during the snapshot
 	// generation.
 	for k, account := range job.accounts {
-		var tr genTrie
-		if s.scheme == rawdb.HashScheme {
-			tr = newHashTrie(batch)
-		}
-		if s.scheme == rawdb.PathScheme {
-			// Keep the left boundary as it's complete
-			tr = newPathTrie(account, false, s.db, batch)
-		}
+		// Keep the left boundary as it's complete
+		tr := newPathTrie(account, false, s.db, batch)
 		for j := 0; j < len(job.hashes[k]); j++ {
 			tr.update(job.hashes[k][j][:], job.slots[k][j])
 		}
@@ -202,7 +196,7 @@ func (s *syncer) executeStorageJob(job *storageJob) {
 			// its healing mark cleared here, but with asynchronous execution
 			// the verdict would race the task forwarding, so the storage is
 			// healed regardless. Count the missed skips to quantify the cost.
-			if root == job.subTask.root && rawdb.HasTrieNode(s.db, job.subAccount, nil, root, s.scheme) {
+			if root == job.subTask.root && rawdb.HasTrieNode(s.db, job.subAccount, nil, root) {
 				s.skippableHeals.Add(1)
 			}
 		} else if job.subTask.genBatch.ValueSize() > batchSizeThreshold {
@@ -262,9 +256,7 @@ func (s *syncer) executeAccountJob(job *accountJob) {
 			// If the storage task is incomplete, explicitly delete the corresponding
 			// account item from the account trie to ensure that all nodes along the
 			// path to the incomplete storage trie are cleaned up.
-			if err := job.task.genTrie.delete(hash[:]); err != nil {
-				panic(err) // Really shouldn't ever happen
-			}
+			job.task.genTrie.delete(hash[:])
 		}
 	}
 	// Flush anything written just now

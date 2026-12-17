@@ -36,14 +36,12 @@ type asyncWriter struct {
 	closed bool   // whether the writer is closed
 }
 
-// newAsyncWriter constructs the writer and starts its background thread.
+// newAsyncWriter constructs a writer. Short-lived databases may never submit a write.
 func newAsyncWriter() *asyncWriter {
 	w := &asyncWriter{
 		tasks: make(chan func() error, 128),
 	}
 	w.cond = sync.NewCond(&w.lock)
-
-	go w.loop()
 	return w
 }
 
@@ -76,6 +74,9 @@ func (w *asyncWriter) submit(task func() error) error {
 	if w.closed {
 		w.lock.Unlock()
 		return errWriterClosed
+	}
+	if w.queued == 0 {
+		go w.loop()
 	}
 	w.queued += 1
 	w.lock.Unlock()

@@ -75,7 +75,6 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/ethereum/go-ethereum/triedb"
-	"github.com/ethereum/go-ethereum/triedb/hashdb"
 	"github.com/ethereum/go-ethereum/triedb/pathdb"
 	pcsclite "github.com/gballet/go-libpcsclite"
 	"github.com/urfave/cli/v2"
@@ -226,12 +225,6 @@ var (
 		Usage: "Writes the result in json to the output",
 		Value: "",
 	}
-	SnapshotFlag = &cli.BoolFlag{
-		Name:     "snapshot",
-		Usage:    `Enables snapshot-database mode (default = enable)`,
-		Value:    true,
-		Category: flags.EthCategory,
-	}
 	LightKDFFlag = &cli.BoolFlag{
 		Name:     "lightkdf",
 		Usage:    "Reduce key-derivation RAM & CPU usage at some expense of KDF strength",
@@ -240,12 +233,6 @@ var (
 	EthRequiredBlocksFlag = &cli.StringFlag{
 		Name:     "eth.requiredblocks",
 		Usage:    "Comma separated block number-to-hash mappings to require for peering (<number>=<hash>)",
-		Category: flags.EthCategory,
-	}
-	BloomFilterSizeFlag = &cli.Uint64Flag{
-		Name:     "bloomfilter.size",
-		Usage:    "Megabytes of memory allocated to bloom-filter for pruning",
-		Value:    2048,
 		Category: flags.EthCategory,
 	}
 	OverrideOsaka = &cli.Uint64Flag{
@@ -285,11 +272,6 @@ var (
 		Value:    "full",
 		Category: flags.StateCategory,
 	}
-	StateSchemeFlag = &cli.StringFlag{
-		Name:     "state.scheme",
-		Usage:    "Scheme to use for storing ethereum state ('hash' or 'path')",
-		Category: flags.StateCategory,
-	}
 	SnapV2Flag = &cli.BoolFlag{
 		Name:        "snap.v2",
 		Usage:       "Enable or disable the snap/2 (EIP-8189, BAL-based) state syncer, which needs Amsterdam active",
@@ -298,13 +280,13 @@ var (
 	}
 	StateHistoryFlag = &cli.Uint64Flag{
 		Name:     "history.state",
-		Usage:    "Number of recent blocks to retain state history for, only relevant in state.scheme=path (default = 90,000 blocks, 0 = entire chain)",
+		Usage:    "Number of recent blocks to retain state history for (default = 90,000 blocks, 0 = entire chain)",
 		Value:    ethconfig.Defaults.StateHistory,
 		Category: flags.StateCategory,
 	}
 	TrienodeHistoryFlag = &cli.Int64Flag{
 		Name:     "history.trienode",
-		Usage:    "Number of recent blocks to retain trienode history for, only relevant in state.scheme=path (default/negative = disabled, 0 = entire chain)",
+		Usage:    "Number of recent blocks to retain trienode history for (default/negative = disabled, 0 = entire chain)",
 		Value:    ethconfig.Defaults.TrienodeHistory,
 		Category: flags.StateCategory,
 	}
@@ -505,19 +487,19 @@ var (
 	}
 	CacheTrieFlag = &cli.IntFlag{
 		Name:     "cache.trie",
-		Usage:    "Percentage of cache memory allowance to use for trie caching (default = 15% full mode, 30% archive mode)",
+		Usage:    "Percentage of cache memory allowance to use for trie caching",
 		Value:    15,
 		Category: flags.PerfCategory,
 	}
 	CacheGCFlag = &cli.IntFlag{
 		Name:     "cache.gc",
-		Usage:    "Percentage of cache memory allowance to use for trie pruning (default = 25% full mode, 0% archive mode)",
+		Usage:    "Percentage of cache memory allowance to use for buffering trie and state writes",
 		Value:    25,
 		Category: flags.PerfCategory,
 	}
 	CacheSnapshotFlag = &cli.IntFlag{
 		Name:     "cache.snapshot",
-		Usage:    "Percentage of cache memory allowance to use for snapshot caching (default = 10% full mode, 20% archive mode)",
+		Usage:    "Percentage of cache memory allowance to use for caching flat state",
 		Value:    10,
 		Category: flags.PerfCategory,
 	}
@@ -1910,6 +1892,9 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
 	if ctx.IsSet(StateSchemeFlag.Name) {
 		cfg.StateScheme = ctx.String(StateSchemeFlag.Name)
 	}
+	if _, err := rawdb.ParseStateScheme(cfg.StateScheme, nil); err != nil {
+		Fatalf("%v", err)
+	}
 	setTransactionHistory(ctx, cfg)
 	if ctx.IsSet(LogHistoryFlag.Name) {
 		cfg.LogHistory = ctx.Uint64(LogHistoryFlag.Name)
@@ -1946,21 +1931,6 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
 	}
 	if ctx.IsSet(RPCGlobalRangeLimitFlag.Name) {
 		cfg.RangeLimit = ctx.Uint64(RPCGlobalRangeLimitFlag.Name)
-	}
-	if !ctx.Bool(SnapshotFlag.Name) || cfg.SnapshotCache == 0 {
-		// If snap-sync is requested, this flag is also required
-		if cfg.SyncMode == ethconfig.SnapSync {
-			if !ctx.Bool(SnapshotFlag.Name) {
-				log.Warn("Snap sync requested, enabling --snapshot")
-			}
-			if cfg.SnapshotCache == 0 {
-				log.Warn("Snap sync requested, resetting --cache.snapshot")
-				cfg.SnapshotCache = ctx.Int(CacheFlag.Name) * CacheSnapshotFlag.Value / 100
-			}
-		} else {
-			cfg.TrieCleanCache += cfg.SnapshotCache
-			cfg.SnapshotCache = 0 // Disabled
-		}
 	}
 	if ctx.IsSet(VMEnableDebugFlag.Name) {
 		cfg.EnablePreimageRecording = ctx.Bool(VMEnableDebugFlag.Name)
@@ -2553,8 +2523,7 @@ func MakeChain(ctx *cli.Context, stack *node.Node, readonly bool) (*core.BlockCh
 	if gcmode := ctx.String(GCModeFlag.Name); gcmode != "full" && gcmode != "archive" {
 		Fatalf("--%s must be either 'full' or 'archive'", GCModeFlag.Name)
 	}
-	scheme, err := rawdb.ParseStateScheme(ctx.String(StateSchemeFlag.Name), chainDb)
-	if err != nil {
+	if _, err := rawdb.ParseStateScheme(ctx.String(StateSchemeFlag.Name), chainDb); err != nil {
 		Fatalf("%v", err)
 	}
 	options := &core.BlockChainConfig{
@@ -2563,10 +2532,8 @@ func MakeChain(ctx *cli.Context, stack *node.Node, readonly bool) (*core.BlockCh
 		NoPrecompileCache:       ctx.Bool(CacheNoPrecompileFlag.Name),
 		TrieDirtyLimit:          ethconfig.Defaults.TrieDirtyCache,
 		ArchiveMode:             ctx.String(GCModeFlag.Name) == "archive",
-		TrieTimeLimit:           ethconfig.Defaults.TrieTimeout,
 		SnapshotLimit:           ethconfig.Defaults.SnapshotCache,
 		Preimages:               ctx.Bool(CachePreimagesFlag.Name),
-		StateScheme:             scheme,
 		StateHistory:            ctx.Uint64(StateHistoryFlag.Name),
 		TrienodeHistory:         ctx.Int64(TrienodeHistoryFlag.Name),
 		NodeFullValueCheckpoint: uint32(ctx.Uint(TrienodeHistoryFullValueCheckpointFlag.Name)),
@@ -2591,16 +2558,9 @@ func MakeChain(ctx *cli.Context, stack *node.Node, readonly bool) (*core.BlockCh
 		options.Preimages = true
 		log.Info("Enabling recording of key preimages since archive mode is used")
 	}
-	if !ctx.Bool(SnapshotFlag.Name) {
-		options.SnapshotLimit = 0 // Disabled
-	} else if ctx.IsSet(CacheFlag.Name) || ctx.IsSet(CacheSnapshotFlag.Name) {
+	if ctx.IsSet(CacheFlag.Name) || ctx.IsSet(CacheSnapshotFlag.Name) {
 		options.SnapshotLimit = ctx.Int(CacheFlag.Name) * ctx.Int(CacheSnapshotFlag.Name) / 100
 	}
-	// If we're in readonly, do not bother generating snapshot data.
-	if readonly {
-		options.SnapshotNoBuild = true
-	}
-
 	if ctx.IsSet(CacheFlag.Name) || ctx.IsSet(CacheTrieFlag.Name) {
 		options.TrieCleanLimit = ctx.Int(CacheFlag.Name) * ctx.Int(CacheTrieFlag.Name) / 100
 	}
@@ -2649,22 +2609,14 @@ func MakeConsolePreloads(ctx *cli.Context) []string {
 	return preloads
 }
 
-// MakeTrieDatabase constructs a trie database based on the configured scheme.
+// MakeTrieDatabase opens the trie database with the requested access mode.
 func MakeTrieDatabase(ctx *cli.Context, stack *node.Node, disk ethdb.Database, preimage bool, readOnly bool, isPBT bool) *triedb.Database {
 	config := &triedb.Config{
 		Preimages: preimage,
 		IsPBT:     isPBT,
 	}
-	scheme, err := rawdb.ParseStateScheme(ctx.String(StateSchemeFlag.Name), disk)
-	if err != nil {
+	if _, err := rawdb.ParseStateScheme(ctx.String(StateSchemeFlag.Name), disk); err != nil {
 		Fatalf("%v", err)
-	}
-	if scheme == rawdb.HashScheme {
-		// Read-only mode is not implemented in hash mode,
-		// ignore the parameter silently. TODO(rjl493456442)
-		// please config it if read mode is implemented.
-		config.HashDB = hashdb.Defaults
-		return triedb.NewDatabase(disk, config)
 	}
 	var pathConfig pathdb.Config
 	if readOnly {

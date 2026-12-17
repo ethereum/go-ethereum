@@ -23,6 +23,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/beacon"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
@@ -76,17 +77,7 @@ func TestEIP8246SelfdestructNoBurn(t *testing.T) {
 		b.AddTx(tx)
 	})
 
-	chain, err := NewBlockChain(db, gspec, engine, nil)
-	if err != nil {
-		t.Fatalf("failed to create chain: %v", err)
-	}
-	defer chain.Stop()
-	// Read the post-state of the generated block directly. InsertChain is avoided
-	// on purpose: it would additionally verify the EIP-7928 block access list,
-	// which the chain-generation harness on this branch does not yet populate
-	// consistently — an orthogonal concern to the EIP-8246 state semantics under
-	// test here.
-	state, err := chain.StateAt(blocks[0].Root(), blocks[0].Number(), blocks[0].Time())
+	state, err := state.New(blocks[0].Root(), state.NewHashDatabase(db, gspec.IsPBT()))
 	if err != nil {
 		t.Fatalf("failed to obtain block state: %v", err)
 	}
@@ -154,12 +145,7 @@ func TestEIP8246SelfdestructRefunded(t *testing.T) {
 			GasTipCap: newGwei(5),
 		}))
 	})
-	chain, err := NewBlockChain(db, gspec, engine, nil)
-	if err != nil {
-		t.Fatalf("failed to create chain: %v", err)
-	}
-	defer chain.Stop()
-	state, err := chain.StateAt(blocks[0].Root(), blocks[0].Number(), blocks[0].Time())
+	state, err := state.New(blocks[0].Root(), state.NewHashDatabase(db, gspec.IsPBT()))
 	if err != nil {
 		t.Fatalf("failed to obtain block state: %v", err)
 	}
@@ -227,12 +213,7 @@ func TestEIP8246Create2RecreatesBalanceOnly(t *testing.T) {
 			Value:     value,
 		}))
 	})
-	chain, err := NewBlockChain(db, gspec, engine, nil)
-	if err != nil {
-		t.Fatalf("failed to create chain: %v", err)
-	}
-	defer chain.Stop()
-	state, err := chain.StateAt(blocks[1].Root(), blocks[1].Number(), blocks[1].Time())
+	state, err := state.New(blocks[1].Root(), state.NewHashDatabase(db, gspec.IsPBT()))
 	if err != nil {
 		t.Fatalf("failed to obtain block state: %v", err)
 	}

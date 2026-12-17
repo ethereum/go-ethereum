@@ -25,7 +25,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/davecgh/go-spew/spew"
 	"github.com/ethereum/go-ethereum/common"
@@ -75,7 +74,6 @@ func newTestBlockChain(t *testing.T, n int, gspec *core.Genesis, generator func(
 	options := &core.BlockChainConfig{
 		TrieCleanLimit: 256,
 		TrieDirtyLimit: 256,
-		TrieTimeLimit:  5 * time.Minute,
 		SnapshotLimit:  0,
 		Preimages:      true,
 		ArchiveMode:    true, // Archive mode
@@ -123,6 +121,7 @@ func TestAccountRange(t *testing.T) {
 		addrs   = [AccountRangeMaxResults * 2]common.Address{}
 		m       = map[common.Address]bool{}
 	)
+	defer statedb.TrieDB().Close()
 
 	for i := range addrs {
 		hash := common.HexToHash(fmt.Sprintf("%x", i))
@@ -210,6 +209,54 @@ func TestEmptyAccountRange(t *testing.T) {
 	}
 }
 
+func TestStorageRangeAtTransaction(t *testing.T) {
+	var (
+		sender   = newAccounts(1)[0]
+		contract = common.Address{0xaa}
+		genesis  = &core.Genesis{
+			Config: params.TestChainConfig,
+			Alloc: types.GenesisAlloc{
+				sender.addr: {Balance: big.NewInt(params.Ether)},
+				contract: {
+					Balance: new(big.Int),
+					Code:    common.FromHex("60005460010160005500"), // Increment slot zero.
+					Storage: map[common.Hash]common.Hash{{}: {31: 1}},
+				},
+			},
+		}
+	)
+	chain := newTestBlockChain(t, 1, genesis, func(_ int, b *core.BlockGen) {
+		for nonce := uint64(0); nonce < 2; nonce++ {
+			b.AddTx(types.MustSignNewTx(sender.key, b.Signer(), &types.LegacyTx{
+				Nonce:    nonce,
+				To:       &contract,
+				Gas:      50000,
+				GasPrice: b.BaseFee(),
+			}))
+		}
+	})
+	defer chain.Stop()
+
+	eth := &Ethereum{blockchain: chain}
+	eth.APIBackend = &EthAPIBackend{eth: eth}
+	var (
+		api   = NewDebugAPI(eth)
+		block = rpc.BlockNumberOrHashWithNumber(1)
+		key   = crypto.Keccak256Hash(make([]byte, 32))
+	)
+	// The first transaction sees the parent trie. The second sees the first
+	// transaction's write. Neither should read the block's final value of 3.
+	for idx, want := range []common.Hash{{31: 1}, {31: 2}} {
+		result, err := api.StorageRangeAt(t.Context(), block, idx, contract, nil, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := result.Storage[key].Value; got != want {
+			t.Errorf("tx %d: storage = %x, want %x", idx, got, want)
+		}
+	}
+}
+
 func TestStorageRangeAt(t *testing.T) {
 	t.Parallel()
 
@@ -233,6 +280,8 @@ func TestStorageRangeAt(t *testing.T) {
 			keys[3]: {Key: &common.Hash{0x03}, Value: common.Hash{0x04}},
 		}
 	)
+	defer tdb.Close()
+
 	for _, entry := range storage {
 		sdb.SetState(addr, *entry.Key, entry.Value)
 	}
@@ -267,7 +316,7 @@ func TestStorageRangeAt(t *testing.T) {
 		},
 	}
 	for _, test := range tests {
-		result, err := storageRangeAt(sdb, root, addr, test.start, test.limit)
+		result, err := storageRangeAt(sdb, addr, test.start, test.limit)
 		if err != nil {
 			t.Error(err)
 		}

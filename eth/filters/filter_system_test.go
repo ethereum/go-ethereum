@@ -37,7 +37,6 @@ import (
 	"github.com/ethereum/go-ethereum/internal/ethapi"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
-	"github.com/ethereum/go-ethereum/triedb"
 )
 
 type testBackend struct {
@@ -460,7 +459,8 @@ func TestInvalidGetLogsRequest(t *testing.T) {
 			Config:  params.TestChainConfig,
 			BaseFee: big.NewInt(params.InitialBaseFee),
 		}
-		db, blocks, _    = core.GenerateChainWithGenesis(genesis, ethash.NewFaker(), 10, func(i int, gen *core.BlockGen) {})
+		db               = rawdb.NewMemoryDatabase()
+		_, blocks, _     = core.GenerateChainWithGenesis(genesis, ethash.NewFaker(), 10, func(i int, gen *core.BlockGen) {})
 		_, sys           = newTestFilterSystem(db, Config{LogQueryLimit: 10})
 		api              = NewFilterAPI(sys)
 		blockHash        = blocks[0].Hash()
@@ -550,18 +550,15 @@ func TestExceedLogQueryLimit(t *testing.T) {
 		}
 	)
 
-	_, err := gspec.Commit(db, triedb.NewDatabase(db, nil), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	chain, _ := core.GenerateChain(gspec.Config, gspec.ToBlock(), ethash.NewFaker(), db, 1000, func(i int, gen *core.BlockGen) {})
+	_, chain, _ := core.GenerateChainWithGenesis(gspec, ethash.NewFaker(), 1000, nil)
 
-	options := core.DefaultConfig().WithStateScheme(rawdb.HashScheme)
+	options := core.DefaultConfig()
 	options.TxLookupLimit = 0 // index all txs
 	bc, err := core.NewBlockChain(db, gspec, ethash.NewFaker(), options)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer bc.Stop()
 	_, err = bc.InsertChain(chain[:600])
 	if err != nil {
 		t.Fatal(err)

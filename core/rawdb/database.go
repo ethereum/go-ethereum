@@ -32,7 +32,6 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/ethdb/memorydb"
 	"github.com/ethereum/go-ethereum/internal/tablewriter"
@@ -728,9 +727,9 @@ func InspectDatabase(db ethdb.Database, keyPrefix, keyStart []byte) error {
 // This is the list of known 'metadata' keys stored in the databasse.
 var knownMetadataKeys = [][]byte{
 	databaseVersionKey, headHeaderKey, headBlockKey, headFastBlockKey, headFinalizedBlockKey,
-	lastPivotKey, fastTrieProgressKey, snapshotDisabledKey, SnapshotRootKey, snapshotJournalKey,
-	snapshotGeneratorKey, snapshotRecoveryKey, txIndexTailKey, fastTxLookupLimitKey,
-	uncleanShutdownKey, badBlockKey, transitionStatusKey, skeletonSyncStatusKey,
+	lastPivotKey, SnapshotRootKey,
+	snapshotGeneratorKey, txIndexTailKey,
+	uncleanShutdownKey, badBlockKey, skeletonSyncStatusKey,
 	persistentStateIDKey, trieJournalKey, snapshotSyncStatusKey, snapSyncStatusFlagKey,
 	filterMapsRangeKey, headStateHistoryIndexKey, headTrienodeHistoryIndexKey,
 }
@@ -762,9 +761,6 @@ func ReadChainMetadata(db ethdb.KeyValueStore) [][]string {
 		{"headHeaderHash", fmt.Sprintf("%v", ReadHeadHeaderHash(db))},
 		{"lastPivotNumber", pp(ReadLastPivotNumber(db))},
 		{"len(snapshotSyncStatus)", fmt.Sprintf("%d bytes", len(ReadSnapshotSyncStatus(db)))},
-		{"snapshotDisabled", fmt.Sprintf("%v", ReadSnapshotDisabled(db))},
-		{"snapshotJournal", fmt.Sprintf("%d bytes", len(ReadSnapshotJournal(db)))},
-		{"snapshotRecoveryNumber", pp(ReadSnapshotRecoveryNumber(db))},
 		{"snapshotRoot", fmt.Sprintf("%v", ReadSnapshotRoot(db))},
 		{"txIndexTail", pp(ReadTxIndexTail(db))},
 	}
@@ -779,72 +775,19 @@ func ReadChainMetadata(db ethdb.KeyValueStore) [][]string {
 
 // SafeDeleteRange deletes all of the keys (and values) in the range
 // [start,end) (inclusive on start, exclusive on end).
-// If hashScheme is true then it always uses an iterator and skips hashdb trie
-// node entries. If it is false and the backing db is pebble db then it uses
-// the fast native range delete.
-// In case of fallback mode (hashdb or leveldb) the range deletion might be
-// very slow depending on the number of entries. In this case stopCallback
-// is periodically called and if it returns an error then SafeDeleteRange
-// stops and also returns that error. The callback is not called if native
-// range delete is used or there are a small number of keys only. The bool
-// argument passed to the callback is true if entries have actually been
-// deleted already.
-func SafeDeleteRange(db ethdb.KeyValueStore, start, end []byte, hashScheme bool, stopCallback func(bool) bool) error {
-	if !hashScheme {
-		// delete entire range; use fast native range delete on pebble db
-		for {
-			switch err := db.DeleteRange(start, end); {
-			case err == nil:
-				return nil
-			case errors.Is(err, ethdb.ErrTooManyKeys):
-				if stopCallback(true) {
-					return ErrDeleteRangeInterrupted
-				}
-			default:
-				return err
-			}
-		}
-	}
-
-	var (
-		count, deleted, skipped int
-		startTime               = time.Now()
-	)
-
-	batch := db.NewBatch()
-	it := db.NewIterator(nil, start)
-	defer func() {
-		it.Release() // it might be replaced during the process
-		log.Debug("SafeDeleteRange finished", "deleted", deleted, "skipped", skipped, "elapsed", common.PrettyDuration(time.Since(startTime)))
-	}()
-
-	for it.Next() && bytes.Compare(end, it.Key()) > 0 {
-		// Prevent deletion for trie nodes in hash mode
-		if len(it.Key()) != 32 || crypto.Keccak256Hash(it.Value()) != common.BytesToHash(it.Key()) {
-			if err := batch.Delete(it.Key()); err != nil {
-				return err
-			}
-			deleted++
-		} else {
-			skipped++
-		}
-		count++
-		if count > 10000 { // should not block for more than a second
-			if err := batch.Write(); err != nil {
-				return err
-			}
-			if stopCallback(deleted != 0) {
+// Backends with bounded range deletions call stopCallback between batches.
+// Returning true interrupts the operation.
+func SafeDeleteRange(db ethdb.KeyValueStore, start, end []byte, stopCallback func() bool) error {
+	for {
+		switch err := db.DeleteRange(start, end); {
+		case err == nil:
+			return nil
+		case errors.Is(err, ethdb.ErrTooManyKeys):
+			if stopCallback() {
 				return ErrDeleteRangeInterrupted
 			}
-			start = append(bytes.Clone(it.Key()), 0) // appending a zero gives us the next possible key
-			it.Release()
-			batch = db.NewBatch()
-			it = db.NewIterator(nil, start)
-			count = 0
+		default:
+			return err
 		}
 	}
-	if err := it.Error(); err != nil {
-		return err
-	}
-	return batch.Write()
 }

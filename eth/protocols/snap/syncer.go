@@ -80,13 +80,13 @@ type Syncer interface {
 }
 
 // NewV1Syncer returns a Syncer backed by the snap/1 state syncer.
-func NewV1Syncer(db ethdb.Database, scheme string) Syncer {
-	return syncerV1Adapter{newSyncer(db, scheme)}
+func NewV1Syncer(db ethdb.Database) Syncer {
+	return syncerV1Adapter{newSyncer(db)}
 }
 
 // NewV2Syncer returns a Syncer backed by the snap/2 state syncer.
-func NewV2Syncer(db ethdb.Database, scheme string) Syncer {
-	return syncerV2Adapter{newSyncerV2(db, scheme)}
+func NewV2Syncer(db ethdb.Database) Syncer {
+	return syncerV2Adapter{newSyncerV2(db)}
 }
 
 // syncerV1Adapter adapts the snap/1 *syncer to Syncer.

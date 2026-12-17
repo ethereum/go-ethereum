@@ -23,7 +23,6 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -194,7 +193,6 @@ func setupGeth(stack *node.Node, dir string) error {
 		DatabaseCache:  10,
 		TrieCleanCache: 10,
 		TrieDirtyCache: 16,
-		TrieTimeout:    60 * time.Minute,
 		SnapshotCache:  10,
 		SnapV2:         &snapV2, // use snap/2 so the snap/2 suite can negotiate it
 	})

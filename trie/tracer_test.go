@@ -61,7 +61,7 @@ func TestTrieOpTracer(t *testing.T) {
 // Tests if the trie diffs are tracked correctly. Tracer should capture
 // all non-leaf dirty nodes, no matter the node is embedded or not.
 func testTrieOpTracer(t *testing.T, vals []struct{ k, v string }) {
-	db := newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
+	db := newTestDatabase(rawdb.NewMemoryDatabase())
 	trie := NewEmpty(db)
 
 	// Determine all new nodes are tracked
@@ -70,7 +70,7 @@ func testTrieOpTracer(t *testing.T, vals []struct{ k, v string }) {
 	}
 	insertSet := copySet(trie.opTracer.inserts) // copy before commit
 	deleteSet := copySet(trie.opTracer.deletes) // copy before commit
-	root, nodes := trie.Commit(false)
+	root, nodes := trie.Commit()
 	db.Update(root, types.EmptyRootHash, trienode.NewWithNodeSet(nodes))
 
 	seen := setKeys(iterNodes(db, root))
@@ -104,7 +104,7 @@ func TestTrieOpTracerNoop(t *testing.T) {
 }
 
 func testTrieOpTracerNoop(t *testing.T, vals []struct{ k, v string }) {
-	db := newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
+	db := newTestDatabase(rawdb.NewMemoryDatabase())
 	trie := NewEmpty(db)
 	for _, val := range vals {
 		trie.MustUpdate([]byte(val.k), []byte(val.v))
@@ -129,7 +129,7 @@ func TestPrevalueTracer(t *testing.T) {
 
 func testPrevalueTracer(t *testing.T, vals []struct{ k, v string }) {
 	var (
-		db   = newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
+		db   = newTestDatabase(rawdb.NewMemoryDatabase())
 		trie = NewEmpty(db)
 		orig = trie.Copy()
 	)
@@ -137,7 +137,7 @@ func testPrevalueTracer(t *testing.T, vals []struct{ k, v string }) {
 	for _, val := range vals {
 		trie.MustUpdate([]byte(val.k), []byte(val.v))
 	}
-	root, nodes := trie.Commit(false)
+	root, nodes := trie.Commit()
 	db.Update(root, types.EmptyRootHash, trienode.NewWithNodeSet(nodes))
 
 	trie, _ = New(TrieID(root), db)
@@ -152,7 +152,7 @@ func testPrevalueTracer(t *testing.T, vals []struct{ k, v string }) {
 	for _, val := range vals {
 		trie.MustUpdate([]byte(val.k), randBytes(32))
 	}
-	root, nodes = trie.Commit(false)
+	root, nodes = trie.Commit()
 	db.Update(root, parent, trienode.NewWithNodeSet(nodes))
 
 	trie, _ = New(TrieID(root), db)
@@ -170,7 +170,7 @@ func testPrevalueTracer(t *testing.T, vals []struct{ k, v string }) {
 		keys = append(keys, string(key))
 		trie.MustUpdate(key, randBytes(32))
 	}
-	root, nodes = trie.Commit(false)
+	root, nodes = trie.Commit()
 	db.Update(root, parent, trienode.NewWithNodeSet(nodes))
 
 	trie, _ = New(TrieID(root), db)
@@ -185,7 +185,7 @@ func testPrevalueTracer(t *testing.T, vals []struct{ k, v string }) {
 	for _, key := range keys {
 		trie.MustUpdate([]byte(key), nil)
 	}
-	root, nodes = trie.Commit(false)
+	root, nodes = trie.Commit()
 	db.Update(root, parent, trienode.NewWithNodeSet(nodes))
 
 	trie, _ = New(TrieID(root), db)
@@ -200,7 +200,7 @@ func testPrevalueTracer(t *testing.T, vals []struct{ k, v string }) {
 	for _, val := range vals {
 		trie.MustUpdate([]byte(val.k), nil)
 	}
-	root, nodes = trie.Commit(false)
+	root, nodes = trie.Commit()
 	db.Update(root, parent, trienode.NewWithNodeSet(nodes))
 
 	trie, _ = New(TrieID(root), db)
@@ -212,14 +212,14 @@ func testPrevalueTracer(t *testing.T, vals []struct{ k, v string }) {
 // Tests origin values won't be tracked in Iterator or Prover
 func TestPrevalueTracerLeak(t *testing.T) {
 	var (
-		db   = newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
+		db   = newTestDatabase(rawdb.NewMemoryDatabase())
 		trie = NewEmpty(db)
 	)
 	// Create trie from scratch
 	for _, val := range standard {
 		trie.MustUpdate([]byte(val.k), []byte(val.v))
 	}
-	root, nodes := trie.Commit(false)
+	root, nodes := trie.Commit()
 	db.Update(root, types.EmptyRootHash, trienode.NewWithNodeSet(nodes))
 
 	var cases = []struct {
@@ -263,13 +263,13 @@ func TestPrevalueTracerLeak(t *testing.T) {
 // in its parent due to the smaller size of the original tree node.
 func TestTinyTree(t *testing.T) {
 	var (
-		db   = newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
+		db   = newTestDatabase(rawdb.NewMemoryDatabase())
 		trie = NewEmpty(db)
 	)
 	for _, val := range tiny {
 		trie.MustUpdate([]byte(val.k), randBytes(32))
 	}
-	root, set := trie.Commit(false)
+	root, set := trie.Commit()
 	db.Update(root, types.EmptyRootHash, trienode.NewWithNodeSet(set))
 
 	parent := root
@@ -278,7 +278,7 @@ func TestTinyTree(t *testing.T) {
 	for _, val := range tiny {
 		trie.MustUpdate([]byte(val.k), []byte(val.v))
 	}
-	root, set = trie.Commit(false)
+	root, set = trie.Commit()
 	db.Update(root, parent, trienode.NewWithNodeSet(set))
 
 	trie, _ = New(TrieID(root), db)

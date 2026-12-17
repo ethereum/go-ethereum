@@ -28,17 +28,15 @@ import (
 // capture all dirty nodes during the commit process and keep them cached in
 // insertion order.
 type committer struct {
-	nodes       *trienode.NodeSet
-	tracer      *PrevalueTracer
-	collectLeaf bool
+	nodes  *trienode.NodeSet
+	tracer *PrevalueTracer
 }
 
 // newCommitter creates a new committer or picks one from the pool.
-func newCommitter(nodeset *trienode.NodeSet, tracer *PrevalueTracer, collectLeaf bool) *committer {
+func newCommitter(nodeset *trienode.NodeSet, tracer *PrevalueTracer) *committer {
 	return &committer{
-		nodes:       nodeset,
-		tracer:      tracer,
-		collectLeaf: collectLeaf,
+		nodes:  nodeset,
+		tracer: tracer,
 	}
 }
 
@@ -114,7 +112,7 @@ func (c *committer) commitChildren(path []byte, n *fullNode, parallel bool) {
 
 				p := append(path, byte(index))
 				childSet := trienode.NewNodeSet(c.nodes.Owner)
-				childCommitter := newCommitter(childSet, c.tracer, c.collectLeaf)
+				childCommitter := newCommitter(childSet, c.tracer)
 				n.Children[index] = childCommitter.commit(p, child, false)
 
 				nodesMu.Lock()
@@ -128,16 +126,10 @@ func (c *committer) commitChildren(path []byte, n *fullNode, parallel bool) {
 	}
 }
 
-// store hashes the node n and adds it to the modified nodeset. If leaf collection
-// is enabled, leaf nodes will be tracked in the modified nodeset as well.
+// store records a modified node and replaces it with its hash if it is
+// stored independently of its parent.
 func (c *committer) store(path []byte, n node) node {
-	// Larger nodes are replaced by their hash and stored in the database.
-	var hash, _ = n.cache()
-
-	// This was not generated - must be a small node stored in the parent.
-	// In theory, we should check if the node is leaf here (embedded node
-	// usually is leaf node). But small value (less than 32bytes) is not
-	// our target (leaves in account trie only).
+	hash, _ := n.cache()
 	if hash == nil {
 		// The node is embedded in its parent, in other words, this node
 		// will not be stored in the database independently, mark it as
@@ -151,39 +143,5 @@ func (c *committer) store(path []byte, n node) node {
 	// Collect the dirty node to nodeset for return.
 	nhash := common.BytesToHash(hash)
 	c.nodes.AddNode(path, trienode.NewNodeWithPrev(nhash, nodeToBytes(n), c.tracer.Get(path)))
-
-	// Collect the corresponding leaf node if it's required. We don't check
-	// full node since it's impossible to store value in fullNode. The key
-	// length of leaves should be exactly same.
-	if c.collectLeaf {
-		if sn, ok := n.(*shortNode); ok {
-			if val, ok := sn.Val.(valueNode); ok {
-				c.nodes.AddLeaf(nhash, val)
-			}
-		}
-	}
 	return hash
-}
-
-// ForGatherChildren decodes the provided node and traverses the children inside.
-func ForGatherChildren(node []byte, onChild func(common.Hash)) {
-	forGatherChildren(mustDecodeNodeUnsafe(nil, node), onChild)
-}
-
-// forGatherChildren traverses the node hierarchy and invokes the callback
-// for all the hashnode children.
-func forGatherChildren(n node, onChild func(hash common.Hash)) {
-	switch n := n.(type) {
-	case *shortNode:
-		forGatherChildren(n.Val, onChild)
-	case *fullNode:
-		for i := 0; i < 16; i++ {
-			forGatherChildren(n.Children[i], onChild)
-		}
-	case hashNode:
-		onChild(common.BytesToHash(n))
-	case valueNode, nil:
-	default:
-		panic(fmt.Sprintf("unknown node type: %T", n))
-	}
 }

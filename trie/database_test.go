@@ -28,9 +28,8 @@ import (
 // testReader implements database.NodeReader interface, providing function to
 // access trie nodes.
 type testReader struct {
-	db     ethdb.Database
-	scheme string
-	nodes  []*trienode.MergedNodeSet // sorted from new to old
+	db    ethdb.Database
+	nodes []*trienode.MergedNodeSet // sorted from new to old
 }
 
 // Node implements database.NodeReader interface, retrieving trie node with
@@ -51,23 +50,21 @@ func (r *testReader) Node(owner common.Hash, path []byte, hash common.Hash) ([]b
 		return n.Blob, nil
 	}
 	// Check the node presence in database.
-	return rawdb.ReadTrieNode(r.db, owner, path, hash, r.scheme), nil
+	return rawdb.ReadTrieNode(r.db, owner, path, hash), nil
 }
 
 // testDb implements database.NodeDatabase interface, using for testing purpose.
 type testDb struct {
 	disk    ethdb.Database
 	root    common.Hash
-	scheme  string
 	nodes   map[common.Hash]*trienode.MergedNodeSet
 	parents map[common.Hash]common.Hash
 }
 
-func newTestDatabase(diskdb ethdb.Database, scheme string) *testDb {
+func newTestDatabase(diskdb ethdb.Database) *testDb {
 	return &testDb{
 		disk:    diskdb,
 		root:    types.EmptyRootHash,
-		scheme:  scheme,
 		nodes:   make(map[common.Hash]*trienode.MergedNodeSet),
 		parents: make(map[common.Hash]common.Hash),
 	}
@@ -75,7 +72,10 @@ func newTestDatabase(diskdb ethdb.Database, scheme string) *testDb {
 
 func (db *testDb) NodeReader(stateRoot common.Hash) (database.NodeReader, error) {
 	nodes, _ := db.dirties(stateRoot, true)
-	return &testReader{db: db.disk, scheme: db.scheme, nodes: nodes}, nil
+	return &testReader{
+		db:    db.disk,
+		nodes: nodes,
+	}, nil
 }
 
 func (db *testDb) Preimage(hash common.Hash) []byte {
@@ -89,8 +89,6 @@ func (db *testDb) InsertPreimage(preimages map[common.Hash][]byte) {
 func (db *testDb) PreimageEnabled() bool {
 	return true
 }
-
-func (db *testDb) Scheme() string { return db.scheme }
 
 func (db *testDb) Update(root common.Hash, parent common.Hash, nodes *trienode.MergedNodeSet) error {
 	if root == parent {
@@ -140,11 +138,11 @@ func (db *testDb) Commit(root common.Hash) error {
 				continue
 			}
 			set.ForEachWithOrder(func(path string, n *trienode.Node) {
-				rawdb.WriteTrieNode(db.disk, owner, []byte(path), n.Hash, n.Blob, db.scheme)
+				rawdb.WriteTrieNode(db.disk, owner, []byte(path), n.Blob)
 			})
 		}
 		nodes.Sets[common.Hash{}].ForEachWithOrder(func(path string, n *trienode.Node) {
-			rawdb.WriteTrieNode(db.disk, common.Hash{}, []byte(path), n.Hash, n.Blob, db.scheme)
+			rawdb.WriteTrieNode(db.disk, common.Hash{}, []byte(path), n.Blob)
 		})
 		db.root = roots[i]
 	}

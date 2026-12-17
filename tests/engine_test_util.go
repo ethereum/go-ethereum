@@ -136,7 +136,7 @@ type EngineAPIFunc func(chain *core.BlockChain, db ethdb.Database) (*rpc.Client,
 // Run executes the engine test on a fresh in-memory chain built from the
 // fixture's genesis. attach puts the engine API on that chain, and payloads and
 // forkchoice updates go through it at the method versions the fixture names.
-func (t *EngineTest) Run(scheme string, tracer *tracing.Hooks, cfg RunConfig, attach EngineAPIFunc, postCheck func(error, *core.BlockChain)) (result error) {
+func (t *EngineTest) Run(tracer *tracing.Hooks, cfg RunConfig, attach EngineAPIFunc, postCheck func(error, *core.BlockChain)) (result error) {
 	t.Rejections = []Rejection{}
 	config, ok := Forks[t.json.Network]
 	if !ok {
@@ -151,7 +151,6 @@ func (t *EngineTest) Run(scheme string, tracer *tracing.Hooks, cfg RunConfig, at
 	db := rawdb.NewMemoryDatabase()
 	options := &core.BlockChainConfig{
 		TrieCleanLimit: 0,
-		StateScheme:    scheme,
 		Preimages:      true,
 		TxLookupLimit:  -1, // disable tx indexing
 		VmConfig: vm.Config{

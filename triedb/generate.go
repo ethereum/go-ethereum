@@ -78,32 +78,29 @@ type genCounters struct {
 
 type trieGenerator struct {
 	db               ethdb.Database
-	scheme           string
 	ingester         ethdb.Ingester
 	newIterator      iteratorFactory
 	counters         genCounters
 	availableWorkers chan struct{}
 }
 
-func newTrieGenerator(db ethdb.Database, scheme string) *trieGenerator {
+func newTrieGenerator(db ethdb.Database) *trieGenerator {
 	// Each account partition starts with one worker. A storage split can
 	// borrow additional workers only from partitions that have finished.
 	g := &trieGenerator{
 		db:               db,
-		scheme:           scheme,
 		newIterator:      db.NewIterator,
 		availableWorkers: make(chan struct{}, numPartitions),
 	}
-	// Switch to fast mode if the reverse iteration and database
-	// ingestion are supported.
-	if scheme == rawdb.PathScheme {
-		store := rawdb.KeyValueStore(db)
-		ingester, _ := store.(ethdb.Ingester)
-		reverse, _ := store.(ethdb.ReverseIteratee)
-		if ingester != nil && reverse != nil {
-			g.ingester = ingester
-			g.newIterator = reverse.NewReverseIterator
-		}
+	// Switch to fast mode when the database supports both operations.
+	var (
+		store       = rawdb.KeyValueStore(db)
+		ingester, _ = store.(ethdb.Ingester)
+		reverse, _  = store.(ethdb.ReverseIteratee)
+	)
+	if ingester != nil && reverse != nil {
+		g.ingester = ingester
+		g.newIterator = reverse.NewReverseIterator
 	}
 	return g
 }
@@ -147,7 +144,7 @@ func (g *trieGenerator) generatePartition(ctx context.Context, cancel <-chan str
 			root = common.CopyBytes(blob)
 			return
 		}
-		g.writeAccountNode(batches.account, path, hash, blob)
+		g.writeAccountNode(batches.account, path, blob)
 	})
 
 	// Iterate through all the accounts.
@@ -306,7 +303,7 @@ func (g *trieGenerator) generateAccountStorage(ctx context.Context, cancel <-cha
 				return g.generateSplitStorage(ctx, cancel, iters, batches, accountHash)
 			}
 			storageTrie = acctTrie.NewStorageTrie(func(path []byte, hash common.Hash, blob []byte) {
-				g.writeStorageNode(batches.storage, accountHash, path, hash, blob)
+				g.writeStorageNode(batches.storage, accountHash, path, blob)
 			})
 		}
 		if err := storageTrie.Update(slotHash, iters.stor.Value()); err != nil {
@@ -358,21 +355,21 @@ func hashRanges(total int) [][2]common.Hash {
 // partitions have produced their subtree roots, generation assembles and
 // verifies the state root.
 //
-// Path-scheme databases that support reverse iteration and SST ingestion use
+// Databases that support reverse iteration and SST ingestion use
 // descending scans to generate sorted, disjoint trie-node batches.
 //
 // The caller must exclude other writers to the flat state and trie nodes
 // during generation. An interrupted run may leave partial trie nodes, so the
 // caller resets the path trie keyspace before rebuilding from scratch.
-func GenerateTrie(db ethdb.Database, scheme string, root common.Hash, cancel <-chan struct{}) (GenerateStats, error) {
-	return GenerateTrieWithProgress(db, scheme, root, cancel, nil)
+func GenerateTrie(db ethdb.Database, root common.Hash, cancel <-chan struct{}) (GenerateStats, error) {
+	return GenerateTrieWithProgress(db, root, cancel, nil)
 }
 
 // GenerateTrieWithProgress is GenerateTrie with live progress reporting.
-func GenerateTrieWithProgress(db ethdb.Database, scheme string, root common.Hash, cancel <-chan struct{}, prog *atomic.Uint64) (GenerateStats, error) {
+func GenerateTrieWithProgress(db ethdb.Database, root common.Hash, cancel <-chan struct{}, prog *atomic.Uint64) (GenerateStats, error) {
 	var (
 		start        = time.Now()
-		gen          = newTrieGenerator(db, scheme)
+		gen          = newTrieGenerator(db)
 		counter      = &gen.counters
 		progressDone = make(chan struct{})
 
@@ -456,7 +453,7 @@ func (g *trieGenerator) assembleRoot(partitionBlobs *[numPartitions][]byte, want
 	defer batch.Close()
 
 	got, err := assemblePartitionRoots(partitionBlobs, func(path []byte, hash common.Hash, blob []byte) {
-		g.writeAccountNode(batch, path, hash, blob)
+		g.writeAccountNode(batch, path, blob)
 	})
 	if err != nil {
 		return err
@@ -470,14 +467,10 @@ func (g *trieGenerator) assembleRoot(partitionBlobs *[numPartitions][]byte, want
 	return nil
 }
 
-func (g *trieGenerator) writeAccountNode(batch ethdb.Batch, path []byte, hash common.Hash, blob []byte) {
+func (g *trieGenerator) writeAccountNode(batch ethdb.Batch, path []byte, blob []byte) {
 	g.counters.accountTrieNodes.Add(1)
-	if g.scheme == rawdb.PathScheme {
-		g.counters.accountTrieBytes.Add(int64(len(path) + len(blob)))
-	} else {
-		g.counters.accountTrieBytes.Add(int64(common.HashLength + len(blob)))
-	}
-	rawdb.WriteTrieNode(batch, common.Hash{}, path, hash, blob, g.scheme)
+	g.counters.accountTrieBytes.Add(int64(len(path) + len(blob)))
+	rawdb.WriteAccountTrieNode(batch, path, blob)
 }
 
 // tickProgress logs an aggregate progress line every 30 seconds until done

@@ -39,11 +39,11 @@ func FuzzStackTrie(f *testing.F) {
 func fuzz(data []byte, debugging bool) {
 	var (
 		input = bytes.NewReader(data)
-		dbA   = newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme)
+		dbA   = newTestDatabase(rawdb.NewMemoryDatabase())
 		trieA = NewEmpty(dbA)
 		memDB = rawdb.NewMemoryDatabase()
 		trieB = NewStackTrie(func(path []byte, hash common.Hash, blob []byte) {
-			rawdb.WriteTrieNode(memDB, common.Hash{}, path, hash, blob, rawdb.HashScheme)
+			rawdb.WriteTrieNode(memDB, common.Hash{}, path, blob)
 		})
 		vals        []*kv
 		maxElements = 10000
@@ -81,7 +81,7 @@ func fuzz(data []byte, debugging bool) {
 		return
 	}
 	// Flush trie -> database
-	rootA, nodes := trieA.Commit(false)
+	rootA, nodes := trieA.Commit()
 	if nodes != nil {
 		dbA.Update(rootA, types.EmptyRootHash, trienode.NewWithNodeSet(nodes))
 	}

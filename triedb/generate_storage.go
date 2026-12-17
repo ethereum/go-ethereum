@@ -148,7 +148,7 @@ schedule:
 	root, err := assemblePartitionRoots(&roots, func(path []byte, hash common.Hash, blob []byte) {
 		// An SST containing several shard roots would span descendant
 		// ranges already ingested by other shards.
-		g.writeStorageNode(batches.flat, owner, path, hash, blob)
+		g.writeStorageNode(batches.flat, owner, path, blob)
 	})
 	if err != nil {
 		return common.Hash{}, err
@@ -180,7 +180,7 @@ func (g *trieGenerator) generateStoragePartition(ctx context.Context, cancel <-c
 			root = common.CopyBytes(blob)
 			return
 		}
-		g.writeStorageNode(batch, owner, path, hash, blob)
+		g.writeStorageNode(batch, owner, path, blob)
 	})
 	for it.Next() {
 		select {
@@ -220,15 +220,8 @@ func (g *trieGenerator) generateStoragePartition(ctx context.Context, cancel <-c
 	return root, nil
 }
 
-func (g *trieGenerator) writeStorageNode(dst ethdb.KeyValueWriter, owner common.Hash, path []byte, hash common.Hash, blob []byte) {
-	var size int
-	if g.scheme == rawdb.PathScheme {
-		size = common.HashLength + len(path) + len(blob)
-	} else {
-		size = common.HashLength + len(blob)
-	}
-	g.counters.storageTrieBytes.Add(int64(size))
+func (g *trieGenerator) writeStorageNode(dst ethdb.KeyValueWriter, owner common.Hash, path []byte, blob []byte) {
+	g.counters.storageTrieBytes.Add(int64(common.HashLength + len(path) + len(blob)))
 	g.counters.storageTrieNodes.Add(1)
-
-	rawdb.WriteTrieNode(dst, owner, path, hash, blob, g.scheme)
+	rawdb.WriteStorageTrieNode(dst, owner, path, blob)
 }

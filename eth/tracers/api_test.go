@@ -27,9 +27,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -61,9 +59,6 @@ type testBackend struct {
 	engine      consensus.Engine
 	chaindb     ethdb.Database
 	chain       *core.BlockChain
-
-	refHook func() // Hook is invoked when the requested state is referenced
-	relHook func() // Hook is invoked when the requested state is released
 }
 
 // newTestBackend creates a new test backend. OBS: After test is done, teardown must be
@@ -81,7 +76,6 @@ func newTestBackend(t *testing.T, n int, gspec *core.Genesis, generator func(i i
 	options := &core.BlockChainConfig{
 		TrieCleanLimit: 256,
 		TrieDirtyLimit: 256,
-		TrieTimeLimit:  5 * time.Minute,
 		SnapshotLimit:  0,
 		ArchiveMode:    true, // Archive mode
 	}
@@ -152,33 +146,25 @@ func (b *testBackend) teardown() {
 	b.chain.Stop()
 }
 
-func (b *testBackend) StateAtBlock(ctx context.Context, block *types.Block, base *state.StateDB, readOnly bool, preferDisk bool) (*state.StateDB, StateReleaseFunc, error) {
+func (b *testBackend) StateAtBlock(ctx context.Context, block *types.Block) (*state.StateDB, error) {
 	statedb, err := b.chain.StateAt(block.Root(), block.Number(), block.Time())
 	if err != nil {
-		return nil, nil, errStateNotFound
+		return nil, errStateNotFound
 	}
-	if b.refHook != nil {
-		b.refHook()
-	}
-	release := func() {
-		if b.relHook != nil {
-			b.relHook()
-		}
-	}
-	return statedb, release, nil
+	return statedb, nil
 }
 
-func (b *testBackend) StateAtTransaction(ctx context.Context, block *types.Block, txIndex int) (*types.Transaction, vm.BlockContext, *state.StateDB, StateReleaseFunc, error) {
+func (b *testBackend) StateAtTransaction(ctx context.Context, block *types.Block, txIndex int) (*types.Transaction, vm.BlockContext, *state.StateDB, error) {
 	parent := b.chain.GetBlock(block.ParentHash(), block.NumberU64()-1)
 	if parent == nil {
-		return nil, vm.BlockContext{}, nil, nil, errBlockNotFound
+		return nil, vm.BlockContext{}, nil, errBlockNotFound
 	}
-	statedb, release, err := b.StateAtBlock(ctx, parent, nil, true, false)
+	statedb, err := b.StateAtBlock(ctx, parent)
 	if err != nil {
-		return nil, vm.BlockContext{}, nil, nil, errStateNotFound
+		return nil, vm.BlockContext{}, nil, errStateNotFound
 	}
 	if txIndex == 0 && len(block.Transactions()) == 0 {
-		return nil, vm.BlockContext{}, statedb, release, nil
+		return nil, vm.BlockContext{}, statedb, nil
 	}
 	// Recompute transactions up to the target index.
 	signer := types.MakeSigner(b.chainConfig, block.Number(), block.Time())
@@ -186,15 +172,15 @@ func (b *testBackend) StateAtTransaction(ctx context.Context, block *types.Block
 	evm := vm.NewEVM(context, statedb, b.chainConfig, vm.Config{})
 	for idx, tx := range block.Transactions() {
 		if idx == txIndex {
-			return tx, context, statedb, release, nil
+			return tx, context, statedb, nil
 		}
 		msg, _ := core.TransactionToMessage(tx, signer, block.BaseFee())
 		if _, err := core.ApplyMessage(evm, msg, nil); err != nil {
-			return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction %#x failed: %v", tx.Hash(), err)
+			return nil, vm.BlockContext{}, nil, fmt.Errorf("transaction %#x failed: %v", tx.Hash(), err)
 		}
 		statedb.Finalise(evm.GetRules())
 	}
-	return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction index %d out of range for block %#x", txIndex, block.Hash())
+	return nil, vm.BlockContext{}, nil, fmt.Errorf("transaction index %d out of range for block %#x", txIndex, block.Hash())
 }
 
 type stateTracer struct {
@@ -1503,11 +1489,7 @@ func TestTraceChain(t *testing.T) {
 	genBlocks := 50
 	signer := types.HomesteadSigner{}
 
-	var (
-		ref   atomic.Uint32 // total refs has made
-		rel   atomic.Uint32 // total rels has made
-		nonce uint64
-	)
+	var nonce uint64
 	backend := newTestBackend(t, genBlocks, genesis, func(i int, b *core.BlockGen) {
 		// Transfer from account[0] to account[1]
 		//    value: 1000 wei
@@ -1519,8 +1501,6 @@ func TestTraceChain(t *testing.T) {
 		}
 	})
 	defer backend.teardown()
-	backend.refHook = func() { ref.Add(1) }
-	backend.relHook = func() { rel.Add(1) }
 	api := NewAPI(backend)
 
 	single := `{"txHash":"0x0000000000000000000000000000000000000000000000000000000000000000","result":{"gas":21000,"failed":false,"returnValue":"0x","structLogs":[]}}`
@@ -1533,9 +1513,6 @@ func TestTraceChain(t *testing.T) {
 		{10, 20, nil}, // the middle chain range, blocks [11, 20]
 	}
 	for _, c := range cases {
-		ref.Store(0)
-		rel.Store(0)
-
 		from, _ := api.blockByNumber(context.Background(), rpc.BlockNumber(c.start))
 		to, _ := api.blockByNumber(context.Background(), rpc.BlockNumber(c.end))
 		resCh := api.traceChain(from, to, c.config, nil)
@@ -1560,10 +1537,6 @@ func TestTraceChain(t *testing.T) {
 		if next != c.end+1 {
 			t.Error("Missing tracing block")
 		}
-
-		if nref, nrel := ref.Load(), rel.Load(); nref != nrel {
-			t.Errorf("Ref and deref actions are not equal, ref %d rel %d", nref, nrel)
-		}
 	}
 }
 
@@ -1581,7 +1554,6 @@ func newTestMergedBackend(t *testing.T, n int, gspec *core.Genesis, generator fu
 	options := &core.BlockChainConfig{
 		TrieCleanLimit: 256,
 		TrieDirtyLimit: 256,
-		TrieTimeLimit:  5 * time.Minute,
 		SnapshotLimit:  0,
 		ArchiveMode:    true, // Archive mode
 	}

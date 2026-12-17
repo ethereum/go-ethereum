@@ -63,7 +63,6 @@ var Defaults = Config{
 	TrieCleanCache:          614,
 	TrieDirtyCache:          1024,
 	SnapshotCache:           409,
-	TrieTimeout:             60 * time.Minute,
 	FilterLogCacheSize:      32,
 	LogQueryLimit:           1000,
 	Miner:                   miner.DefaultConfig,
@@ -102,7 +101,7 @@ type Config struct {
 	SnapDiscoveryURLs []string
 
 	// State options.
-	NoPruning         bool // Whether to disable pruning and flush everything to disk
+	NoPruning         bool // Whether to enable archive mode
 	NoPrefetch        bool // Whether to disable prefetching and only load state on demand
 	NoPrecompileCache bool // Whether to disable precompile result caching
 
@@ -122,9 +121,7 @@ type Config struct {
 	// are stored in diff mode for storage compression.
 	NodeFullValueCheckpoint uint32 `toml:",omitempty"`
 
-	// State scheme represents the scheme used to store ethereum states and trie
-	// nodes on top. It can be 'hash', 'path', or none which means use the scheme
-	// consistent with persistent state.
+	// StateScheme is retained for compatibility. Only "" and "path" are valid.
 	StateScheme string `toml:",omitempty"`
 
 	// RequiredBlocks is a set of block number -> hash mappings which must be in the
@@ -146,7 +143,6 @@ type Config struct {
 
 	TrieCleanCache int
 	TrieDirtyCache int
-	TrieTimeout    time.Duration
 	SnapshotCache  int
 	Preimages      bool
 

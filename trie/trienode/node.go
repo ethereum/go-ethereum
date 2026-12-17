@@ -80,17 +80,10 @@ func NewDeletedWithPrev(prev []byte) *NodeWithPrev {
 	}
 }
 
-// leaf represents a trie leaf node
-type leaf struct {
-	Blob   []byte      // raw blob of leaf
-	Parent common.Hash // the hash of parent node
-}
-
 // NodeSet contains a set of nodes collected during the commit operation.
 // Each node is keyed by path. It's not thread-safe to use.
 type NodeSet struct {
 	Owner   common.Hash
-	Leaves  []*leaf
 	Nodes   map[string]*Node
 	Origins map[string][]byte
 
@@ -136,8 +129,7 @@ func (set *NodeSet) AddNode(path []byte, n *NodeWithPrev) {
 	set.size += len(key) + len(n.Blob)
 }
 
-// MergeDisjoint merges this 'set' with 'other'. It assumes that the sets are disjoint,
-// and thus does not deduplicate data (count deletes, dedup leaves etc).
+// MergeDisjoint adds the nodes of other to set. Their paths must be disjoint.
 func (set *NodeSet) MergeDisjoint(other *NodeSet) error {
 	if set.Owner != other.Owner {
 		return fmt.Errorf("nodesets belong to different owner are not mergeable %x-%x", set.Owner, other.Owner)
@@ -148,10 +140,6 @@ func (set *NodeSet) MergeDisjoint(other *NodeSet) error {
 	set.deletes += other.deletes
 	set.updates += other.updates
 	set.size += other.size
-
-	// Since we assume the sets are disjoint, we can safely append leaves
-	// like this without deduplication.
-	set.Leaves = append(set.Leaves, other.Leaves...)
 	return nil
 }
 
@@ -187,15 +175,7 @@ func (set *NodeSet) Merge(other *NodeSet) error {
 			set.Origins[path] = other.Origins[path]
 		}
 	}
-	// TODO leaves are not aggregated, as they are not used in storage tries.
-	// TODO(rjl493456442) deprecate the leaves along with the legacy hash mode.
 	return nil
-}
-
-// AddLeaf adds the provided leaf node into set. TODO(rjl493456442) how can
-// we get rid of it?
-func (set *NodeSet) AddLeaf(parent common.Hash, blob []byte) {
-	set.Leaves = append(set.Leaves, &leaf{Blob: blob, Parent: parent})
 }
 
 // Size returns the number of dirty nodes in set.
@@ -234,9 +214,6 @@ func (set *NodeSet) Summary() string {
 		}
 		// Update
 		fmt.Fprintf(out, " [*]: %x -> %v prev: %x\n", path, n.Hash, set.Origins[path])
-	}
-	for _, n := range set.Leaves {
-		fmt.Fprintf(out, "[leaf]: %v\n", n)
 	}
 	return out.String()
 }

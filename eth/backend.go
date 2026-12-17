@@ -34,7 +34,6 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/filtermaps"
 	"github.com/ethereum/go-ethereum/core/rawdb"
-	"github.com/ethereum/go-ethereum/core/state/pruner"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/txpool/blobpool"
 	"github.com/ethereum/go-ethereum/core/txpool/legacypool"
@@ -149,15 +148,6 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		log.Warn("Sanitizing invalid miner gas price", "provided", config.Miner.GasPrice, "updated", ethconfig.Defaults.Miner.GasPrice)
 		config.Miner.GasPrice = new(big.Int).Set(ethconfig.Defaults.Miner.GasPrice)
 	}
-	if config.NoPruning && config.TrieDirtyCache > 0 && config.StateScheme == rawdb.HashScheme {
-		if config.SnapshotCache > 0 {
-			config.TrieCleanCache += config.TrieDirtyCache * 3 / 5
-			config.SnapshotCache += config.TrieDirtyCache * 2 / 5
-		} else {
-			config.TrieCleanCache += config.TrieDirtyCache
-		}
-		config.TrieDirtyCache = 0
-	}
 	log.Info("Allocated trie memory caches", "clean", common.StorageSize(config.TrieCleanCache)*1024*1024, "dirty", common.StorageSize(config.TrieDirtyCache)*1024*1024)
 
 	dbOptions := node.DatabaseOptions{
@@ -171,15 +161,9 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	if err != nil {
 		return nil, err
 	}
-	scheme, err := rawdb.ParseStateScheme(config.StateScheme, chainDb)
-	if err != nil {
+	if _, err := rawdb.ParseStateScheme(config.StateScheme, chainDb); err != nil {
+		chainDb.Close()
 		return nil, err
-	}
-	// Try to recover offline state pruning only in hash-based.
-	if scheme == rawdb.HashScheme {
-		if err := pruner.RecoverPruning(stack.ResolvePath(""), chainDb); err != nil {
-			log.Error("Failed to recover state", "error", err)
-		}
 	}
 
 	// Here we determine genesis hash and active ChainConfig.
@@ -241,13 +225,11 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 			NoPrecompileCache:       config.NoPrecompileCache,
 			TrieDirtyLimit:          config.TrieDirtyCache,
 			ArchiveMode:             config.NoPruning,
-			TrieTimeLimit:           config.TrieTimeout,
 			SnapshotLimit:           config.SnapshotCache,
 			Preimages:               config.Preimages,
 			StateHistory:            config.StateHistory,
 			TrienodeHistory:         config.TrienodeHistory,
 			NodeFullValueCheckpoint: config.NodeFullValueCheckpoint,
-			StateScheme:             scheme,
 			HistoryPolicy:           histPolicy,
 			TxLookupLimit:           int64(min(config.TransactionHistory, math.MaxInt64)),
 			VmConfig: vm.Config{
@@ -301,7 +283,6 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		History:        config.LogHistory,
 		Disabled:       config.LogNoHistory,
 		ExportFileName: config.LogExportCheckpoints,
-		HashScheme:     scheme == rawdb.HashScheme,
 	}
 	chainView := eth.newChainView(eth.blockchain.CurrentBlock())
 	historyCutoff, _ := eth.blockchain.HistoryPruningCutoff()
@@ -455,15 +436,15 @@ func (s *Ethereum) EngineMaxReorgDepth() uint64        { return s.config.EngineM
 
 // Protocols returns all the currently configured network protocols to start.
 func (s *Ethereum) Protocols() []p2p.Protocol {
+	// SNAP/2 drops the trie node requests SNAP/1 healing needs, and peers
+	// negotiate the highest shared version, so a node syncing via SNAP/1
+	// must not advertise it. Every other node serves both versions.
+	var (
+		dl          = s.handler.downloader
+		advertiseV2 = dl.SnapSyncVersion() == snap.SNAP2 || dl.ConfigSyncMode() != ethconfig.SnapSync
+	)
 	protos := eth.MakeProtocols((*ethHandler)(s.handler), s.networkID, s.discmix)
-	if s.config.SnapshotCache > 0 {
-		// SNAP/2 drops the trie node requests SNAP/1 healing needs, and peers
-		// negotiate the highest shared version, so a node syncing via SNAP/1
-		// must not advertise it. Every other node serves both versions.
-		dl := s.handler.downloader
-		advertiseV2 := dl.SnapSyncVersion() == snap.SNAP2 || dl.ConfigSyncMode() != ethconfig.SnapSync
-		protos = append(protos, snap.MakeProtocols((*snapHandler)(s.handler), advertiseV2)...)
-	}
+	protos = append(protos, snap.MakeProtocols((*snapHandler)(s.handler), advertiseV2)...)
 	protos = append(protos, webtx.NewProtocol(s.handler.txpool))
 	return protos
 }

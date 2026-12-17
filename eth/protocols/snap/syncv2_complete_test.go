@@ -42,8 +42,7 @@ import (
 // storage trie emptied out entirely, balance, nonce and code changes, a new
 // account, and an existing account drained to empty.
 type completeFixture struct {
-	db     ethdb.Database
-	scheme string
+	db ethdb.Database
 
 	contractAddr common.Address
 	contractHash common.Hash
@@ -65,11 +64,11 @@ type completeFixture struct {
 	bals             map[common.Hash]rlp.RawValue
 }
 
-func newCompleteFixture(t *testing.T, scheme string) *completeFixture {
+func newCompleteFixture(t *testing.T) *completeFixture {
 	t.Helper()
 	f := &completeFixture{
-		db:           rawdb.NewMemoryDatabase(),
-		scheme:       scheme,
+		db: rawdb.NewMemoryDatabase(),
+
 		contractAddr: common.HexToAddress("0x00000000000000000000000000000000c0ffee01"),
 		newAddr:      common.HexToAddress("0x00000000000000000000000000000000c0ffee02"),
 		drainAddr:    common.HexToAddress("0x00000000000000000000000000000000c0ffee03"),
@@ -94,7 +93,7 @@ func newCompleteFixture(t *testing.T, scheme string) *completeFixture {
 	)
 	// Storage-less filler accounts plus a pre-funded EOA (nonce 0, no code,
 	// no storage) that block B drains to empty.
-	_, _, plain, _ := makeAccountTrieWithAddresses(20, scheme)
+	_, plain, _ := makeAccountTrieWithAddresses(t, 20)
 	drainVal, _ := rlp.EncodeToBytes(&types.StateAccount{
 		Nonce:    0,
 		Balance:  uint256.NewInt(777),
@@ -115,7 +114,7 @@ func newCompleteFixture(t *testing.T, scheme string) *completeFixture {
 		slotZero: vZero0,
 	}
 	var rootA common.Hash
-	f.trieA, f.elemsA, f.stTrieA, f.stElemA, rootA = makeStateWithStorageContract(scheme, plainA, f.contractAddr, contractA, slotsA)
+	f.trieA, f.elemsA, f.stTrieA, f.stElemA, rootA = makeStateWithStorageContract(t, plainA, f.contractAddr, contractA, slotsA)
 
 	// State B: storage mutated, contract gets code and a new balance, a new
 	// account appears, the pre-funded EOA is drained.
@@ -137,7 +136,7 @@ func newCompleteFixture(t *testing.T, scheme string) *completeFixture {
 	})
 	plainB := append(append([]*kv{}, plain...), &kv{f.newHash[:], newVal})
 	var rootB common.Hash
-	_, _, _, f.stElemB, rootB = makeStateWithStorageContract(scheme, plainB, f.contractAddr, contractB, slotsB)
+	_, _, _, f.stElemB, rootB = makeStateWithStorageContract(t, plainB, f.contractAddr, contractB, slotsB)
 	f.goneB = crypto.Keccak256Hash(slotZero[:])
 
 	balB := bal.NewConstructionBlockAccessList()
@@ -162,7 +161,7 @@ func newCompleteFixture(t *testing.T, scheme string) *completeFixture {
 	})
 	plainC := append(append([]*kv{}, plain...), &kv{f.newHash[:], newValC})
 	var rootC common.Hash
-	_, f.elemsC, _, _, rootC = makeStateWithStorageContract(scheme, plainC, f.contractAddr, contractC, nil)
+	_, f.elemsC, _, _, rootC = makeStateWithStorageContract(t, plainC, f.contractAddr, contractC, nil)
 
 	balC := bal.NewConstructionBlockAccessList()
 	balC.StorageWrite(0, f.contractAddr, slotKeep, common.Hash{})
@@ -222,7 +221,7 @@ func (f *completeFixture) seed(t *testing.T) {
 		cancel = make(chan struct{})
 		term   = func() { once.Do(func() { close(cancel) }) }
 	)
-	syncer := newSyncerV2(f.db, f.scheme)
+	syncer := newSyncerV2(f.db)
 	src := newTestPeerV2("seed", t, term)
 	src.accountTrie = f.trieA.Copy()
 	src.accountValues = f.elemsA
@@ -240,7 +239,7 @@ func (f *completeFixture) seed(t *testing.T) {
 	if syncer.getPhase() != phaseComplete {
 		t.Fatal("seed sync did not complete")
 	}
-	verifyTrie(f.scheme, f.db, f.hdrA.Root, t)
+	verifyTrie(f.db, f.hdrA.Root, t)
 }
 
 // move runs a Sync against the given target on the seeded database with a
@@ -256,7 +255,7 @@ func (f *completeFixture) move(t *testing.T, target *types.Header) (error, int32
 		term   = func() { once.Do(func() { close(cancel) }) }
 		reqs   atomic.Int32
 	)
-	syncer := newSyncerV2(f.db, f.scheme)
+	syncer := newSyncerV2(f.db)
 	src := newTestPeerV2("mover", t, term)
 	src.accountTrie = f.trieA.Copy()
 	src.accountValues = f.elemsA
@@ -283,27 +282,21 @@ func (f *completeFixture) move(t *testing.T, target *types.Header) (error, int32
 	return err, reqs.Load()
 }
 
-// assertPersistedRoot checks that the persisted trie is complete for the given
-// root. In the path scheme the account root node at the empty path must hash
-// to it as well, which is what the trie database checks when it adopts the
-// synced state.
+// assertPersistedRoot checks the root at the empty path before walking the
+// persisted trie, matching the check performed when adopting synced state.
 func (f *completeFixture) assertPersistedRoot(t *testing.T, root common.Hash) {
 	t.Helper()
-	if f.scheme == rawdb.PathScheme {
-		if have := crypto.Keccak256Hash(rawdb.ReadAccountTrieNode(f.db, nil)); have != root {
-			t.Fatalf("persisted account root mismatch: have %x, want %x", have, root)
-		}
-	} else if !rawdb.HasLegacyTrieNode(f.db, root) {
-		t.Fatalf("root node %x not persisted", root)
+	if have := crypto.Keccak256Hash(rawdb.ReadAccountTrieNode(f.db, nil)); have != root {
+		t.Fatalf("persisted account root mismatch: have %x, want %x", have, root)
 	}
-	verifyTrie(f.scheme, f.db, root, t)
+	verifyTrie(f.db, root, t)
 }
 
 // trieAccount reads an account leaf out of the persisted account trie at the
 // given root, nil if absent.
 func (f *completeFixture) trieAccount(t *testing.T, root common.Hash, hash common.Hash) *types.StateAccount {
 	t.Helper()
-	tdb := triedb.NewDatabase(rawdb.NewDatabase(f.db), newDbConfig(f.scheme))
+	tdb := triedb.NewDatabase(rawdb.NewDatabase(f.db), newDbConfig())
 	defer tdb.Close()
 
 	tr, err := trie.New(trie.StateTrieID(root), tdb)
@@ -353,7 +346,7 @@ func (f *completeFixture) assertStorage(t *testing.T, stateRoot, storageRoot com
 			t.Fatalf("flat slot %x still present: %x", hash, have)
 		}
 	}
-	tdb := triedb.NewDatabase(rawdb.NewDatabase(f.db), newDbConfig(f.scheme))
+	tdb := triedb.NewDatabase(rawdb.NewDatabase(f.db), newDbConfig())
 	defer tdb.Close()
 
 	tr, err := trie.New(trie.StorageTrieID(stateRoot, f.contractHash, storageRoot), tdb)
@@ -407,12 +400,7 @@ func (f *completeFixture) assertJournal(t *testing.T, pivot *types.Header) {
 // root.
 func TestCompletePhasePivotMove(t *testing.T) {
 	t.Parallel()
-	testCompletePhasePivotMove(t, rawdb.HashScheme)
-	testCompletePhasePivotMove(t, rawdb.PathScheme)
-}
-
-func testCompletePhasePivotMove(t *testing.T, scheme string) {
-	f := newCompleteFixture(t, scheme)
+	f := newCompleteFixture(t)
 	f.seed(t)
 
 	// A -> B: storage mutations, code, new and drained accounts.
@@ -477,15 +465,12 @@ func testCompletePhasePivotMove(t *testing.T, scheme string) {
 	}
 	it.Release()
 
-	// Emptying the storage trie deletes its nodes. Only the path scheme
-	// removes nodes, hash scheme nodes are content addressed and kept.
-	if scheme == rawdb.PathScheme {
-		it := f.db.NewIterator(append(bytes.Clone(rawdb.TrieNodeStoragePrefix), f.contractHash[:]...), nil)
-		if it.Next() {
-			t.Fatalf("stale storage trie node after C: %x", it.Key())
-		}
-		it.Release()
+	// Emptying the storage trie deletes its nodes.
+	it = f.db.NewIterator(append(bytes.Clone(rawdb.TrieNodeStoragePrefix), f.contractHash[:]...), nil)
+	if it.Next() {
+		t.Fatalf("stale storage trie node after C: %x", it.Key())
 	}
+	it.Release()
 
 	if acc := f.flatAccount(t, f.newHash); acc == nil || acc.Balance.Uint64() != 6000 {
 		t.Fatalf("new account after C: %+v", acc)
@@ -496,7 +481,7 @@ func testCompletePhasePivotMove(t *testing.T, scheme string) {
 		t.Fatalf("retry at C: err %v, state requests %d", err, reqs)
 	}
 	// The result is adoptable by the trie database like a freshly generated one.
-	verifyAdoptedSyncedState(scheme, f.db, f.hdrC.Root, f.elemsC, t)
+	verifyAdoptedSyncedState(f.db, f.hdrC.Root, f.elemsC, t)
 }
 
 // TestCompletePhaseRootMismatch moves the pivot of a completed sync to a
@@ -506,12 +491,7 @@ func testCompletePhasePivotMove(t *testing.T, scheme string) {
 // consistent for it.
 func TestCompletePhaseRootMismatch(t *testing.T) {
 	t.Parallel()
-	testCompletePhaseRootMismatch(t, rawdb.HashScheme)
-	testCompletePhaseRootMismatch(t, rawdb.PathScheme)
-}
-
-func testCompletePhaseRootMismatch(t *testing.T, scheme string) {
-	f := newCompleteFixture(t, scheme)
+	f := newCompleteFixture(t)
 	f.seed(t)
 
 	// Corrupt the root of C. The BAL is still valid against the header, so
