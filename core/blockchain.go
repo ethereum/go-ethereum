@@ -344,7 +344,6 @@ type BlockChain struct {
 	jumpDestCache   vm.JumpDestCache                 // Shared JUMPDEST analysis cache for block processing
 	precompileCache *vm.PrecompileCache              // Shared precompile result cache for block processing, nil when disabled
 	txIndexer       *txIndexer                       // Transaction indexer, might be nil if not enabled
-	writer          *chainWriter                     // Background writer of the blocks handed over by InsertBlockWithoutSetHead
 
 	hc               *HeaderChain
 	rmLogsFeed       event.Feed
@@ -359,7 +358,8 @@ type BlockChain struct {
 
 	// This mutex synchronizes chain write operations.
 	// Readers don't need to take it, they can just read the database.
-	chainmu *syncx.ClosableMutex
+	chainmu      *syncx.ClosableMutex
+	pendingWrite atomic.Pointer[pendingBlockWrite] // In-flight write or retained failure, nil after success
 
 	currentBlock      atomic.Pointer[types.Header] // Current head of the chain
 	currentSnapBlock  atomic.Pointer[types.Header] // Current head of snap-sync
@@ -449,13 +449,10 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 		logger:             cfg.VmConfig.Tracer,
 		slowBlockThreshold: cfg.SlowBlockThreshold,
 	}
-	bc.writer = newChainWriter(bc)
 	bc.hc, err = NewHeaderChain(db, chainConfig, engine, bc.insertStopped)
 	if err != nil {
 		return nil, err
 	}
-	bc.hc.pending = bc.writer.header
-	bc.hc.queuedHead = bc.writer.canonicalHash
 	bc.flushInterval.Store(int64(cfg.TrieTimeLimit))
 	bc.validator = NewBlockValidator(chainConfig, bc)
 	bc.prefetcher = newStatePrefetcher(chainConfig, bc.hc)
@@ -1078,9 +1075,6 @@ func (bc *BlockChain) setHeadBeyondRoot(head uint64, time uint64, root common.Ha
 	}
 	defer bc.chainmu.Unlock()
 
-	// The rewind works on what's on disk, so the queued writes land first
-	bc.writer.drain()
-
 	var (
 		// Track the block number of the requested root hash
 		rootNumber uint64 // (no root == always 0)
@@ -1230,7 +1224,6 @@ func (bc *BlockChain) SnapSyncStart() error {
 		return errChainStopped
 	}
 	defer bc.chainmu.Unlock()
-	bc.writer.drain()
 
 	// Snap sync will directly modify the persistent state, making the entire
 	// trie database unusable until the state is fully synced. To prevent any
@@ -1264,7 +1257,6 @@ func (bc *BlockChain) SnapSyncComplete(hash common.Hash, isSnapV2 bool) error {
 		return errChainStopped
 	}
 	defer bc.chainmu.Unlock()
-	bc.writer.drain()
 
 	// Reset the trie database with the fresh snap synced state. Snap/1 needs
 	// a full trie-to-flat regeneration; snap/2 adopts the already-consistent
@@ -1319,7 +1311,6 @@ func (bc *BlockChain) ResetWithGenesisBlock(genesis *types.Block) error {
 		return errChainStopped
 	}
 	defer bc.chainmu.Unlock()
-	bc.writer.drain()
 
 	// Prepare the genesis block and reinitialise the chain
 	batch := bc.db.NewBatch()
@@ -1386,14 +1377,6 @@ func (bc *BlockChain) ExportN(w io.Writer, first uint64, last uint64) error {
 //
 // Note, this function assumes that the `mu` mutex is held!
 func (bc *BlockChain) writeHeadBlock(block *types.Block) {
-	bc.writeHeadMarkers(block)
-
-	// Update all in-memory chain markers in the last step
-	bc.setCurrentHead(block.Header())
-}
-
-// writeHeadMarkers writes the canonical and head markers of the block, along with its tx lookups.
-func (bc *BlockChain) writeHeadMarkers(block *types.Block) {
 	// Add the block to the canonical chain number scheme and mark as the head
 	batch := bc.db.NewBatch()
 	defer batch.Close()
@@ -1408,17 +1391,14 @@ func (bc *BlockChain) writeHeadMarkers(block *types.Block) {
 	if err := batch.Write(); err != nil {
 		log.Crit("Failed to update chain indexes and markers", "err", err)
 	}
-}
+	// Update all in-memory chain markers in the last step
+	bc.hc.SetCurrentHeader(block.Header())
 
-// setCurrentHead moves the in-memory head markers of the chain to the header.
-func (bc *BlockChain) setCurrentHead(head *types.Header) {
-	bc.hc.SetCurrentHeader(head)
+	bc.currentSnapBlock.Store(block.Header())
+	headFastBlockGauge.Update(int64(block.NumberU64()))
 
-	bc.currentSnapBlock.Store(head)
-	headFastBlockGauge.Update(head.Number.Int64())
-
-	bc.currentBlock.Store(head)
-	headBlockGauge.Update(head.Number.Int64())
+	bc.currentBlock.Store(block.Header())
+	headBlockGauge.Update(int64(block.NumberU64()))
 }
 
 // stopWithoutSaving stops the blockchain service. If any imports are currently in progress
@@ -1453,9 +1433,6 @@ func (bc *BlockChain) stopWithoutSaving() {
 	bc.prefetchLock.Lock()
 	bc.prefetchWg.Wait()
 	bc.prefetchLock.Unlock()
-
-	// Nothing can queue a block write anymore, let the queued ones land.
-	bc.writer.close()
 }
 
 // Stop stops the blockchain service. If any imports are currently in progress
@@ -1575,7 +1552,6 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 		return 0, errChainStopped
 	}
 	defer bc.chainmu.Unlock()
-	bc.writer.drain()
 
 	var (
 		stats = struct{ processed, ignored int32 }{}
@@ -1753,25 +1729,6 @@ func (bc *BlockChain) writeKnownBlock(block *types.Block) error {
 	return nil
 }
 
-// writeBlockData writes the block, its receipts and preimages to the database.
-func (bc *BlockChain) writeBlockData(block *types.Block, receipts []*types.Receipt, preimages map[common.Hash][]byte) {
-	// Note all the components of block(hash->number map, header, body, receipts)
-	// should be written atomically. BlockBatch is used for containing all components.
-	batch := bc.db.NewBatch()
-	defer batch.Close()
-
-	start := time.Now()
-	rawdb.WriteBlock(batch, block)
-	rawdb.WriteReceipts(batch, block.Hash(), block.NumberU64(), receipts)
-	rawdb.WritePreimages(batch, preimages)
-	if err := batch.Write(); err != nil {
-		log.Crit("Failed to write block into disk", "err", err)
-	}
-	elapsed := time.Since(start)
-	log.Debug("Committed block data", "size", common.StorageSize(batch.ValueSize()), "elapsed", common.PrettyDuration(elapsed))
-	blockWriteTimer.Update(elapsed)
-}
-
 // writeBlockWithState writes block, metadata and corresponding state data to the
 // database.
 func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.Receipt, statedb *state.StateDB, stats *CommitStats) error {
@@ -1789,12 +1746,27 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 		}()
 	}
 	// Irrelevant of the canonical status, write the block itself to the database.
+	//
+	// Note all the components of block(hash->number map, header, body, receipts)
+	// should be written atomically. BlockBatch is used for containing all components.
 	var (
+		batch      = bc.db.NewBatch()
 		preimages  = statedb.Preimages()
 		blockWrite = make(chan struct{})
 	)
+	defer batch.Close()
+
 	go func() {
-		bc.writeBlockData(block, receipts, preimages)
+		start := time.Now()
+		rawdb.WriteBlock(batch, block)
+		rawdb.WriteReceipts(batch, block.Hash(), block.NumberU64(), receipts)
+		rawdb.WritePreimages(batch, preimages)
+		if err := batch.Write(); err != nil {
+			log.Crit("Failed to write block into disk", "err", err)
+		}
+		elapsed := time.Since(start)
+		log.Debug("Committed block data", "size", common.StorageSize(batch.ValueSize()), "elapsed", common.PrettyDuration(elapsed))
+		blockWriteTimer.Update(elapsed)
 		close(blockWrite)
 	}()
 	defer func() { <-blockWrite }()
@@ -1952,24 +1924,43 @@ func (bc *BlockChain) InsertChain(chain types.Blocks) (int, error) {
 		return 0, errChainStopped
 	}
 	defer bc.chainmu.Unlock()
-	bc.writer.drain()
 
-	_, n, err := bc.insertChain(context.Background(), chain, true, false, false) // No witness collection for mass inserts (would get super large)
-	return n, err
+	result, err := bc.insertChain(context.Background(), chain, insertOptions{setHead: true})
+	return result.index, err
 }
 
-// insertChain is the internal implementation of InsertChain, which assumes that
-// 1) chains are contiguous, and 2) The chain mutex is held.
+// insertOptions controls how insertChain imports a contiguous chain of blocks.
+type insertOptions struct {
+	// setHead allows the import to advance or reorganize the canonical chain.
+	setHead bool
+
+	// makeWitness requests an execution witness for a single block.
+	// It is ignored when importing multiple blocks.
+	makeWitness bool
+
+	// deferWrite asks insertChain to return the validated block and state
+	// for the caller to write.
+	deferWrite bool
+}
+
+// insertResult records the outcome of a chain import.
+type insertResult struct {
+	index   int                // Current block index, or len(chain) when the iterator is exhausted.
+	witness *stateless.Witness // Execution witness, if generated.
+	write   blockWrite         // Non-nil if the caller must complete the write by itself.
+}
+
+// insertChain imports a contiguous chain with chainmu held.
 //
-// This method is split out so that import batches that require re-injecting
-// historical blocks can do so without releasing the lock, which could lead to
-// racey behaviour. If a sidechain import is in progress, and the historic state
-// is imported, but then new canon-head is added before the actual sidechain
-// completes, then the historic state could be pruned again
-func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHead bool, makeWitness bool, deferWrite bool) (*stateless.Witness, int, error) {
+// If deferWrite is set, the caller must complete any non-nil write before
+// releasing chainmu.
+//
+// Keep the lock across recursive imports so that advancing the canonical
+// head cannot prune newly recovered state midway through a sidechain import.
+func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, opts insertOptions) (insertResult, error) {
 	// If the chain is terminating, don't even bother starting up.
 	if bc.insertStopped() {
-		return nil, 0, nil
+		return insertResult{}, nil
 	}
 
 	if atomic.AddInt32(&bc.blockProcCounter, 1) == 1 {
@@ -1985,6 +1976,7 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 	SenderCacher().RecoverFromBlocks(types.MakeSigner(bc.chainConfig, chain[0].Number(), chain[0].Time()), chain)
 
 	var (
+		result    insertResult
 		stats     = insertStats{startTime: mclock.Now()}
 		lastCanon *types.Block
 	)
@@ -2005,13 +1997,6 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 	// Peek the error for the first block to decide the directing import logic
 	it := newInsertIterator(chain, results, bc.validator)
 	block, err := it.next()
-
-	// A known block may be set as the head below, and a pruned ancestor gets
-	// executed again. Both have to wait for the queued block writes.
-	if deferWrite && (errors.Is(err, ErrKnownBlock) || errors.Is(err, consensus.ErrPrunedAncestor)) {
-		bc.writer.drain()
-		deferWrite = false
-	}
 
 	// Left-trim all the known blocks that don't need to build snapshot
 	if bc.skipBlock(err, it) {
@@ -2041,7 +2026,7 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 		for block != nil && bc.skipBlock(err, it) {
 			log.Debug("Writing previously known block", "number", block.Number(), "hash", block.Hash())
 			if err := bc.writeKnownBlock(block); err != nil {
-				return nil, it.index, err
+				return insertResult{index: it.index}, err
 			}
 			lastCanon = block
 
@@ -2052,26 +2037,24 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 	switch {
 	// First block is pruned
 	case errors.Is(err, consensus.ErrPrunedAncestor):
-		if setHead {
+		if opts.setHead {
 			// First block is pruned, insert as sidechain and reorg only if TD grows enough
 			log.Debug("Pruned ancestor, inserting as sidechain", "number", block.Number(), "hash", block.Hash())
-			return bc.insertSideChain(ctx, block, it, makeWitness)
-		} else {
-			// We're post-merge and the parent is pruned, try to recover the parent state
-			log.Debug("Pruned ancestor", "number", block.Number(), "hash", block.Hash())
-			_, err := bc.recoverAncestors(ctx, block, makeWitness)
-			return nil, it.index, err
+			return bc.insertSideChain(ctx, block, it, opts.makeWitness)
 		}
+		// Post-merge, recover the parent state without changing the head.
+		log.Debug("Pruned ancestor", "number", block.Number(), "hash", block.Hash())
+		_, err := bc.recoverAncestors(ctx, block, opts.makeWitness)
+		return insertResult{index: it.index}, err
+
 	// Some other error(except ErrKnownBlock) occurred, abort.
 	// ErrKnownBlock is allowed here since some known blocks
 	// still need re-execution to generate snapshots that are missing
 	case err != nil && !errors.Is(err, ErrKnownBlock):
 		stats.ignored += len(it.chain)
 		bc.reportBadBlock(block, nil, err)
-		return nil, it.index, err
+		return insertResult{index: it.index}, err
 	}
-	// Track the singleton witness from this chain insertion (if any)
-	var witness *stateless.Witness
 
 	for ; block != nil && err == nil || errors.Is(err, ErrKnownBlock); block, err = it.next() {
 		// If the chain is terminating, stop processing blocks
@@ -2109,7 +2092,7 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 					"hash", block.Hash(), "number", block.NumberU64())
 			}
 			if err := bc.writeKnownBlock(block); err != nil {
-				return nil, it.index, err
+				return insertResult{index: it.index}, err
 			}
 			stats.processed++
 			if bc.logger != nil && bc.logger.OnSkippedBlock != nil {
@@ -2129,33 +2112,28 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 		if parent == nil {
 			parent = bc.GetHeader(block.ParentHash(), block.NumberU64()-1)
 		}
-		// The traced section of block import.
-		start := time.Now()
-		config := ExecuteConfig{
-			WriteState:              true,
-			WriteHead:               setHead,
-			EnableTracer:            true,
-			MakeWitness:             makeWitness && len(chain) == 1,
-			StatelessSelfValidation: bc.cfg.StatelessSelfValidation,
-			EnableWitnessStats:      bc.cfg.EnableWitnessStats,
-			deferWrite:              deferWrite && len(chain) == 1,
-		}
+
+		var (
+			start  = time.Now()
+			config = ExecuteConfig{
+				WriteState:              true,
+				WriteHead:               opts.setHead,
+				EnableTracer:            true,
+				MakeWitness:             opts.makeWitness && len(chain) == 1,
+				StatelessSelfValidation: bc.cfg.StatelessSelfValidation,
+				EnableWitnessStats:      bc.cfg.EnableWitnessStats,
+				DeferWrite:              opts.deferWrite,
+			}
+		)
 		res, err := bc.ProcessBlock(ctx, parent.Root, block, config)
 		if err != nil {
-			return nil, it.index, err
-		}
-		// ProcessBlock has let go of the state, so the write can be handed over
-		if res.write != nil {
-			queued := time.Now()
-			bc.writer.queue(res.write)
-
-			// Waiting for room in the queue is part of the block's commit time
-			wait := time.Since(queued)
-			res.stats.Commit.Wait += wait
-			res.stats.TotalTime += wait
-			res.stats.MgasPerSecond = float64(res.usedGas) * 1000 / float64(res.stats.TotalTime)
+			return insertResult{index: it.index}, err
 		}
 		res.stats.reportMetrics()
+		if res.write == nil {
+			// The background writer reports its own commit timings.
+			res.stats.Commit.reportMetrics()
+		}
 
 		// Log slow block only if a single block is inserted (usually after the
 		// initial sync) to not overwhelm the users.
@@ -2166,23 +2144,24 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 		// Report the import stats before returning the various results
 		stats.processed++
 		stats.usedGas += res.usedGas
-		witness = res.witness
 
 		var snapDiffItems, snapBufItems common.StorageSize
 		if bc.snaps != nil {
 			snapDiffItems, snapBufItems = bc.snaps.Size()
 		}
 		trieDiffNodes, trieBufNodes, _ := bc.triedb.Size()
-		stats.report(chain, it.index, snapDiffItems, snapBufItems, trieDiffNodes, trieBufNodes, setHead)
+		stats.report(chain, it.index, snapDiffItems, snapBufItems, trieDiffNodes, trieBufNodes, opts.setHead)
 
 		// Print confirmation that a future fork is scheduled, but not yet active.
 		bc.logForkReadiness(block)
 
-		if !setHead {
-			// After merge we expect few side chains. Simply count
-			// all blocks the CL gives us for GC processing time
-			bc.gcproc += res.procTime
-			return witness, it.index, nil // Direct block insertion of a single block
+		result = insertResult{
+			index:   it.index,
+			witness: res.witness,
+			write:   res.write,
+		}
+		if !opts.setHead {
+			return result, nil
 		}
 		switch res.status {
 		case CanonStatTy:
@@ -2192,9 +2171,6 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 				"root", block.Root())
 
 			lastCanon = block
-
-			// Only count canonical blocks for GC processing time
-			bc.gcproc += res.procTime
 
 		case SideStatTy:
 			log.Debug("Inserted forked block", "number", block.Number(), "hash", block.Hash(),
@@ -2213,18 +2189,18 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 	}
 
 	stats.ignored += it.remaining()
-	return witness, it.index, err
+	result.index = it.index
+	return result, err
 }
 
 // blockProcessingResult is a summary of block processing
 // used for updating the stats.
 type blockProcessingResult struct {
-	usedGas  uint64
-	procTime time.Duration
-	status   WriteStatus
-	witness  *stateless.Witness
-	stats    *ExecuteStats
-	write    *writeJob // write for the caller to hand to the chain writer, if deferred
+	usedGas uint64
+	status  WriteStatus
+	witness *stateless.Witness
+	stats   *ExecuteStats
+	write   blockWrite // Non-nil only when the caller must complete the write.
 }
 
 func (bpr *blockProcessingResult) Witness() *stateless.Witness {
@@ -2237,6 +2213,10 @@ func (bpr *blockProcessingResult) Stats() *ExecuteStats {
 
 // ExecuteConfig defines optional behaviors during execution.
 type ExecuteConfig struct {
+	// DeferWrite tells ProcessBlock to skip the block and state write and
+	// defer that to the caller.
+	DeferWrite bool
+
 	// WriteState controls whether the computed state changes are persisted to
 	// the underlying storage. If false, execution is performed in-memory only.
 	WriteState bool
@@ -2260,10 +2240,6 @@ type ExecuteConfig struct {
 	// EnableWitnessStats indicates whether to enable collection of witness trie
 	// access statistics
 	EnableWitnessStats bool
-
-	// deferWrite leaves the write of the block and its state to the chain
-	// writer. It goes with WriteState and without WriteHead.
-	deferWrite bool
 }
 
 // overrideTracerActivation returns the EVM configuration to execute a block with,
@@ -2401,8 +2377,8 @@ func (bc *BlockChain) trackPrefetch() bool {
 	return true
 }
 
-// ProcessBlock executes and validates the given block. If there was no error
-// it writes the block and associated state to database.
+// ProcessBlock executes and validates the block. ExecuteConfig controls
+// whether the block and its state are written, deferred or discarded.
 func (bc *BlockChain) ProcessBlock(ctx context.Context, parentRoot common.Hash, block *types.Block, config ExecuteConfig) (result *blockProcessingResult, blockEndErr error) {
 	var (
 		err       error
@@ -2416,11 +2392,6 @@ func (bc *BlockChain) ProcessBlock(ctx context.Context, parentRoot common.Hash, 
 
 	// Resolve the EVM config for this execution before any component consults it.
 	vmConfig := bc.overrideTracerActivation(config.EnableTracer)
-
-	// The chain writer may still be committing the parent state. Reading it
-	// would wait for the flattening too, so wait for that here and count it
-	// as commit time.
-	commitWait := bc.writer.waitFlattened(parentRoot)
 
 	// Set up the state reader feeding execution, along with a cleanup to run once
 	// processing is complete (stop the prefetcher, upload reader statistics).
@@ -2470,7 +2441,6 @@ func (bc *BlockChain) ProcessBlock(ctx context.Context, parentRoot common.Hash, 
 
 	// Process block using the parent state as reference point
 	stats := new(ExecuteStats)
-	stats.Commit.Wait = commitWait
 	pctx, _, spanEnd := telemetry.StartSpan(ctx, "bc.processor.Process")
 	res, err := bc.processor.Process(pctx, block, statedb, bc.jumpDestCache, bc.precompileCache, vmConfig, &execIndex, &stats.Process)
 	spanEnd(&err)
@@ -2526,22 +2496,31 @@ func (bc *BlockChain) ProcessBlock(ctx context.Context, parentRoot common.Hash, 
 		block = block.WithAccessListUnsafe(enc)
 	}
 
-	// Write the block to the chain and get the status.
 	var (
 		status WriteStatus
-		write  *writeJob
+		write  blockWrite
 	)
-	if config.WriteState && config.deferWrite {
-		// The verdict doesn't depend on the write, so leave it to the chain writer
-		write, err = bc.newWriteJob(block, res.Receipts, statedb, parentRoot)
-		if err != nil {
-			return nil, err
+	if config.DeferWrite {
+		// Surface any state read error before returning a successful validation.
+		if err := statedb.Error(); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrDeferredBlockWrite, err)
 		}
-		stats.writeDeferred = true
+		receipts := res.Receipts
+
+		write = func() error {
+			var commit CommitStats
+			defer commit.reportMetrics()
+
+			if err := bc.writeBlockWithState(block, receipts, statedb, &commit); err != nil {
+				return err
+			}
+			// Hash-based trie GC can flush and reset gcproc during the write.
+			bc.gcproc += proctime
+			return nil
+		}
 	} else if config.WriteState {
 		_, _, spanEnd = telemetry.StartSpan(ctx, "bc.writeState")
 		if !config.WriteHead {
-			// Don't set the head, only insert the block
 			err = bc.writeBlockWithState(block, res.Receipts, statedb, &stats.Commit)
 		} else {
 			status, err = bc.writeBlockAndSetHead(block, res.Receipts, res.Logs, statedb, false, &stats.Commit)
@@ -2549,6 +2528,10 @@ func (bc *BlockChain) ProcessBlock(ctx context.Context, parentRoot common.Hash, 
 		spanEnd(&err)
 		if err != nil {
 			return nil, err
+		}
+		// Count every payload, but only canonical blocks during chain import.
+		if !config.WriteHead || status == CanonStatTy {
+			bc.gcproc += proctime
 		}
 	}
 	elapsed := time.Since(startTime) + 1 // prevent zero division
@@ -2559,12 +2542,11 @@ func (bc *BlockChain) ProcessBlock(ctx context.Context, parentRoot common.Hash, 
 	}
 
 	return &blockProcessingResult{
-		usedGas:  res.GasUsed,
-		procTime: proctime,
-		status:   status,
-		witness:  witness,
-		stats:    stats,
-		write:    write,
+		usedGas: res.GasUsed,
+		status:  status,
+		witness: witness,
+		stats:   stats,
+		write:   write,
 	}, nil
 }
 
@@ -2575,7 +2557,7 @@ func (bc *BlockChain) ProcessBlock(ctx context.Context, parentRoot common.Hash, 
 // The method writes all (header-and-body-valid) blocks to disk, then tries to
 // switch over to the new chain if the TD exceeded the current chain.
 // insertSideChain is only used pre-merge.
-func (bc *BlockChain) insertSideChain(ctx context.Context, block *types.Block, it *insertIterator, makeWitness bool) (*stateless.Witness, int, error) {
+func (bc *BlockChain) insertSideChain(ctx context.Context, block *types.Block, it *insertIterator, makeWitness bool) (insertResult, error) {
 	var current = bc.CurrentBlock()
 
 	// The first sidechain block error is already verified to be ErrPrunedAncestor.
@@ -2604,13 +2586,13 @@ func (bc *BlockChain) insertSideChain(ctx context.Context, block *types.Block, i
 				// If someone legitimately side-mines blocks, they would still be imported as usual. However,
 				// we cannot risk writing unverified blocks to disk when they obviously target the pruning
 				// mechanism.
-				return nil, it.index, errors.New("sidechain ghost-state attack")
+				return insertResult{index: it.index}, errors.New("sidechain ghost-state attack")
 			}
 		}
 		if !bc.HasBlock(block.Hash(), block.NumberU64()) {
 			start := time.Now()
 			if err := bc.writeBlockWithoutState(block); err != nil {
-				return nil, it.index, err
+				return insertResult{index: it.index}, err
 			}
 			log.Debug("Injected sidechain block", "number", block.Number(), "hash", block.Hash(),
 				"diff", block.Difficulty(), "elapsed", common.PrettyDuration(time.Since(start)),
@@ -2627,7 +2609,7 @@ func (bc *BlockChain) insertSideChain(ctx context.Context, block *types.Block, i
 	for parent != nil && !bc.HasState(parent.Root) {
 		if bc.StateRecoverable(parent.Root) {
 			if err := bc.triedb.Recover(parent.Root); err != nil {
-				return nil, 0, err
+				return insertResult{}, err
 			}
 			break
 		}
@@ -2637,7 +2619,7 @@ func (bc *BlockChain) insertSideChain(ctx context.Context, block *types.Block, i
 		parent = bc.GetHeader(parent.ParentHash, parent.Number.Uint64()-1)
 	}
 	if parent == nil {
-		return nil, it.index, errors.New("missing parent")
+		return insertResult{index: it.index}, errors.New("missing parent")
 	}
 	// Import all the pruned blocks to make the state available
 	var (
@@ -2656,23 +2638,26 @@ func (bc *BlockChain) insertSideChain(ctx context.Context, block *types.Block, i
 		// memory here.
 		if len(blocks) >= 2048 || memory > 64*1024*1024 {
 			log.Info("Importing heavy sidechain segment", "blocks", len(blocks), "start", blocks[0].NumberU64(), "end", block.NumberU64())
-			if _, _, err := bc.insertChain(ctx, blocks, true, false, false); err != nil {
-				return nil, 0, err
+			if _, err := bc.insertChain(ctx, blocks, insertOptions{setHead: true}); err != nil {
+				return insertResult{}, err
 			}
 			blocks, memory = blocks[:0], 0
 
 			// If the chain is terminating, stop processing blocks
 			if bc.insertStopped() {
 				log.Debug("Abort during blocks processing")
-				return nil, 0, nil
+				return insertResult{}, nil
 			}
 		}
 	}
 	if len(blocks) > 0 {
 		log.Info("Importing sidechain segment", "start", blocks[0].NumberU64(), "end", blocks[len(blocks)-1].NumberU64())
-		return bc.insertChain(ctx, blocks, true, makeWitness, false)
+		return bc.insertChain(ctx, blocks, insertOptions{
+			setHead:     true,
+			makeWitness: makeWitness,
+		})
 	}
-	return nil, 0, nil
+	return insertResult{}, nil
 }
 
 // recoverAncestors finds the closest ancestor with available state and re-execute
@@ -2719,7 +2704,8 @@ func (bc *BlockChain) recoverAncestors(ctx context.Context, block *types.Block, 
 		} else {
 			b = bc.GetBlock(hashes[i], numbers[i])
 		}
-		if _, _, err := bc.insertChain(ctx, types.Blocks{b}, false, makeWitness && i == 0, false); err != nil {
+		opts := insertOptions{makeWitness: makeWitness && i == 0}
+		if _, err := bc.insertChain(ctx, types.Blocks{b}, opts); err != nil {
 			return b.ParentHash(), err
 		}
 	}
@@ -2946,11 +2932,8 @@ func (bc *BlockChain) reorg(oldHead *types.Header, newHead *types.Header) error 
 	return nil
 }
 
-// InsertBlockWithoutSetHead executes the block, runs the necessary verification
-// upon it and then persist the block and the associate state into the database.
-// The key difference between the InsertChain is it won't do the canonical chain
-// updating. It relies on the additional SetCanonical call to finalize the entire
-// procedure.
+// InsertBlockWithoutSetHead validates and writes a block and its state
+// synchronously. Call SetCanonical separately to update the head.
 func (bc *BlockChain) InsertBlockWithoutSetHead(ctx context.Context, block *types.Block, makeWitness bool) (witness *stateless.Witness, err error) {
 	_, _, spanEnd := telemetry.StartSpan(ctx, "core.blockchain.InsertBlockWithoutSetHead")
 	defer spanEnd(&err)
@@ -2959,16 +2942,8 @@ func (bc *BlockChain) InsertBlockWithoutSetHead(ctx context.Context, block *type
 	}
 	defer bc.chainmu.Unlock()
 
-	// Hand the write to the chain writer once the block is validated, when the
-	// scheme allows it and the block builds on the last one handed over. The
-	// flattening of a block on another branch could drop layers the writer
-	// still counts as present. A synchronous write waits for the queued ones first.
-	deferWrite := !makeWitness && bc.canDeferWrite(block) && bc.writer.extends(block)
-	if !deferWrite {
-		bc.writer.drain()
-	}
-	witness, _, err = bc.insertChain(ctx, types.Blocks{block}, false, makeWitness, deferWrite)
-	return
+	result, err := bc.insertChain(ctx, types.Blocks{block}, insertOptions{makeWitness: makeWitness})
+	return result.witness, err
 }
 
 // SetCanonical rewinds the chain to set the new head block as the specified
@@ -2980,9 +2955,10 @@ func (bc *BlockChain) SetCanonical(head *types.Block) (common.Hash, error) {
 	}
 	defer bc.chainmu.Unlock()
 
-	// Let the queued block writes and head updates land, the checks below
-	// read what's on disk.
-	bc.writer.drain()
+	// Acquiring chainmu waits for the writer. Only a failed write can remain.
+	if failed := bc.pendingWrite.Load(); failed != nil && failed.hash == head.Hash() {
+		return common.Hash{}, failed.err
+	}
 
 	// Re-execute the reorged chain in case the head state is missing.
 	if !bc.HasState(head.Root()) {
@@ -2998,18 +2974,8 @@ func (bc *BlockChain) SetCanonical(head *types.Block) (common.Hash, error) {
 			return common.Hash{}, err
 		}
 	}
-	bc.updateHead(head, start)
-	return head.Hash(), nil
-}
-
-// updateHead writes the head markers of the block and sends the chain events for it.
-func (bc *BlockChain) updateHead(head *types.Block, start time.Time) {
 	bc.writeHeadBlock(head)
-	bc.sendHeadEvents(head, start)
-}
 
-// sendHeadEvents sends the chain events for a new head block and logs it.
-func (bc *BlockChain) sendHeadEvents(head *types.Block, start time.Time) {
 	// Emit events
 	receipts, logs := bc.collectReceiptsAndLogs(head, false)
 
@@ -3034,6 +3000,7 @@ func (bc *BlockChain) sendHeadEvents(head *types.Block, start time.Time) {
 		context = append(context, []interface{}{"age", common.PrettyAge(timestamp)}...)
 	}
 	log.Info("Chain head was updated", context...)
+	return head.Hash(), nil
 }
 
 // skipBlock returns 'true', if the block being imported can be skipped over, meaning
@@ -3154,7 +3121,6 @@ func (bc *BlockChain) InsertHeaderChain(chain []*types.Header) (int, error) {
 		return 0, errChainStopped
 	}
 	defer bc.chainmu.Unlock()
-	bc.writer.drain()
 
 	_, err := bc.hc.InsertHeaderChain(chain, start)
 	return 0, err
@@ -3177,7 +3143,6 @@ func (bc *BlockChain) InsertHeadersBeforeCutoff(headers []*types.Header) (int, e
 		return 0, errChainStopped
 	}
 	defer bc.chainmu.Unlock()
-	bc.writer.drain()
 
 	// Initialize the ancient store with genesis block if it's empty.
 	var (

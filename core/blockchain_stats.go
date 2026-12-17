@@ -55,8 +55,6 @@ type ExecuteStats struct {
 	// Cache hit rates
 	StateReadCacheStats     state.ReaderStats
 	StatePrefetchCacheStats state.ReaderStats
-
-	writeDeferred bool // The chain writer commits the state and reports the commit times
 }
 
 // ProcessStats contains the statistics recorded by the Processor. The times are
@@ -131,12 +129,22 @@ type CommitStats struct {
 	AccountCommits time.Duration // Time spent on the account trie commit
 	StorageCommits time.Duration // Time spent on the storage trie commit
 	DatabaseCommit time.Duration // Time spent on database commit
-	Wait           time.Duration // Time spent waiting for the chain writer, for the parent state or room in its queue
 }
 
-// reportMetrics uploads execution statistics to the metrics system.
+// reportMetrics records the time spent writing the block and its state.
+func (s *CommitStats) reportMetrics() {
+	accountCommitTimer.Update(s.AccountCommits)
+	storageCommitTimer.Update(s.StorageCommits)
+	triedbCommitTimer.Update(s.DatabaseCommit)
+	blockCommitTimer.Update(s.Total)
+}
+
+// reportMetrics records execution statistics. The writer reports commit timings separately.
 func (s *ExecuteStats) reportMetrics() {
-	p, v, c := &s.Process, &s.Validate, &s.Commit
+	var (
+		p = &s.Process
+		v = &s.Validate
+	)
 	if p.AccountLoaded != 0 {
 		accountReadTimer.Update(p.AccountReads)
 		accountReadSingleTimer.Update(p.AccountReads / time.Duration(p.AccountLoaded))
@@ -154,13 +162,6 @@ func (s *ExecuteStats) reportMetrics() {
 	storageUpdateTimer.Update(v.StorageUpdates) // Storage updates are complete(in validation)
 	accountHashTimer.Update(v.AccountHashes)    // Account hashes are complete(in validation)
 
-	// A deferred write reports its commit times from the chain writer
-	if !s.writeDeferred {
-		accountCommitTimer.Update(c.AccountCommits) // Account commits are complete, we can mark them
-		storageCommitTimer.Update(c.StorageCommits) // Storage commits are complete, we can mark them
-		triedbCommitTimer.Update(c.DatabaseCommit)  // Trie database commits are complete, we can mark them
-	}
-
 	blockExecutionTimer.Update(p.Execution)             // The critical-path time of the processing
 	blockValidationTimer.Update(v.Validation)           // The critical-path time of the validation
 	blockCrossValidationTimer.Update(s.CrossValidation) // The time spent on stateless cross validation
@@ -168,7 +169,6 @@ func (s *ExecuteStats) reportMetrics() {
 	blockInsertTimer.Update(s.TotalTime)                    // The total time spent on block execution
 	blockProcessTimer.Update(p.Total)                       // The wall-clock time of the processing phase
 	blockValidateTimer.Update(v.Total)                      // The wall-clock time of the validation phase
-	blockCommitTimer.Update(c.Total + c.Wait)               // The wall-clock time of the write phase and the wait for the parent
 	chainMgaspsMeter.Update(time.Duration(s.MgasPerSecond)) // TODO(rjl493456442) generalize the ResettingTimer
 
 	// Cache hit rates
@@ -299,14 +299,14 @@ func (s *ExecuteStats) logSlow(block *types.Block, slowBlockThreshold time.Durat
 			ExecutionMs: durationToMs(s.Process.Execution),
 			StateReadMs: durationToMs(s.Process.stateReads()),
 			StateHashMs: durationToMs(s.Validate.stateHashes()),
-			CommitMs:    durationToMs(max(s.Commit.AccountCommits, s.Commit.StorageCommits) + s.Commit.DatabaseCommit + s.Commit.Wait),
+			CommitMs:    durationToMs(max(s.Commit.AccountCommits, s.Commit.StorageCommits) + s.Commit.DatabaseCommit),
 			TotalMs:     durationToMs(s.TotalTime),
 		},
 		Phases: slowBlockPhases{
 			PrepareMs:  durationToMs(s.Prepare),
 			ProcessMs:  durationToMs(s.Process.Total),
 			ValidateMs: durationToMs(s.Validate.Total),
-			CommitMs:   durationToMs(s.Commit.Total + s.Commit.Wait),
+			CommitMs:   durationToMs(s.Commit.Total),
 		},
 		Throughput: slowBlockThru{
 			MgasPerSec: s.MgasPerSecond,

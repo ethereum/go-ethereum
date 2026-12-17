@@ -35,6 +35,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/stateless"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/txpool/blobpool"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -312,10 +313,12 @@ func (api *ConsensusAPI) forkchoiceUpdated(ctx context.Context, update engine.Fo
 	// Stash away the last update to warn the user if the beacon client goes offline
 	api.lastForkchoiceUpdate.Store(time.Now().Unix())
 
-	// Check whether we have the block yet in our database or not. If not, we'll
-	// need to either trigger a sync, or to reject this forkchoice update for a
-	// reason.
+	// Wait for a validated payload to finish writing before treating an
+	// unknown head as a sync target.
 	chain := api.eth.BlockChain()
+	if err := chain.WaitBlockWrite(ctx, update.HeadBlockHash); err != nil {
+		return engine.ForkChoiceResponse{}, engine.GenericServerError.With(err)
+	}
 	block := chain.GetBlockByHash(update.HeadBlockHash)
 	if block == nil {
 		// If this block was previously invalidated, keep rejecting it here too
@@ -407,31 +410,45 @@ func (api *ConsensusAPI) forkchoiceUpdated(ctx context.Context, update engine.Fo
 			return valid(nil), nil
 		}
 	}
+
 	// Check finalized and safe against the requested head before applying the update.
+	if err := chain.WaitBlockWrite(ctx, update.FinalizedBlockHash); err != nil {
+		return engine.ForkChoiceResponse{}, engine.GenericServerError.With(err)
+	}
 	finalBlock, err := checkForkchoiceBlock(chain, block, update.FinalizedBlockHash, "final")
 	if err != nil {
 		return engine.STATUS_INVALID, err
+	}
+
+	if err := chain.WaitBlockWrite(ctx, update.SafeBlockHash); err != nil {
+		return engine.ForkChoiceResponse{}, engine.GenericServerError.With(err)
 	}
 	safeBlock, err := checkForkchoiceBlock(chain, block, update.SafeBlockHash, "safe")
 	if err != nil {
 		return engine.STATUS_INVALID, err
 	}
-	// The head update is queued behind the block write if it can be, otherwise
-	// the chain moves to the head right away.
-	if moveHead && !chain.QueueHead(block) {
-		if latestValid, err := chain.SetCanonical(block); err != nil {
+
+	if moveHead {
+		latestValid, err := chain.SetCanonical(block)
+		if errors.Is(err, core.ErrDeferredBlockWrite) {
+			return engine.ForkChoiceResponse{}, engine.GenericServerError.With(err)
+		}
+		if err != nil {
 			log.Error("Error setting canonical", "number", block.NumberU64(), "hash", update.HeadBlockHash, "error", err)
-			return engine.ForkChoiceResponse{PayloadStatus: engine.PayloadStatusV1{Status: engine.INVALID, LatestValidHash: &latestValid}}, err
+			return engine.ForkChoiceResponse{
+				PayloadStatus: engine.PayloadStatusV1{
+					Status:          engine.INVALID,
+					LatestValidHash: &latestValid,
+				},
+			}, err
 		}
 	}
 	api.eth.SetSynced()
 
 	if finalBlock != nil {
-		api.waitWritten(finalBlock)
 		chain.SetFinalized(finalBlock.Header())
 	}
 	if safeBlock != nil {
-		api.waitWritten(safeBlock)
 		chain.SetSafe(safeBlock.Header())
 	}
 	// If payload generation was requested, create a new block to be potentially
@@ -503,14 +520,6 @@ func blockOnChain(chain *core.BlockChain, head, block *types.Block) bool {
 	maxNonCanonical := distance
 	hash, _ := chain.GetAncestor(head.ParentHash(), parentNumber, distance, &maxNonCanonical)
 	return hash == block.Hash()
-}
-
-// waitWritten waits for the queued writes if the block's canonical marker isn't
-// on disk yet, so the finalized and safe blocks never point past them.
-func (api *ConsensusAPI) waitWritten(block *types.Block) {
-	if rawdb.ReadCanonicalHash(api.eth.ChainDb(), block.NumberU64()) != block.Hash() {
-		api.eth.BlockChain().WaitWrites()
-	}
 }
 
 // ExchangeTransitionConfigurationV1 checks the given configuration against
@@ -1012,19 +1021,6 @@ func (api *ConsensusAPI) payloadToBlock(params engine.ExecutableData, versionedH
 }
 
 func (api *ConsensusAPI) newPayload(ctx context.Context, params engine.ExecutableData, versionedHashes []common.Hash, beaconRoot *common.Hash, requests [][]byte, witness bool) (result engine.PayloadStatusV1, err error) {
-	// The locking here is, strictly, not required. Without these locks, this can happen:
-	//
-	// 1. NewPayload( execdata-N ) is invoked from the CL. It goes all the way down to
-	//      api.eth.BlockChain().InsertBlockWithoutSetHead, where it is blocked on
-	//      e.g database compaction.
-	// 2. The call times out on the CL layer, which issues another NewPayload (execdata-N) call.
-	//    Similarly, this also get stuck on the same place. Importantly, since the
-	//    first call has not gone through, the early checks for "do we already have this block"
-	//    will all return false.
-	// 3. When the db compaction ends, then N calls inserting the same payload are processed
-	//    sequentially.
-	// Hence, we use a lock here, to be sure that the previous call has finished before we
-	// check whether we already have the block locally.
 	var attrs = []telemetry.Attribute{
 		telemetry.Int64Attribute("block.number", int64(params.Number)),
 		telemetry.StringAttribute("block.hash", params.BlockHash.Hex()),
@@ -1032,6 +1028,8 @@ func (api *ConsensusAPI) newPayload(ctx context.Context, params engine.Executabl
 	}
 	ctx, _, spanEnd := telemetry.StartSpan(ctx, "engine.newPayload", attrs...)
 	defer spanEnd(&err)
+
+	// Serialize payloads so a retry sees the previous import or its pending write.
 	api.newPayloadLock.Lock()
 	defer api.newPayloadLock.Unlock()
 
@@ -1079,9 +1077,12 @@ func (api *ConsensusAPI) newPayload(ctx context.Context, params engine.Executabl
 	// Stash away the last update to warn the user if the beacon client goes offline
 	api.lastNewPayloadUpdate.Store(time.Now().Unix())
 
-	// If we already have the block locally, ignore the entire execution and just
-	// return a fake success.
-	if block := api.eth.BlockChain().GetBlockByHash(params.BlockHash); block != nil {
+	// On a retry, the block body may be visible before its state is committed.
+	chain := api.eth.BlockChain()
+	if err := chain.WaitBlockWrite(ctx, block.Hash()); err != nil {
+		return engine.PayloadStatusV1{}, engine.GenericServerError.With(err)
+	}
+	if block := chain.GetBlockByHash(params.BlockHash); block != nil {
 		log.Warn("Ignoring already known beacon payload", "number", params.Number, "hash", params.BlockHash, "age", common.PrettyAge(time.Unix(int64(block.Time()), 0)))
 		hash := block.Hash()
 		return engine.PayloadStatusV1{Status: engine.VALID, LatestValidHash: &hash}, nil
@@ -1090,13 +1091,13 @@ func (api *ConsensusAPI) newPayload(ctx context.Context, params engine.Executabl
 	if res := api.checkInvalidAncestor(block.Hash(), block.Hash()); res != nil {
 		return *res, nil
 	}
-	// If the parent is missing, we - in theory - could trigger a sync, but that
-	// would also entail a reorg. That is problematic if multiple sibling blocks
-	// are being fed to us, and even more so, if some semi-distant uncle shortens
-	// our live chain. As such, payload execution will not permit reorgs and thus
-	// will not trigger a sync cycle. That is fine though, if we get a fork choice
-	// update after legit payload executions.
-	parent := api.eth.BlockChain().GetBlock(block.ParentHash(), block.NumberU64()-1)
+
+	// Wait for the parent before deciding whether to delay this payload.
+	// Leave any sync that might reorg the chain to forkchoiceUpdated.
+	if err := chain.WaitBlockWrite(ctx, block.ParentHash()); err != nil {
+		return engine.PayloadStatusV1{}, engine.GenericServerError.With(fmt.Errorf("waiting for parent of block %s: %w", block.Hash(), err))
+	}
+	parent := chain.GetBlock(block.ParentHash(), block.NumberU64()-1)
 	if parent == nil {
 		return api.delayPayloadImport(block), nil
 	}
@@ -1115,15 +1116,28 @@ func (api *ConsensusAPI) newPayload(ctx context.Context, params engine.Executabl
 			return api.delayPayloadImport(block), nil
 		}
 	}
-	if !api.eth.BlockChain().HasBlockAndState(block.ParentHash(), block.NumberU64()-1) {
+	if !chain.HasBlockAndState(block.ParentHash(), block.NumberU64()-1) {
 		api.remoteBlocks.put(block.Hash(), block.Header())
 		log.Warn("State not available, ignoring new payload")
 		return engine.PayloadStatusV1{Status: engine.ACCEPTED}, nil
 	}
 	log.Trace("Inserting block without sethead", "hash", block.Hash(), "number", block.Number())
-	start := time.Now()
-	proofs, err := api.eth.BlockChain().InsertBlockWithoutSetHead(ctx, block, witness)
+
+	var (
+		start  = time.Now()
+		proofs *stateless.Witness
+	)
+	if witness {
+		// Commit can still add nodes to the witness returned to the caller.
+		proofs, err = chain.InsertBlockWithoutSetHead(ctx, block, true)
+	} else {
+		err = chain.InsertBlockWithoutSetHeadDeferred(ctx, block)
+	}
 	processingTime := time.Since(start)
+
+	if errors.Is(err, core.ErrDeferredBlockWrite) {
+		return engine.PayloadStatusV1{}, engine.GenericServerError.With(err)
+	}
 	if err != nil {
 		log.Warn("NewPayload: inserting block failed", "error", err)
 
@@ -1161,7 +1175,7 @@ func (api *ConsensusAPI) newPayload(ctx context.Context, params engine.Executabl
 	hash := block.Hash()
 
 	// Emit NewPayloadEvent for ethstats reporting
-	api.eth.BlockChain().SendNewPayloadEvent(core.NewPayloadEvent{
+	chain.SendNewPayloadEvent(core.NewPayloadEvent{
 		Hash:           hash,
 		Number:         block.NumberU64(),
 		ProcessingTime: processingTime,
