@@ -281,39 +281,39 @@ func TestResetAfterFailedState(t *testing.T) {
 	assertFramePoolConsistent(t, pool)
 }
 
-// An admission that arrives while a Reset is in flight waits for it and is
-// judged at the new head, where the payer cannot cover it; at the old head it
-// would have been accepted.
+// Admissions that arrive while a Reset is in flight wait for it and are judged
+// at the new head, where the nonce of one is taken and the block gas limit is
+// below the other; at the old head both would have been accepted.
 func TestAddDuringReset(t *testing.T) {
 	pool, chain, _ := setupFramePool(t, 10, nil)
-	existing := signedPoolTx(t, 1, 20, 0, 20, 3, nil, nil)
-	late := signedPoolTx(t, 3, 20, 0, 21, 2, nil, nil)
-	addPoolTx(t, pool, existing, nil)
+	stale := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
+	oversized := signedPoolTx(t, 2, 0, 0, 20, 2, nil, func(tx *types.FrameTx) { tx.Frames[1].GasLimits.Execution++ })
 	old := chain.CurrentBlock()
-	balance := new(uint256.Int).Add(existing.FrameMaxFee(), late.FrameMaxFee())
-	balance.Sub(balance, uint256.NewInt(1))
 	next := chain.extend(old, 101, func(s *state.StateDB) {
-		s.SetBalance(poolAddress(t, 20), balance, tracing.BalanceChangeUnspecified)
+		s.SetNonce(poolAddress(t, 1), 1, tracing.NonceChangeUnspecified)
 	})
+	next.GasLimit = oversized.Gas() - 1
 	entered, release := chain.pauseStateAt(next.Root)
-	result, resetDone := make(chan error, 1), make(chan struct{})
-	go func() { pool.Reset(old, next); close(resetDone) }()
+	var wg sync.WaitGroup
+	wg.Go(func() { pool.Reset(old, next) })
 	<-entered
-	// The late admission passes its early checks and queues behind the Reset.
-	var once sync.Once
-	queued := make(chan struct{})
+	// The late admissions pass their early checks and queue behind the Reset.
+	queued := make(chan struct{}, 4) // Also signalled at commit, if reached.
 	pool.hasPendingAuth = func(common.Address) bool {
-		once.Do(func() { close(queued) })
+		queued <- struct{}{}
 		return false
 	}
-	go func() { result <- pool.Add([]*types.Transaction{late}, true)[0] }()
+	for tx, want := range map[*types.Transaction]error{stale: core.ErrNonceTooLow, oversized: txpool.ErrGasLimit} {
+		wg.Go(func() {
+			if err := pool.Add([]*types.Transaction{tx}, true)[0]; !errors.Is(err, want) || errors.Is(err, txpool.ErrValidationExecuted) {
+				t.Errorf("admission during Reset: %v, want unmarked %v", err, want)
+			}
+		})
+	}
+	<-queued
 	<-queued
 	close(release)
-	<-resetDone
-	if err := <-result; !errors.Is(err, core.ErrInsufficientFunds) || errors.Is(err, txpool.ErrValidationExecuted) {
-		t.Fatalf("admission during Reset: %v", err)
-	}
-	assertLive(t, pool, existing, true)
+	wg.Wait()
 	assertFramePoolConsistent(t, pool)
 }
 
