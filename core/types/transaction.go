@@ -678,9 +678,8 @@ func (tx *Transaction) Hash() common.Hash {
 	if tx.Type() == LegacyTxType {
 		h = rlpHash(tx.inner)
 	} else if frametx, ok := tx.inner.(*FrameTx); ok {
-		// The identifying hash of a frame transaction binds its canonical
-		// signature hash to the digests of its proofs (EIP-8141); the
-		// transaction trie still stores the typed encoding.
+		// The identifying hash of a frame transaction is keccak256 of its
+		// type byte and SSZ hash tree root (EIP-8141).
 		h = frametx.hash()
 	} else {
 		h = prefixedRlpHash(tx.Type(), tx.inner)
@@ -696,8 +695,16 @@ func (tx *Transaction) Size() uint64 {
 		return size
 	}
 
+	// Frame transactions are SSZ-encoded (EIP-8141).
+	if _, ok := tx.inner.(*FrameTx); ok {
+		var buf bytes.Buffer
+		tx.encodeTyped(&buf)
+		size := uint64(buf.Len())
+		tx.size.Store(size)
+		return size
+	}
 	// Cache miss, encode and cache.
-	// Note we rely on the assumption that all tx.inner values are RLP-encoded!
+	// Note we rely on the assumption that all other tx.inner values are RLP-encoded!
 	c := writeCounter(0)
 	rlp.Encode(&c, &tx.inner)
 	size := uint64(c)
@@ -741,11 +748,19 @@ func (s Transactions) Len() int { return len(s) }
 // EncodeIndex encodes the i'th transaction to w. Note that this does not check for errors
 // because we assume that *Transaction will only ever contain valid txs that were either
 // constructed by decoding or via public API in this package.
+//
+// A frame transaction is held in the trie as its type byte and SSZ hash tree
+// root (EIP-8141), not its encoding.
 func (s Transactions) EncodeIndex(i int, w *bytes.Buffer) {
 	tx := s[i]
-	if tx.Type() == LegacyTxType {
-		rlp.Encode(w, tx.inner)
-	} else {
+	switch inner := tx.inner.(type) {
+	case *LegacyTx:
+		rlp.Encode(w, inner)
+	case *FrameTx:
+		root := inner.treeRoot()
+		w.WriteByte(FrameTxType)
+		w.Write(root[:])
+	default:
 		tx.encodeTyped(w)
 	}
 }

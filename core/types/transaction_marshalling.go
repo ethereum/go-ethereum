@@ -57,7 +57,7 @@ type txJSON struct {
 	// Blob transaction sidecar encoding:
 	Blobs       []kzg4844.Blob       `json:"blobs,omitempty"`
 	Commitments []kzg4844.Commitment `json:"commitments,omitempty"`
-	Proofs      []kzg4844.Proof      `json:"proofs,omitempty"`
+	Proofs      []hexutil.Bytes      `json:"proofs,omitempty"` // blob KZG proofs, or the proofs of a frame transaction's proof frames
 
 	// Only used for encoding:
 	Hash common.Hash `json:"hash"`
@@ -157,7 +157,10 @@ func (tx *Transaction) MarshalJSON() ([]byte, error) {
 		if sidecar := itx.Sidecar; sidecar != nil {
 			enc.Blobs = itx.Sidecar.Blobs
 			enc.Commitments = itx.Sidecar.Commitments
-			enc.Proofs = itx.Sidecar.Proofs
+			enc.Proofs = make([]hexutil.Bytes, len(itx.Sidecar.Proofs))
+			for i := range itx.Sidecar.Proofs {
+				enc.Proofs[i] = itx.Sidecar.Proofs[i][:]
+			}
 		}
 	case *SetCodeTx:
 		enc.ChainID = (*hexutil.Big)(itx.ChainID.ToBig())
@@ -184,7 +187,13 @@ func (tx *Transaction) MarshalJSON() ([]byte, error) {
 		for i, key := range itx.NonceKeys {
 			enc.NonceKeys[i] = hexutil.U256(*key)
 		}
-		enc.Frames = itx.Frames
+		// Frames are shown in their SSZ form: a proof frame's data holds its
+		// claim and the length of its proof, which goes in proofs.
+		frames, proofs := SplitFrameProofs(itx.Frames)
+		enc.Frames = frames
+		for _, proof := range proofs {
+			enc.Proofs = append(enc.Proofs, proof)
+		}
 		enc.MaxFee = (*hexutil.Big)(itx.Fees.MaxFee.ToBig())
 		enc.MaxPriorityFeePerGas = (*hexutil.Big)(itx.Fees.MaxPriorityFeePerGas.ToBig())
 		enc.BlobVersionedHashes = itx.BlobVersionedHashes
@@ -554,7 +563,10 @@ func (tx *Transaction) UnmarshalJSON(input []byte) error {
 		if dec.Frames == nil {
 			return errors.New("missing required field 'frames' in transaction")
 		}
-		itx.Frames = dec.Frames
+		var err error
+		if itx.Frames, err = joinFrameProofs(dec.Frames, dec.Proofs); err != nil {
+			return err
+		}
 		itx.NonceKeys = make([]*uint256.Int, len(dec.NonceKeys))
 		for i := range dec.NonceKeys {
 			itx.NonceKeys[i] = (*uint256.Int)(&dec.NonceKeys[i])

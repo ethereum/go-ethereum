@@ -27,10 +27,9 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/common/math"
-	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/core/types/frametx"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/params"
-	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/uint256"
 )
 
@@ -53,24 +52,6 @@ type FrameTx struct {
 
 // FrameNonceKeys is the reserved nonce key list of a frame transaction.
 type FrameNonceKeys []*uint256.Int
-
-// DecodeRLP decodes the nonce key list. The list must be empty under the
-// current rules, so a non-empty one is rejected as soon as its first element
-// is seen, without decoding it: the list would otherwise be the one unbounded
-// allocation of a decoded frame transaction.
-func (keys *FrameNonceKeys) DecodeRLP(s *rlp.Stream) error {
-	if _, err := s.List(); err != nil {
-		return err
-	}
-	if _, _, err := s.Kind(); err != rlp.EOL {
-		if err != nil {
-			return err
-		}
-		return errNonceKeysNotEmpty
-	}
-	*keys = nil
-	return s.ListEnd()
-}
 
 var errNonceKeysNotEmpty = errors.New("nonce keys must be empty")
 
@@ -124,6 +105,10 @@ func (tx *FrameTx) ValidateStatic() error {
 		if frame.Mode != ModeSender && !frame.Value.IsZero() {
 			return fmt.Errorf("%w: non-zero value outside SENDER mode", ErrFrameTxInvalidFormat)
 		}
+		// The zero address stands for no target in the SSZ encoding.
+		if frame.Target != nil && *frame.Target == (common.Address{}) {
+			return fmt.Errorf("%w: frame target is the zero address", ErrFrameTxInvalidFormat)
+		}
 		// Proof frames lead the frame list, so every claim is verified
 		// before any other frame executes. A proof frame sets no flags,
 		// its state gas budget is zero, and its data starts with a claim
@@ -138,8 +123,14 @@ func (tx *FrameTx) ValidateStatic() error {
 			if frame.GasLimits.State != 0 {
 				return fmt.Errorf("%w: proof frame with state gas", ErrFrameTxInvalidFormat)
 			}
+			if frame.Target == nil {
+				return fmt.Errorf("%w: proof frame must name its verifier", ErrFrameTxInvalidFormat)
+			}
 			if len(frame.Data) < params.FrameTxClaimLength {
 				return fmt.Errorf("%w: proof frame data must hold a claim", ErrFrameTxInvalidFormat)
+			}
+			if uint64(len(frame.Data)-params.FrameTxClaimLength) > gomath.MaxUint32 {
+				return fmt.Errorf("%w: proof too long", ErrFrameTxInvalidFormat)
 			}
 			if common.Hash(frame.Data[:common.HashLength]) == (common.Hash{}) {
 				return fmt.Errorf("%w: proof frame key cannot be zero", ErrFrameTxInvalidFormat)
@@ -228,81 +219,29 @@ func (tx *FrameTx) ValidateStatic() error {
 	return nil
 }
 
-// elidedFrame is the signature-hash view of a frame: the frame with the
-// proof of a PROOF frame's data elided to the list of its claim and the
-// proof's length.
-type elidedFrame struct {
-	Mode      uint64
-	Flags     uint64
-	Target    *common.Address `rlp:"nil"`
-	GasLimits Limits
-	Value     *uint256.Int
-	Data      any
+// sigHash returns the canonical signature hash of the frame transaction, the
+// SSZ signing hash of its payload (EIP-8141). The payload holds the length of
+// each proof but not the proof, so a proof over the hash can commit to its own
+// size without containing itself. The chain ID is part of the payload.
+func (tx *FrameTx) sigHash(*big.Int) common.Hash {
+	stx, _ := tx.toSSZ()
+	return stx.SigHash()
 }
 
-type elidedProofData struct {
-	Claim  []byte
-	Length uint64
-}
-
-// sigHash returns the canonical signature hash of the frame transaction.
-// The proof of every PROOF frame is elided and replaced by its byte length,
-// so a proof over the hash can commit to its own size without containing
-// itself.
-func (tx *FrameTx) sigHash(chainID *big.Int) common.Hash {
-	if chainID == nil {
-		chainID = tx.chainID()
-	}
-	frames := make([]elidedFrame, len(tx.Frames))
-	for i := range tx.Frames {
-		frame := &tx.Frames[i]
-		frames[i] = elidedFrame{
-			Mode:      frame.Mode,
-			Flags:     frame.Flags,
-			Target:    frame.Target,
-			GasLimits: frame.GasLimits,
-			Value:     frame.Value,
-			Data:      frame.Data,
-		}
-		if frame.Mode == ModeProof {
-			claim, proof := splitProofData(frame.Data)
-			frames[i].Data = elidedProofData{Claim: claim, Length: uint64(len(proof))}
-		}
-	}
-	return prefixedRlpHash(
-		FrameTxType,
-		[]any{
-			chainID,
-			tx.NonceKeys,
-			tx.Nonce,
-			tx.Sender,
-			frames,
-			tx.Fees,
-			tx.BlobVersionedHashes,
-		},
-	)
-}
-
-// hash returns the identifying hash of the frame transaction, which binds
-// its canonical signature hash to the witnesses in its proof frames: each
-// proof frame contributes the keccak256 digest of its proof, in frame order,
-// and the digests are hashed together into the witness hash. Replacing a
-// proof therefore changes this hash even though the signature hash does not
-// commit to it.
+// hash returns the identifying hash of the frame transaction, keccak256 of the
+// type byte and its SSZ hash tree root, which covers its proofs: replacing a
+// proof changes this hash even though the signature hash does not commit to
+// it.
 func (tx *FrameTx) hash() common.Hash {
-	var (
-		hasher  = crypto.NewKeccakState()
-		digests []byte
-	)
-	for i := range tx.Frames {
-		if tx.Frames[i].Mode != ModeProof {
-			continue
-		}
-		_, proof := splitProofData(tx.Frames[i].Data)
-		digests = append(digests, crypto.HashData(hasher, proof).Bytes()...)
-	}
-	witnessHash := crypto.HashData(hasher, digests)
-	return prefixedRlpHash(FrameTxType, []common.Hash{tx.sigHash(nil), witnessHash})
+	stx, _ := tx.toSSZ()
+	return stx.Hash()
+}
+
+// treeRoot returns the SSZ hash tree root of the frame transaction, the value
+// the transactions trie holds after the type byte.
+func (tx *FrameTx) treeRoot() common.Hash {
+	stx, _ := tx.toSSZ()
+	return stx.HashTreeRoot()
 }
 
 func (tx *FrameTx) copy() TxData {
@@ -410,13 +349,20 @@ func (tx *FrameTx) rawSignatureValues() (v, r, s *big.Int) {
 func (tx *FrameTx) setSignatureValues(chainID, v, r, s *big.Int) {}
 
 func (tx *FrameTx) encode(b *bytes.Buffer) error {
-	return rlp.Encode(b, tx)
+	stx, err := tx.toSSZ()
+	if err != nil {
+		return err
+	}
+	b.Write(stx.Encode())
+	return nil
 }
 
 func (tx *FrameTx) decode(input []byte) error {
-	if err := rlp.DecodeBytes(input, tx); err != nil {
+	stx, err := frametx.DecodeTransaction(input)
+	if err != nil {
 		return fmt.Errorf("%w: %v", ErrFrameTxInvalidFormat, err)
 	}
+	*tx = *frameTxFromSSZ(stx)
 	return nil
 }
 
@@ -512,6 +458,9 @@ func (f *Frame) UnmarshalJSON(input []byte) error {
 	f.Mode = uint64(dec.Mode)
 	f.Flags = uint64(dec.Flags)
 	f.Target = dec.Target
+	if f.Target != nil && *f.Target == (common.Address{}) {
+		f.Target = nil // the zero address means no target
+	}
 	f.GasLimits = Limits{
 		Execution: uint64(dec.GasLimit),
 		State:     uint64(dec.StateGasLimit),
@@ -665,27 +614,9 @@ func FrameTxIntrinsicGas(frames []Frame, sender common.Address) (uint64, error) 
 	return gas, nil
 }
 
-// frameTxContentBytes returns the summed length of the frames as encoded in
-// the transaction payload, Σ len(rlp(frame)). The frames are encoded into a
-// pooled buffer that is never materialized.
-func frameTxContentBytes(frames []Frame) uint64 {
-	var (
-		size uint64
-		w    = rlp.NewEncoderBuffer(nil)
-	)
-	for i := range frames {
-		w.Reset(nil)
-		// Encoding a frame cannot fail: every field is a plain RLP type.
-		rlp.Encode(&w, &frames[i])
-		size += uint64(w.Size())
-	}
-	w.Flush()
-	return size
-}
-
 // FrameTxFloorGas computes the calldata floor of a frame transaction per
 // EIP-8141: the base cost plus every byte of every frame, as encoded in the
-// transaction payload, at the floor cost per byte. The per-frame and value
+// transaction, proofs included, at the floor cost per byte. The per-frame and value
 // transfer costs price work, not bytes, and stay out of it.
 func FrameTxFloorGas(frames []Frame) (uint64, error) {
 	contentBytes := frameTxContentBytes(frames)
