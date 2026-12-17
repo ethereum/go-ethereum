@@ -363,15 +363,10 @@ func (f *BlobFetcher) loop() {
 				// Decide full or partial request
 				if _, ok := f.full[hash]; !ok {
 					if _, ok := f.partial[hash]; !ok {
-						// Not decided yet.
+						// Not decided yet
 						//
-						// Deciding a fetch only makes progress from an
-						// announcement that carries the full cell set: a full
-						// request needs an announcer holding all the cells, and
-						// the availability check that precedes a partial request
-						// is only started from a full-custody announcement
-						// below. Leave the tx undecided otherwise, so that no
-						// state is kept for an announcement we ignore.
+						// Fetching process will only start when an announcement
+						// has the full cell set.
 						if ann.cells != types.CustodyBitmapAll {
 							continue
 						}
