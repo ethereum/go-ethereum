@@ -1492,6 +1492,43 @@ func TestBlobCountLimit(t *testing.T) {
 	pool.Close()
 }
 
+// Tests that the pending blob transactions carry the time each was first seen,
+// which orders equally priced transactions across accounts.
+func TestPendingFirstSeen(t *testing.T) {
+	key, _ := crypto.GenerateKey()
+	addr := crypto.PubkeyToAddress(key.PublicKey)
+
+	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	statedb.AddBalance(addr, uint256.NewInt(1_000_000_000), tracing.BalanceChangeUnspecified)
+	statedb.Commit(params.Rules{IsEIP158: true}, 0)
+
+	chain := &testBlockChain{
+		config:  params.MainnetChainConfig,
+		basefee: uint256.NewInt(1050),
+		blobfee: uint256.NewInt(105),
+		statedb: statedb,
+	}
+	pool := New(Config{Datadir: t.TempDir()}, chain, nil)
+	if err := pool.Init(1, chain.CurrentBlock(), newReserver()); err != nil {
+		t.Fatalf("failed to create blob pool: %v", err)
+	}
+	defer pool.Close()
+
+	want := time.Unix(0, 1)
+	tx := makeTx(0, 1, 1100, 110, key)
+	tx.SetTime(want)
+	if err := pool.Add([]*types.Transaction{tx}, true)[0]; err != nil {
+		t.Fatalf("failed to add transaction: %v", err)
+	}
+	pending, _ := pool.Pending(txpool.PendingFilter{BlobTxs: true, BlobVersion: types.BlobSidecarVersion1})
+	if len(pending[addr]) != 1 {
+		t.Fatalf("pending transactions: have %d, want 1", len(pending[addr]))
+	}
+	if have := pending[addr][0].Time; !have.Equal(want) {
+		t.Errorf("pending transaction's time: have %v, want the first-seen %v", have, want)
+	}
+}
+
 // Tests that adding transaction will correctly store it in the persistent store
 // and update all the indices.
 //
