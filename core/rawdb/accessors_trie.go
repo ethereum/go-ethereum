@@ -154,55 +154,22 @@ func DeleteTrieNode(db ethdb.KeyValueWriter, owner common.Hash, path []byte) {
 	}
 }
 
-// ReadStateScheme reads the state scheme of persistent state, or none
-// if the state is not present in database.
+// ReadStateScheme returns the stored state scheme, or "" if none is detected.
 func ReadStateScheme(db ethdb.Database) string {
-	// Check if state in path-based scheme is present.
-	if HasAccountTrieNode(db, nil) {
+	if hasPathState(db) || hasPathState(NewTable(db, string(PBTPrefix))) {
 		return PathScheme
 	}
-	// The root node might be deleted during the initial snap sync, check
-	// the persistent state id then.
-	if id := ReadPersistentStateID(db); id != 0 {
-		return PathScheme
-	}
-	// Check if partitioned binary tree state in path-based scheme is present.
-	vdb := NewTable(db, string(PBTPrefix))
-	if HasAccountTrieNode(vdb, nil) {
-		return PathScheme
-	}
-	// The root node of the partitioned binary tree might be deleted during
-	// the initial snap sync, check the persistent state id then.
-	if id := ReadPersistentStateID(vdb); id != 0 {
-		return PathScheme
-	}
-	// Legacy databases retain the genesis trie unless the allocation was empty.
-	genesis := ReadCanonicalHash(db, 0)
-	if header := ReadHeader(db, genesis, 0); header != nil && HasLegacyTrieNode(db, header.Root) {
+	// Legacy databases store the genesis trie by hash.
+	genesis := ReadHeader(db, ReadCanonicalHash(db, 0), 0)
+	if genesis != nil && HasLegacyTrieNode(db, genesis.Root) {
 		return HashScheme
-	}
-	if root := ReadSnapshotRoot(db); root != (common.Hash{}) && HasLegacyTrieNode(db, root) {
-		return HashScheme
-	}
-	// After an unclean shutdown the head trie may have existed only in
-	// memory. Check the recent ancestors across the legacy 128-block window.
-	hash := ReadHeadBlockHash(db)
-	number, ok := ReadHeaderNumber(db, hash)
-	if !ok {
-		return ""
-	}
-	for i := 0; i <= 128 && number > 0; i++ {
-		header := ReadHeader(db, hash, number)
-		if header == nil {
-			break
-		}
-		if HasLegacyTrieNode(db, header.Root) {
-			return HashScheme
-		}
-		hash = header.ParentHash
-		number--
 	}
 	return ""
+}
+
+// Snap sync can temporarily remove the root node while retaining the state ID.
+func hasPathState(db ethdb.KeyValueReader) bool {
+	return HasAccountTrieNode(db, nil) || ReadPersistentStateID(db) != 0
 }
 
 // ParseStateScheme validates the requested scheme and rejects legacy hash

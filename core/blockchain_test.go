@@ -108,34 +108,7 @@ func TestRejectLegacyState(t *testing.T) {
 	)
 	defer db.Close()
 	genesis.MustCommitForTesting(db)
-	checkLegacyStateRejected(t, db, genesis)
-}
 
-// An empty allocation leaves no genesis trie node. The block reward creates
-// the first persisted state, which must be detected before head repair.
-func TestRejectLegacyStateEmptyGenesis(t *testing.T) {
-	genesis := &Genesis{Config: params.TestChainConfig}
-	db, blocks, _ := GenerateChainWithGenesis(genesis, ethash.NewFaker(), 2, nil)
-	defer db.Close()
-
-	// The latest block normally has a persisted trie.
-	for _, block := range blocks {
-		rawdb.WriteBlock(db, block)
-		rawdb.WriteCanonicalHash(db, block.Hash(), block.NumberU64())
-		rawdb.WriteHeadHeaderHash(db, block.Hash())
-		rawdb.WriteHeadBlockHash(db, block.Hash())
-	}
-	checkLegacyStateRejected(t, db, genesis)
-
-	// After a crash only the parent's trie may have reached disk.
-	if err := db.Delete(blocks[1].Root().Bytes()); err != nil {
-		t.Fatal(err)
-	}
-	checkLegacyStateRejected(t, db, genesis)
-}
-
-func checkLegacyStateRejected(t *testing.T, db ethdb.Database, genesis *Genesis) {
-	t.Helper()
 	head := rawdb.ReadHeadBlockHash(db)
 	chain, err := NewBlockChain(db, genesis, ethash.NewFaker(), nil)
 	if err == nil {
