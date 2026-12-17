@@ -131,6 +131,10 @@ func (r *StandardRegistry) RunHealthchecks() {
 
 // GetAll metrics in the Registry
 func (r *StandardRegistry) GetAll() map[string]map[string]interface{} {
+	return getAll(r)
+}
+
+func getAll(r Registry) map[string]map[string]interface{} {
 	data := make(map[string]map[string]interface{})
 	r.Each(func(name string, i interface{}) {
 		values := make(map[string]interface{})
@@ -280,13 +284,10 @@ func (r *PrefixedRegistry) Each(fn func(string, interface{})) {
 }
 
 func findPrefix(registry Registry, prefix string) (Registry, string) {
-	switch r := registry.(type) {
-	case *PrefixedRegistry:
+	if r, ok := registry.(*PrefixedRegistry); ok {
 		return findPrefix(r.underlying, r.prefix+prefix)
-	case *StandardRegistry:
-		return r, prefix
 	}
-	return nil, ""
+	return registry, prefix
 }
 
 // Get the metric by the given name or nil if none is registered.
@@ -311,12 +312,16 @@ func (r *PrefixedRegistry) Register(name string, metric interface{}) error {
 
 // RunHealthchecks run all registered healthchecks.
 func (r *PrefixedRegistry) RunHealthchecks() {
-	r.underlying.RunHealthchecks()
+	r.Each(func(_ string, metric any) {
+		if h, ok := metric.(*Healthcheck); ok {
+			h.Check()
+		}
+	})
 }
 
 // GetAll metrics in the Registry
 func (r *PrefixedRegistry) GetAll() map[string]map[string]interface{} {
-	return r.underlying.GetAll()
+	return getAll(r)
 }
 
 // Unregister the metric with the given name. The name will be prefixed.

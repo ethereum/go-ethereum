@@ -292,6 +292,38 @@ func TestPrefixedChildRegistryGet(t *testing.T) {
 	}
 }
 
+func TestPrefixedRegistryGetAll(t *testing.T) {
+	for _, base := range []Registry{NewRegistry(), NewOrderedRegistry()} {
+		parent := NewPrefixedChildRegistry(base, "app.")
+		child := NewPrefixedChildRegistry(parent, "a.")
+		sibling := NewPrefixedChildRegistry(parent, "b.")
+		GetOrRegisterCounter("hits", child).Inc(3)
+		timer := GetOrRegisterResettingTimer("duration", sibling)
+		timer.Update(1)
+
+		got := child.GetAll()
+		if len(got) != 1 || got["app.a.hits"]["count"] != int64(3) {
+			t.Errorf("unexpected metrics: %v", got)
+		}
+		if n := timer.Snapshot().Count(); n != 1 {
+			t.Errorf("sibling timer has %d samples, want 1", n)
+		}
+	}
+}
+
+func TestPrefixedRegistryRunHealthchecks(t *testing.T) {
+	base := NewRegistry()
+	child := NewPrefixedChildRegistry(base, "a.")
+	var checks, other int
+	child.Register("health", NewHealthcheck(func(*Healthcheck) { checks++ }))
+	base.Register("health", NewHealthcheck(func(*Healthcheck) { other++ }))
+
+	child.RunHealthchecks()
+	if checks != 1 || other != 0 {
+		t.Errorf("got %d child checks and %d other checks, want 1 and 0", checks, other)
+	}
+}
+
 func TestChildPrefixedRegistryRegister(t *testing.T) {
 	r := NewPrefixedChildRegistry(NewRegistry(), "prefix.")
 	err := r.Register("foo", NewCounter())
