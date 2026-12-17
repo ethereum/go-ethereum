@@ -29,7 +29,7 @@ import (
 )
 
 // testdata/transaction-hash-vectors.json is assets/eip-8141/transaction-hash-vectors.json
-// of ethereum/EIPs at 03f379c364d3dd9d28fed6ccd18d18b4b2e9ab95.
+// of ethereum/EIPs at 03f379c364f705432c408e9352f80084d3802e33.
 type vector struct {
 	Name           string        `json:"name"`
 	RawTransaction hexutil.Bytes `json:"rawTransaction"`
