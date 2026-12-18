@@ -92,8 +92,13 @@ var (
 	// database.
 	fastTxLookupLimitKey = []byte("FastTransactionLookupLimit")
 
-	// badBlockKey tracks the list of bad blocks seen by local
-	badBlockKey = []byte("InvalidBlock")
+	// legacyBadBlockKey stores the old list of bad blocks.
+	legacyBadBlockKey = []byte("InvalidBlock")
+
+	// badBlockIndexKey stores the hashes and numbers of retained bad blocks.
+	badBlockIndexKey = []byte("InvalidBlockIndex")
+
+	badBlockPrefix = []byte("InvalidBlock-") // badBlockPrefix + hash -> bad block and execution detail
 
 	// uncleanShutdownKey tracks the list of local crashes
 	uncleanShutdownKey = []byte("unclean-shutdown") // config prefix for the db
@@ -216,6 +221,11 @@ func blockReceiptsKey(number uint64, hash common.Hash) []byte {
 // accessListKey = accessListPrefix + num (uint64 big endian) + hash
 func accessListKey(number uint64, hash common.Hash) []byte {
 	return append(append(accessListPrefix, encodeBlockNumber(number)...), hash.Bytes()...)
+}
+
+// badBlockKey = badBlockPrefix + hash
+func badBlockKey(hash common.Hash) []byte {
+	return append(badBlockPrefix, hash.Bytes()...)
 }
 
 // txLookupKey = txLookupPrefix + hash
