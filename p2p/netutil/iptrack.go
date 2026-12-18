@@ -29,6 +29,7 @@ type IPTracker struct {
 	window          time.Duration
 	contactWindow   time.Duration
 	minStatements   int
+	prediction      netip.AddrPort
 	clock           mclock.Clock
 	statements      map[netip.Addr]ipStatement
 	contact         map[netip.Addr]mclock.AbsTime
@@ -45,9 +46,10 @@ type ipStatement struct {
 //
 // The window parameters configure the amount of past network events which are kept. The
 // minStatements parameter enforces a minimum number of statements which must be recorded
-// before any prediction is made. Higher values for these parameters decrease 'flapping' of
-// predictions as network conditions change. Window duration values should typically be in
-// the range of minutes.
+// before a new endpoint is predicted. An existing prediction is retained while it has
+// statements and no other endpoint reaches the threshold with more statements.
+// Higher values for these parameters decrease 'flapping' of predictions as network
+// conditions change. Window duration values should typically be in the range of minutes.
 func NewIPTracker(window, contactWindow time.Duration, minStatements int) *IPTracker {
 	return &IPTracker{
 		window:        window,
@@ -78,19 +80,22 @@ func (it *IPTracker) PredictFullConeNAT() bool {
 func (it *IPTracker) PredictEndpoint() netip.AddrPort {
 	it.gcStatements(it.clock.Now())
 
-	// The current strategy is simple: find the endpoint with most statements.
-	var (
-		counts   = make(map[netip.AddrPort]int, len(it.statements))
-		maxcount int
-		max      netip.AddrPort
-	)
+	counts := make(map[netip.AddrPort]int, len(it.statements))
 	for _, s := range it.statements {
-		c := counts[s.endpoint] + 1
-		counts[s.endpoint] = c
+		counts[s.endpoint]++
+	}
+	// Keep the current prediction on ties and below the threshold, but discard it
+	// when its last supporting statement expires or is replaced.
+	max, maxcount := it.prediction, counts[it.prediction]
+	if maxcount == 0 {
+		max = netip.AddrPort{}
+	}
+	for endpoint, c := range counts {
 		if c > maxcount && c >= it.minStatements {
-			maxcount, max = c, s.endpoint
+			maxcount, max = c, endpoint
 		}
 	}
+	it.prediction = max
 	return max
 }
 
