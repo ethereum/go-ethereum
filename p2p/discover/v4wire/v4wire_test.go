@@ -130,3 +130,51 @@ func hexPubkey(h string) (ret Pubkey) {
 	copy(ret[:], b)
 	return ret
 }
+
+
+// FuzzDecode exercises the RLP decoder with authenticated packet payloads.
+// The packet hash and signature are rebuilt for each input so mutations reach
+// the packet decoder instead of stopping at the envelope checks.
+func FuzzDecode(f *testing.F) {
+	testkey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	if err != nil {
+		f.Fatal(err)
+	}
+	for _, test := range testPackets {
+		input, err := hex.DecodeString(test.input)
+		if err != nil {
+			f.Fatalf("invalid fuzz seed: %v", err)
+		}
+		f.Add(input[headSize:])
+	}
+	seeds := []Packet{
+		&Pong{
+			To:         Endpoint{IP: net.ParseIP("127.0.0.1").To4(), UDP: 30303, TCP: 30303},
+			ReplyTok:   make([]byte, macSize),
+			Expiration: 1136239445,
+		},
+		&ENRRequest{Expiration: 1136239445},
+	}
+	for _, seed := range seeds {
+		input, _, err := Encode(testkey, seed)
+		if err != nil {
+			f.Fatalf("could not encode %s fuzz seed: %v", seed.Name(), err)
+		}
+		f.Add(input[headSize:])
+	}
+	f.Fuzz(func(t *testing.T, payload []byte) {
+		// Discovery v4 packets fit in a single 1280-byte UDP datagram.
+		if len(payload) == 0 || len(payload) > 1280-headSize {
+			return
+		}
+		input := make([]byte, headSize+len(payload))
+		copy(input[headSize:], payload)
+		sig, err := crypto.Sign(crypto.Keccak256(payload), testkey)
+		if err != nil {
+			t.Fatalf("could not sign fuzz packet: %v", err)
+		}
+		copy(input[macSize:headSize], sig)
+		copy(input[:macSize], crypto.Keccak256(input[macSize:]))
+		_, _, _, _ = Decode(input)
+	})
+}
