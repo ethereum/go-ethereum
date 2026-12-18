@@ -617,6 +617,7 @@ func (s *Ethereum) Stop() error {
 	<-ch
 	s.filterMaps.Stop()
 	s.blobCache.Stop()
+	s.miner.Close()
 	s.txPool.Close()
 	s.blockchain.Stop()
 	s.engine.Close()

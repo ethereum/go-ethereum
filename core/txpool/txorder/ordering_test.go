@@ -106,6 +106,9 @@ func testTransactionPriceNonceSort(t *testing.T, baseFee *big.Int) {
 
 	txs := types.Transactions{}
 	for tx, _ := txset.Peek(); tx != nil; tx, _ = txset.Peek() {
+		if _, from, _ := txset.PeekWithSender(); from != mustSender(t, signer, tx.Tx) {
+			t.Errorf("wrong sender %x of transaction %x", from, tx.Hash)
+		}
 		txs = append(txs, tx.Tx)
 		txset.Shift()
 	}
@@ -193,4 +196,12 @@ func TestTransactionTimeSort(t *testing.T) {
 			}
 		}
 	}
+}
+
+func mustSender(t *testing.T, signer types.Signer, tx *types.Transaction) common.Address {
+	from, err := types.Sender(signer, tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return from
 }

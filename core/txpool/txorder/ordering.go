@@ -137,6 +137,14 @@ func (t *TransactionsByPriceAndNonce) Peek() (*txpool.LazyTransaction, *uint256.
 	return t.heads[0].tx, t.heads[0].fees
 }
 
+// PeekWithSender is Peek, also returning the sender of the transaction.
+func (t *TransactionsByPriceAndNonce) PeekWithSender() (*txpool.LazyTransaction, common.Address, *uint256.Int) {
+	if len(t.heads) == 0 {
+		return nil, common.Address{}, nil
+	}
+	return t.heads[0].tx, t.heads[0].from, t.heads[0].fees
+}
+
 // Shift replaces the current best head with the next one from the same account.
 func (t *TransactionsByPriceAndNonce) Shift() {
 	acc := t.heads[0].from
