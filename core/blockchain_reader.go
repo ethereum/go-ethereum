@@ -395,6 +395,12 @@ func (bc *BlockChain) HasBlockAndState(hash common.Hash, number uint64) bool {
 	return bc.HasState(block.Root())
 }
 
+// ArchiveMode reports whether the chain is configured to retain all historical
+// states (i.e. it's an archive node).
+func (bc *BlockChain) ArchiveMode() bool {
+	return bc.cfg.ArchiveMode
+}
+
 // StateRecoverable checks if the specified state is recoverable.
 // Note, this function assumes the state is not present, because
 // state is not treated as recoverable if it's available, thus
