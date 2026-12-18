@@ -452,7 +452,7 @@ func TestCallTracerGasDimensionsAmsterdam(t *testing.T) {
 
 // TestCallTracerNestedStateGasAmsterdam checks the net state gas reported on
 // nested frames: a frame that clears a slot its caller created, a frame that
-// creates a slot, and a frame that creates a slot and reverts.
+// creates a slot, and frames that revert or run out of gas after a write.
 func TestCallTracerNestedStateGasAmsterdam(t *testing.T) {
 	var (
 		config  = *params.MergedTestChainConfig
@@ -462,6 +462,7 @@ func TestCallTracerNestedStateGasAmsterdam(t *testing.T) {
 		clear   = common.HexToAddress("0x00000000000000000000000000000000000000dd")
 		create  = common.HexToAddress("0x00000000000000000000000000000000000000bb")
 		revert  = common.HexToAddress("0x00000000000000000000000000000000000000cc")
+		oog     = common.HexToAddress("0x00000000000000000000000000000000000000ee")
 		signer  = types.LatestSigner(&config)
 		context = vm.BlockContext{
 			CanTransfer:      core.CanTransfer,
@@ -475,14 +476,16 @@ func TestCallTracerNestedStateGasAmsterdam(t *testing.T) {
 		}
 		alloc = types.GenesisAlloc{
 			origin: {Balance: big.NewInt(params.Ether)},
-			// SSTORE(1, 1), DELEGATECALL clear, CALL create, CALL revert
-			to: {Code: common.FromHex("60016001555f5f5f5f60dd5af4505f5f5f5f5f60bb5af1505f5f5f5f5f60cc5af15000")},
+			// SSTORE(1, 1), DELEGATECALL clear, CALL create, CALL revert, CALL oog
+			to: {Code: common.FromHex("60016001555f5f5f5f60dd5af4505f5f5f5f5f60bb5af1505f5f5f5f5f60cc5af1505f5f5f5f5f60ee62020000f15000")},
 			// SSTORE(1, 0)
 			clear: {Code: common.FromHex("5f60015500")},
 			// SSTORE(1, 1)
 			create: {Code: common.FromHex("600160015500")},
 			// SSTORE(1, 1), REVERT
 			revert: {Code: common.FromHex("60016001555f5ffd")},
+			// The forwarded 0x20000 gas covers the first SSTORE but not the second.
+			oog: {Code: common.FromHex("6001600155600160025500")},
 		}
 	)
 	config.AmsterdamTime = new(uint64)
@@ -513,6 +516,7 @@ func TestCallTracerNestedStateGasAmsterdam(t *testing.T) {
 		GasUsed        string
 		RegularGasUsed string
 		StateGasUsed   string
+		Error          string
 	}
 	var frame struct {
 		StateGasUsed string
@@ -523,9 +527,10 @@ func TestCallTracerNestedStateGasAmsterdam(t *testing.T) {
 	}
 	slot := hexutil.EncodeUint64(params.StorageCreationSize * params.CostPerStateByte)
 	want := []gasUsage{
-		{"0x69", "0x69", "-" + slot},
-		{"0x1adca", "0x2f4a", slot},
-		{"0x2f4e", "0x2f4e", "0x0"},
+		{"0x69", "0x69", "-" + slot, ""},
+		{"0x1adca", "0x2f4a", slot, ""},
+		{"0x2f4e", "0x2f4e", "0x0", "execution reverted"},
+		{"0x20000", "0x20000", "0x0", "out of gas"},
 	}
 	if len(frame.Calls) != len(want) {
 		t.Fatalf("unexpected number of calls\n have: %s", res)
