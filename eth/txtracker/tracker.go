@@ -17,13 +17,9 @@
 // Package txtracker provides minimal per-peer transaction inclusion tracking.
 //
 // It records which peer delivered each accepted transaction (via NotifyAccepted)
-// and monitors the chain for inclusion and finalization events. When a
-// delivered transaction is finalized on chain, the delivering peer is
-// credited. A per-block exponential moving average (EMA) of inclusions
-// tracks recent peer productivity.
-//
-// The primary consumer is the peer dropper (eth/dropper.go), which uses
-// these stats to protect high-value peers from random disconnection.
+// and monitors the chain for inclusion and finalization events. On every chain
+// head it reports how many of each peer's transactions were included, and how
+// many were finalized, to a StatsConsumer (eth/peerstats).
 package txtracker
 
 import (
@@ -41,20 +37,7 @@ import (
 const (
 	// Maximum number of tx→deliverer mappings to retain.
 	maxTracked = 262144
-	// EMA smoothing factor for per-block inclusion rate.
-	emaAlpha = 0.05
-	// EMA smoothing factor for per-block finalization rate. Very slow on
-	// purpose: finalization is permanent, and the score should reflect
-	// sustained contribution over long windows, not recent bursts.
-	// Half-life ≈ 6930 chain heads (~23 hours on 12s blocks).
-	finalizedEMAAlpha = 0.0001
 )
-
-// PeerStats holds the per-peer inclusion data.
-type PeerStats struct {
-	RecentFinalized float64 // EMA of per-block finalization credits (slow)
-	RecentIncluded  float64 // EMA of per-block inclusions (fast)
-}
 
 // Chain is the blockchain interface needed by the tracker.
 type Chain interface {
@@ -64,9 +47,12 @@ type Chain interface {
 	CurrentFinalBlock() *types.Header
 }
 
-type peerStats struct {
-	recentFinalized float64
-	recentIncluded  float64
+// StatsConsumer receives the tracker's per-peer counts once per chain head:
+// inclusions counts each peer's transactions in the head block, finalized its
+// transactions in blocks finalized since the previous call. The maps are never
+// nil. The tracker doesn't hold its lock during the call.
+type StatsConsumer interface {
+	NotifyBlock(inclusions, finalized map[string]int)
 }
 
 // TxInfo records the per-transaction state the tracker maintains.
@@ -87,14 +73,14 @@ type TxInfo struct {
 	BlockHash common.Hash
 }
 
-// Tracker records which peer delivered each transaction and credits peers
-// when their transactions appear on chain.
+// Tracker records which peer delivered each transaction and reports their
+// inclusion and finalization to a StatsConsumer.
 type Tracker struct {
-	mu    sync.Mutex
-	txs   lru.BasicLRU[common.Hash, *TxInfo] // tx hash -> tx info with lru eviction
-	peers map[string]*peerStats
+	mu  sync.Mutex
+	txs lru.BasicLRU[common.Hash, *TxInfo] // tx hash -> tx info with lru eviction
 
 	chain        Chain
+	consumer     StatsConsumer
 	lastFinalNum uint64 // last finalized block number processed
 	headCh       chan core.ChainHeadEvent
 	sub          event.Subscription
@@ -109,17 +95,17 @@ type Tracker struct {
 // New creates a new tracker.
 func New() *Tracker {
 	return &Tracker{
-		txs:   lru.NewBasicLRU[common.Hash, *TxInfo](maxTracked),
-		peers: make(map[string]*peerStats),
-		quit:  make(chan struct{}),
-		step:  make(chan struct{}, 1),
-		now:   func() uint64 { return uint64(time.Now().Unix()) },
+		txs:  lru.NewBasicLRU[common.Hash, *TxInfo](maxTracked),
+		quit: make(chan struct{}),
+		step: make(chan struct{}, 1),
+		now:  func() uint64 { return uint64(time.Now().Unix()) },
 	}
 }
 
-// Start begins listening for chain head events.
-func (t *Tracker) Start(chain Chain) {
+// Start begins listening for chain head events, reporting to consumer.
+func (t *Tracker) Start(chain Chain, consumer StatsConsumer) {
 	t.chain = chain
+	t.consumer = consumer
 	// Seed lastFinalNum so checkFinalization doesn't backfill from genesis.
 	if fh := chain.CurrentFinalBlock(); fh != nil {
 		t.lastFinalNum = fh.Number.Uint64()
@@ -128,14 +114,6 @@ func (t *Tracker) Start(chain Chain) {
 	t.sub = chain.SubscribeChainHeadEvent(t.headCh)
 	t.wg.Add(1)
 	go t.loop()
-}
-
-// NotifyPeerDrop removes a disconnected peer's stats to prevent unbounded
-// growth. Safe to call from any goroutine.
-func (t *Tracker) NotifyPeerDrop(peer string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	delete(t.peers, peer)
 }
 
 // Stop shuts down the tracker.
@@ -164,26 +142,6 @@ func (t *Tracker) NotifyAccepted(peer string, hashes []common.Hash) {
 		}
 		t.txs.Add(hash, &TxInfo{Deliverer: peer, AddedAt: addedAt})
 	}
-	// Ensure the delivering peer has a stats entry.
-	if len(hashes) > 0 && t.peers[peer] == nil {
-		t.peers[peer] = &peerStats{}
-	}
-}
-
-// GetAllPeerStats returns a snapshot of per-peer inclusion statistics.
-// Safe to call from any goroutine.
-func (t *Tracker) GetAllPeerStats() map[string]PeerStats {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	result := make(map[string]PeerStats, len(t.peers))
-	for id, ps := range t.peers {
-		result[id] = PeerStats{
-			RecentFinalized: ps.recentFinalized,
-			RecentIncluded:  ps.recentIncluded,
-		}
-	}
-	return result
 }
 
 func (t *Tracker) loop() {
@@ -205,6 +163,8 @@ func (t *Tracker) loop() {
 	}
 }
 
+// handleChainHead counts each peer's transactions in the new head block and in
+// the newly finalized blocks, and reports the counts to the consumer.
 func (t *Tracker) handleChainHead(ev core.ChainHeadEvent) {
 	// Fetch the head block by hash (not just number) to avoid using a
 	// reorged block if the tracker goroutine lags behind the chain.
@@ -213,7 +173,6 @@ func (t *Tracker) handleChainHead(ev core.ChainHeadEvent) {
 		return
 	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
 
 	// Count per-peer inclusions in this block for the inclusion EMA, and
 	// record (BlockNum, BlockHash) on first inclusion so the iterate-t.txs
@@ -224,29 +183,24 @@ func (t *Tracker) handleChainHead(ev core.ChainHeadEvent) {
 	blockTime := block.Time()
 	blockNum := block.Number().Uint64()
 	blockHash := block.Hash()
-	blockIncl := make(map[string]int)
+	inclusions := make(map[string]int)
 	for _, tx := range block.Transactions() {
 		ti, ok := t.txs.Peek(tx.Hash())
 		if !ok || ti.AddedAt >= blockTime {
 			continue
 		}
-		blockIncl[ti.Deliverer]++
+		inclusions[ti.Deliverer]++
 		if ti.BlockNum == 0 {
 			ti.BlockNum = blockNum
 			ti.BlockHash = blockHash
 		}
 	}
 	// Accumulate per-peer finalization credits over the newly-finalized
-	// range (possibly zero blocks). Only counts peers still tracked.
-	blockFinal := t.collectFinalizationCredits()
+	// range (possibly zero blocks).
+	finalized := t.collectFinalizationCredits()
+	t.mu.Unlock()
 
-	// Update both EMAs for all tracked peers (decays inactive ones).
-	// Don't create entries for unknown peers — they may have been
-	// removed by NotifyPeerDrop and should not be resurrected.
-	for peer, ps := range t.peers {
-		ps.recentIncluded = (1-emaAlpha)*ps.recentIncluded + emaAlpha*float64(blockIncl[peer])
-		ps.recentFinalized = (1-finalizedEMAAlpha)*ps.recentFinalized + finalizedEMAAlpha*float64(blockFinal[peer])
-	}
+	t.consumer.NotifyBlock(inclusions, finalized)
 }
 
 // collectFinalizationCredits accumulates per-peer finalization credits for
