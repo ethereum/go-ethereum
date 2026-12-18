@@ -17,6 +17,7 @@
 package catalyst
 
 import (
+	"slices"
 	"sync"
 
 	"github.com/ethereum/go-ethereum/beacon/engine"
@@ -37,6 +38,17 @@ const maxTrackedPayloads = 10
 // header, but snap sync also needs the latest finalized height for the ancient
 // limit.
 const maxTrackedHeaders = 96
+
+const (
+	// maxStashedBlocks is the maximum number of side blocks the execution engine
+	// holds back for a later forkchoice update before evicting old ones. It has
+	// to cover the blocks a beacon client delivers between two forkchoice updates
+	// while it syncs a side branch.
+	maxStashedBlocks = 256
+
+	// maxStashedSize is the maximum total size of the held back side blocks.
+	maxStashedSize = 128 * 1024 * 1024
+)
 
 // payloadQueueItem represents an id->payload tuple to store until it's retrieved
 // or evicted.
@@ -177,4 +189,66 @@ func (q *headerQueue) get(hash common.Hash) *types.Header {
 		}
 	}
 	return nil
+}
+
+// blockStash tracks side blocks that could not be executed when they were
+// delivered, because the state of their fork point is not live anymore. They
+// are kept in memory, outside the chain, until a forkchoice update asks for
+// their branch to be adopted.
+type blockStash struct {
+	blocks map[common.Hash]*types.Block
+	order  []common.Hash // Hashes of the tracked blocks, oldest first
+	size   uint64        // Total size of the tracked blocks
+	lock   sync.Mutex
+}
+
+// newBlockStash creates an empty block stash.
+func newBlockStash() *blockStash {
+	return &blockStash{
+		blocks: make(map[common.Hash]*types.Block),
+	}
+}
+
+// put tracks the given block, evicting the oldest ones if the stash is full.
+func (s *blockStash) put(block *types.Block) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	if _, ok := s.blocks[block.Hash()]; ok {
+		return
+	}
+	s.blocks[block.Hash()] = block
+	s.order = append(s.order, block.Hash())
+	s.size += block.Size()
+
+	for len(s.order) > maxStashedBlocks || (s.size > maxStashedSize && len(s.order) > 1) {
+		s.size -= s.blocks[s.order[0]].Size()
+		delete(s.blocks, s.order[0])
+		s.order = s.order[1:]
+	}
+}
+
+// get retrieves a previously tracked block or nil if it does not exist.
+func (s *blockStash) get(hash common.Hash) *types.Block {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	return s.blocks[hash]
+}
+
+// remove drops the given blocks from the stash.
+func (s *blockStash) remove(blocks types.Blocks) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	for _, block := range blocks {
+		if _, ok := s.blocks[block.Hash()]; ok {
+			s.size -= block.Size()
+			delete(s.blocks, block.Hash())
+		}
+	}
+	s.order = slices.DeleteFunc(s.order, func(hash common.Hash) bool {
+		_, ok := s.blocks[hash]
+		return !ok
+	})
 }
