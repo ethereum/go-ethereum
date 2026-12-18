@@ -36,6 +36,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/trie"
 	"github.com/ethereum/go-ethereum/trie/trienode"
 	"github.com/holiman/uint256"
@@ -368,6 +369,30 @@ func (s *StateDB) GetStorageRoot(addr common.Address) common.Hash {
 		return stateObject.Root()
 	}
 	return common.Hash{}
+}
+
+// HasStorage reports whether an account has non-zero storage after Finalise.
+func (s *StateDB) HasStorage(addr common.Address) bool {
+	obj := s.getStateObject(addr)
+	if obj == nil {
+		return false
+	}
+	if len(obj.uncommittedStorage) == 0 {
+		return obj.Root() != types.EmptyRootHash
+	}
+	for key := range obj.uncommittedStorage {
+		if obj.pendingStorage[key] != (common.Hash{}) {
+			return true
+		}
+	}
+	// Only deletions remain. The deleted values reproduce the original root
+	// only if they cover every slot. Historical state may lack trie nodes.
+	deleted := trie.NewEmpty(nil)
+	for key, value := range obj.uncommittedStorage {
+		enc, _ := rlp.EncodeToBytes(common.TrimLeftZeroes(value[:]))
+		deleted.MustUpdate(crypto.Keccak256(key[:]), enc)
+	}
+	return deleted.Hash() != obj.Root()
 }
 
 // TxIndex returns the current transaction index set by SetTxContext.
