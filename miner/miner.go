@@ -50,6 +50,7 @@ type Config struct {
 	GasPrice            *big.Int       // Minimum gas price for mining a transaction
 	Recommit            time.Duration  // The time interval for miner to re-create mining work.
 	MaxBlobsPerBlock    int            // Maximum number of blobs per block (0 for unset uses protocol default)
+	ParallelWorkers     int            // Goroutines executing transactions ahead of their commit (0 or 1 for a sequential fill)
 }
 
 // DefaultConfig contains default settings for miner.

@@ -83,6 +83,8 @@ type environment struct {
 	revertedIdx []uint32
 
 	witness *stateless.Witness
+
+	parallel *parallelFill // nil for a sequential fill
 }
 
 // txFitsSize reports whether the transaction fits into the block size limit.
@@ -371,6 +373,15 @@ func (miner *Miner) makeEnv(parent *types.Header, header *types.Header, coinbase
 	if err != nil {
 		return nil, err
 	}
+	// One worker adds only the checks to a sequential fill. Witness builds
+	// collect what the block state reads, and receipts before Byzantium hold
+	// the state root after each transaction: those fill sequentially.
+	var fill *parallelFill
+	if miner.config.ParallelWorkers >= 2 && !witness && miner.chainConfig.IsByzantium(header.Number) {
+		if state, fill, err = newParallelFill(state, parent, miner.config.ParallelWorkers); err != nil {
+			return nil, err
+		}
+	}
 	var bundle *stateless.Witness
 	if witness {
 		bundle, err = stateless.NewWitness(header, miner.chain, false)
@@ -394,6 +405,7 @@ func (miner *Miner) makeEnv(parent *types.Header, header *types.Header, coinbase
 		bal:      bal.NewConstructionBlockAccessList(),
 		witness:  state.Witness(),
 		evm:      evm,
+		parallel: fill,
 	}, nil
 }
 
@@ -401,47 +413,47 @@ func (miner *Miner) commitTransaction(ctx context.Context, env *environment, tx 
 	ctx, _, spanEnd := telemetry.StartSpan(ctx, "miner.commitTransaction")
 	defer spanEnd(&err)
 	if tx.Type() == types.BlobTxType {
-		return miner.commitBlobTransaction(ctx, env, tx)
+		if err := miner.checkBlobs(env, tx); err != nil {
+			return err
+		}
 	}
 	receipt, bal, err := miner.applyTransaction(ctx, env, tx)
 	if err != nil {
 		return err
+	}
+	env.include(tx, receipt, bal)
+	return nil
+}
+
+// checkBlobs checks that the blobs of a blob transaction fit in the block.
+func (miner *Miner) checkBlobs(env *environment, tx *types.Transaction) error {
+	sc := tx.BlobTxSidecar()
+	if sc == nil {
+		panic("blob transaction without blobs in miner")
+	}
+	// The state transition leaves the block's blob limit to the caller.
+	maxBlobs := miner.maxBlobsPerBlock(env.header.Time)
+	if env.blobs+len(sc.Blobs) > maxBlobs {
+		return errors.New("max data blobs reached")
+	}
+	return nil
+}
+
+// include adds an executed transaction to the block, with its receipt and
+// its access-list entries.
+func (env *environment) include(tx *types.Transaction, receipt *types.Receipt, accessList *bal.ConstructionBlockAccessList) {
+	if tx.Type() == types.BlobTxType {
+		sc := tx.BlobTxSidecar()
+		tx = tx.WithoutBlobTxSidecar()
+		env.sidecars = append(env.sidecars, sc)
+		env.blobs += len(sc.Blobs)
+		*env.header.BlobGasUsed += receipt.BlobGasUsed
 	}
 	env.txs = append(env.txs, tx)
 	env.receipts = append(env.receipts, receipt)
 	env.size += tx.Size()
 	env.tcount++
-	env.bal.Merge(bal)
-	return nil
-}
-
-func (miner *Miner) commitBlobTransaction(ctx context.Context, env *environment, tx *types.Transaction) error {
-	sc := tx.BlobTxSidecar()
-	if sc == nil {
-		panic("blob transaction without blobs in miner")
-	}
-	// Checking against blob gas limit: It's kind of ugly to perform this check here, but there
-	// isn't really a better place right now. The blob gas limit is checked at block validation time
-	// and not during execution. This means core.ApplyTransaction will not return an error if the
-	// tx has too many blobs. So we have to explicitly check it here.
-	maxBlobs := miner.maxBlobsPerBlock(env.header.Time)
-	if env.blobs+len(sc.Blobs) > maxBlobs {
-		return errors.New("max data blobs reached")
-	}
-	receipt, bal, err := miner.applyTransaction(ctx, env, tx)
-	if err != nil {
-		return err
-	}
-	txNoBlob := tx.WithoutBlobTxSidecar()
-	env.txs = append(env.txs, txNoBlob)
-	env.receipts = append(env.receipts, receipt)
-	env.sidecars = append(env.sidecars, sc)
-	env.blobs += len(sc.Blobs)
-	env.size += txNoBlob.Size()
-	*env.header.BlobGasUsed += receipt.BlobGasUsed
-	env.tcount++
-	env.bal.Merge(bal)
-	return nil
+	env.bal.Merge(accessList)
 }
 
 // applyTransaction runs the transaction. If execution fails, state and gas pool are reverted.
@@ -475,27 +487,24 @@ func (miner *Miner) commitTransactions(ctx context.Context, env *environment, pl
 	ctx, _, spanEnd := telemetry.StartSpan(ctx, "miner.commitTransactions")
 	defer spanEnd(nil)
 
-	var (
-		isCancun    = miner.chainConfig.IsCancun(env.header.Number, env.header.Time)
-		isAmsterdam = miner.chainConfig.IsAmsterdam(env.header.Number, env.header.Time)
-	)
+	rules := fillRules{
+		isCancun:    miner.chainConfig.IsCancun(env.header.Number, env.header.Time),
+		isAmsterdam: miner.chainConfig.IsAmsterdam(env.header.Number, env.header.Time),
+		minTxGas:    params.TxGas,
+	}
 	// The smallest gas limit a transaction may carry, EIP-2780 lowers
 	// the intrinsic floor after Amsterdam.
-	minTxGas := params.TxGas
-	if isAmsterdam {
-		minTxGas = params.TxBaseCost2780
+	if rules.isAmsterdam {
+		rules.minTxGas = params.TxBaseCost2780
+	}
+	if env.parallel != nil {
+		if engine := miner.parallelEngine(ctx, env); engine != nil {
+			return miner.commitTransactionsParallel(ctx, engine, env, rules, plainTxs, blobTxs, interrupt)
+		}
 	}
 	for {
-		// Check interruption signal and abort building if it's fired.
-		if interrupt != nil {
-			if signal := interrupt.Load(); signal != commitInterruptNone {
-				return signalToErr(signal)
-			}
-		}
-		// If we don't have enough gas for any further transactions then we're done.
-		if env.gasPool.Available(isAmsterdam) < minTxGas {
-			log.Trace("Not enough gas for further transactions", "have", env.gasPool, "want", minTxGas)
-			break
+		if stop, err := env.fillStop(rules, interrupt); stop {
+			return err
 		}
 		// If we don't have enough blob space for any further blob transactions,
 		// skip that list altogether
@@ -505,93 +514,146 @@ func (miner *Miner) commitTransactions(ctx context.Context, env *environment, pl
 			// Fall though to pick up any plain txs
 		}
 		// Retrieve the next transaction and abort if all done.
-		var (
-			ltx *txpool.LazyTransaction
-			txs *txorder.TransactionsByPriceAndNonce
-		)
-		pltx, ptip := plainTxs.Peek()
-		bltx, btip := blobTxs.Peek()
-
-		switch {
-		case pltx == nil:
-			txs, ltx = blobTxs, bltx
-		case bltx == nil:
-			txs, ltx = plainTxs, pltx
-		default:
-			if ptip.Lt(btip) {
-				txs, ltx = blobTxs, bltx
-			} else {
-				txs, ltx = plainTxs, pltx
-			}
-		}
+		txs, ltx, _ := nextTransaction(plainTxs, blobTxs)
 		if ltx == nil {
 			break
 		}
-		// If we don't have enough space for the next transaction, skip the account.
-		if env.gasPool.Available(isAmsterdam) < ltx.Gas {
-			log.Trace("Not enough gas left for transaction", "hash", ltx.Hash, "have", env.gasPool, "needed", ltx.Gas)
-			txs.Pop()
-			continue
-		}
-
-		// Most of the blob gas logic here is agnostic as to if the chain supports
-		// blobs or not, however the max check panics when called on a chain without
-		// a defined schedule, so we need to verify it's safe to call.
-		if isCancun {
-			left := miner.maxBlobsPerBlock(env.header.Time) - env.blobs
-			if left < int(ltx.BlobGas/params.BlobTxBlobGasPerBlob) {
-				log.Trace("Not enough blob space left for transaction", "hash", ltx.Hash, "left", left, "needed", ltx.BlobGas/params.BlobTxBlobGasPerBlob)
-				txs.Pop()
-				continue
-			}
-		}
-
-		// Transaction seems to fit, pull it up from the pool
-		tx := ltx.Resolve()
-		if tx == nil {
-			log.Trace("Ignoring evicted transaction", "hash", ltx.Hash)
-			txs.Pop()
-			continue
-		}
-
-		// if inclusion of the transaction would put the block size over the
-		// maximum we allow, don't add any more txs to the payload.
-		if !env.txFitsSize(tx) {
+		tx, verdict := miner.admit(env, rules, ltx)
+		if verdict == txStop {
 			break
 		}
-		// Error may be ignored here. The error has already been checked
-		// during transaction acceptance in the transaction pool.
-		from, _ := types.Sender(env.signer, tx)
-
-		// Check whether the tx is replay protected. If we're not in the EIP155 hf
-		// phase, start ignoring the sender until we do.
-		if tx.Protected() && !miner.chainConfig.IsEIP155(env.header.Number) {
-			log.Trace("Ignoring replay protected transaction", "hash", ltx.Hash, "eip155", miner.chainConfig.EIP155Block)
+		if verdict == txSkip {
 			txs.Pop()
 			continue
 		}
 		// Start executing the transaction
 		env.state.SetTxContext(tx.Hash(), env.tcount, uint32(env.tcount+1))
 
-		err := miner.commitTransaction(ctx, env, tx)
-		switch {
-		case errors.Is(err, core.ErrNonceTooLow):
-			// New head notification data race between the transaction pool and miner, shift
-			log.Trace("Skipping transaction with low nonce", "hash", ltx.Hash, "sender", from, "nonce", tx.Nonce())
+		if err := miner.commitTransaction(ctx, env, tx); env.keepSender(tx, err) {
 			txs.Shift()
-
-		case errors.Is(err, nil):
-			// Everything ok, collect the logs and shift in the next transaction from the same account
-			txs.Shift()
-
-		default:
-			// Transaction is regarded as invalid, drop all consecutive transactions from
-			// the same sender because of `nonce-too-high` clause.
-			log.Debug("Transaction failed, account skipped", "hash", ltx.Hash, "err", err)
+		} else {
 			txs.Pop()
 		}
 	}
 	return nil
+}
+
+// fillRules are the forks' rules a fill pass checks its transactions against.
+type fillRules struct {
+	isCancun    bool
+	isAmsterdam bool
+	minTxGas    uint64
+}
+
+// fillStop reports whether the block takes no further transactions, and
+// returns the error of an interruption. The fill checks it before each
+// transaction.
+func (env *environment) fillStop(rules fillRules, interrupt *atomic.Int32) (bool, error) {
+	if err := interrupted(interrupt); err != nil {
+		return true, err
+	}
+	// If we don't have enough gas for any further transactions then we're done.
+	if env.gasPool.Available(rules.isAmsterdam) < rules.minTxGas {
+		log.Trace("Not enough gas for further transactions", "have", env.gasPool, "want", rules.minTxGas)
+		return true, nil
+	}
+	return false, nil
+}
+
+// interrupted returns the error of the build's interruption, nil if there is
+// none.
+func interrupted(interrupt *atomic.Int32) error {
+	// Check interruption signal and abort building if it's fired.
+	if interrupt != nil {
+		if signal := interrupt.Load(); signal != commitInterruptNone {
+			return signalToErr(signal)
+		}
+	}
+	return nil
+}
+
+// nextTransaction returns the next transaction by price from plainTxs and
+// blobTxs, the list holding it and its sender.
+func nextTransaction(plainTxs, blobTxs *txorder.TransactionsByPriceAndNonce) (*txorder.TransactionsByPriceAndNonce, *txpool.LazyTransaction, common.Address) {
+	pltx, pfrom, ptip := plainTxs.PeekWithSender()
+	bltx, bfrom, btip := blobTxs.PeekWithSender()
+
+	switch {
+	case pltx == nil:
+		return blobTxs, bltx, bfrom
+	case bltx == nil:
+		return plainTxs, pltx, pfrom
+	case ptip.Lt(btip):
+		return blobTxs, bltx, bfrom
+	default:
+		return plainTxs, pltx, pfrom
+	}
+}
+
+// txVerdict is what the fill decides about its next transaction.
+type txVerdict int
+
+const (
+	txExecute txVerdict = iota // execute it
+	txSkip                     // skip it and the sender's later transactions
+	txStop                     // take no further transactions
+)
+
+// admit decides whether ltx, the next transaction of the fill, gets executed,
+// and returns it resolved if so.
+func (miner *Miner) admit(env *environment, rules fillRules, ltx *txpool.LazyTransaction) (*types.Transaction, txVerdict) {
+	// If we don't have enough space for the next transaction, skip the account.
+	if env.gasPool.Available(rules.isAmsterdam) < ltx.Gas {
+		log.Trace("Not enough gas left for transaction", "hash", ltx.Hash, "have", env.gasPool, "needed", ltx.Gas)
+		return nil, txSkip
+	}
+	// Most of the blob gas logic here is agnostic as to if the chain supports
+	// blobs or not, however the max check panics when called on a chain without
+	// a defined schedule, so we need to verify it's safe to call.
+	if rules.isCancun {
+		left := miner.maxBlobsPerBlock(env.header.Time) - env.blobs
+		if left < int(ltx.BlobGas/params.BlobTxBlobGasPerBlob) {
+			log.Trace("Not enough blob space left for transaction", "hash", ltx.Hash, "left", left, "needed", ltx.BlobGas/params.BlobTxBlobGasPerBlob)
+			return nil, txSkip
+		}
+	}
+	// Transaction seems to fit, pull it up from the pool
+	tx := ltx.Resolve()
+	if tx == nil {
+		log.Trace("Ignoring evicted transaction", "hash", ltx.Hash)
+		return nil, txSkip
+	}
+	// if inclusion of the transaction would put the block size over the
+	// maximum we allow, don't add any more txs to the payload.
+	if !env.txFitsSize(tx) {
+		return nil, txStop
+	}
+	// Check whether the tx is replay protected. If we're not in the EIP155 hf
+	// phase, start ignoring the sender until we do.
+	if tx.Protected() && !miner.chainConfig.IsEIP155(env.header.Number) {
+		log.Trace("Ignoring replay protected transaction", "hash", ltx.Hash, "eip155", miner.chainConfig.EIP155Block)
+		return nil, txSkip
+	}
+	return tx, txExecute
+}
+
+// keepSender reports whether the fill goes on with the sender's next
+// transaction after committing tx returned err.
+func (env *environment) keepSender(tx *types.Transaction, err error) bool {
+	if err == nil {
+		// Everything ok, collect the logs and shift in the next transaction from the same account
+		return true
+	}
+	if errors.Is(err, core.ErrNonceTooLow) {
+		// New head notification data race between the transaction pool and miner, shift
+		from, _ := types.Sender(env.signer, tx)
+		log.Trace("Skipping transaction with low nonce", "hash", tx.Hash(), "sender", from, "nonce", tx.Nonce())
+		return true
+	}
+	// Transaction is regarded as invalid, drop all consecutive transactions from
+	// the same sender because of `nonce-too-high` clause.
+	log.Debug("Transaction failed, account skipped", "hash", tx.Hash(), "err", err)
+	return false
 }
 
 // fillTransactions retrieves the pending transactions from the txpool and fills them
@@ -633,6 +695,12 @@ func (miner *Miner) fillTransactions(ctx context.Context, interrupt *atomic.Int3
 		telemetry.IntAttribute("pending.plain.count", plainTxCount),
 		telemetry.IntAttribute("pending.blob.count", blobTxCount),
 	)
+	// The parallel fill takes a sender's transactions in both lists as one
+	// sequence, the sequential fill as two.
+	if env.parallel != nil && sharesSender(pendingPlainTxs, pendingBlobTxs) {
+		log.Debug("Filling block sequentially", "number", env.header.Number, "reason", "a sender in both pools")
+		env.parallel = nil
+	}
 
 	// Split the pending transactions into locals and remotes.
 	prioPlainTxs, normalPlainTxs := make(map[common.Address][]*txpool.LazyTransaction), pendingPlainTxs
