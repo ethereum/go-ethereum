@@ -754,7 +754,7 @@ func (t *mdLogger) OnOpcode(pc uint64, op byte, gas tracing.Gas, cost tracing.Op
 			depth: depth,
 			err:   err,
 		},
-		refund: t.env.StateDB.GetRefund(),
+		refund: scope.RefundBeforeOpcode(),
 	}
 	if !t.cfg.DisableStack {
 		stack := scope.StackData()
