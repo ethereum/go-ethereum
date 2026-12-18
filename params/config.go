@@ -1277,7 +1277,7 @@ func newTimestampCompatError(what string, storedtime, newtime *uint64) *ConfigCo
 }
 
 func (err *ConfigCompatError) Error() string {
-	if err.StoredBlock != nil {
+	if err.StoredBlock != nil || err.NewBlock != nil {
 		return fmt.Sprintf("mismatching %s in database (have block %d, want block %d, rewindto block %d)", err.What, err.StoredBlock, err.NewBlock, err.RewindToBlock)
 	}
 

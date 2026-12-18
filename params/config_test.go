@@ -159,6 +159,15 @@ func TestConfigRules(t *testing.T) {
 	}
 }
 
+func TestBlockCompatError(t *testing.T) {
+	// The stored config has no Berlin block, the new one schedules it behind the head.
+	stored := &ChainConfig{HomesteadBlock: big.NewInt(0)}
+	newcfg := &ChainConfig{HomesteadBlock: big.NewInt(0), BerlinBlock: big.NewInt(500)}
+	err := stored.CheckCompatible(newcfg, 1000, 0)
+	require.NotNil(t, err)
+	require.Equal(t, "mismatching Berlin fork block in database (have block <nil>, want block 500, rewindto block 499)", err.Error())
+}
+
 func TestTimestampCompatError(t *testing.T) {
 	require.Equal(t, new(ConfigCompatError).Error(), "")
 
