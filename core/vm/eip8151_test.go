@@ -86,8 +86,10 @@ func TestEIP8151RawCode(t *testing.T) {
 				db.SetCode(eip8151Signer, tc.code, tracing.CodeChangeUnspecified)
 			}
 			evm := newEIP8151EVM(db, true)
-			checkECRecover(t, evm, eip8151Input(), 6100, 6100, tc.permitted, nil)
-			checkECRecover(t, evm, eip8151Input(), 6100, 3200, tc.permitted, nil)
+
+			// The first call warms the signer, so the second costs 3000 gas.
+			checkECRecover(t, evm, eip8151Input(), 5900, 5900, tc.permitted, nil)
+			checkECRecover(t, evm, eip8151Input(), 3000, 3000, tc.permitted, nil)
 			if db.AddressInAccessList(target) {
 				t.Fatal("delegation target was warmed")
 			}
@@ -99,19 +101,53 @@ func TestEIP8151Gas(t *testing.T) {
 	db, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
 	db.SetCode(eip8151Signer, []byte{byte(STOP)}, tracing.CodeChangeUnspecified)
 	input := eip8151Input()
+
+	// Before activation, recovery costs 3000 gas regardless of the signer's code.
 	checkECRecover(t, newEIP8151EVM(db, false), input, 3000, 3000, true, nil)
 
+	// The base fee must be paid even when the input is empty.
 	evm := newEIP8151EVM(db, true)
-	checkECRecover(t, evm, nil, 2999, 2999, false, ErrOutOfGas)
-	checkECRecover(t, evm, nil, 6100, 3000, false, nil)
+	checkECRecover(t, evm, nil, 2799, 2799, false, ErrOutOfGas)
+	checkECRecover(t, evm, nil, 2800, 2800, false, nil)
+
+	// A valid signature needs 5900 gas for a cold signer.
 	checkECRecover(t, evm, input, 3000, 3000, false, ErrOutOfGas)
-	checkECRecover(t, evm, input, 6099, 6099, false, ErrOutOfGas)
+	checkECRecover(t, evm, input, 5899, 5899, false, ErrOutOfGas)
 	if db.AddressInAccessList(eip8151Signer) {
 		t.Fatal("unpaid code check warmed the signer")
 	}
+
+	// A warm code check needs 3000 gas, even if the signer is rejected.
 	db.AddAddressToAccessList(eip8151Signer)
-	checkECRecover(t, evm, input, 3199, 3199, false, ErrOutOfGas)
-	checkECRecover(t, evm, input, 3200, 3200, false, nil)
+	checkECRecover(t, evm, input, 2999, 2999, false, ErrOutOfGas)
+	checkECRecover(t, evm, input, 3000, 3000, false, nil)
+}
+
+func TestEIP8151InvalidSignatureGas(t *testing.T) {
+	db, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	evm := newEIP8151EVM(db, true)
+
+	for _, tc := range []struct {
+		name   string
+		offset int
+		word   [32]byte
+	}{
+		// A nonzero high byte makes v malformed.
+		{name: "malformed v", offset: 32, word: [32]byte{0: 1, 31: 28}},
+
+		// Zero r and zero s are outside the range for signature scalars.
+		{name: "zero r", offset: 64},
+		{name: "zero s", offset: 96},
+
+		// An in-range r of 5 does not correspond to a secp256k1 point.
+		{name: "recovery failure", offset: 64, word: [32]byte{31: 5}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := eip8151Input()
+			copy(input[tc.offset:], tc.word[:])
+			checkECRecover(t, evm, input, 5900, 2800, false, nil)
+		})
+	}
 }
 
 func TestEIP8151Vouch(t *testing.T) {
@@ -127,36 +163,36 @@ func TestEIP8151Vouch(t *testing.T) {
 	otherSig[63] = 27
 	copy(otherSig[96:], common.FromHex("d52448bd840752923b2f07251682b77f638fbb1fa3fa7c1d58aeb82d52cccd41"))
 
-	// The cold signer has empty code, so recovery succeeds for 6100 gas.
-	checkECRecover(t, evm, input, 6100, 6100, true, nil)
+	// The cold signer has empty code, so recovery succeeds for 5900 gas.
+	checkECRecover(t, evm, input, 5900, 5900, true, nil)
 
 	// The alternate signature succeeds because the signer still has empty code
-	// and needs no vouch. The signer is now warm, so the call costs 3200 gas.
-	checkECRecover(t, evm, otherSig, 3200, 3200, true, nil)
+	// and needs no vouch. The signer is now warm, so the call costs 3000 gas.
+	checkECRecover(t, evm, otherSig, 3000, 3000, true, nil)
 
 	slot := common.HexToHash("0x93ab845d612d81f858c3ef3d743d2b4051a59215aeae54534c271a352b93b7ff")
 	db.SetCode(eip8151Signer, asm(PUSH1, 2, PUSH32, slot[:], TSTORE, STOP), tracing.CodeChangeUnspecified)
 	db.SetTransientState(common.Address{}, slot, common.Hash{1}) // The caller cannot vouch for the signer.
-	checkECRecover(t, evm, input, 3200, 3200, false, nil)
+	checkECRecover(t, evm, input, 3000, 3000, false, nil)
 	if _, _, err := evm.Call(common.Address{}, eip8151Signer, nil, NewGasBudget(1000, 0), new(uint256.Int)); err != nil {
 		t.Fatal(err)
 	}
 	// The exact signature matches the vouch the signer just wrote.
-	checkECRecover(t, evm, input, 3200, 3200, true, nil)
+	checkECRecover(t, evm, input, 3000, 3000, true, nil)
 
 	// Right padding restores the omitted zero byte and preserves the vouch.
-	checkECRecover(t, evm, input[:127], 3200, 3200, true, nil)
+	checkECRecover(t, evm, input[:127], 3000, 3000, true, nil)
 
 	// The appended byte is ignored, so the signature still matches the vouch.
-	checkECRecover(t, evm, append(bytes.Clone(input), 0xff), 3200, 3200, true, nil)
+	checkECRecover(t, evm, append(bytes.Clone(input), 0xff), 3000, 3000, true, nil)
 
 	// The other signature uses a different slot and returns empty output.
-	checkECRecover(t, evm, otherSig, 3200, 3200, false, nil)
+	checkECRecover(t, evm, otherSig, 3000, 3000, false, nil)
 
 	// The next transaction starts cold and the previous vouch has expired.
 	db.Finalise(evm.chainRules)
 	db.Prepare(evm.chainRules, common.Address{}, evm.Context.Coinbase, &precompile, ActivePrecompiles(evm.chainRules), nil)
-	checkECRecover(t, evm, input, 6100, 6100, false, nil)
+	checkECRecover(t, evm, input, 5900, 5900, false, nil)
 }
 
 func TestEIP8151BlockAccessList(t *testing.T) {
@@ -178,28 +214,32 @@ func TestEIP8151BlockAccessList(t *testing.T) {
 		wantRead   bool
 	}{
 		// A missing signer has empty code. The paid lookup still records a BAL read.
-		{name: "absent", input: input, gas: 6100, exit: RETURN, wantStatus: 1, wantRead: true},
+		{name: "absent", input: input, gas: 5900, exit: RETURN, wantStatus: 1, wantRead: true},
 
 		// A valid delegation permits recovery. The delegation target stays out of the BAL.
-		{name: "delegation", input: input, code: types.AddressToEIP7702Delegation(delegate), gas: 6100, exit: RETURN, wantStatus: 1, wantRead: true},
+		{name: "delegation", input: input, code: types.AddressToEIP7702Delegation(delegate), gas: 5900, exit: RETURN, wantStatus: 1, wantRead: true},
 
 		// Unvouched contract code yields empty output with success and a paid BAL read.
-		{name: "rejected", input: input, code: contract, gas: 6100, exit: RETURN, wantStatus: 1, wantRead: true},
+		{name: "rejected", input: input, code: contract, gas: 5900, exit: RETURN, wantStatus: 1, wantRead: true},
 
 		// An invalid signature returns empty output with success and skips the signer read.
-		{name: "invalid signature", gas: 3000, exit: RETURN, wantStatus: 1},
+		{name: "invalid signature", gas: 2800, exit: RETURN, wantStatus: 1},
+
+		// A fixed 3000 gas STATICCALL can pay for the lookup only when the signer is warm.
+		{name: "fixed gas cold", input: input, gas: 3000, exit: RETURN},
+		{name: "fixed gas warm", input: input, gas: 3000, prewarmed: true, exit: RETURN, wantStatus: 1, wantRead: true},
 
 		// One gas short of the cold fee causes OOG before the signer is read or warmed.
-		{name: "unpaid cold read", input: input, gas: 6099, exit: RETURN},
+		{name: "unpaid cold read", input: input, gas: 5899, exit: RETURN},
 
 		// One gas short of the warm fee also halts before the read. The signer stays prewarmed.
-		{name: "unpaid warm read", input: input, gas: 3199, prewarmed: true, exit: RETURN},
+		{name: "unpaid warm read", input: input, gas: 2999, prewarmed: true, exit: RETURN},
 
 		// The wrapper revert keeps the BAL read and makes the signer cold again.
-		{name: "revert cold read", input: input, gas: 6100, exit: REVERT, wantStatus: 1, wantRead: true},
+		{name: "revert cold read", input: input, gas: 5900, exit: REVERT, wantStatus: 1, wantRead: true},
 
 		// The wrapper revert preserves the paid read and the warmth that existed on entry.
-		{name: "revert warm read", input: input, gas: 3200, prewarmed: true, exit: REVERT, wantStatus: 1, wantRead: true},
+		{name: "revert warm read", input: input, gas: 3000, prewarmed: true, exit: REVERT, wantStatus: 1, wantRead: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
