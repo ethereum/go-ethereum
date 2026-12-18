@@ -719,6 +719,21 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 			}
 		}
 
+		// Check the price bump before evicting, so a failed replacement cannot
+		// evict other transactions or take the slot of the one it would replace.
+		if old, pending := pool.incumbent(from, tx.Nonce()); old != nil && !priceBumped(old, tx, pool.config.PriceBump) {
+			for _, dropTx := range drop {
+				pool.priced.Put(dropTx)
+			}
+			log.Trace("Discarding underpriced replacement", "hash", hash, "old", old.Hash())
+			if pending {
+				pendingDiscardMeter.Mark(1)
+			} else {
+				queuedDiscardMeter.Mark(1)
+			}
+			return false, txpool.ErrReplaceUnderpriced
+		}
+
 		// Kick out the underpriced remote transactions.
 		for _, tx := range drop {
 			log.Trace("Discarding freshly underpriced transaction", "hash", tx.Hash(), "gasTipCap", tx.GasTipCap(), "gasFeeCap", tx.GasFeeCap())
@@ -786,6 +801,24 @@ func (pool *LegacyPool) isGapped(from common.Address, tx *types.Transaction) boo
 		}
 	}
 	return false
+}
+
+// incumbent returns the transaction the pool holds for the given sender and
+// nonce, and whether it is pending. It returns nil if there is none.
+//
+// Note, this method assumes the pool lock is held!
+func (pool *LegacyPool) incumbent(from common.Address, nonce uint64) (*types.Transaction, bool) {
+	if list := pool.pending[from]; list != nil {
+		if tx := list.txs.Get(nonce); tx != nil {
+			return tx, true
+		}
+	}
+	if list, ok := pool.queue.get(from); ok {
+		if tx := list.txs.Get(nonce); tx != nil {
+			return tx, false
+		}
+	}
+	return nil, false
 }
 
 // enqueueTx inserts a new transaction into the non-executable transaction queue.
