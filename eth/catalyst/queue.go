@@ -73,7 +73,20 @@ func (q *payloadQueue) put(id engine.PayloadID, payload *miner.Payload) {
 }
 
 // get retrieves a previously stored payload item or nil if it does not exist.
+// The payload is resolved outside the lock, as resolving can wait for a build.
 func (q *payloadQueue) get(id engine.PayloadID, full bool) *engine.ExecutionPayloadEnvelope {
+	payload := q.find(id)
+	if payload == nil {
+		return nil
+	}
+	if !full {
+		return payload.Resolve()
+	}
+	return payload.ResolveFull()
+}
+
+// find returns the payload stored at the given id, or nil if there is none.
+func (q *payloadQueue) find(id engine.PayloadID) *miner.Payload {
 	q.lock.RLock()
 	defer q.lock.RUnlock()
 
@@ -82,10 +95,7 @@ func (q *payloadQueue) get(id engine.PayloadID, full bool) *engine.ExecutionPayl
 			return nil // no more items
 		}
 		if item.id == id {
-			if !full {
-				return item.payload.Resolve()
-			}
-			return item.payload.ResolveFull()
+			return item.payload
 		}
 	}
 	return nil
@@ -115,18 +125,7 @@ func (q *payloadQueue) getWithDetails(root common.Hash) (*types.Block, []*types.
 
 // has checks if a particular payload is already tracked.
 func (q *payloadQueue) has(id engine.PayloadID) bool {
-	q.lock.RLock()
-	defer q.lock.RUnlock()
-
-	for _, item := range q.payloads {
-		if item == nil {
-			return false
-		}
-		if item.id == id {
-			return true
-		}
-	}
-	return false
+	return q.find(id) != nil
 }
 
 // headerQueueItem represents an hash->header tuple to store until it's retrieved
