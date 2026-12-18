@@ -45,6 +45,9 @@ var (
 
 	// ErrClosed is returned when admission is attempted after Close.
 	ErrClosed = errors.New("framepool is closed")
+
+	// errClaimFailed marks a protocol verifier's claim that does not hold.
+	errClaimFailed = errors.New("claim does not hold")
 )
 
 // BlockChain provides the chain configuration, the blocks of a reorg and fresh

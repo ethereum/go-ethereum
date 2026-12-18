@@ -83,6 +83,10 @@ var (
 	// ErrSidecarFormatError is returned when sidecar is malformed
 	ErrSidecarFormatError = errors.New("Wrong sidecar format")
 
+	// ErrProofVerificationError is returned when a claim checked by a protocol
+	// verifier, such as an EIP-8141 proof frame's, does not hold.
+	ErrProofVerificationError = errors.New("proof verification error")
+
 	// ErrValidationExecuted marks a rejection reached only after executing the
 	// transaction's validation code, such as an EIP-8141 validation prefix. The
 	// marked error also matches its underlying cause. Peers delivering such
