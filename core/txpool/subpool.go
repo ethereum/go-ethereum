@@ -83,6 +83,10 @@ type PendingFilter struct {
 	BlobTxs      bool
 	PartialCells bool
 	BlobVersion  byte // Blob tx version to include. 0 means pre-Osaka, 1 means Osaka and later
+
+	// When OnlyAnnounced is true, return only transactions the pool has announced,
+	// leaving out the ones whose announcement it delays (peer-join announces)
+	OnlyAnnounced bool
 }
 
 // TxMetadata denotes the metadata of a transaction.

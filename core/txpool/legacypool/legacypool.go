@@ -152,6 +152,12 @@ type Config struct {
 	GlobalQueue  uint64 // Maximum number of non-executable transaction slots for all accounts
 
 	Lifetime time.Duration // Maximum amount of time an account can remain stale in the non-executable pool
+
+	// DelayAnnounce withholds a pending transaction from announcement until its
+	// fee cap is within reach of the next block's base fee and the account's
+	// earlier pending transactions are announced. Withheld transactions stay in
+	// the pool and are served on request.
+	DelayAnnounce bool
 }
 
 // DefaultConfig contains the default configurations for the transaction pool.
@@ -235,8 +241,13 @@ type LegacyPool struct {
 	signer      types.Signer
 	mu          sync.RWMutex
 
+	// Feed of the transactions to announce to peers. It carries what txFeed
+	// does, unless announcements are delayed.
+	announceFeed event.Feed
+
 	currentHead   atomic.Pointer[types.Header] // Current head of the blockchain
 	currentState  *state.StateDB               // Current state in the blockchain head
+	reachBaseFee  *big.Int                     // Lowest fee cap announced, nil if the next block has no base fee
 	pendingNonces *noncer                      // Pending state tracking virtual nonces
 	reserver      txpool.Reserver              // Address reserver to ensure exclusivity across subpools
 
@@ -327,6 +338,12 @@ func (pool *LegacyPool) Init(gasTip uint64, head *types.Header, reserver txpool.
 	pool.currentState = statedb
 	pool.pendingNonces = newNoncer(statedb)
 
+	// The next block's base fee follows from the head's, or at the fork from
+	// none at all.
+	if pool.chainconfig.IsLondon(new(big.Int).Add(head.Number, big.NewInt(1))) &&
+		(head.BaseFee != nil || !pool.chainconfig.IsLondon(head.Number)) {
+		pool.reachBaseFee = txpool.ReachBaseFee(eip1559.CalcBaseFee(pool.chainconfig, head), -announceThreshold)
+	}
 	pool.wg.Add(1)
 	go pool.scheduleReorgLoop()
 
@@ -406,6 +423,12 @@ func (pool *LegacyPool) SubscribeTransactions(ch chan<- core.NewTxsEvent, reorgs
 	// hard to separate newly discovered transaction from resurrected ones. This
 	// is because the new txs are added to the queue, resurrected ones too and
 	// reorgs run lazily, so separating the two would need a marker.
+	//
+	// Without reorgs, the subscriber gets the announcement feed, which differs
+	// from the full one only while announcements are delayed.
+	if !reorgs {
+		return pool.announceFeed.Subscribe(ch)
+	}
 	return pool.txFeed.Subscribe(ch)
 }
 
@@ -508,7 +531,15 @@ func (pool *LegacyPool) Pending(filter txpool.PendingFilter) (map[common.Address
 	var count int
 	pending := make(map[common.Address][]*txpool.LazyTransaction, len(pool.pending))
 	for addr, list := range pool.pending {
-		if txs := list.txs.lazyPending(pool, filter); len(txs) > 0 {
+		txs := list.txs.lazyPending(pool, filter)
+
+		// If the transactions are for a peer that has just joined, leave out
+		// the ones that were not announced to the others. A head changes the
+		// marks but not the list, so the cut is made here, not cached.
+		if filter.OnlyAnnounced && pool.config.DelayAnnounce {
+			txs = txs[:pool.announcedPrefix(txs)]
+		}
+		if len(txs) > 0 {
 			pending[addr] = txs
 			count += len(txs)
 		}
@@ -746,6 +777,7 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 			pendingReplaceMeter.Mark(1)
 		}
 		pool.all.Add(tx)
+		pool.track(hash)
 		pool.priced.Put(tx)
 		pool.queueTxEvent(tx)
 		log.Trace("Pooled new executable transaction", "hash", hash, "from", from, "to", tx.To())
@@ -807,6 +839,9 @@ func (pool *LegacyPool) enqueueTx(hash common.Hash, tx *types.Transaction, addAl
 	if addAll {
 		pool.all.Add(tx)
 		pool.priced.Put(tx)
+	} else {
+		// A pending transaction is moved back, it is no longer up for announcement
+		pool.settle(hash, nil)
 	}
 	return replaced != nil, nil
 }
@@ -840,6 +875,7 @@ func (pool *LegacyPool) promoteTx(addr common.Address, hash common.Hash, tx *typ
 		// Nothing was replaced, bump the pending counter
 		pendingGauge.Inc(1)
 	}
+	pool.track(hash)
 	// Set the potentially new pending nonce and notify any subsystems of the new tx
 	pool.pendingNonces.set(addr, tx.Nonce()+1)
 
@@ -1234,8 +1270,10 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 			if pool.chainconfig.IsLondon(new(big.Int).Add(reset.newHead.Number, big.NewInt(1))) {
 				pendingBaseFee := eip1559.CalcBaseFee(pool.chainconfig, reset.newHead)
 				pool.priced.SetBaseFee(pendingBaseFee)
+				pool.reachBaseFee = txpool.ReachBaseFee(pendingBaseFee, -announceThreshold)
 			} else {
 				pool.priced.Reheap()
+				pool.reachBaseFee = nil
 			}
 		}
 		// Update all accounts to the latest known pending nonce
@@ -1252,6 +1290,17 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 
 	dropBetweenReorgHistogram.Update(int64(pool.changesSinceReorg))
 	pool.changesSinceReorg = 0 // Reset change counter
+
+	// If announcements are delayed, review the marks: all of them at a new
+	// head, otherwise those of the new transactions.
+	var announce []*types.Transaction
+	if pool.config.DelayAnnounce {
+		if reset != nil {
+			announce = pool.reviewAllAnnouncements()
+		} else {
+			announce = pool.reviewAnnouncementsOf(events, promoted)
+		}
+	}
 	pool.mu.Unlock()
 
 	// Notify subsystems for newly added transactions
@@ -1262,12 +1311,19 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 		}
 		events[addr].Put(tx)
 	}
-	if len(events) > 0 {
-		var txs []*types.Transaction
-		for _, set := range events {
-			txs = append(txs, set.Flatten()...)
-		}
+	var txs []*types.Transaction
+	for _, set := range events {
+		txs = append(txs, set.Flatten()...)
+	}
+	if len(txs) > 0 {
 		pool.txFeed.Send(core.NewTxsEvent{Txs: txs})
+	}
+	// Unless announcements are delayed, everything new is announced
+	if !pool.config.DelayAnnounce {
+		announce = txs
+	}
+	if len(announce) > 0 {
+		pool.announceFeed.Send(core.NewTxsEvent{Txs: announce})
 	}
 }
 
@@ -1519,6 +1575,7 @@ func (pool *LegacyPool) demoteUnexecutables() {
 		}
 		for _, tx := range olds {
 			hash := tx.Hash()
+			pool.settle(hash, waitStaleTimer)
 			pool.all.Remove(hash)
 			log.Trace("Removed unexecutable pending transaction", "hash", hash)
 		}
@@ -1628,13 +1685,18 @@ type lookup struct {
 	txs   map[common.Hash]*types.Transaction
 
 	auths map[common.Address][]common.Hash // All accounts with a pooled authorization
+
+	// Pending transactions that were not announced, with the time since they
+	// are withheld. The zero time marks one for which nothing was decided yet.
+	unannounced map[common.Hash]time.Time
 }
 
 // newLookup returns a new lookup structure.
 func newLookup() *lookup {
 	return &lookup{
-		txs:   make(map[common.Hash]*types.Transaction),
-		auths: make(map[common.Address][]common.Hash),
+		txs:         make(map[common.Hash]*types.Transaction),
+		auths:       make(map[common.Address][]common.Hash),
+		unannounced: make(map[common.Hash]time.Time),
 	}
 }
 
@@ -1703,6 +1765,7 @@ func (t *lookup) Remove(hash common.Hash) {
 	slotsGauge.Update(int64(t.slots))
 
 	delete(t.txs, hash)
+	delete(t.unannounced, hash)
 }
 
 // Clear resets the lookup structure, removing all stored entries.
@@ -1713,6 +1776,7 @@ func (t *lookup) Clear() {
 	t.slots = 0
 	t.txs = make(map[common.Hash]*types.Transaction)
 	t.auths = make(map[common.Address][]common.Hash)
+	t.unannounced = make(map[common.Hash]time.Time)
 }
 
 // TxsBelowTip finds all remote transactions below the given tip threshold.
@@ -1824,6 +1888,9 @@ func (pool *LegacyPool) Clear() {
 	slotsGauge.Update(0)
 	pendingAddrsGauge.Update(0)
 	queuedAddrsGauge.Update(0)
+	withheldLowFeeGauge.Update(0)
+	withheldBlockedGauge.Update(0)
+	announcedGauge.Update(0)
 }
 
 // HasPendingAuth returns a flag indicating whether there are pending
