@@ -111,9 +111,6 @@ func (h *GlogHandler) Vmodule(ruleset string) error {
 		}
 		level := FromLegacyLevel(l)
 
-		if level == LevelCrit {
-			continue // Ignore. It's harmless but no point in paying the overhead.
-		}
 		// Compile the rule pattern into a regular expression
 		matcher := ".*"
 		for _, comp := range strings.Split(parts[0], "/") {

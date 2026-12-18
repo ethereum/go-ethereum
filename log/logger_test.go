@@ -63,6 +63,20 @@ func TestLoggingWithVmoduleDowngrade(t *testing.T) {
 	}
 }
 
+// TestLoggingWithVmoduleSilence checks that vmodule level 0 only lets crit through.
+func TestLoggingWithVmoduleSilence(t *testing.T) {
+	out := new(bytes.Buffer)
+	glog := NewGlogHandler(NewTerminalHandlerWithLevel(out, LevelTrace, false))
+	glog.Verbosity(LevelInfo)
+	logger := NewLogger(glog)
+
+	glog.Vmodule("logger_test.go=0")
+	logger.Error("this should be filtered")
+	if out.Len() != 0 {
+		t.Fatalf("expected no output with vmodule level 0, got %q", out.String())
+	}
+}
+
 // TestWithAttrsVerbosityChange checks that verbosity changes affect child loggers.
 func TestWithAttrsVerbosityChange(t *testing.T) {
 	out := new(bytes.Buffer)
