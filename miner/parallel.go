@@ -112,6 +112,7 @@ func (miner *Miner) newParallelEngine(ctx context.Context, env *environment) (*p
 		JumpDests:   miner.chain.JumpDestCache(),
 		Precompiles: miner.chain.PrecompileCache(),
 		TrackHeader: env.keep != nil,
+		Shared:      env.keep != nil, // the payload's builds apply them too
 	})
 	if err != nil {
 		return nil, err

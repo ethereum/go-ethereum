@@ -128,7 +128,14 @@ type Result struct {
 	fee        *uint256.Int
 	deltas     map[common.Address]*big.Int
 	minBalance map[common.Address]*uint256.Int
+
+	shared bool // applied by several blocks (Share)
 }
+
+// Share marks the result as one that several blocks apply, also at once:
+// Apply then leaves its access list as it is. It must precede the result's
+// first Apply.
+func (r *Result) Share() { r.shared = true }
 
 // Writes returns the final values of what the execution changed, which must
 // not be modified. Balances changed additively (Deltas) and the fee
@@ -189,9 +196,9 @@ func current(sdb *state.StateDB, k Key) Value {
 // Apply commits the execution to sdb, whose transaction context must be the
 // transaction's, and finalises the transaction. It returns the transaction's
 // access-list entries as the block records them, nil before Amsterdam. A
-// result holds only where it isn't stale. Apply changes the result's access
-// list, so a result with one is applied once; Apply doesn't change a result
-// without one, which can be applied to several blocks, also at once.
+// result holds only where it isn't stale. Apply changes the access list of a
+// result that isn't shared (Share), so such a result is applied once; it
+// changes nothing else.
 func (r *Result) Apply(sdb *state.StateDB, coinbase common.Address, rules params.Rules) *bal.ConstructionBlockAccessList {
 	for k, v := range r.writes {
 		if exists, ok := r.writes[Key{Addr: k.Addr, Field: Exists}]; ok && !exists.Bool() {
@@ -247,7 +254,11 @@ func (r *Result) accessList(sdb *state.StateDB, coinbase common.Address) *bal.Co
 		return nil
 	}
 	index := uint32(sdb.TxIndex() + 1)
-	for _, acc := range r.AccessList.Accounts {
+	list := r.AccessList
+	if r.shared {
+		list = list.Copy()
+	}
+	for _, acc := range list.Accounts {
 		for _, writes := range acc.StorageWrites {
 			reIndex(writes, index)
 		}
@@ -256,7 +267,7 @@ func (r *Result) accessList(sdb *state.StateDB, coinbase common.Address) *bal.Co
 		reIndex(acc.CodeChange, index)
 	}
 	set := func(addr common.Address) {
-		if acc := r.AccessList.Accounts[addr]; acc != nil && len(acc.BalanceChanges) > 0 {
+		if acc := list.Accounts[addr]; acc != nil && len(acc.BalanceChanges) > 0 {
 			acc.BalanceChanges[index] = sdb.GetBalance(addr).Clone()
 		}
 	}
@@ -266,7 +277,7 @@ func (r *Result) accessList(sdb *state.StateDB, coinbase common.Address) *bal.Co
 	for addr := range r.deltas {
 		set(addr)
 	}
-	return r.AccessList
+	return list
 }
 
 // reIndex moves the entries of one transaction's change map to index.

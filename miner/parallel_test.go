@@ -133,6 +133,8 @@ type parallelWorkload struct {
 	blobKeys   []*ecdsa.PrivateKey
 	blobNonces []uint64
 	blobTxs    []*blobpool.BlobTxForPool
+
+	excessBlobGas *uint64 // the genesis's, if not none
 }
 
 func newParallelWorkload(config *params.ChainConfig, seed int64) *parallelWorkload {
@@ -381,17 +383,23 @@ func (w *parallelWorkload) generate(n int, tight bool) {
 	}
 }
 
+// genesis returns the genesis of the workload's chain.
+func (w *parallelWorkload) genesis(gasLimit uint64) *core.Genesis {
+	return &core.Genesis{
+		Config:        w.config,
+		Alloc:         w.alloc,
+		GasLimit:      gasLimit,
+		BaseFee:       big.NewInt(params.InitialBaseFee),
+		Difficulty:    common.Big0,
+		ExcessBlobGas: w.excessBlobGas,
+	}
+}
+
 // newParallelTestMiner returns a miner on the workload's genesis, with its
 // transactions in the pool.
 func newParallelTestMiner(t *testing.T, w *parallelWorkload, gasLimit uint64) *Miner {
 	engine := beacon.New(ethash.NewFaker())
-	gspec := &core.Genesis{
-		Config:     w.config,
-		Alloc:      w.alloc,
-		GasLimit:   gasLimit,
-		BaseFee:    big.NewInt(params.InitialBaseFee),
-		Difficulty: common.Big0,
-	}
+	gspec := w.genesis(gasLimit)
 	chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), gspec, engine, &core.BlockChainConfig{ArchiveMode: true})
 	if err != nil {
 		t.Fatal(err)

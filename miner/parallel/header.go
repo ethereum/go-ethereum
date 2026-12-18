@@ -22,19 +22,23 @@ import (
 )
 
 // HeaderReads records which block context values an execution read, of those
-// a block built later on the same parent may have differently: the time and
-// the randomness. A later build can apply the execution only if those it read
-// are the same.
+// a block built later on the same parent may have differently: the time, the
+// randomness, the slot number and the gas limit. A later build can apply the
+// execution only if those it read are the same.
 type HeaderReads uint8
 
 const (
-	ReadTime   HeaderReads = 1 << iota // TIMESTAMP
-	ReadRandom                         // PREVRANDAO, DIFFICULTY before the merge
+	ReadTime     HeaderReads = 1 << iota // TIMESTAMP
+	ReadRandom                           // PREVRANDAO, DIFFICULTY before the merge
+	ReadSlot                             // SLOTNUM (EIP-7843)
+	ReadGasLimit                         // GASLIMIT
 )
 
 var headerOps = [256]HeaderReads{
 	vm.TIMESTAMP:  ReadTime,
 	vm.PREVRANDAO: ReadRandom,
+	vm.SLOTNUM:    ReadSlot,
+	vm.GASLIMIT:   ReadGasLimit,
 }
 
 // hooks returns tracing hooks adding the header values an execution reads to

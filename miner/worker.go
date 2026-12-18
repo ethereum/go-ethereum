@@ -366,23 +366,19 @@ func (miner *Miner) prepareWork(ctx context.Context, genParams *generateParams, 
 		}
 		header.SlotNumber = genParams.slotNum
 	}
-	// Applying an execution changes its access list, so executions are kept
-	// only before Amsterdam.
-	keep := genParams.keep && !miner.chainConfig.IsAmsterdam(header.Number, header.Time)
-
 	// Could potentially happen if starting to mine in an odd state.
 	// Note genParams.coinbase can be different with header.Coinbase
 	// since clique algorithm can modify the coinbase field in header.
-	env, err := miner.makeEnv(parent, header, genParams.coinbase, witness, keep)
+	env, err := miner.makeEnv(parent, header, genParams.coinbase, witness, genParams.keep)
 	if err != nil {
 		log.Error("Failed to create sealing context", "err", err)
 		return nil, err
 	}
 	// A witness build executes every transaction: the witness holds what they
 	// read.
-	if keep {
+	if genParams.keep {
 		env.keep = newKeptSet(header, genParams.coinbase)
-	} else if kept := miner.kept.Load(); kept != nil && !genParams.keep && !witness && kept.usable(miner.chainConfig, header, genParams.coinbase) {
+	} else if kept := miner.kept.Load(); kept != nil && !witness && kept.usable(miner.chainConfig, header, genParams.coinbase) {
 		env.kept = kept
 	}
 	// Run pre-execution system calls

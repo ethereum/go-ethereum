@@ -86,5 +86,8 @@ func (e *Engine) execute(t *Task, running func(*Task, *vm.EVM)) (res *speculativ
 	}
 	res.Receipt, res.AccessList = receipt, accessList
 	res.ExecutionGas, res.StateGas = gp.CumulativeExecution(), gp.CumulativeState()
+	if e.cfg.Shared {
+		res.Share()
+	}
 	return res, reads, nil
 }

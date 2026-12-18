@@ -17,7 +17,10 @@
 package miner
 
 import (
+	"math/big"
+
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core/speculative"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
@@ -65,18 +68,38 @@ func (k *keptSet) add(hash common.Hash, res *speculative.Result, reads parallel.
 }
 
 // usable reports whether a build of header paying coinbase can apply the
-// set's executions. It needs their parent, which fixes the number, the
-// ancestors and the base fee; their gas limit; their rules and fork, which with
-// the parent fix the blob base fee; and their fee recipient, which is warm from
-// a transaction's start (EIP-3651), so that an access to it costs less gas,
-// also one that runs out of gas before it reads the account. Of the header
-// values an execution can read, the others are those HeaderReads tracks.
+// set's executions. It needs their parent (which fixes the number, the
+// ancestors and the base fee), their rules, and their fork, which before
+// Amsterdam also tells the blob parameter forks apart. It needs their blob
+// base fee, which a blob parameter fork after Amsterdam can change while the
+// rules and LatestFork stay the same. It needs their fee recipient, which is
+// warm from a transaction's start (EIP-3651), so that an access to it costs
+// less gas, also one that runs out of gas before it reads the account.
+// HeaderReads tracks the other header values an execution can read. The cost
+// per state byte (EIP-8037) is a constant.
 func (k *keptSet) usable(config *params.ChainConfig, header *types.Header, coinbase common.Address) bool {
 	return k.header.ParentHash == header.ParentHash &&
-		k.header.GasLimit == header.GasLimit &&
 		k.coinbase == coinbase &&
 		rules(config, k.header) == rules(config, header) &&
-		config.LatestFork(k.header.Time) == config.LatestFork(header.Time)
+		config.LatestFork(k.header.Time) == config.LatestFork(header.Time) &&
+		sameBig(blobBaseFee(config, k.header), blobBaseFee(config, header))
+}
+
+// blobBaseFee returns the blob base fee of the block of header, nil before
+// Cancun.
+func blobBaseFee(config *params.ChainConfig, header *types.Header) *big.Int {
+	if header.ExcessBlobGas == nil {
+		return nil
+	}
+	return eip4844.CalcBlobFee(config, header)
+}
+
+func sameBig(a, b *big.Int) bool {
+	return (a == nil) == (b == nil) && (a == nil || a.Cmp(b) == 0)
+}
+
+func sameSlot(a, b *uint64) bool {
+	return (a == nil) == (b == nil) && (a == nil || *a == *b)
 }
 
 // rules returns the rules the EVM executes the block of header with.
@@ -96,7 +119,9 @@ func (k *keptSet) get(env *environment, hash common.Hash) *speculative.Result {
 	h, b := k.header, env.header
 	switch {
 	case kr.reads&parallel.ReadTime != 0 && h.Time != b.Time,
-		kr.reads&parallel.ReadRandom != 0 && (h.MixDigest != b.MixDigest || h.Difficulty.Cmp(b.Difficulty) != 0):
+		kr.reads&parallel.ReadRandom != 0 && (h.MixDigest != b.MixDigest || h.Difficulty.Cmp(b.Difficulty) != 0),
+		kr.reads&parallel.ReadSlot != 0 && !sameSlot(h.SlotNumber, b.SlotNumber),
+		kr.reads&parallel.ReadGasLimit != 0 && h.GasLimit != b.GasLimit:
 		env.keptStats.refused++
 		return nil
 	}

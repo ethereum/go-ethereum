@@ -38,37 +38,47 @@ func TestEngineHeaderReads(t *testing.T) {
 		{common.HexToAddress("0xd2"), "0x4244505000", ReadTime | ReadRandom},          // both
 		{common.HexToAddress("0xd3"), "0x6000600060006000600060d05af15000", ReadTime}, // CALL(GAS, 0xd0, 0, 0, 0, 0, 0)
 		{common.HexToAddress("0xd4"), "0x60005460010160005500", 0},                    // the counter
+		{common.HexToAddress("0xd5"), "0x455000", ReadGasLimit},                       // GASLIMIT
+		{common.HexToAddress("0xd6"), "0x4b5000", ReadSlot},                           // SLOTNUM, from Amsterdam
 	}
-	extra := make(types.GenesisAlloc)
-	for _, c := range contracts {
-		extra[c.addr] = types.Account{Code: common.FromHex(c.code), Nonce: 1}
-	}
-	for _, track := range []bool{false, true} {
-		env := newTestEnvWith(t, params.MergedTestChainConfig, len(contracts), extra)
-		state, cfg := env.parent(2)
-		cfg.TrackHeader = track
-		e, err := New(cfg)
-		if err != nil {
-			t.Fatal(err)
+	amsterdam := *params.MergedTestChainConfig
+	amsterdam.AmsterdamTime = new(uint64)
+	for _, config := range []*params.ChainConfig{params.MergedTestChainConfig, &amsterdam} {
+		calls := contracts
+		if config.AmsterdamTime == nil {
+			calls = calls[:len(calls)-1]
 		}
-		var tasks []*Task
-		for i, c := range contracts {
-			tasks = append(tasks, e.NewTask(env.tx(i, c.addr, 0), env.addrs[i], nil))
+		extra := make(types.GenesisAlloc)
+		for _, c := range calls {
+			extra[c.addr] = types.Account{Code: common.FromHex(c.code), Nonce: 1}
 		}
-		block := &testBlock{env: env, state: state}
-		if stopped, err := e.Run(tasks, block); stopped || err != nil {
-			t.Fatalf("run: stopped %v, err %v", stopped, err)
-		}
-		if len(block.applied) != len(tasks) {
-			t.Fatalf("track %v: applied %d executions, want %d", track, len(block.applied), len(tasks))
-		}
-		for i, task := range tasks {
-			want := contracts[i].reads
-			if !track {
-				want = 0
+		for _, track := range []bool{false, true} {
+			env := newTestEnvWith(t, config, len(calls), extra)
+			state, cfg := env.parent(2)
+			cfg.TrackHeader = track
+			e, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if have := task.HeaderReads(); have != want {
-				t.Errorf("track %v, call of %x: header reads %b, want %b", track, contracts[i].addr, have, want)
+			var tasks []*Task
+			for i, c := range calls {
+				tasks = append(tasks, e.NewTask(env.tx(i, c.addr, 0), env.addrs[i], nil))
+			}
+			block := &testBlock{env: env, state: state}
+			if stopped, err := e.Run(tasks, block); stopped || err != nil {
+				t.Fatalf("run: stopped %v, err %v", stopped, err)
+			}
+			if len(block.applied) != len(tasks) {
+				t.Fatalf("Amsterdam %v, track %v: applied %d executions, want %d", config.AmsterdamTime != nil, track, len(block.applied), len(tasks))
+			}
+			for i, task := range tasks {
+				want := calls[i].reads
+				if !track {
+					want = 0
+				}
+				if have := task.HeaderReads(); have != want {
+					t.Errorf("Amsterdam %v, track %v, call of %x: header reads %b, want %b", config.AmsterdamTime != nil, track, calls[i].addr, have, want)
+				}
 			}
 		}
 	}

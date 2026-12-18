@@ -70,6 +70,10 @@ type Config struct {
 	// TrackHeader records which header values each execution reads
 	// (Task.HeaderReads), at the cost of a hook on every opcode.
 	TrackHeader bool
+
+	// Shared marks each result as one that several blocks apply
+	// (speculative.Result.Share), before the block applies it.
+	Shared bool
 }
 
 // Verdict is what the block decides about the next candidate.
