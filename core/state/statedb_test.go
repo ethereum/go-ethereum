@@ -1515,3 +1515,223 @@ func TestStateUnavailable(t *testing.T) {
 		})
 	}
 }
+
+func TestStateDBStorageTrie(t *testing.T) {
+	t.Parallel()
+
+	collect := func(t *testing.T, tr Trie) map[common.Hash]common.Hash {
+		t.Helper()
+		out := make(map[common.Hash]common.Hash)
+		if tr == nil {
+			return out
+		}
+		nodeIt, err := tr.NodeIterator(nil)
+		if err != nil {
+			t.Fatalf("NodeIterator failed: %v", err)
+		}
+		it := trie.NewIterator(nodeIt)
+		for it.Next() {
+			_, content, _, err := rlp.Split(it.Value)
+			if err != nil {
+				t.Fatalf("rlp.Split failed: %v", err)
+			}
+			out[common.BytesToHash(it.Key)] = common.BytesToHash(content)
+		}
+		if it.Err != nil {
+			t.Fatalf("iterator error: %v", it.Err)
+		}
+		return out
+	}
+
+	var (
+		addr  = common.HexToAddress("0x0000000000000000000000000000000000001234")
+		slot1 = common.HexToHash("0x01")
+		slot2 = common.HexToHash("0x02")
+		slot3 = common.HexToHash("0x03")
+		val1  = common.HexToHash("0x11")
+		val2  = common.HexToHash("0x22")
+		val3  = common.HexToHash("0x33")
+		val4  = common.HexToHash("0x44")
+	)
+	for _, scheme := range []string{rawdb.HashScheme, rawdb.PathScheme} {
+		t.Run(scheme, func(t *testing.T) {
+			t.Parallel()
+
+			disk := rawdb.NewMemoryDatabase()
+			cfg := &triedb.Config{Preimages: true}
+			if scheme == rawdb.PathScheme {
+				cfg.PathDB = pathdb.Defaults
+			}
+			tdb := triedb.NewDatabase(disk, cfg)
+			defer tdb.Close()
+
+			db := NewDatabase(tdb, NewCodeDB(disk))
+			sdb, err := New(types.EmptyRootHash, db)
+			if err != nil {
+				t.Fatalf("state.New failed: %v", err)
+			}
+			sdb.SetNonce(addr, 1, tracing.NonceChangeUnspecified)
+			sdb.SetState(addr, slot1, val1)
+			sdb.SetState(addr, slot2, val2)
+			root, err := sdb.Commit(params.Rules{}, 0)
+			if err != nil {
+				t.Fatalf("Commit failed: %v", err)
+			}
+
+			sdb, err = New(root, db)
+			if err != nil {
+				t.Fatalf("state.New(root) failed: %v", err)
+			}
+			// Reading an untouched persisted account must not mutate StateDB caches/counters.
+			tr, err := sdb.StorageTrie(addr)
+			if err != nil {
+				t.Fatalf("StorageTrie(untouched) failed: %v", err)
+			}
+			wantInitial := map[common.Hash]common.Hash{
+				crypto.Keccak256Hash(slot1.Bytes()): val1,
+				crypto.Keccak256Hash(slot2.Bytes()): val2,
+			}
+			if got := collect(t, tr); !reflect.DeepEqual(got, wantInitial) {
+				t.Fatalf("untouched StorageTrie got %v, want %v", got, wantInitial)
+			}
+			if len(sdb.stateObjects) != 0 || sdb.AccountLoaded != 0 {
+				t.Fatalf("StorageTrie mutated StateDB: stateObjects=%d AccountLoaded=%d", len(sdb.stateObjects), sdb.AccountLoaded)
+			}
+			// Missing account returns (nil, nil) without mutating StateDB.
+			if tr, err := sdb.StorageTrie(common.HexToAddress("0xdead")); err != nil || tr != nil {
+				t.Fatalf("StorageTrie(missing) = (%v, %v), want (nil, nil)", tr, err)
+			}
+			if len(sdb.stateObjects) != 0 || sdb.AccountLoaded != 0 {
+				t.Fatalf("StorageTrie(missing) mutated StateDB: stateObjects=%d AccountLoaded=%d", len(sdb.stateObjects), sdb.AccountLoaded)
+			}
+
+			// Finalized (pending) mutation: update slot1, delete slot2, add slot3.
+			sdb.SetState(addr, slot1, val3)
+			sdb.SetState(addr, slot2, common.Hash{})
+			sdb.SetState(addr, slot3, val4)
+			sdb.Finalise(params.Rules{IsEIP158: true})
+
+			// Unfinalized (dirty) mutation overriding pending: restore slot2 and zero slot3
+			// (deleting a slot absent from the persisted base trie).
+			sdb.SetState(addr, slot2, val2)
+			sdb.SetState(addr, slot3, common.Hash{})
+
+			tr, err = sdb.StorageTrie(addr)
+			if err != nil {
+				t.Fatalf("StorageTrie failed: %v", err)
+			}
+			got := collect(t, tr)
+			want := map[common.Hash]common.Hash{
+				crypto.Keccak256Hash(slot1.Bytes()): val3,
+				crypto.Keccak256Hash(slot2.Bytes()): val2,
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("dirty+pending StorageTrie got %v, want %v", got, want)
+			}
+
+			// After IntermediateRoot (which flushes uncommittedStorage into obj.trie while
+			// keeping pendingStorage intact until Commit), StorageTrie must still reflect
+			// all intra-block writes, including further writes after IntermediateRoot.
+			sdb.IntermediateRoot(params.Rules{IsEIP158: true})
+			tr, err = sdb.StorageTrie(addr)
+			if err != nil {
+				t.Fatalf("StorageTrie after IntermediateRoot failed: %v", err)
+			}
+			if got := collect(t, tr); !reflect.DeepEqual(got, want) {
+				t.Fatalf("post-IntermediateRoot StorageTrie got %v, want %v", got, want)
+			}
+			sdb.SetState(addr, slot3, val4)
+			sdb.IntermediateRoot(params.Rules{IsEIP158: true})
+			wantWithSlot3 := map[common.Hash]common.Hash{
+				crypto.Keccak256Hash(slot1.Bytes()): val3,
+				crypto.Keccak256Hash(slot2.Bytes()): val2,
+				crypto.Keccak256Hash(slot3.Bytes()): val4,
+			}
+			tr, err = sdb.StorageTrie(addr)
+			if err != nil {
+				t.Fatalf("StorageTrie after second IntermediateRoot failed: %v", err)
+			}
+			if got := collect(t, tr); !reflect.DeepEqual(got, wantWithSlot3) {
+				t.Fatalf("post-second-IntermediateRoot StorageTrie got %v, want %v", got, wantWithSlot3)
+			}
+
+			// SetStorage wipes prior persisted slots (slot1, slot2) and installs only slot3.
+			sdb.SetStorage(addr, map[common.Hash]common.Hash{slot3: val4})
+			tr, err = sdb.StorageTrie(addr)
+			if err != nil {
+				t.Fatalf("StorageTrie after SetStorage failed: %v", err)
+			}
+			wantAfterReplace := map[common.Hash]common.Hash{
+				crypto.Keccak256Hash(slot3.Bytes()): val4,
+			}
+			if got := collect(t, tr); !reflect.DeepEqual(got, wantAfterReplace) {
+				t.Fatalf("post-SetStorage StorageTrie got %v, want %v", got, wantAfterReplace)
+			}
+
+			// Before Finalise, SelfDestruct still leaves storage readable (matching GetState).
+			sdb.SelfDestruct(addr)
+			tr, err = sdb.StorageTrie(addr)
+			if err != nil {
+				t.Fatalf("StorageTrie after unfinalized SelfDestruct failed: %v", err)
+			}
+			if got := collect(t, tr); !reflect.DeepEqual(got, wantAfterReplace) {
+				t.Fatalf("unfinalized SelfDestruct StorageTrie got %v, want %v", got, wantAfterReplace)
+			}
+			// After Finalise, the destructed account returns (nil, nil).
+			sdb.Finalise(params.Rules{IsEIP158: true})
+			tr, err = sdb.StorageTrie(addr)
+			if err != nil {
+				t.Fatalf("StorageTrie after finalized SelfDestruct failed: %v", err)
+			}
+			if tr != nil {
+				t.Fatalf("expected nil trie after finalized SelfDestruct, got %v", collect(t, tr))
+			}
+
+			// Same-block recreation after finalized SelfDestruct must not resurrect old disk slots.
+			sdb.SetNonce(addr, 1, tracing.NonceChangeUnspecified)
+			sdb.SetState(addr, slot1, val4)
+			sdb.Finalise(params.Rules{IsEIP158: true})
+			tr, err = sdb.StorageTrie(addr)
+			if err != nil {
+				t.Fatalf("StorageTrie after destruct+recreate failed: %v", err)
+			}
+			wantRecreated := map[common.Hash]common.Hash{
+				crypto.Keccak256Hash(slot1.Bytes()): val4,
+			}
+			if got := collect(t, tr); !reflect.DeepEqual(got, wantRecreated) {
+				t.Fatalf("destruct+recreate StorageTrie got %v, want %v", got, wantRecreated)
+			}
+
+			// Deleting all persisted slots on a live account yields an empty storage trie;
+			// committing and querying again also succeeds cleanly.
+			sdb2, err := New(root, db)
+			if err != nil {
+				t.Fatalf("state.New(root) sdb2 failed: %v", err)
+			}
+			sdb2.SetState(addr, slot1, common.Hash{})
+			sdb2.SetState(addr, slot2, common.Hash{})
+			sdb2.Finalise(params.Rules{IsEIP158: true})
+			tr, err = sdb2.StorageTrie(addr)
+			if err != nil {
+				t.Fatalf("StorageTrie after deleting all slots failed: %v", err)
+			}
+			if got := collect(t, tr); len(got) != 0 {
+				t.Fatalf("expected empty storage after deleting all slots, got %v", got)
+			}
+			sdb2.SetState(addr, slot3, val3)
+			if _, err := sdb2.Commit(params.Rules{IsEIP158: true}, 1); err != nil {
+				t.Fatalf("sdb2 Commit failed: %v", err)
+			}
+			tr, err = sdb2.StorageTrie(addr)
+			if err != nil {
+				t.Fatalf("StorageTrie after Commit failed: %v", err)
+			}
+			wantCommitted := map[common.Hash]common.Hash{
+				crypto.Keccak256Hash(slot3.Bytes()): val3,
+			}
+			if got := collect(t, tr); !reflect.DeepEqual(got, wantCommitted) {
+				t.Fatalf("post-Commit StorageTrie got %v, want %v", got, wantCommitted)
+			}
+		})
+	}
+}
