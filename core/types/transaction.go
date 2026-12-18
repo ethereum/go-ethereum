@@ -409,7 +409,8 @@ func (tx *Transaction) EffectiveGasTip(baseFee *big.Int) (*big.Int, error) {
 }
 
 // calcEffectiveGasTip calculates the effective gas tip of the transaction and
-// saves the result to dst. On error, dst is undefined.
+// saves the result to dst. On ErrGasFeeCapTooLow, dst holds the fee cap. On
+// other errors, dst is undefined.
 func (tx *Transaction) calcEffectiveGasTip(dst *uint256.Int, baseFee *uint256.Int) error {
 	if baseFee == nil {
 		if dst.SetFromBig(tx.inner.gasTipCap()) {
@@ -452,6 +453,8 @@ func (tx *Transaction) EffectiveGasTipValue(baseFee *big.Int) *big.Int {
 	return dst
 }
 
+// EffectiveGasTipCmp compares the effective gas tips of two transactions at the
+// given base fee.
 func (tx *Transaction) EffectiveGasTipCmp(other *Transaction, baseFee *uint256.Int) int {
 	if baseFee == nil {
 		return tx.GasTipCapCmp(other)
@@ -460,10 +463,23 @@ func (tx *Transaction) EffectiveGasTipCmp(other *Transaction, baseFee *uint256.I
 	txTip, otherTip := new(uint256.Int), new(uint256.Int)
 	err1 := tx.calcEffectiveGasTip(txTip, baseFee)
 	err2 := other.calcEffectiveGasTip(otherTip, baseFee)
-	if err1 != nil || err2 != nil {
+	if err1 == nil && err2 == nil {
+		return txTip.Cmp(otherTip)
+	}
+	below1, below2 := err1 == ErrGasFeeCapTooLow, err2 == ErrGasFeeCapTooLow
+	if (err1 != nil && !below1) || (err2 != nil && !below2) {
 		// fall back to big int comparison in case of error
 		base := baseFee.ToBig()
 		return tx.EffectiveGasTipValue(base).Cmp(other.EffectiveGasTipValue(base))
+	}
+	// A fee cap below the base fee pays a negative tip, below any other. Two
+	// negative tips order as their fee caps, which calcEffectiveGasTip leaves
+	// in place of the tips.
+	if below1 != below2 {
+		if below1 {
+			return -1
+		}
+		return 1
 	}
 	return txTip.Cmp(otherTip)
 }
