@@ -52,6 +52,7 @@ func newLazyList(pool txpool.LazyResolver, txs types.Transactions) *lazyList {
 			GasTipCap: &f.tipCap,
 			Gas:       f.gas,
 			BlobGas:   tx.BlobGas(),
+			Nonce:     tx.Nonce(),
 		}
 		l.txs[i] = &backing[i]
 	}

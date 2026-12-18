@@ -162,18 +162,29 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 			spanEnd(nil)
 		}
 	}()
-	work, err := miner.prepareWork(ctx, genParam, witness)
+	work, err := miner.fillWork(ctx, genParam, witness)
 	if err != nil {
 		return &newPayloadResult{err: err}
 	}
 	defer work.discard()
 
+	return miner.finishWork(ctx, work, genParam)
+}
+
+// fillWork prepares the environment of a new block and fills it with
+// transactions: the ones given, or those of the pool.
+func (miner *Miner) fillWork(ctx context.Context, genParam *generateParams, witness bool) (*environment, error) {
+	work, err := miner.prepareWork(ctx, genParam, witness)
+	if err != nil {
+		return nil, err
+	}
 	// Check withdrawals fit max block size.
 	// Due to the cap on withdrawal count, this can actually never happen, but we still need to
 	// check to ensure the CL notices there's a problem if the withdrawal cap is ever lifted.
 	maxBlockSize := params.MaxBlockSize - maxBlockSizeBufferZone
 	if genParam.withdrawals.Size() > maxBlockSize {
-		return &newPayloadResult{err: errors.New("withdrawals exceed max block size")}
+		work.discard()
+		return nil, errors.New("withdrawals exceed max block size")
 	}
 	// Also add size of withdrawals to work block size.
 	work.size += uint64(genParam.withdrawals.Size())
@@ -186,7 +197,8 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 				work.state.SetTxContext(tx.Hash(), work.tcount, uint32(work.tcount+1))
 				if err := miner.commitTransaction(ctx, work, tx); err != nil {
 					// all passed transactions HAVE to be valid at this point
-					return &newPayloadResult{err: err}
+					work.discard()
+					return nil, err
 				}
 			}
 		} else {
@@ -202,6 +214,12 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 			}
 		}
 	}
+	return work, nil
+}
+
+// finishWork runs the post-transaction changes on the filled environment of a
+// block and assembles the block.
+func (miner *Miner) finishWork(ctx context.Context, work *environment, genParam *generateParams) *newPayloadResult {
 	// Construct the block body, the withdrawal list should never be null
 	// if Shanghai has been activated.
 	body := types.Body{
@@ -379,9 +397,6 @@ func (miner *Miner) makeEnv(parent *types.Header, header *types.Header, coinbase
 		}
 	}
 	state.StartPrefetcher("miner", bundle)
-	evm := vm.NewEVM(core.NewEVMBlockContext(header, miner.chain, &coinbase), state, miner.chainConfig, vm.Config{})
-	evm.SetJumpDestCache(miner.chain.JumpDestCache())
-	evm.SetPrecompileCache(miner.chain.PrecompileCache())
 
 	// Note the passed coinbase may be different with header.Coinbase.
 	return &environment{
@@ -393,8 +408,16 @@ func (miner *Miner) makeEnv(parent *types.Header, header *types.Header, coinbase
 		header:   header,
 		bal:      bal.NewConstructionBlockAccessList(),
 		witness:  state.Witness(),
-		evm:      evm,
+		evm:      miner.newEVM(header, state, coinbase),
 	}, nil
+}
+
+// newEVM creates the EVM that executes the transactions of the block of header.
+func (miner *Miner) newEVM(header *types.Header, state *state.StateDB, coinbase common.Address) *vm.EVM {
+	evm := vm.NewEVM(core.NewEVMBlockContext(header, miner.chain, &coinbase), state, miner.chainConfig, vm.Config{})
+	evm.SetJumpDestCache(miner.chain.JumpDestCache())
+	evm.SetPrecompileCache(miner.chain.PrecompileCache())
+	return evm
 }
 
 func (miner *Miner) commitTransaction(ctx context.Context, env *environment, tx *types.Transaction) (err error) {
@@ -445,7 +468,7 @@ func (miner *Miner) commitBlobTransaction(ctx context.Context, env *environment,
 }
 
 // applyTransaction runs the transaction. If execution fails, state and gas pool are reverted.
-// The receipt and its logs get an empty block hash: generateWork sets it once the block is
+// The receipt and its logs get an empty block hash: finishWork sets it once the block is
 // assembled.
 func (miner *Miner) applyTransaction(ctx context.Context, env *environment, tx *types.Transaction) (*types.Receipt, *bal.ConstructionBlockAccessList, error) {
 	var (
@@ -471,6 +494,15 @@ func (miner *Miner) applyTransaction(ctx context.Context, env *environment, tx *
 	return receipt, accessList, nil
 }
 
+// minTxGas returns the smallest gas limit a transaction may carry: EIP-2780
+// lowers the intrinsic floor after Amsterdam.
+func minTxGas(isAmsterdam bool) uint64 {
+	if isAmsterdam {
+		return params.TxBaseCost2780
+	}
+	return params.TxGas
+}
+
 func (miner *Miner) commitTransactions(ctx context.Context, env *environment, plainTxs, blobTxs *txorder.TransactionsByPriceAndNonce, interrupt *atomic.Int32) error {
 	ctx, _, spanEnd := telemetry.StartSpan(ctx, "miner.commitTransactions")
 	defer spanEnd(nil)
@@ -478,13 +510,8 @@ func (miner *Miner) commitTransactions(ctx context.Context, env *environment, pl
 	var (
 		isCancun    = miner.chainConfig.IsCancun(env.header.Number, env.header.Time)
 		isAmsterdam = miner.chainConfig.IsAmsterdam(env.header.Number, env.header.Time)
+		minGas      = minTxGas(isAmsterdam)
 	)
-	// The smallest gas limit a transaction may carry, EIP-2780 lowers
-	// the intrinsic floor after Amsterdam.
-	minTxGas := params.TxGas
-	if isAmsterdam {
-		minTxGas = params.TxBaseCost2780
-	}
 	for {
 		// Check interruption signal and abort building if it's fired.
 		if interrupt != nil {
@@ -493,8 +520,8 @@ func (miner *Miner) commitTransactions(ctx context.Context, env *environment, pl
 			}
 		}
 		// If we don't have enough gas for any further transactions then we're done.
-		if env.gasPool.Available(isAmsterdam) < minTxGas {
-			log.Trace("Not enough gas for further transactions", "have", env.gasPool, "want", minTxGas)
+		if env.gasPool.Available(isAmsterdam) < minGas {
+			log.Trace("Not enough gas for further transactions", "have", env.gasPool, "want", minGas)
 			break
 		}
 		// If we don't have enough blob space for any further blob transactions,
@@ -633,6 +660,10 @@ func (miner *Miner) fillTransactions(ctx context.Context, interrupt *atomic.Int3
 		telemetry.IntAttribute("pending.plain.count", plainTxCount),
 		telemetry.IntAttribute("pending.blob.count", blobTxCount),
 	)
+	// A block filled before takes only what can follow its transactions.
+	if len(env.txs) > 0 || len(env.revertedTxs) > 0 {
+		env.dropIncluded(pendingPlainTxs, pendingBlobTxs)
+	}
 
 	// Split the pending transactions into locals and remotes.
 	prioPlainTxs, normalPlainTxs := make(map[common.Address][]*txpool.LazyTransaction), pendingPlainTxs

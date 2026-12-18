@@ -2533,6 +2533,7 @@ func (p *BlobPool) Pending(filter txpool.PendingFilter) (map[common.Address][]*t
 				GasTipCap: tx.execTipCap,
 				Gas:       tx.execGas,
 				BlobGas:   tx.blobGas,
+				Nonce:     tx.nonce,
 			})
 		}
 		if len(lazies) > 0 {
