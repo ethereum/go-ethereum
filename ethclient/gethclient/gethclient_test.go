@@ -531,6 +531,10 @@ func TestOverrideAccountMarshal(t *testing.T) {
 		{0xdd}: {
 			MovePrecompileTo: &common.Address{0xee},
 		},
+		{0xff}: {
+			// A non-nil zero address is a valid move target and must be kept.
+			MovePrecompileTo: &common.Address{},
+		},
 	}
 
 	marshalled, err := json.MarshalIndent(&om, "", "  ")
@@ -553,6 +557,9 @@ func TestOverrideAccountMarshal(t *testing.T) {
   },
   "0xdd00000000000000000000000000000000000000": {
     "movePrecompileToAddress": "0xee00000000000000000000000000000000000000"
+  },
+  "0xff00000000000000000000000000000000000000": {
+    "movePrecompileToAddress": "0x0000000000000000000000000000000000000000"
   }
 }`
 
