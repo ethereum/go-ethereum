@@ -1038,6 +1038,82 @@ func TestEstimateGas(t *testing.T) {
 	}
 }
 
+// TestCallBlockOverridesBlobBaseFee checks that a time override recomputes the
+// blob base fee for the fork selected by the new timestamp.
+func TestCallBlockOverridesBlobBaseFee(t *testing.T) {
+	t.Parallel()
+
+	var (
+		accounts      = newAccounts(1)
+		cancun        = uint64(1000)
+		prague        = uint64(2000)
+		config        = *params.AllDevChainProtocolChanges
+		latest        = rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+		excess        = uint64(0x2000000)
+		contract      = common.HexToAddress("0x000000000000000000000000000000000000c0de")
+		blobBaseFeeOp = hex2Bytes("0x4a5f5260205ff3") // BLOBBASEFEE PUSH0 MSTORE PUSH1 0x20 PUSH0 RETURN
+	)
+	config.CancunTime, config.PragueTime = &cancun, &prague
+	config.OsakaTime, config.BogotaTime = nil, nil
+
+	newGenesis := func(timestamp uint64, excess *uint64) *core.Genesis {
+		return &core.Genesis{
+			Config:        &config,
+			Timestamp:     timestamp,
+			Difficulty:    common.Big0,
+			GasLimit:      30_000_000,
+			BaseFee:       big.NewInt(params.InitialBaseFee),
+			ExcessBlobGas: excess,
+			Alloc: types.GenesisAlloc{
+				accounts[0].addr: {Balance: big.NewInt(params.Ether)},
+				contract:         {Code: *blobBaseFeeOp},
+			},
+		}
+	}
+	timeOverride := func(time uint64) *override.BlockOverrides {
+		v := hexutil.Uint64(time)
+		return &override.BlockOverrides{Time: &v}
+	}
+	callBlobBaseFee := func(backend *testBackend, overrides *override.BlockOverrides) *big.Int {
+		t.Helper()
+		args := TransactionArgs{From: &accounts[0].addr, To: &contract}
+		res, err := DoCall(context.Background(), backend, args, latest, nil, overrides, time.Second, 10_000_000)
+		if err != nil {
+			t.Fatalf("eth_call: %v", err)
+		}
+		if res.Err != nil {
+			t.Fatalf("eth_call: execution failed: %v", res.Err)
+		}
+		return new(big.Int).SetBytes(res.ReturnData)
+	}
+
+	// A Cancun base block with the blob fee derived from the Cancun schedule.
+	cancunBackend := newTestBackend(t, 0, newGenesis(1500, &excess), beacon.New(ethash.NewFaker()), nil)
+	if fee := callBlobBaseFee(cancunBackend, nil); fee.Cmp(big.NewInt(23174)) != 0 {
+		t.Fatalf("cancun blob base fee: have %v, want 23174", fee)
+	}
+	// Moving the timestamp into Prague must use the Prague update fraction
+	// (3338477 for Cancun, 5007716 for Prague).
+	if fee := callBlobBaseFee(cancunBackend, timeOverride(2500)); fee.Cmp(big.NewInt(812)) != 0 {
+		t.Fatalf("prague blob base fee: have %v, want 812", fee)
+	}
+	// A time override before Cancun must not make the estimator derive a blob
+	// fee from a post-Cancun header.
+	estimate := TransactionArgs{From: &accounts[0].addr, To: &accounts[0].addr}
+	if gas, err := DoEstimateGas(context.Background(), cancunBackend, estimate, latest, nil, timeOverride(500), 10_000_000); err != nil {
+		t.Fatalf("eth_estimateGas before cancun: %v", err)
+	} else if uint64(gas) != params.TxGas {
+		t.Fatalf("eth_estimateGas before cancun: have %d, want %d", gas, params.TxGas)
+	}
+
+	// A pre-Cancun base block has no excess blob gas. Overriding the timestamp
+	// into Cancun must still provide the minimum blob base fee instead of nil.
+	shanghaiBackend := newTestBackend(t, 0, newGenesis(0, nil), beacon.New(ethash.NewFaker()), nil)
+	if fee := callBlobBaseFee(shanghaiBackend, timeOverride(1500)); fee.Cmp(big.NewInt(1)) != 0 {
+		t.Fatalf("cancun blob base fee from pre-cancun header: have %v, want 1", fee)
+	}
+}
+
 func TestCall(t *testing.T) {
 	t.Parallel()
 

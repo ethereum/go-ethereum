@@ -434,6 +434,7 @@ func (api *API) pending() (*types.Block, *state.StateDB, error) {
 // callEnv is the shared state and block environment of unsigned calls.
 type callEnv struct {
 	state       *state.StateDB
+	header      *types.Header
 	vmctx       vm.BlockContext
 	precompiles vm.PrecompiledContracts // nil unless state overrides replaced them
 	release     tracers.StateReleaseFunc
@@ -474,14 +475,15 @@ func (api *API) newCallEnv(ctx context.Context, selector *rpc.BlockNumberOrHash)
 			return nil, stateError(err)
 		}
 	}
-	return &callEnv{state: st, vmctx: core.NewEVMBlockContext(block.Header(), api.chainContext(ctx), nil), release: release}, nil
+	header := block.Header()
+	return &callEnv{state: st, header: header, vmctx: core.NewEVMBlockContext(header, api.chainContext(ctx), nil), release: release}, nil
 }
 
 // applyOverrides applies the optional overrides as eth_call does: block
 // overrides replace fields of the block environment, then state overrides
 // apply before the first call.
 func (env *callEnv) applyOverrides(config *params.ChainConfig, stateOverrides *override.StateOverride, blockOverrides *override.BlockOverrides) error {
-	if err := blockOverrides.Apply(&env.vmctx); err != nil {
+	if err := blockOverrides.Apply(&env.vmctx, env.header, config); err != nil {
 		return invalidParams("invalid block overrides: %v", err)
 	}
 	if stateOverrides != nil {
