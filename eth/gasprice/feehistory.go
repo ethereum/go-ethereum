@@ -130,9 +130,11 @@ func (oracle *Oracle) processBlock(bf *blockFees, percentiles []float64) {
 	}
 
 	sorter := make([]txGasAndReward, len(bf.block.Transactions()))
+	var cumulativeGasUsed uint64
 	for i, tx := range bf.block.Transactions() {
 		reward, _ := tx.EffectiveGasTip(bf.block.BaseFee())
-		sorter[i] = txGasAndReward{gasUsed: bf.receipts[i].GasUsed, reward: reward}
+		sorter[i] = txGasAndReward{gasUsed: bf.receipts[i].CumulativeGasUsed - cumulativeGasUsed, reward: reward}
+		cumulativeGasUsed = bf.receipts[i].CumulativeGasUsed
 	}
 	slices.SortStableFunc(sorter, func(a, b txGasAndReward) int {
 		return a.reward.Cmp(b.reward)

@@ -247,14 +247,6 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 	if dbErr := work.state.Error(); dbErr != nil {
 		return &newPayloadResult{err: fmt.Errorf("%w: %v", errStateReadFailure, dbErr)}
 	}
-	// The receipts were made before the block hash was known (see applyTransaction).
-	hash := block.Hash()
-	for _, receipt := range work.receipts {
-		receipt.BlockHash = hash
-		for _, l := range receipt.Logs {
-			l.BlockHash = hash
-		}
-	}
 	return &newPayloadResult{
 		block:       block,
 		fees:        totalFees(block, work.receipts),
@@ -438,15 +430,13 @@ func (miner *Miner) commitBlobTransaction(ctx context.Context, env *environment,
 	env.sidecars = append(env.sidecars, sc)
 	env.blobs += len(sc.Blobs)
 	env.size += txNoBlob.Size()
-	*env.header.BlobGasUsed += receipt.BlobGasUsed
+	*env.header.BlobGasUsed += tx.BlobGas()
 	env.tcount++
 	env.bal.Merge(bal)
 	return nil
 }
 
 // applyTransaction runs the transaction. If execution fails, state and gas pool are reverted.
-// The receipt and its logs get an empty block hash: generateWork sets it once the block is
-// assembled.
 func (miner *Miner) applyTransaction(ctx context.Context, env *environment, tx *types.Transaction) (*types.Receipt, *bal.ConstructionBlockAccessList, error) {
 	var (
 		snap = env.state.Snapshot()
@@ -673,9 +663,11 @@ func totalFees(block *types.Block, receipts []*types.Receipt) *big.Int {
 	baseFee := block.BaseFee()
 	feesWei := new(big.Int)
 	var gasUsed, product big.Int
+	var cumulativeGasUsed uint64
 	for i, tx := range block.Transactions() {
 		minerFee, _ := tx.EffectiveGasTip(baseFee)
-		gasUsed.SetUint64(receipts[i].GasUsed)
+		gasUsed.SetUint64(receipts[i].CumulativeGasUsed - cumulativeGasUsed)
+		cumulativeGasUsed = receipts[i].CumulativeGasUsed
 		product.Mul(&gasUsed, minerFee)
 		feesWei.Add(feesWei, &product)
 	}
