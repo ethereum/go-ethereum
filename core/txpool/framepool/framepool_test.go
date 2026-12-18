@@ -308,7 +308,7 @@ func assertFramePoolConsistent(t *testing.T, p *FramePool) {
 }
 
 func TestValidateTxBasics(t *testing.T) {
-	pool, _, _ := setupFramePool(t, 10, nil)
+	pool, _, other := setupFramePool(t, 10, nil)
 	valid := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
 	for _, tc := range []struct {
 		name  string
@@ -341,6 +341,10 @@ func TestValidateTxBasics(t *testing.T) {
 	pool.hasPendingAuth = func(addr common.Address) bool { return addr == poolAddress(t, 1) }
 	if err := pool.ValidateTxBasics(valid); err != nil {
 		t.Fatalf("stateless validation consulted pending authorizations: %v", err)
+	}
+	// A pending authorization outranks another subpool's hold on the sender.
+	if err := other.Hold(poolAddress(t, 1)); err != nil {
+		t.Fatal(err)
 	}
 	addPoolTx(t, pool, valid, txpool.ErrInflightTxLimitReached)
 }
@@ -414,24 +418,44 @@ func TestCapacityEvictionOrder(t *testing.T) {
 }
 
 func TestCapacityEffectiveTipAndFailedHold(t *testing.T) {
-	pool, _, other := setupFramePool(t, 2, nil)
+	pool, chain, other := setupFramePool(t, 2, nil)
 	lowEffective := signedPoolTx(t, 1, 0, 0, 11, 10, nil, nil) // Effective tip 1, not 10.
 	otherTx := signedPoolTx(t, 2, 0, 0, 100, 2, nil, nil)
 	addPoolTx(t, pool, lowEffective, nil)
 	addPoolTx(t, pool, otherTx, nil)
 	discover, insert := subscribeEvents(t, pool, 1)
-	if err := other.Hold(poolAddress(t, 3)); err != nil {
+	sender := poolAddress(t, 3)
+	if err := other.Hold(sender); err != nil {
 		t.Fatal(err)
 	}
 	newTx := signedPoolTx(t, 3, 0, 0, 100, 3, nil, nil)
-	addPoolTx(t, pool, newTx, txpool.ErrAlreadyReserved)
+	// A sender held before admission is rejected without simulation.
+	pool.simulations.Store(0)
+	if err := pool.Add([]*types.Transaction{newTx}, true)[0]; !errors.Is(err, txpool.ErrAlreadyReserved) || errors.Is(err, txpool.ErrValidationExecuted) {
+		t.Fatalf("held sender: got %v, want unexecuted %v", err, txpool.ErrAlreadyReserved)
+	}
+	assertSimulations(t, pool, 0)
+	// A hold taken when the simulation opens its state fails the commit, which
+	// evicts nothing.
+	if err := other.Release(sender); err != nil {
+		t.Fatal(err)
+	}
+	chain.setHook(func(common.Hash) {
+		if err := other.Hold(sender); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := pool.Add([]*types.Transaction{newTx}, true)[0]; !errors.Is(err, txpool.ErrAlreadyReserved) || !errors.Is(err, txpool.ErrValidationExecuted) {
+		t.Fatalf("late hold: got %v, want executed %v", err, txpool.ErrAlreadyReserved)
+	}
+	chain.setHook(nil)
 	assertLive(t, pool, lowEffective, true)
 	assertLive(t, pool, otherTx, true)
 	assertFramePoolConsistent(t, pool)
 	for _, events := range []chan core.NewTxsEvent{discover, insert} {
 		assertNoEvent(t, events, "failed sender hold emitted an acceptance event")
 	}
-	if err := other.Release(poolAddress(t, 3)); err != nil {
+	if err := other.Release(sender); err != nil {
 		t.Fatal(err)
 	}
 	addPoolTx(t, pool, newTx, nil)
@@ -838,9 +862,21 @@ func TestAdmissionExecutionMarker(t *testing.T) {
 				// The legacy pool accepts one for the sender while the prefix runs.
 				chain.setHook(func(common.Hash) { pool.hasPendingAuth = func(common.Address) bool { return true } })
 			}
+			// Payer refusals outrank another subpool's hold on the sender.
+			held := tc.intervening == winner && tc.want != nil
+			if held {
+				if err := other.Hold(poolAddress(t, 1)); err != nil {
+					t.Fatal(err)
+				}
+			}
 			err := pool.Add([]*types.Transaction{tc.candidate}, true)[0]
 			if !errors.Is(err, tc.want) || errors.Is(err, txpool.ErrValidationExecuted) != tc.marked {
 				t.Fatalf("got %v, want %v with execution marker %v", err, tc.want, tc.marked)
+			}
+			if held {
+				if err := other.Release(poolAddress(t, 1)); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if tc.marked || tc.want == nil {
 				assertSimulations(t, pool, 1)
