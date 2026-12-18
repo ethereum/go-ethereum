@@ -1571,19 +1571,16 @@ func (s *StateDB) CommitWithUpdate(rules params.Rules, block uint64) (common.Has
 // - Reset transient storage (EIP-1153)
 func (s *StateDB) Prepare(rules params.Rules, sender, coinbase common.Address, dst *common.Address, precompiles []common.Address, list types.AccessList) {
 	if rules.IsEIP2929 {
-		// Clear out any leftover from previous executions
-		// Sized for the addresses added below: the precompiles alone grow an
-		// empty map several times over.
-		al := newAccessList(3 + len(precompiles) + len(list))
+		// Clear out any leftover from previous executions. The precompiles are
+		// shared (see sharedPrecompileSet), the map only holds what is added below.
+		al := newAccessList(3 + len(list))
+		al.base, al.baseShort = sharedPrecompileSet(precompiles)
 		s.accessList = al
 
 		al.AddAddress(sender)
 		if dst != nil {
 			al.AddAddress(*dst)
 			// If it's a create-tx, the destination will be added inside evm.create
-		}
-		for _, addr := range precompiles {
-			al.AddAddress(addr)
 		}
 		for _, el := range list {
 			al.AddAddress(el.Address)
