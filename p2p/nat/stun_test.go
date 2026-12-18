@@ -17,6 +17,7 @@
 package nat
 
 import (
+	"net"
 	"testing"
 )
 
@@ -27,5 +28,17 @@ func TestUnreachedNatServer(t *testing.T) {
 	_, err := stun.ExternalIP()
 	if err != errSTUNFailed {
 		t.Fatal("wrong error:", err)
+	}
+}
+
+func TestDefaultSTUNServers(t *testing.T) {
+	iface, err := newSTUN("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, server := range iface.(*stun).serverList {
+		if _, _, err := net.SplitHostPort(server); err != nil {
+			t.Errorf("invalid server at index %d: %q", i, server)
+		}
 	}
 }
