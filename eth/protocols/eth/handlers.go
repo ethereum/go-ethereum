@@ -579,9 +579,10 @@ func handleReceipts70(backend Backend, msg Decoder, peer *Peer) error {
 func dispatchReceipts(requestId uint64, receiptLists []*ReceiptList, peer *Peer) error {
 	metadata := func() interface{} {
 		hasher := trie.NewStackTrie(nil)
+		var cache types.BloomCache
 		hashes := make([]common.Hash, len(receiptLists))
 		for i := range receiptLists {
-			hashes[i] = types.DeriveSha(receiptLists[i].Derivable(), hasher)
+			hashes[i] = types.DeriveSha(receiptLists[i].derivable(&cache), hasher)
 		}
 		return hashes
 	}

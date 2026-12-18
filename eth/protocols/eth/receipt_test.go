@@ -18,6 +18,7 @@ package eth
 
 import (
 	"bytes"
+	"os"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -158,5 +159,32 @@ func TestReceiptListInvalidTrailing(t *testing.T) {
 
 	if hash := types.DeriveSha(rl.Derivable(), trie.NewStackTrie(nil)); hash == test.root {
 		t.Fatal("invalid trailing receipt did not change the derived root")
+	}
+}
+
+// BenchmarkReceiptListRoot uses the stored block from BenchmarkDecodeRLPLogs.
+// The storage format omits transaction types, so all receipts use legacy encoding.
+func BenchmarkReceiptListRoot(b *testing.B) {
+	raw, err := os.ReadFile("../../../core/rawdb/testdata/stored_receipts.bin")
+	if err != nil {
+		b.Fatal(err)
+	}
+	var stored []*types.ReceiptForStorage
+	if err := rlp.DecodeBytes(raw, &stored); err != nil {
+		b.Fatal(err)
+	}
+	receipts := make(types.Receipts, len(stored))
+	for i, r := range stored {
+		receipts[i] = (*types.Receipt)(r)
+		receipts[i].Bloom = types.CreateBloom(receipts[i])
+	}
+	list := NewReceiptList(receipts)
+	hasher := trie.NewStackTrie(nil)
+	want := types.DeriveSha(receipts, hasher)
+	b.ReportAllocs()
+	for b.Loop() {
+		if got := types.DeriveSha(list.Derivable(), hasher); got != want {
+			b.Fatalf("receipt root mismatch: got %x, want %x", got, want)
+		}
 	}
 }
