@@ -498,6 +498,12 @@ func (st *stateTransition) buyGas() error {
 			if overflow {
 				return fmt.Errorf("invalid blobBaseFee: %v", st.evm.Context.BlobBaseFee)
 			}
+			// With NoBaseFee and a zero blob fee cap, preCheck skips the blob fee
+			// check and the balance check above covers no blob fee, so none is
+			// charged, as no gas fee is charged for zero fee fields.
+			if st.evm.Config.NoBaseFee && st.msg.BlobGasFeeCap.BitLen() == 0 {
+				blobBaseFee = new(uint256.Int)
+			}
 			blobFee := new(uint256.Int).SetUint64(blobGas)
 
 			// In practice, overflow checking is unnecessary, as blobBaseFee cannot exceed
