@@ -2030,7 +2030,9 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 	// still need re-execution to generate snapshots that are missing
 	case err != nil && !errors.Is(err, ErrKnownBlock):
 		stats.ignored += len(it.chain)
-		bc.reportBadBlock(block, nil, err)
+		if !errors.Is(err, consensus.ErrUnknownAncestor) {
+			bc.reportBadBlock(block, nil, err)
+		}
 		return nil, it.index, err
 	}
 	// Track the singleton witness from this chain insertion (if any)
