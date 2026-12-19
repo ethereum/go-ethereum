@@ -623,7 +623,7 @@ func (srv *Server) setupQUIC() error {
 		if !udp.IP.IsLoopback() && !udp.IP.IsPrivate() {
 			srv.portMappingRegister <- &portMapping{
 				protocol: "UDP",
-				name:     "ethereum quic",
+				name:     quicPortMappingName,
 				port:     udp.Port,
 			}
 		}
