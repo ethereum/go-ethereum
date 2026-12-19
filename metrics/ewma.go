@@ -19,19 +19,29 @@ func NewEWMA(alpha float64) *EWMA {
 	return &EWMA{alpha: alpha}
 }
 
+// The alphas of the one-, five- and fifteen-minute averages, for a tick every
+// five seconds: 1 - exp(-5/60/minutes). Constants (TestEWMAAlphas checks them
+// against the formula): every meter creates three EWMAs, and a program would
+// otherwise pay the three exponentials at package init.
+const (
+	ewmaAlpha1  = 0.07995558537067671
+	ewmaAlpha5  = 0.01652854617838251
+	ewmaAlpha15 = 0.005540151995103271
+)
+
 // NewEWMA1 constructs a new EWMA for a one-minute moving average.
 func NewEWMA1() *EWMA {
-	return NewEWMA(1 - math.Exp(-5.0/60.0/1))
+	return NewEWMA(ewmaAlpha1)
 }
 
 // NewEWMA5 constructs a new EWMA for a five-minute moving average.
 func NewEWMA5() *EWMA {
-	return NewEWMA(1 - math.Exp(-5.0/60.0/5))
+	return NewEWMA(ewmaAlpha5)
 }
 
 // NewEWMA15 constructs a new EWMA for a fifteen-minute moving average.
 func NewEWMA15() *EWMA {
-	return NewEWMA(1 - math.Exp(-5.0/60.0/15))
+	return NewEWMA(ewmaAlpha15)
 }
 
 // EWMA continuously calculate an exponentially-weighted moving average

@@ -16,6 +16,9 @@ func (val GaugeInfoValue) String() string {
 // GetOrRegisterGaugeInfo returns an existing GaugeInfo or constructs and registers a
 // new GaugeInfo.
 func GetOrRegisterGaugeInfo(name string, r Registry) *GaugeInfo {
+	if guest {
+		return guestGaugeInfo
+	}
 	if r == nil {
 		r = DefaultRegistry
 	}
@@ -31,6 +34,9 @@ func NewGaugeInfo() *GaugeInfo {
 
 // NewRegisteredGaugeInfo constructs and registers a new GaugeInfo.
 func NewRegisteredGaugeInfo(name string, r Registry) *GaugeInfo {
+	if guest {
+		return guestGaugeInfo
+	}
 	c := NewGaugeInfo()
 	if nil == r {
 		r = DefaultRegistry
