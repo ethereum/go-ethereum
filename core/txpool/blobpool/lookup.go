@@ -19,6 +19,7 @@ package blobpool
 import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 )
 
 type txMetadata struct {
@@ -33,8 +34,8 @@ type txMetadata struct {
 // transaction hashes to billy entries that include them, transaction hashes
 // to the transaction size
 type lookup struct {
-	blobIndex map[common.Hash]map[common.Hash]struct{}
-	txIndex   map[common.Hash]*txMetadata
+	blobIndex map[common.Hash]map[common.Hash]struct{} // vhash->txhash
+	txIndex   map[common.Hash]*txMetadata              // txhash->meta
 }
 
 // newLookup creates a new index for tracking blob to tx; and tx to billy mappings.
@@ -69,18 +70,43 @@ func (l *lookup) blobHashesOfTx(txhash common.Hash) ([]common.Hash, bool) {
 	return meta.vhashes, true
 }
 
-// storeidOfBlob returns the datastore storage item id of a blob.
-func (l *lookup) storeidOfBlob(vhash common.Hash) (uint64, bool) {
-	// If the blob is unknown, return a miss
-	txs, ok := l.blobIndex[vhash]
-	if !ok {
-		return 0, false
+// blobSource finds a transaction with enough cells to recover the full blob.
+func (l *lookup) blobSource(vhash common.Hash) (common.Hash, bool) {
+	for tx := range l.blobIndex[vhash] {
+		meta := l.txIndex[tx]
+		if meta != nil && meta.custody.OneCount() >= kzg4844.DataPerBlob {
+			return tx, true
+		}
 	}
-	// If the blob is known, return any tx for it
+	return common.Hash{}, false
+}
+
+// cellSources selects transactions covering the requested columns. Prefer a
+// single copy if possible, otherwise include only copies adding new columns.
+// The second result reports whether the hash is known, even for an empty mask.
+func (l *lookup) cellSources(hash common.Hash, mask types.CustodyBitmap) ([]common.Hash, bool) {
+	txs := l.blobIndex[hash]
+	if mask == (types.CustodyBitmap{}) {
+		return nil, len(txs) > 0
+	}
+	var (
+		missing = mask
+		sources []common.Hash
+	)
 	for tx := range txs {
-		return l.storeidOfTx(tx)
+		meta := l.txIndex[tx]
+		if meta == nil {
+			continue
+		}
+		if mask.Difference(meta.custody) == (types.CustodyBitmap{}) {
+			return []common.Hash{tx}, true
+		}
+		if rest := missing.Difference(meta.custody); rest != missing {
+			sources = append(sources, tx)
+			missing = rest
+		}
 	}
-	return 0, false // Weird, don't choke
+	return sources, len(txs) > 0
 }
 
 // sizeOfTx returns the RLP-encoded size of transaction

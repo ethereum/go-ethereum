@@ -52,8 +52,7 @@ var (
 )
 
 type cachedBlob struct {
-	cell       []kzg4844.Cell
-	custody    types.CustodyBitmap
+	cells      *cellSet
 	blob       *kzg4844.Blob
 	commitment kzg4844.Commitment
 	proofs     []kzg4844.Proof
@@ -77,15 +76,15 @@ type Cache struct {
 	entries map[common.Hash]*cachedBlob
 
 	// needCell is owned by the loop goroutine; it is only read and written
-	// there, so it needs no synchronization. It is flipped on via enableCellCh.
+	// there, so it needs no synchronization.
 	needCell bool
 
 	// channels into loop
 	quit        chan struct{}
 	topkRequest chan struct{}
 	topkTimer   mclock.Timer
-	hasBlobsCh  chan []common.Hash // list of tx hashes that should be pinned
-	cellModeCh  chan bool          // signals the loop to switch cell mode on/offo
+	hasBlobsCh  chan map[common.Hash]struct{} // versioned hashes to pin
+	cellModeCh  chan bool                     // signals the loop to switch cell mode on/off
 
 	step func() // test hook fired after each loop iteration
 
@@ -105,7 +104,7 @@ func newCache(p *BlobPool, clock mclock.Clock, step func()) *Cache {
 	c := &Cache{
 		entries:     make(map[common.Hash]*cachedBlob),
 		blobpool:    p,
-		hasBlobsCh:  make(chan []common.Hash, 1),
+		hasBlobsCh:  make(chan map[common.Hash]struct{}, 1),
 		clock:       clock,
 		step:        step,
 		quit:        make(chan struct{}),
@@ -125,44 +124,43 @@ func (c *Cache) Stop() {
 	c.wg.Wait()
 }
 
-// HasBlobs reports whether the blob is available (in the cache or the
-// blobpool) and asks the loop to pin the ones it found.
+// HasBlobs reports full blobs available from the cache or pool. Also ask the
+// loop to pin the requested hashes: in cell mode even a partial copy is useful.
 func (c *Cache) HasBlobs(ctx context.Context, vhashes []common.Hash) []bool {
 	var (
-		missIdx     []int
-		missVhashes []common.Hash
-		needPin     []common.Hash // available vhashes
+		misses    []int
+		available = make([]bool, len(vhashes))
+		want      = make(map[common.Hash]struct{})
 	)
-	available := make([]bool, len(vhashes))
-
-	// First check cache and pass missing ones to blobpool.
 	c.mu.Lock()
-	for i, vhash := range vhashes {
-		if _, ok := c.entries[vhash]; ok {
-			available[i] = true
-			needPin = append(needPin, vhash)
-		} else {
-			missIdx = append(missIdx, i)
-			missVhashes = append(missVhashes, vhash)
+	for i, hash := range vhashes {
+		if entry := c.entries[hash]; entry != nil {
+			available[i] = entry.blob != nil
+			want[hash] = struct{}{}
+		}
+		if !available[i] {
+			misses = append(misses, i)
 		}
 	}
 	c.mu.Unlock()
 
-	if len(missVhashes) > 0 {
-		pooled := c.blobpool.availableBlobs(missVhashes)
-		// Merge two results
-		for j, ok := range pooled {
-			if ok {
-				available[missIdx[j]] = true
-				needPin = append(needPin, missVhashes[j])
+	// Cell-only entries can't serve GetBlobs. A recoverable copy may still
+	// exist in the pool, even if the cache only holds a few columns.
+	if len(misses) > 0 {
+		p := c.blobpool
+		p.lock.RLock()
+		for _, i := range misses {
+			hash := vhashes[i]
+			if len(p.lookup.blobIndex[hash]) > 0 {
+				_, available[i] = p.lookup.blobSource(hash)
+				want[hash] = struct{}{}
 			}
 		}
+		p.lock.RUnlock()
 	}
 
 	select {
-	case c.hasBlobsCh <- needPin:
-		// Note that we also send the ones we already have in cache,
-		// since it can be dropped from the cache before this signal is processed.
+	case c.hasBlobsCh <- want:
 		return available
 	case <-c.quit:
 		return nil
@@ -187,6 +185,7 @@ func (c *Cache) HasBlobs(ctx context.Context, vhashes []common.Hash) []bool {
 func (c *Cache) GetBlobs(ctx context.Context, vhashes []common.Hash, version byte) (_ []*kzg4844.Blob, _ []kzg4844.Commitment, _ [][]kzg4844.Proof, err error) {
 	_, span, spanEnd := telemetry.StartSpan(ctx, "blobpool.GetBlobs")
 	defer spanEnd(&err)
+
 	var (
 		blobs       = make([]*kzg4844.Blob, len(vhashes))
 		commitments = make([]kzg4844.Commitment, len(vhashes))
@@ -246,78 +245,32 @@ func (c *Cache) GetBlobs(ctx context.Context, vhashes []common.Hash, version byt
 	return blobs, commitments, proofs, nil
 }
 
-// GetCells returns cells for the given versioned blob hashes, filtered
-// by the requested cell indices (mask). Each entry in the result
-// corresponds to one vhash. Nil entries mean the cell was not available.
-// If the cell is not available in cache, it falls back to the blobpool.
-func (c *Cache) GetCells(vhashes []common.Hash, mask types.CustodyBitmap) ([][]*kzg4844.Cell, [][]*kzg4844.Proof, error) {
-	var (
-		cells   = make([][]*kzg4844.Cell, len(vhashes))
-		proofs  = make([][]*kzg4844.Proof, len(vhashes))
-		indices = make(map[common.Hash][]int)
-		misses  []common.Hash
-	)
-	for i, h := range vhashes {
-		indices[h] = append(indices[h], i)
-	}
-	requested := mask.Indices()
-
+// cachedCells takes a snapshot of immutable cell sets.
+func (c *Cache) cachedCells(batch cellBatch) {
 	c.mu.Lock()
-	for vhash, idxs := range indices {
-		cached, ok := c.entries[vhash]
-		if !ok || cached.cell == nil {
-			// Entries loaded in blob mode carry no cells; fall back to
-			// the blobpool instead of serving null cells for a blob
-			// that is actually available.
-			misses = append(misses, vhash)
-			continue
-		}
-		stored := cached.custody.Indices()
-		blobCells := make([]*kzg4844.Cell, len(requested))
-		blobProofs := make([]*kzg4844.Proof, len(requested))
-		for i, cellIdx := range requested {
-			pos := -1
-			for k, s := range stored {
-				if s == cellIdx {
-					pos = k
-					break
-				}
-			}
-			if pos >= 0 && pos < len(cached.cell) {
-				cell := cached.cell[pos]
-				blobCells[i] = &cell
-				if int(cellIdx) < len(cached.proofs) {
-					pf := cached.proofs[cellIdx]
-					blobProofs[i] = &pf
-				}
-			}
-		}
-		for _, idx := range idxs {
-			cells[idx] = blobCells
-			proofs[idx] = blobProofs
-		}
-	}
-	c.mu.Unlock()
+	defer c.mu.Unlock()
 
-	if len(misses) > 0 {
-		mc, mp, err := c.blobpool.GetBlobCells(misses, mask)
-		if err != nil {
-			return nil, nil, err
-		}
-		for j, vhash := range misses {
-			for _, idx := range indices[vhash] {
-				cells[idx] = mc[j]
-				proofs[idx] = mp[j]
-			}
+	for hash := range batch {
+		if entry := c.entries[hash]; entry != nil {
+			batch[hash] = entry.cells
 		}
 	}
-	return cells, proofs, nil
 }
 
-// EnableCell allows the cache to store only cells without recovering
-// blobs. This means we can also cache cells that lack enough blobs to
-// recover. It signals the loop to switch to cell mode and re-select
-// transactions from this wider pool.
+// GetCells serves cached columns and looks up missing columns in the pool.
+func (c *Cache) GetCells(vhashes []common.Hash, mask types.CustodyBitmap) ([][]*kzg4844.Cell, [][]*kzg4844.Proof, error) {
+	batch := newCellBatch(vhashes)
+
+	c.cachedCells(batch)
+	for hash, set := range batch {
+		if set != nil {
+			batch[hash] = set.copy(mask)
+		}
+	}
+	return c.blobpool.getCells(batch, vhashes, mask)
+}
+
+// SetCellMode switches between caching full blobs and caching available cells.
 func (c *Cache) SetCellMode(on bool) {
 	select {
 	case c.cellModeCh <- on:
@@ -376,13 +329,8 @@ func (c *Cache) cancelUpdate() {
 // update updates the cache to hold the wanted vhashes. It evicts entries that
 // are no longer wanted and loads the missing ones from the blobpool in the
 // background.
-func (c *Cache) update(want []common.Hash) {
+func (c *Cache) update(wantSet map[common.Hash]struct{}) {
 	cellMode := c.needCell
-
-	wantSet := make(map[common.Hash]struct{}, len(want))
-	for _, vh := range want {
-		wantSet[vh] = struct{}{}
-	}
 
 	// Cancel the current updates.
 	c.cancelUpdate()
@@ -390,35 +338,26 @@ func (c *Cache) update(want []common.Hash) {
 	c.cancelInflights = cancel
 
 	c.mu.Lock()
-	var missing []common.Hash
-	for vh := range wantSet {
-		e, ok := c.entries[vh]
-		if ok && ((cellMode && e.cell == nil) || (!cellMode && e.blob == nil)) {
+	for vh, entry := range c.entries {
+		_, wanted := wantSet[vh]
+		if !wanted || cellMode != (entry.cells != nil) {
 			delete(c.entries, vh)
 			cacheEntriesGauge.Dec(1)
-			ok = false
 		}
-		if !ok {
-			missing = append(missing, vh)
-		}
-	}
-	for vh := range c.entries {
-		if _, ok := wantSet[vh]; ok {
-			continue
-		}
-		delete(c.entries, vh)
-		cacheEntriesGauge.Dec(1)
 	}
 	c.mu.Unlock()
 
 	c.inflight.Add(1)
 	go func() {
 		defer c.inflight.Done()
-		for _, vh := range missing {
-			select {
-			case <-ctx.Done():
+
+		if cellMode {
+			c.loadCells(ctx, wantSet)
+			return
+		}
+		for vh := range wantSet {
+			if ctx.Err() != nil {
 				return
-			default:
 			}
 			c.mu.Lock()
 			_, loaded := c.entries[vh]
@@ -426,67 +365,57 @@ func (c *Cache) update(want []common.Hash) {
 			if loaded {
 				continue
 			}
-			ptx := c.blobpool.getByVhash(vh)
-			if ptx == nil {
-				continue
-			}
-			if cellMode {
-				c.loadCells(ptx, wantSet)
-			} else {
-				c.loadBlobs(ptx, wantSet)
+			if ptx := c.blobpool.getByVhash(vh); ptx != nil {
+				c.loadBlobs(ctx, ptx, wantSet)
 			}
 		}
 	}()
 }
 
-// loadCells loads the cells whose vhash is in wantSet from ptx.
-func (c *Cache) loadCells(ptx *BlobTxForPool, wantSet map[common.Hash]struct{}) {
-	cs := ptx.CellSidecar
-	cellsPerBlob := cs.Custody.OneCount()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for i, v := range ptx.Tx.BlobHashes() {
-		if _, ok := wantSet[v]; !ok {
-			continue
-		}
-		if _, exists := c.entries[v]; exists {
-			continue
-		}
-		cellStart := i * cellsPerBlob
-		if cellStart+cellsPerBlob > len(cs.Cells) {
-			continue
-		}
-		blobCells := make([]kzg4844.Cell, cellsPerBlob)
-		copy(blobCells, cs.Cells[cellStart:cellStart+cellsPerBlob])
+// loadCells refreshes sparse entries as new columns become available.
+func (c *Cache) loadCells(ctx context.Context, want map[common.Hash]struct{}) {
+	batch := make(cellBatch, len(want))
+	for hash := range want {
+		batch[hash] = nil
+	}
+	c.cachedCells(batch)
 
-		var pf []kzg4844.Proof
-		if ps := i * kzg4844.CellProofsPerBlob; ps+kzg4844.CellProofsPerBlob <= len(cs.Proofs) {
-			pf = make([]kzg4844.Proof, kzg4844.CellProofsPerBlob)
-			copy(pf, cs.Proofs[ps:ps+kzg4844.CellProofsPerBlob])
+	for hash := range batch {
+		if ctx.Err() != nil {
+			return
 		}
-		c.entries[v] = &cachedBlob{
-			cell:       blobCells,
-			custody:    cs.Custody,
-			commitment: cs.Commitments[i],
-			proofs:     pf,
-			version:    cs.Version,
+		c.blobpool.fillCells(ctx, batch, hash, types.CustodyBitmapAll)
+
+		cells := batch[hash]
+		if cells == nil {
+			continue
 		}
-		cacheEntriesGauge.Inc(1)
+		c.mu.Lock()
+		if ctx.Err() == nil {
+			prev := c.entries[hash]
+			if prev == nil {
+				cacheEntriesGauge.Inc(1)
+			}
+			if prev == nil || prev.cells != cells {
+				c.entries[hash] = &cachedBlob{cells: cells}
+			}
+		}
+		c.mu.Unlock()
 	}
 }
 
 // loadBlobs loads the blobs whose vhash is in wantSet from ptx.
-func (c *Cache) loadBlobs(ptx *BlobTxForPool, wantSet map[common.Hash]struct{}) {
-	if ptx.CellSidecar.Custody.OneCount() < kzg4844.DataPerBlob {
-		return
-	}
-	// blobs will be computed inside of sidecar()
+func (c *Cache) loadBlobs(ctx context.Context, ptx *BlobTxForPool, wantSet map[common.Hash]struct{}) {
 	sidecar, err := ptx.sidecar()
 	if err != nil || sidecar == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	if ctx.Err() != nil {
+		return
+	}
 	for i, v := range sidecar.BlobHashes() {
 		if _, ok := wantSet[v]; !ok {
 			continue
@@ -518,7 +447,7 @@ func (c *Cache) loadBlobs(ptx *BlobTxForPool, wantSet map[common.Hash]struct{}) 
 
 // selectTopTxs returns the vhashes of the top K most profitable pending blob
 // transactions, up to the active fork's maxBlobsPerBlock.
-func (c *Cache) selectTopTxs() []common.Hash {
+func (c *Cache) selectTopTxs() map[common.Hash]struct{} {
 	p := c.blobpool
 	head := p.head.Load()
 	if head == nil {
@@ -550,7 +479,7 @@ func (c *Cache) selectTopTxs() []common.Hash {
 	target := uint(eip4844.MaxBlobsPerBlock(config, head.Time))
 
 	var (
-		vhashes []common.Hash
+		vhashes = make(map[common.Hash]struct{})
 		blobs   uint
 	)
 	for blobs < target {
@@ -560,7 +489,9 @@ func (c *Cache) selectTopTxs() []common.Hash {
 		}
 		vh, ok := vhashesOf[tx.Hash]
 		if ok {
-			vhashes = append(vhashes, vh...)
+			for _, hash := range vh {
+				vhashes[hash] = struct{}{}
+			}
 			blobs += uint(len(vh))
 		}
 		order.Shift()

@@ -111,10 +111,13 @@ type Backend interface {
 type BlobPool interface {
 	// GetBlobHashes returns the blob versioned hashes for a given transaction hash.
 	GetBlobHashes(hash common.Hash) []common.Hash
+
 	// GetBlobCells retrieves cells and proofs for given versioned blob hashes filtered by the custody bitmap.
 	GetBlobCells(vhashes []common.Hash, mask types.CustodyBitmap) ([][]*kzg4844.Cell, [][]*kzg4844.Proof, error)
+
 	// GetCustody returns the custody bitmap for a given transaction hash.
 	GetCustody(hash common.Hash) *types.CustodyBitmap
+
 	// Has returns whether the blob pool contains a transaction with the given hash.
 	Has(hash common.Hash) bool
 }
