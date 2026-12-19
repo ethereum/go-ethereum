@@ -4207,8 +4207,7 @@ func frameTestEVM(sdb *state.StateDB, baseFee int64, timestamp uint64) *vm.EVM {
 // commits to the proof length, so allocate the full frame before signing.
 func frameTestTx(t *testing.T, frames []types.Frame, feeCap, tip uint64) *types.Transaction {
 	t.Helper()
-	data := make([]byte, params.FrameTxClaimLength+65)
-	copy(data[common.HashLength-common.AddressLength:], senderAddr[:])
+	data := append(types.Secp256k1Claim(senderAddr, common.Hash{}), make([]byte, 65)...)
 	proof := types.Frame{
 		Mode: types.ModeProof, Target: &params.Secp256k1VerifierAddress,
 		GasLimits: types.Limits{Execution: params.WarmAccountAccessAmsterdam + params.Secp256k1VerifierGas},
@@ -4229,8 +4228,8 @@ func frameTestTx(t *testing.T, frames []types.Frame, feeCap, tip uint64) *types.
 	if err != nil {
 		t.Fatal(err)
 	}
-	data[params.FrameTxClaimLength] = sig[64]
-	copy(data[params.FrameTxClaimLength+1:], sig[:64])
+	data[len(data)-65] = sig[64]
+	copy(data[len(data)-64:], sig[:64])
 	return types.NewTx(ftx)
 }
 

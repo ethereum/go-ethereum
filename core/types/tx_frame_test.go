@@ -18,13 +18,16 @@ package types
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"math/big"
+	"os"
 	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/uint256"
@@ -82,7 +85,7 @@ func TestFrameTxNonceKeysDecode(t *testing.T) {
 func TestFrameTxFloorGas(t *testing.T) {
 	target := common.BytesToAddress([]byte("target"))
 	frames := []Frame{
-		{Mode: ModeProof, Value: new(uint256.Int), GasLimits: Limits{Execution: 5000}, Data: make([]byte, 64+100)},
+		{Mode: ModeProof, Value: new(uint256.Int), GasLimits: Limits{Execution: 5000}, Data: append(Secp256k1Claim(target, common.Hash{}), make([]byte, 100)...)},
 		{Mode: ModeVerify, Flags: 1, Value: new(uint256.Int), GasLimits: Limits{Execution: 21000, State: 1000}},
 		{Mode: ModeSender, Target: &target, Value: new(uint256.Int).Lsh(uint256.NewInt(1), 70), GasLimits: Limits{Execution: 1 << 32}, Data: []byte{0xff, 0, 0xff}},
 		{Mode: ModeDefault, Target: &target, Value: new(uint256.Int), Data: []byte{0x01}},
@@ -160,31 +163,90 @@ func TestFrameTxEffectiveGasPrice(t *testing.T) {
 	}
 }
 
-func shakeTestTx() *FrameTx {
-	verifier, target := common.Address{0x81, 0xa1}, common.Address{0xbb}
-	return &FrameTx{
-		ChainID: uint256.NewInt(1),
-		Nonce:   7,
-		Sender:  common.Address{0xaa},
-		Frames: []Frame{
-			{Mode: ModeProof, Target: &verifier, GasLimits: Limits{Execution: 3100}, Value: new(uint256.Int), Data: append(bytes.Repeat([]byte{0x11}, 64), 1, 2, 3)},
-			{Mode: ModeSender, Target: &target, GasLimits: Limits{Execution: 21000}, Value: uint256.NewInt(5), Data: []byte{0xff}},
-		},
-		Fees: Fees{MaxFee: uint256.NewInt(1e9), MaxPriorityFeePerGas: uint256.NewInt(2)},
+// TestFrameTxHashVectors checks the signature and transaction hashes against
+// assets/eip-8141/transaction-hash-vectors.json of ethereum/EIPs at commit
+// c97a3d15c9bc08cfc01d02b2005c2e9b1f278895.
+func TestFrameTxHashVectors(t *testing.T) {
+	data, err := os.ReadFile("testdata/frame-tx-hash-vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors []struct {
+		Name           string        `json:"name"`
+		RawTransaction hexutil.Bytes `json:"rawTransaction"`
+		SigHash        common.Hash   `json:"sigHash"`
+		WideSigHash    hexutil.Bytes `json:"wideSigHash"`
+		TxHash         common.Hash   `json:"txHash"`
+	}
+	if err := json.Unmarshal(data, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range vectors {
+		var tx Transaction
+		if err := tx.UnmarshalBinary(v.RawTransaction); err != nil {
+			t.Fatalf("%s: %v", v.Name, err)
+		}
+		if got := tx.FrameSigHash40(); !bytes.Equal(got[:], v.WideSigHash) {
+			t.Errorf("%s: 40-byte sig hash %x, want %x", v.Name, got, v.WideSigHash)
+		}
+		if got := LatestSignerForChainID(tx.ChainId()).Hash(&tx); got != v.SigHash {
+			t.Errorf("%s: sig hash %x, want %x", v.Name, got, v.SigHash)
+		}
+		if got := tx.Hash(); got != v.TxHash {
+			t.Errorf("%s: tx hash %x, want %x", v.Name, got, v.TxHash)
+		}
 	}
 }
 
-// TestFrameTxSigHashShake checks the signature hash against SHAKE256 of its
-// preimage computed independently, with Python's hashlib.shake_256: the
-// 32-byte hash is the first 32 bytes of the 40-byte one.
-func TestFrameTxSigHashShake(t *testing.T) {
-	tx := shakeTestTx()
-	want := common.FromHex("0x51164073791fd02cf9faa532acf1817249dab033cd0e456df046466b641fed45e6215ce77989b6ec")
-	got := tx.sigHash40(nil)
-	if !bytes.Equal(got[:], want) {
-		t.Fatalf("40-byte sig hash %x, want %x", got, want)
+// TestFrameTxProofClaims checks the static validity of proof frame claims and
+// which messages resolve to the signature hash.
+func TestFrameTxProofClaims(t *testing.T) {
+	claim := func(k, m int, key, msg byte) []byte {
+		return append(append([]byte{byte(k), byte(m)}, bytes.Repeat([]byte{key}, k)...), bytes.Repeat([]byte{msg}, m)...)
 	}
-	if h := tx.sigHash(nil); !bytes.Equal(h[:], want[:32]) {
-		t.Fatalf("sig hash %x, want %x", h, want[:32])
+	verifier := common.Address{0x81, 0xa1}
+	for _, test := range []struct {
+		name  string
+		data  []byte
+		valid bool
+	}{
+		{"32/32", claim(32, 32, 1, 0), true},
+		{"36/32 with proof", append(claim(36, 32, 1, 0), 1, 2, 3), true},
+		{"64/64", claim(64, 64, 1, 1), true},
+		{"empty", nil, false},
+		{"lengths only", []byte{32, 32}, false},
+		{"key of 31 bytes", claim(31, 32, 1, 0), false},
+		{"key of 65 bytes", claim(65, 32, 1, 0), false},
+		{"msg of 31 bytes", claim(32, 31, 1, 0), false},
+		{"msg of 65 bytes", claim(32, 65, 1, 0), false},
+		{"truncated msg", claim(32, 32, 1, 0)[:65], false},
+		{"zero key", claim(32, 32, 0, 1), false},
+	} {
+		tx := testFrameTx(nil)
+		tx.Frames = append([]Frame{{Mode: ModeProof, Target: &verifier, Value: new(uint256.Int), Data: test.data}}, tx.Frames...)
+		if err := tx.ValidateStatic(); (err == nil) != test.valid {
+			t.Errorf("%s: static validity error %v, want valid %v", test.name, err, test.valid)
+		}
+	}
+
+	var sigHash [40]byte
+	for i := range sigHash {
+		sigHash[i] = byte(i + 1)
+	}
+	for _, test := range []struct {
+		name string
+		data []byte
+		want []byte
+	}{
+		{"zero 32-byte msg", claim(32, 32, 1, 0), append(claim(32, 32, 1, 0)[:34], sigHash[:32]...)},
+		{"zero 40-byte msg", append(claim(32, 40, 1, 0), 9), append(claim(32, 40, 1, 0)[:34], sigHash[:]...)},
+		{"zero 33-byte msg", claim(32, 33, 1, 0), claim(32, 33, 1, 0)},
+		{"zero 41-byte msg", claim(32, 41, 1, 0), claim(32, 41, 1, 0)},
+		{"literal msg", append(claim(32, 32, 1, 2), 9), claim(32, 32, 1, 2)},
+	} {
+		got, err := ResolveClaim(test.data, sigHash)
+		if err != nil || !bytes.Equal(got, test.want) {
+			t.Errorf("%s: resolved %x (%v), want %x", test.name, got, err, test.want)
+		}
 	}
 }

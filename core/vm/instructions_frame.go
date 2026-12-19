@@ -47,7 +47,7 @@ type FrameContext struct {
 	MaxPriorityFeePerGas *uint256.Int
 	MaxFee               *uint256.Int // fee budget covering execution, state and blob gas
 	MaxCost              *uint256.Int // escrow collected from the payer on payment approval
-	SigHash              common.Hash
+	SigHash              [40]byte     // 40-byte signature hash, whose first 32 bytes are the canonical one
 	Frames               []types.Frame
 
 	// Proof frames run first, so the claim set is fixed when HASCLAIM can read it.
@@ -87,17 +87,17 @@ func (fc *FrameContext) InPureContext() bool {
 	return fc != nil && fc.Frames[fc.CurrentFrame].Mode == types.ModeProof
 }
 
-// HasClaim reports whether the transaction proves the claim (verifier, key,
-// msg), compared as whole 32-byte words with the claims of its proof frames.
-func (fc *FrameContext) HasClaim(verifier, key, msg common.Hash) bool {
-	_, ok := fc.Claims[types.Claim{Verifier: verifier, Key: key, Msg: msg}]
+// HasClaim reports whether the transaction proves the resolved claim, k || m ||
+// key || msg, under verifier.
+func (fc *FrameContext) HasClaim(verifier common.Address, claim []byte) bool {
+	_, ok := fc.Claims[types.Claim{Verifier: verifier, Claim: string(claim)}]
 	return ok
 }
 
 // ProvesSecp256k1Signature reports whether addr signed the transaction's
 // signature hash, as required by the default code.
 func (fc *FrameContext) ProvesSecp256k1Signature(addr common.Address) bool {
-	return fc.HasClaim(types.AddressClaimKey(params.Secp256k1VerifierAddress), types.AddressClaimKey(addr), fc.SigHash)
+	return fc.HasClaim(params.Secp256k1VerifierAddress, types.Secp256k1Claim(addr, common.Hash(fc.SigHash[:common.HashLength])))
 }
 
 // FrameContextSnapshot captures approvals, the journal length and the receipt count.
@@ -279,7 +279,7 @@ func opTxParam(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	case 0x07:
 		scope.Stack.get().SetUint64(uint64(len(evm.TxContext.BlobHashes)))
 	case 0x08:
-		scope.Stack.get().SetBytes32(fc.SigHash[:])
+		scope.Stack.get().SetBytes32(fc.SigHash[:common.HashLength])
 	case 0x09:
 		scope.Stack.get().SetUint64(uint64(len(fc.Frames)))
 	case 0x0a:
@@ -384,21 +384,28 @@ func opFrameParam(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	return nil, nil
 }
 
-// opHasClaim implements the HASCLAIM instruction (EIP-8141), pushing 1 if
-// the transaction proves the claim (verifier, key, msg) and 0 otherwise. The
-// operands are compared as whole words: a verifier with any of its upper 12
-// bytes set matches no claim, and a zero msg is the digest zero, not a
-// stand-in for the canonical signature hash.
+// opHasClaim implements the HASCLAIM instruction (EIP-8141), pushing 1 if the
+// transaction proves the claim k || m || key || msg in memory under verifier
+// and 0 otherwise. The claim is compared byte for byte with the resolved
+// claims, and a verifier with any of its upper 12 bytes set matches none.
 func opHasClaim(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	fc := evm.TxContext.FrameContext
 	if fc == nil {
 		return nil, errNoFrameContext
 	}
-	verifier, key, msg := scope.Stack.pop3()
-	if fc.HasClaim(verifier.Bytes32(), key.Bytes32(), msg.Bytes32()) {
+	verifier, offset, length := scope.Stack.pop3()
+	found := hasClaimLength(length) && verifier.BitLen() <= 160 &&
+		fc.HasClaim(common.Address(verifier.Bytes20()), scope.Memory.GetPtr(offset.Uint64(), length.Uint64()))
+	if found {
 		scope.Stack.get().SetOne()
 	} else {
 		scope.Stack.get().Clear()
 	}
 	return nil, nil
+}
+
+// hasClaimLength reports whether a HASCLAIM length can be that of a claim.
+// HASCLAIM reads no memory for any other length.
+func hasClaimLength(length *uint256.Int) bool {
+	return length.IsUint64() && length.Uint64() >= 2+2*params.FrameTxClaimFieldMin && length.Uint64() <= 2+2*params.FrameTxClaimFieldMax
 }

@@ -5481,7 +5481,7 @@ func TestFrameTransactionRPC(t *testing.T) {
 		Nonce:   3,
 		Sender:  sender,
 		Frames: []types.Frame{
-			{Mode: types.ModeProof, Target: &params.Secp256k1VerifierAddress, GasLimits: types.Limits{Execution: 3100}, Value: uint256.NewInt(0), Data: append(types.AddressClaimKey(sender).Bytes(), make([]byte, 32+65)...)},
+			{Mode: types.ModeProof, Target: &params.Secp256k1VerifierAddress, GasLimits: types.Limits{Execution: 3100}, Value: uint256.NewInt(0), Data: append(types.Secp256k1Claim(sender, common.Hash{}), make([]byte, 65)...)},
 			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 5000}, Value: uint256.NewInt(0)},
 			{Mode: types.ModeSender, Target: &target, GasLimits: types.Limits{Execution: 30000, State: 100}, Value: uint256.NewInt(0), Data: []byte{0x1}},
 		},
@@ -5510,7 +5510,7 @@ func TestFrameTransactionRPC(t *testing.T) {
 		"from":     `"0xaa00000000000000000000000000000000000000"`,
 		"gasPrice": `"0x9"`,
 		"maxFee":   `"0xe8d4a51000"`,
-		"frames": `[{"mode":"0x3","flags":"0x0","target":"0x00000000000000000000000000000000000081a1","executionGas":"0xc1c","stateGas":"0x0","value":"0x0","data":"0x000000000000000000000000aa00000000000000000000000000000000000000` + strings.Repeat("00", 32+65) + `"},` +
+		"frames": `[{"mode":"0x3","flags":"0x0","target":"0x00000000000000000000000000000000000081a1","executionGas":"0xc1c","stateGas":"0x0","value":"0x0","data":"0x2020000000000000000000000000aa00000000000000000000000000000000000000` + strings.Repeat("00", 32+65) + `"},` +
 			`{"mode":"0x1","flags":"0x3","executionGas":"0x1388","stateGas":"0x0","value":"0x0","data":"0x"},` +
 			`{"mode":"0x2","flags":"0x0","target":"0xbb00000000000000000000000000000000000000","executionGas":"0x7530","stateGas":"0x64","value":"0x0","data":"0x01"}]`,
 	}
