@@ -300,6 +300,10 @@ func TestTypeNameValidation(t *testing.T) {
 		{"plain identifiers", Types{"Person": {{Name: "wallet", Type: "address"}}}, true},
 		{"underscore and digits", Types{"Person_2": {{Name: "wallet_1", Type: "address"}}}, true},
 		{"dollar sign", Types{"$Person": {{Name: "$wallet", Type: "address"}}}, true},
+		{"array member types", Types{"Person": {{Name: "wallets", Type: "address[]"}, {Name: "ids", Type: "uint256[2]"}}}, true},
+		{"empty struct name", Types{"": {{Name: "wallet", Type: "address"}}}, false},
+		{"empty member name", Types{"Person": {{Name: "", Type: "address"}}}, false},
+		{"empty member type", Types{"Person": {{Name: "wallet", Type: ""}}}, false},
 		{"struct name with parens", Types{"Mail(Person from)Person": {{Name: "wallet", Type: "address"}}}, false},
 		{"struct name with comma", Types{"Person,uint256 x": {{Name: "wallet", Type: "address"}}}, false},
 		{"struct name with space", Types{"Person wallet": {{Name: "wallet", Type: "address"}}}, false},
@@ -307,6 +311,10 @@ func TestTypeNameValidation(t *testing.T) {
 		{"member name with parens", Types{"Person": {{Name: "wallet)Other(address x", Type: "address"}}}, false},
 		{"member name with comma", Types{"Person": {{Name: "wallet,address other", Type: "address"}}}, false},
 		{"member name with space", Types{"Person": {{Name: "address wallet", Type: "address"}}}, false},
+		{"member type with parens", Types{"Person": {{Name: "wallet", Type: "address x)Other(uint256"}}}, false},
+		{"member type with parens behind bracket", Types{"Person": {{Name: "wallet", Type: "address[] a)Other(address[]"}}}, false},
+		{"member type with comma behind bracket", Types{"Person": {{Name: "wallet", Type: "address[] a,address[]"}}}, false},
+		{"member type with trailing junk", Types{"Person": {{Name: "wallet", Type: "address[)Other(uint256"}}}, false},
 	} {
 		err := tc.types.validate()
 		if tc.ok && err != nil {
@@ -357,5 +365,25 @@ func TestTypeNameInjectionCollision(t *testing.T) {
 	craftedHash, _, err := TypedDataAndHash(crafted)
 	if err == nil {
 		t.Fatalf("crafted type name accepted, digest %#x (honest %#x)", craftedHash, honestHash)
+	}
+}
+
+func TestMemberTypeInjection(t *testing.T) {
+	t.Parallel()
+	// "address[] a)Other(address[]" passes isPrimitiveTypeValid, which only looks at
+	// the part before the first "[", and ends in "]" so it takes the array encoding
+	// path. Before the member type was checked against the grammar it reached
+	// EncodeType whole and produced "Mail(address[] a)Other(address[] b)".
+	crafted := TypedData{
+		Types: Types{
+			"EIP712Domain": {{Name: "name", Type: "string"}, {Name: "version", Type: "string"}},
+			"Mail":         {{Name: "b", Type: "address[] a)Other(address[]"}},
+		},
+		PrimaryType: "Mail",
+		Domain:      TypedDataDomain{Name: "Example", Version: "1"},
+		Message:     TypedDataMessage{"b": []interface{}{"0x1111111111111111111111111111111111111111"}},
+	}
+	if hash, _, err := TypedDataAndHash(crafted); err == nil {
+		t.Fatalf("crafted member type accepted, type encoding %q digest %#x", string(crafted.EncodeType("Mail")), hash)
 	}
 }

@@ -919,15 +919,19 @@ func (t Types) validate() error {
 			if typeKey == typeObj.Type {
 				return fmt.Errorf("type %q cannot reference itself", typeObj.Type)
 			}
+			// isPrimitiveTypeValid only inspects the part before the first "[", so the
+			// grammar has to be enforced for every member type rather than for reference
+			// types alone: "address[] a)Other(address[]" passes the primitive check and
+			// would otherwise reach EncodeType with its separators intact.
+			if !typedDataReferenceTypeRegexp.MatchString(typeObj.Type) {
+				return fmt.Errorf("type %q:%d: member type %q is malformed", typeKey, i, typeObj.Type)
+			}
 			if isPrimitiveTypeValid(typeObj.Type) {
 				continue
 			}
 			// Must be reference type
 			if _, exist := t[typeObj.typeName()]; !exist {
 				return fmt.Errorf("reference type %q is undefined", typeObj.Type)
-			}
-			if !typedDataReferenceTypeRegexp.MatchString(typeObj.Type) {
-				return fmt.Errorf("unknown reference type %q", typeObj.Type)
 			}
 		}
 	}
