@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"math"
 	"math/big"
-	"reflect"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -160,34 +159,23 @@ func setupFramePool(t *testing.T, slots uint64, change func(*state.StateDB)) (*F
 	return pool, chain, tracker.NewHandle(1)
 }
 
-func signedPoolTx(t *testing.T, senderID, payerID int, nonce, fee, tip uint64, deadline *uint64, alter func(*types.FrameTx)) *types.Transaction {
+func expiryFrame(deadline uint64) types.Frame {
+	return types.Frame{
+		Mode: types.ModeVerify, Target: &params.FrameTxExpiryVerifier, GasLimits: types.Limits{Execution: 10_000},
+		Data: binary.BigEndian.AppendUint64(nil, deadline), Value: new(uint256.Int),
+	}
+}
+
+func signedPoolTx(t *testing.T, senderID int, nonce, fee, tip uint64, deadline *uint64, alter func(*types.FrameTx)) *types.Transaction {
 	t.Helper()
 	sender := poolAddress(t, senderID)
-	frames := []types.Frame{verifyFrame(types.ApproveExecutionAndPayment)}
-	keys := []*ecdsa.PrivateKey{poolKey(t, senderID)}
-	if payerID != 0 {
-		payer := poolAddress(t, payerID)
-		frames = []types.Frame{
-			{Mode: types.ModeVerify, Flags: types.ApproveExecution, GasLimits: types.Limits{Execution: 30_000}, Value: new(uint256.Int)},
-			{Mode: types.ModeVerify, Flags: types.ApprovePayment, Target: &payer, GasLimits: types.Limits{Execution: 30_000, State: params.AccountCreationSize * params.CostPerStateByte}, Value: new(uint256.Int)},
-		}
-		keys = append(keys, poolKey(t, payerID))
-	}
+	frames := []types.Frame{secp256k1ProofFrame(sender)}
 	if deadline != nil {
-		target := params.FrameTxExpiryVerifier
-		data := make([]byte, params.FrameTxExpiryDataLen)
-		binary.BigEndian.PutUint64(data, *deadline)
-		frames = append([]types.Frame{{Mode: types.ModeVerify, Target: &target, Data: data, GasLimits: types.Limits{Execution: 10_000}, Value: new(uint256.Int)}}, frames...)
+		frames = append(frames, expiryFrame(*deadline))
 	}
-	// The proof frames lead the list; the signature hash commits to each
-	// proof's length, so they are signed over placeholders of the final
-	// length. alter sees the proof frames at the front.
-	proofs := make([]types.Frame, len(keys))
-	for i, key := range keys {
-		proofs[i] = secp256k1ProofFrame(crypto.PubkeyToAddress(key.PublicKey))
-	}
+	frames = append(frames, verifyFrame(types.ApproveExecutionAndPayment))
 	inner := &types.FrameTx{
-		ChainID: uint256.MustFromBig(params.AllDevChainProtocolChanges.ChainID), Sender: sender, Nonce: nonce, Frames: append(proofs, frames...),
+		ChainID: uint256.MustFromBig(params.AllDevChainProtocolChanges.ChainID), Sender: sender, Nonce: nonce, Frames: frames,
 		Fees: types.Fees{MaxPriorityFeePerGas: uint256.NewInt(tip)},
 	}
 	if alter != nil {
@@ -202,9 +190,7 @@ func signedPoolTx(t *testing.T, senderID, payerID int, nonce, fee, tip uint64, d
 		inner.Fees.MaxFee = new(uint256.Int).Mul(uint256.NewInt(fee), uint256.NewInt(maxGas))
 	}
 	hash := types.LatestSigner(params.AllDevChainProtocolChanges).Hash(types.NewTx(inner))
-	for i, key := range keys {
-		signProofFrame(t, &inner.Frames[i], hash, key)
-	}
+	signProofFrame(t, &inner.Frames[0], hash, poolKey(t, senderID))
 	return types.NewTx(inner)
 }
 
@@ -273,7 +259,6 @@ func assertFramePoolConsistent(t *testing.T, p *FramePool) {
 	t.Helper()
 	p.lock.RLock()
 	defer p.lock.RUnlock()
-	usages := make(map[common.Address]*payerUsage)
 	var used uint64
 	for sender, entry := range p.txs {
 		hash := entry.tx.Hash()
@@ -281,23 +266,8 @@ func assertFramePoolConsistent(t *testing.T, p *FramePool) {
 			t.Fatal("live transaction missing from lookup or eviction heap")
 		}
 		used += numSlots(entry.tx)
-		usage := usages[entry.payer]
-		if usage == nil {
-			usage = &payerUsage{txs: make(map[common.Hash]*frameTx)}
-			usages[entry.payer] = usage
-		}
-		if _, overflow := usage.reserved.AddOverflow(&usage.reserved, &entry.maxCost); overflow {
-			t.Fatal("payer reservation overflow")
-		}
-		usage.txs[hash] = entry
-		if entry.codedPaymaster {
-			usage.coded++
-		}
-		if usage.coded > MaxPendingTxsUsingNonCanonicalPaymaster || usage.reserved.Gt(entry.payerBalance) {
-			t.Fatal("payer overcommitted")
-		}
 	}
-	if used != p.slots || len(p.all) != len(p.txs) || len(p.evict) != len(p.txs) || !reflect.DeepEqual(usages, p.payers) {
+	if used != p.slots || len(p.all) != len(p.txs) || len(p.evict) != len(p.txs) {
 		t.Fatal("pool accounting inconsistent with live contents")
 	}
 	for i := 1; i < len(p.evict); i++ {
@@ -309,7 +279,7 @@ func assertFramePoolConsistent(t *testing.T, p *FramePool) {
 
 func TestValidateTxBasics(t *testing.T) {
 	pool, _, _ := setupFramePool(t, 10, nil)
-	valid := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
+	valid := signedPoolTx(t, 1, 0, 20, 2, nil, nil)
 	for _, tc := range []struct {
 		name  string
 		alter func(*types.FrameTx)
@@ -319,23 +289,27 @@ func TestValidateTxBasics(t *testing.T) {
 		{"execution budget before proof", func(tx *types.FrameTx) { tx.Frames[1].GasLimits.Execution = MaxVerifyGas }, ErrPrefixGasLimit},
 		{"state budget before proof", func(tx *types.FrameTx) { tx.Frames[1].GasLimits.State = MaxVerifyStateGas + 1 }, ErrPrefixGasLimit},
 		{"tip below the pool's before proof", func(tx *types.FrameTx) { tx.Fees.MaxPriorityFeePerGas = new(uint256.Int) }, txpool.ErrTxGasPriceTooLow},
+		{"wrong chain", func(tx *types.FrameTx) { tx.ChainID = uint256.NewInt(123456) }, txpool.ErrInvalidSender},
+		{"malformed flags", func(tx *types.FrameTx) { tx.Frames[1].Flags = types.FlagsLimit }, types.ErrFrameTxInvalidFormat},
 		{"bad proof", nil, core.ErrFrameTxInvalidExecution},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tx := forgeProof(signedPoolTx(t, 1, 0, 0, 20, 2, nil, tc.alter))
-			if err := pool.ValidateTxBasics(tx); !errors.Is(err, tc.want) {
-				t.Fatalf("got %v, want %v", err, tc.want)
+			tx := forgeProof(signedPoolTx(t, 1, 0, 20, 2, nil, tc.alter))
+			violation := tc.want == core.ErrFrameTxInvalidExecution || tc.want == txpool.ErrInvalidSender || tc.want == types.ErrFrameTxInvalidFormat
+			for _, err := range []error{pool.ValidateTxBasics(tx), pool.Add([]*types.Transaction{tx}, true)[0]} {
+				if !errors.Is(err, tc.want) || errors.Is(err, txpool.ErrInvalidFrameTx) != violation {
+					t.Fatalf("got %v, want %v (peer violation: %v)", err, tc.want, violation)
+				}
 			}
-			addPoolTx(t, pool, tx, tc.want) // Admission rejects it the same way.
 		})
 	}
 	if err := pool.ValidateTxBasics(valid); err != nil {
 		t.Fatal(err)
 	}
-	underfunded := signedPoolTx(t, 1, 0, 0, 20, 2, nil, func(tx *types.FrameTx) {
+	underfunded := signedPoolTx(t, 1, 0, 20, 2, nil, func(tx *types.FrameTx) {
 		tx.Frames[0].GasLimits.Execution--
 	})
-	if err := pool.ValidateTxBasics(underfunded); !errors.Is(err, core.ErrFrameTxInvalidExecution) {
+	if err := pool.ValidateTxBasics(underfunded); !errors.Is(err, core.ErrFrameTxInvalidExecution) || !errors.Is(err, txpool.ErrInvalidFrameTx) {
 		t.Fatalf("valid proof one gas short: %v", err)
 	}
 	pool.hasPendingAuth = func(addr common.Address) bool { return addr == poolAddress(t, 1) }
@@ -345,18 +319,31 @@ func TestValidateTxBasics(t *testing.T) {
 	addPoolTx(t, pool, valid, txpool.ErrInflightTxLimitReached)
 }
 
+func TestProofRejectionAtFork(t *testing.T) {
+	pool, chain, _ := setupFramePool(t, 10, nil)
+	activation := chain.head.Time
+	chain.config.BogotaTime = &activation
+	tx := forgeProof(signedPoolTx(t, 1, 0, 20, 2, nil, nil))
+	if err := pool.ValidateTxBasics(tx); !errors.Is(err, core.ErrFrameTxInvalidExecution) || errors.Is(err, txpool.ErrInvalidFrameTx) {
+		t.Fatalf("invalid proof at activation should be rejected without disconnect: %v", err)
+	}
+}
+
 func TestForgedAdmissionAndReplacement(t *testing.T) {
 	pool, _, other := setupFramePool(t, 10, nil)
-	victim := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
+	victim := signedPoolTx(t, 1, 0, 20, 2, nil, nil)
 	addPoolTx(t, pool, victim, nil)
 	// Neither a bad proof nor a valid one for the wrong signer can
 	// displace a pending sender or acquire a fresh sender's hold.
 	for _, sender := range []int{1, 3} {
-		attack := signedPoolTx(t, 2, 0, 0, 40, 4, nil, func(tx *types.FrameTx) {
+		attack := signedPoolTx(t, 2, 0, 40, 4, nil, func(tx *types.FrameTx) {
 			tx.Sender = poolAddress(t, sender)
 		})
 		for _, tx := range []*types.Transaction{forgeProof(attack), attack} {
-			addPoolTx(t, pool, tx, core.ErrFrameTxInvalidExecution)
+			err := pool.Add([]*types.Transaction{tx}, true)[0]
+			if !errors.Is(err, core.ErrFrameTxInvalidExecution) || errors.Is(err, txpool.ErrInvalidFrameTx) != (tx != attack) || errors.Is(err, txpool.ErrValidationExecuted) != (tx == attack) {
+				t.Fatalf("wrong classification for proof (valid claim: %v): %v", tx == attack, err)
+			}
 			assertLive(t, pool, victim, true)
 			assertReleased(t, other, poolAddress(t, 3))
 			assertFramePoolConsistent(t, pool)
@@ -364,67 +351,62 @@ func TestForgedAdmissionAndReplacement(t *testing.T) {
 	}
 }
 
-func TestPayerReplacementAccounting(t *testing.T) {
-	initial := signedPoolTx(t, 1, 20, 0, 20, 2, nil, nil)
-	same := signedPoolTx(t, 1, 20, 0, 22, 3, nil, nil)
-	moved := signedPoolTx(t, 1, 21, 0, 25, 4, nil, nil)
+func TestSenderReplacementBalance(t *testing.T) {
+	initial := signedPoolTx(t, 1, 0, 20, 2, nil, nil)
+	replacement := signedPoolTx(t, 1, 0, 22, 3, nil, nil)
 	pool, _, _ := setupFramePool(t, 10, func(s *state.StateDB) {
-		s.SetBalance(poolAddress(t, 20), same.FrameMaxFee(), tracing.BalanceChangeUnspecified)
-		s.SetBalance(poolAddress(t, 21), moved.FrameMaxFee(), tracing.BalanceChangeUnspecified)
-		s.SetBalance(poolAddress(t, 22), new(uint256.Int), tracing.BalanceChangeUnspecified)
+		s.SetBalance(poolAddress(t, 1), replacement.FrameMaxFee(), tracing.BalanceChangeUnspecified)
 	})
 	addPoolTx(t, pool, initial, nil)
-	addPoolTx(t, pool, same, nil) // Fits only after crediting the replaced cost.
-	// A payer that cannot cover the cost at head is rejected before execution.
-	addPoolTx(t, pool, signedPoolTx(t, 1, 22, 0, 25, 4, nil, nil), core.ErrInsufficientFunds)
-	assertLive(t, pool, same, true)
-	assertFramePoolConsistent(t, pool)
-	addPoolTx(t, pool, moved, nil)
-	// Reuse the old payer's released exposure from a different sender.
-	addPoolTx(t, pool, signedPoolTx(t, 2, 20, 0, 20, 2, nil, nil), nil)
+	addPoolTx(t, pool, replacement, nil) // Covers exactly the new max_fee.
+	assertLive(t, pool, initial, false)
+	addPoolTx(t, pool, signedPoolTx(t, 1, 0, 25, 4, nil, nil), core.ErrInsufficientFunds)
+	assertLive(t, pool, replacement, true)
+	assertSimulations(t, pool, 2)
 	assertFramePoolConsistent(t, pool)
 }
 
 func TestCapacityEvictionOrder(t *testing.T) {
 	pool, _, other := setupFramePool(t, 2, nil)
 	near, far := uint64(101), uint64(102)
-	first := signedPoolTx(t, 1, 0, 0, 100, 30, &near, nil)
-	second := signedPoolTx(t, 2, 0, 0, 100, 1, &far, nil)
+	first := signedPoolTx(t, 1, 0, 100, 30, &near, nil)
+	second := signedPoolTx(t, 2, 0, 100, 1, &far, nil)
 	addPoolTx(t, pool, first, nil)
 	addPoolTx(t, pool, second, nil)
-	third := signedPoolTx(t, 3, 0, 0, 100, 2, nil, nil)
+	third := signedPoolTx(t, 3, 0, 100, 2, nil, nil)
 	addPoolTx(t, pool, third, nil)
 	assertLive(t, pool, first, false)
 	assertLive(t, pool, second, true)
 	assertReleased(t, other, poolAddress(t, 1))
-	fourth := signedPoolTx(t, 4, 0, 0, 100, 3, nil, nil)
+	fourth := signedPoolTx(t, 4, 0, 100, 3, nil, nil)
 	addPoolTx(t, pool, fourth, nil)
 	assertLive(t, pool, second, false)
-	fifth := signedPoolTx(t, 5, 0, 0, 100, 4, nil, nil)
+	fifth := signedPoolTx(t, 5, 0, 100, 4, nil, nil)
 	addPoolTx(t, pool, fifth, nil)
 	assertLive(t, pool, third, false)
-	addPoolTx(t, pool, signedPoolTx(t, 6, 0, 0, 100, 3, nil, nil), txpool.ErrUnderpriced)
+	addPoolTx(t, pool, signedPoolTx(t, 6, 0, 100, 3, nil, nil), txpool.ErrUnderpriced)
 	assertLive(t, pool, fourth, true)
 	assertLive(t, pool, fifth, true)
 	assertReleased(t, other, poolAddress(t, 6))
 	// A finite deadline, even MaxUint64, cannot displace an unexpiring tx.
 	deadline := uint64(math.MaxUint64)
-	addPoolTx(t, pool, signedPoolTx(t, 6, 0, 0, 1000, 1000, &deadline, nil), txpool.ErrUnderpriced)
+	addPoolTx(t, pool, signedPoolTx(t, 6, 0, 1000, 1000, &deadline, nil), txpool.ErrUnderpriced)
 	assertFramePoolConsistent(t, pool)
 }
 
 func TestCapacityEffectiveTipAndFailedHold(t *testing.T) {
 	pool, _, other := setupFramePool(t, 2, nil)
-	lowEffective := signedPoolTx(t, 1, 0, 0, 11, 10, nil, nil) // Effective tip 1, not 10.
-	otherTx := signedPoolTx(t, 2, 0, 0, 100, 2, nil, nil)
+	lowEffective := signedPoolTx(t, 1, 0, 11, 10, nil, nil) // Effective tip 1, not 10.
+	otherTx := signedPoolTx(t, 2, 0, 100, 2, nil, nil)
 	addPoolTx(t, pool, lowEffective, nil)
 	addPoolTx(t, pool, otherTx, nil)
 	discover, insert := subscribeEvents(t, pool, 1)
 	if err := other.Hold(poolAddress(t, 3)); err != nil {
 		t.Fatal(err)
 	}
-	newTx := signedPoolTx(t, 3, 0, 0, 100, 3, nil, nil)
+	newTx := signedPoolTx(t, 3, 0, 100, 3, nil, nil)
 	addPoolTx(t, pool, newTx, txpool.ErrAlreadyReserved)
+	assertSimulations(t, pool, 2) // The third sender was held by another pool.
 	assertLive(t, pool, lowEffective, true)
 	assertLive(t, pool, otherTx, true)
 	assertFramePoolConsistent(t, pool)
@@ -442,19 +424,19 @@ func TestCapacityEffectiveTipAndFailedHold(t *testing.T) {
 
 func TestCapacityAllVictimsAndReplacementCredit(t *testing.T) {
 	pool, _, _ := setupFramePool(t, 2, nil)
-	low := signedPoolTx(t, 1, 0, 0, 100, 1, nil, nil)
-	high := signedPoolTx(t, 2, 0, 0, 100, 10, nil, nil)
+	low := signedPoolTx(t, 1, 0, 100, 1, nil, nil)
+	high := signedPoolTx(t, 2, 0, 100, 10, nil, nil)
 	addPoolTx(t, pool, low, nil)
 	addPoolTx(t, pool, high, nil)
 	large := func(tx *types.FrameTx) {
 		tx.Frames = append(tx.Frames, types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 100_000}, Value: new(uint256.Int), Data: make([]byte, txSlotSize)})
 	}
 	// The newcomer needs two victims but outranks only the cheapest one.
-	addPoolTx(t, pool, signedPoolTx(t, 3, 0, 0, 100, 5, nil, large), txpool.ErrUnderpriced)
+	addPoolTx(t, pool, signedPoolTx(t, 3, 0, 100, 5, nil, large), txpool.ErrUnderpriced)
 	assertLive(t, pool, low, true)
 	assertLive(t, pool, high, true)
 	// Replacing the cheapest entry excludes its slot and priority from victims.
-	replacement := signedPoolTx(t, 1, 0, 0, 110, 11, nil, large)
+	replacement := signedPoolTx(t, 1, 0, 110, 11, nil, large)
 	addPoolTx(t, pool, replacement, nil)
 	assertLive(t, pool, low, false)
 	assertLive(t, pool, high, false)
@@ -464,8 +446,8 @@ func TestCapacityAllVictimsAndReplacementCredit(t *testing.T) {
 
 func TestResetRefreshesEffectiveTips(t *testing.T) {
 	pool, chain, _ := setupFramePool(t, 2, nil)
-	capped := signedPoolTx(t, 1, 0, 0, 20, 10, nil, nil)
-	uncapped := signedPoolTx(t, 2, 0, 0, 100, 5, nil, nil)
+	capped := signedPoolTx(t, 1, 0, 20, 10, nil, nil)
+	uncapped := signedPoolTx(t, 2, 0, 100, 5, nil, nil)
 	addPoolTx(t, pool, capped, nil)
 	addPoolTx(t, pool, uncapped, nil)
 	assertSimulations(t, pool, 2)
@@ -474,7 +456,7 @@ func TestResetRefreshesEffectiveTips(t *testing.T) {
 	next.BaseFee = big.NewInt(19)
 	pool.Reset(old, next)
 	assertSimulations(t, pool, 2)
-	addPoolTx(t, pool, signedPoolTx(t, 3, 0, 0, 100, 6, nil, nil), nil)
+	addPoolTx(t, pool, signedPoolTx(t, 3, 0, 100, 6, nil, nil), nil)
 	assertLive(t, pool, capped, false)
 	assertLive(t, pool, uncapped, true)
 	assertFramePoolConsistent(t, pool)
@@ -486,17 +468,17 @@ func TestCapacityMultipleVictims(t *testing.T) {
 	pool, _, _ := setupFramePool(t, 4, nil)
 	var txs []*types.Transaction
 	for i, tip := range []uint64{4, 2, 5, 3} {
-		txs = append(txs, signedPoolTx(t, i+1, 0, 0, 100, tip, nil, nil))
+		txs = append(txs, signedPoolTx(t, i+1, 0, 100, tip, nil, nil))
 		addPoolTx(t, pool, txs[i], nil)
 	}
 	threeSlots := func(tx *types.FrameTx) {
 		tx.Frames = append(tx.Frames, types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 100_000}, Value: new(uint256.Int), Data: make([]byte, 2*txSlotSize)})
 	}
-	addPoolTx(t, pool, signedPoolTx(t, 5, 0, 0, 100, 4, nil, threeSlots), txpool.ErrUnderpriced)
+	addPoolTx(t, pool, signedPoolTx(t, 5, 0, 100, 4, nil, threeSlots), txpool.ErrUnderpriced)
 	for _, tx := range txs {
 		assertLive(t, pool, tx, true)
 	}
-	winner := signedPoolTx(t, 5, 0, 0, 100, 5, nil, threeSlots)
+	winner := signedPoolTx(t, 5, 0, 100, 5, nil, threeSlots)
 	addPoolTx(t, pool, winner, nil)
 	assertLive(t, pool, winner, true)
 	for i, tx := range txs {
@@ -507,7 +489,7 @@ func TestCapacityMultipleVictims(t *testing.T) {
 
 func TestPendingFiltersAndLiveRetrieval(t *testing.T) {
 	pool, _, _ := setupFramePool(t, 10, nil)
-	tx := signedPoolTx(t, 1, 0, 0, 20, 5, nil, nil)
+	tx := signedPoolTx(t, 1, 0, 20, 5, nil, nil)
 	addPoolTx(t, pool, tx, nil)
 	for _, tc := range []struct {
 		name   string
@@ -557,11 +539,11 @@ func TestPendingFiltersAndLiveRetrieval(t *testing.T) {
 func TestAcceptedEventsAndRemoval(t *testing.T) {
 	pool, _, other := setupFramePool(t, 1, nil)
 	discover, insert := subscribeEvents(t, pool, 10)
-	first := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
-	low := signedPoolTx(t, 2, 0, 0, 20, 1, nil, nil)
-	lowBump := signedPoolTx(t, 1, 0, 0, 22, 2, nil, nil)
-	forged := forgeProof(signedPoolTx(t, 1, 0, 0, 40, 4, nil, nil))
-	replacement := signedPoolTx(t, 1, 0, 0, 22, 3, nil, nil)
+	first := signedPoolTx(t, 1, 0, 20, 2, nil, nil)
+	low := signedPoolTx(t, 2, 0, 20, 1, nil, nil)
+	lowBump := signedPoolTx(t, 1, 0, 22, 2, nil, nil)
+	forged := forgeProof(signedPoolTx(t, 1, 0, 40, 4, nil, nil))
+	replacement := signedPoolTx(t, 1, 0, 22, 3, nil, nil)
 	errs := pool.Add([]*types.Transaction{first, low, lowBump, forged, replacement}, true)
 	for i, want := range []error{nil, txpool.ErrUnderpriced, txpool.ErrReplaceUnderpriced, core.ErrFrameTxInvalidExecution, nil} {
 		if !errors.Is(errs[i], want) {
@@ -584,7 +566,7 @@ func TestAcceptedEventsAndRemoval(t *testing.T) {
 		}
 		assertNoEvent(t, events, "rejected or removed transaction emitted acceptance event")
 	}
-	// Raising the floor released exposure as well as the sender reservation.
+	// Raising the floor released the sender reservation.
 	pool.SetGasTip(big.NewInt(1))
 	addPoolTx(t, pool, first, nil)
 	pool.Clear()
@@ -597,13 +579,13 @@ func TestAcceptedEventsAndRemoval(t *testing.T) {
 func TestAcceptedEventsSubscriberReadsPool(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pool, _, _ := setupFramePool(t, 10, nil)
-		tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
+		tx := signedPoolTx(t, 1, 0, 20, 2, nil, nil)
 		discover, insert := subscribeEvents(t, pool, 0)
 		done := make(chan error, 1)
 		go func() { done <- pool.Add([]*types.Transaction{tx}, true)[0] }()
 		synctest.Wait()
 		assertLive(t, pool, tx, true)
-		addPoolTx(t, pool, signedPoolTx(t, 2, 0, 1, 20, 2, nil, nil), core.ErrNonceTooHigh)
+		addPoolTx(t, pool, signedPoolTx(t, 2, 1, 20, 2, nil, nil), core.ErrNonceTooHigh)
 		for _, events := range []chan core.NewTxsEvent{discover, insert} {
 			if got := <-events; !slices.Equal(got.Txs, []*types.Transaction{tx}) {
 				t.Fatalf("acceptance events: got %v, want %v", got.Txs, tx)
@@ -623,7 +605,7 @@ func TestAcceptedEventsStalledSubscriber(t *testing.T) {
 		pool, _, _ := setupFramePool(t, 2, nil)
 		sub := pool.SubscribeTransactions(make(chan core.NewTxsEvent), true)
 		defer sub.Unsubscribe()
-		tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
+		tx := signedPoolTx(t, 1, 0, 20, 2, nil, nil)
 		done := make(chan error, 1)
 		go func() { done <- pool.Add([]*types.Transaction{tx}, true)[0] }()
 		synctest.Wait()
@@ -647,10 +629,10 @@ func TestAcceptedEventsStalledSubscriber(t *testing.T) {
 // new heads.
 func TestCloseReleasesPool(t *testing.T) {
 	pool, chain, other := setupFramePool(t, 10, nil)
-	tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
+	tx := signedPoolTx(t, 1, 0, 20, 2, nil, nil)
 	addPoolTx(t, pool, tx, nil)
 	entered, release := chain.pauseStateAt(chain.CurrentBlock().Root)
-	simulating, result := signedPoolTx(t, 2, 0, 0, 20, 2, nil, nil), make(chan error, 1)
+	simulating, result := signedPoolTx(t, 2, 0, 20, 2, nil, nil), make(chan error, 1)
 	go func() { result <- pool.Add([]*types.Transaction{simulating}, true)[0] }()
 	<-entered
 	for range 2 { // Closing twice is harmless.
@@ -674,67 +656,89 @@ func TestCloseReleasesPool(t *testing.T) {
 	assertFramePoolConsistent(t, pool)
 }
 
-func TestCheckedPayerCostAndExposure(t *testing.T) {
-	max := new(uint256.Int).SetAllOne()
-	// Each budget is roughly two thirds of the maximum balance.
-	budget := new(uint256.Int).Div(max, uint256.NewInt(3))
-	budget.Lsh(budget, 1)
-	pool, _, other := setupFramePool(t, 10, func(s *state.StateDB) {
-		s.SetBalance(poolAddress(t, 20), max, tracing.BalanceChangeUnspecified)
-	})
-	tx := func(sender int, fee *uint256.Int) *types.Transaction {
-		return signedPoolTx(t, sender, 20, 0, 20, 2, nil, func(tx *types.FrameTx) { tx.Fees.MaxFee = fee })
+// Transactions valid in a block need not be eligible for public relay.
+func TestRejectSponsoredAndDeployPrefixes(t *testing.T) {
+	sender, sponsor := poolAddress(t, 1), poolAddress(t, 2)
+	pay := verifyFrame(types.ApprovePayment)
+	pay.Target = &sponsor
+	exec := verifyFrame(types.ApproveExecution)
+	self := verifyFrame(types.ApproveExecutionAndPayment)
+	for _, tc := range []struct {
+		name    string
+		frames  []types.Frame
+		code    []byte
+		signers int
+	}{
+		{"default sponsor", []types.Frame{secp256k1ProofFrame(sender), secp256k1ProofFrame(sponsor), exec, pay}, nil, 2},
+		{"coded paymaster", []types.Frame{secp256k1ProofFrame(sender), exec, pay}, approveCode(program.New(), types.ApprovePayment), 1},
+		{"split self", []types.Frame{secp256k1ProofFrame(sender), exec, verifyFrame(types.ApprovePayment)}, nil, 1},
+		{"deploy", []types.Frame{secp256k1ProofFrame(sender), {Mode: types.ModeDefault, Target: &sponsor, GasLimits: types.Limits{Execution: 10_000}}, self}, nil, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool, chain, other := setupFramePool(t, 10, func(s *state.StateDB) {
+				if tc.code != nil {
+					s.SetCode(sponsor, tc.code, tracing.CodeChangeUnspecified)
+				}
+			})
+			inner := &types.FrameTx{
+				ChainID: uint256.MustFromBig(chain.config.ChainID), Sender: sender, Frames: tc.frames,
+				Fees: types.Fees{MaxFee: uint256.NewInt(10_000_000), MaxPriorityFeePerGas: uint256.NewInt(2)},
+			}
+			hash := pool.signer.Hash(types.NewTx(inner))
+			for i := range tc.signers {
+				signProofFrame(t, &inner.Frames[i], hash, poolKey(t, i+1))
+			}
+			tx := types.NewTx(inner)
+			// The ordinary state transition still allows this prefix.
+			head := chain.CurrentBlock()
+			statedb, err := chain.StateAt(head.Root, head.Number, head.Time)
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg, err := core.TransactionToMessage(tx, pool.signer, head.BaseFee)
+			if err != nil {
+				t.Fatal(err)
+			}
+			author := common.Address{}
+			evm := vm.NewEVM(core.NewEVMBlockContext(head, nil, &author), statedb, chain.config, vm.Config{})
+			if _, err := core.ApplyMessage(evm, msg, nil); err != nil {
+				t.Fatalf("block execution rejected transaction: %v", err)
+			}
+			chain.setHook(func(common.Hash) { t.Fatal("opened simulation state for disallowed prefix") })
+			if err := pool.Add([]*types.Transaction{tx}, true)[0]; !errors.Is(err, ErrInvalidPrefix) || errors.Is(err, txpool.ErrInvalidFrameTx) {
+				t.Fatalf("want local policy rejection, got %v", err)
+			}
+			assertLive(t, pool, tx, false)
+			assertReleased(t, other, sender)
+		})
 	}
-	first := tx(1, budget)
-	addPoolTx(t, pool, first, nil)
-	// Individually solvent, but the sum overflows uint256.
-	addPoolTx(t, pool, tx(2, budget), core.ErrInsufficientFunds)
-	addPoolTx(t, pool, tx(3, max), core.ErrInsufficientFunds)
-	assertLive(t, pool, first, true)
-	assertReleased(t, other, poolAddress(t, 2))
-	assertReleased(t, other, poolAddress(t, 3))
-	assertFramePoolConsistent(t, pool)
 }
 
-func TestConcurrentPayerAdmission(t *testing.T) {
+func TestConcurrentSenderAdmission(t *testing.T) {
+	pool, _, _ := setupFramePool(t, 10, nil)
 	var txs []*types.Transaction
-	var largest uint256.Int
-	for id := range 10 {
-		tx := signedPoolTx(t, id+1, 20, 0, 20, 2, nil, nil)
-		txs = append(txs, tx)
-		if cost := tx.FrameMaxFee(); cost.Gt(&largest) {
-			largest.Set(cost)
-		}
+	for i := uint64(1); i <= 10; i++ {
+		txs = append(txs, signedPoolTx(t, 1, 0, 20*i, 2*i, nil, nil))
 	}
-	pool, _, other := setupFramePool(t, 32, func(s *state.StateDB) {
-		s.SetBalance(poolAddress(t, 20), new(uint256.Int).Mul(&largest, uint256.NewInt(5)), tracing.BalanceChangeUnspecified)
-	})
 	var wg sync.WaitGroup
 	errs := make([]error, len(txs))
 	for i, tx := range txs {
 		wg.Go(func() { errs[i] = pool.Add([]*types.Transaction{tx}, true)[0] })
 	}
 	wg.Wait()
-	var accepted int
-	for i, err := range errs {
-		if err == nil {
-			accepted++
-		} else {
-			if !errors.Is(err, core.ErrInsufficientFunds) {
-				t.Fatalf("unexpected admission error: %v", err)
-			}
-			assertReleased(t, other, *txs[i].FrameSender())
+	for _, err := range errs {
+		if err != nil && !errors.Is(err, txpool.ErrReplaceUnderpriced) {
+			t.Fatalf("unexpected admission error: %v", err)
 		}
 	}
-	if accepted != 5 {
-		t.Fatalf("admitted %d transactions, want payer's capacity of 5", accepted)
-	}
+	// Even the final two prices differ by more than the 10% bump.
+	assertLive(t, pool, txs[len(txs)-1], true)
 	assertFramePoolConsistent(t, pool)
 }
 
 func TestAdmissionCheapPoolRejections(t *testing.T) {
 	pool, chain, other := setupFramePool(t, 1, nil)
-	initial := signedPoolTx(t, 1, 0, 0, 101, 10, nil, nil)
+	initial := signedPoolTx(t, 1, 0, 101, 10, nil, nil)
 	addPoolTx(t, pool, initial, nil)
 	chain.setHook(func(common.Hash) { t.Fatal("cheap rejection opened a simulation state") })
 	events, _ := subscribeEvents(t, pool, 1)
@@ -754,7 +758,7 @@ func TestAdmissionCheapPoolRejections(t *testing.T) {
 		{2, 0, 101, 10, nil, txpool.ErrUnderpriced},
 		{2, 0, 101, 20, &deadline, txpool.ErrUnderpriced},
 	} {
-		tx := signedPoolTx(t, test.sender, 0, test.nonce, test.fee, test.tip, test.deadline, nil)
+		tx := signedPoolTx(t, test.sender, test.nonce, test.fee, test.tip, test.deadline, nil)
 		forged := forgeProof(tx)
 		if err := pool.ValidateTxBasics(forged); !errors.Is(err, core.ErrFrameTxInvalidExecution) {
 			t.Fatalf("stateless validation skipped proof: %v", err)
@@ -767,7 +771,7 @@ func TestAdmissionCheapPoolRejections(t *testing.T) {
 		assertFramePoolConsistent(t, pool)
 	}
 	chain.setHook(nil)
-	replacement := signedPoolTx(t, 1, 0, 0, 112, 11, nil, nil)
+	replacement := signedPoolTx(t, 1, 0, 112, 11, nil, nil)
 	addPoolTx(t, pool, replacement, nil)
 	assertLive(t, pool, initial, false)
 	assertLive(t, pool, replacement, true)
@@ -784,9 +788,8 @@ func TestAdmissionCheapPoolRejections(t *testing.T) {
 // An intervening admission can invalidate an early pool check. Only failures
 // after execution carry the marker, and duplicates are never charged.
 func TestAdmissionExecutionMarker(t *testing.T) {
-	plain := signedPoolTx(t, 1, 0, 0, 22, 3, nil, nil)
-	sponsored := signedPoolTx(t, 1, 20, 0, 22, 3, nil, nil)
-	winner := signedPoolTx(t, 2, 20, 0, 40, 4, nil, nil)
+	plain := signedPoolTx(t, 1, 0, 22, 3, nil, nil)
+	expired := uint64(99)
 	for _, tc := range []struct {
 		name                   string
 		candidate, intervening *types.Transaction
@@ -795,17 +798,14 @@ func TestAdmissionExecutionMarker(t *testing.T) {
 		marked                 bool
 	}{
 		{"known", plain, plain, nil, txpool.ErrAlreadyKnown, false},
-		{"replacement", plain, signedPoolTx(t, 1, 0, 0, 40, 4, nil, nil), nil, txpool.ErrReplaceUnderpriced, true},
-		{"capacity", plain, signedPoolTx(t, 2, 0, 0, 40, 4, nil, nil), nil, txpool.ErrUnderpriced, true},
+		{"replacement", plain, signedPoolTx(t, 1, 0, 40, 4, nil, nil), nil, txpool.ErrReplaceUnderpriced, true},
+		{"capacity", plain, signedPoolTx(t, 2, 0, 40, 4, nil, nil), nil, txpool.ErrUnderpriced, true},
 		{"gas tip", plain, nil, nil, txpool.ErrTxGasPriceTooLow, true},
 		{"pending authorization", plain, nil, nil, txpool.ErrInflightTxLimitReached, true},
-		{"nonce", signedPoolTx(t, 1, 0, 1, 20, 2, nil, nil), nil, nil, core.ErrNonceTooHigh, false},
-		{"default sponsor", sponsored, winner, nil, nil, false},
-		{"coded paymaster", sponsored, winner, func(s *state.StateDB) {
-			s.SetCode(poolAddress(t, 20), approveCode(program.New(), types.ApprovePayment), tracing.CodeChangeUnspecified)
-		}, txpool.ErrInflightTxLimitReached, false},
-		{"payer exposure", sponsored, winner, func(s *state.StateDB) {
-			s.SetBalance(poolAddress(t, 20), winner.FrameMaxFee(), tracing.BalanceChangeUnspecified)
+		{"nonce", signedPoolTx(t, 1, 1, 20, 2, nil, nil), nil, nil, core.ErrNonceTooHigh, false},
+		{"past deadline", signedPoolTx(t, 1, 0, 20, 2, &expired, nil), nil, nil, core.ErrFrameTxInvalidExecution, false},
+		{"sender balance", plain, nil, func(s *state.StateDB) {
+			s.SetBalance(poolAddress(t, 1), new(uint256.Int).SubUint64(plain.FrameMaxFee(), 1), tracing.BalanceChangeUnspecified)
 		}, core.ErrInsufficientFunds, false},
 		{"trace violation", plain, nil, func(s *state.StateDB) {
 			s.SetCode(poolAddress(t, 1), approveCode(program.New().Op(vm.NUMBER, vm.POP), types.ApproveExecutionAndPayment), tracing.CodeChangeUnspecified)
@@ -821,7 +821,7 @@ func TestAdmissionExecutionMarker(t *testing.T) {
 			}
 			pool, chain, other := setupFramePool(t, slots, tc.setup)
 			if tc.want == txpool.ErrReplaceUnderpriced {
-				addPoolTx(t, pool, signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil), nil)
+				addPoolTx(t, pool, signedPoolTx(t, 1, 0, 20, 2, nil, nil), nil)
 			}
 			// The auth check is after the early checks but before simLock.
 			// Commit another transaction exactly in this window.
@@ -839,7 +839,7 @@ func TestAdmissionExecutionMarker(t *testing.T) {
 				chain.setHook(func(common.Hash) { pool.hasPendingAuth = func(common.Address) bool { return true } })
 			}
 			err := pool.Add([]*types.Transaction{tc.candidate}, true)[0]
-			if !errors.Is(err, tc.want) || errors.Is(err, txpool.ErrValidationExecuted) != tc.marked {
+			if !errors.Is(err, tc.want) || errors.Is(err, txpool.ErrValidationExecuted) != tc.marked || errors.Is(err, txpool.ErrInvalidFrameTx) {
 				t.Fatalf("got %v, want %v with execution marker %v", err, tc.want, tc.marked)
 			}
 			if tc.marked || tc.want == nil {
@@ -853,10 +853,6 @@ func TestAdmissionExecutionMarker(t *testing.T) {
 			assertLive(t, pool, tc.candidate, tc.want == nil || tc.want == txpool.ErrAlreadyKnown)
 			if tc.want != nil && tc.want != txpool.ErrAlreadyKnown && tc.want != txpool.ErrReplaceUnderpriced {
 				assertReleased(t, other, poolAddress(t, 1))
-			}
-			if tc.intervening != nil && tc.want == txpool.ErrInflightTxLimitReached {
-				// Replacement gets credit for its own coded paymaster slot.
-				addPoolTx(t, pool, signedPoolTx(t, 2, 20, 0, 44, 5, nil, nil), nil)
 			}
 			assertFramePoolConsistent(t, pool)
 		})

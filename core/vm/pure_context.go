@@ -52,6 +52,14 @@ func opInvalidInPureContext(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, 
 	return nil, ErrInvalidInPureContext
 }
 
+// IsPurePrecompile reports whether the active precompile at addr may be
+// called from a pure context without reading state.
+func (evm *EVM) IsPurePrecompile(addr common.Address) bool {
+	precompile, active := evm.precompiles[addr]
+	_, stateful := precompile.(statefulPrecompile)
+	return active && !stateful
+}
+
 // newPureInstructionSet derives the instruction set of the pure context from
 // a fork's instruction set: every instruction the pure context does not admit
 // halts, and STATICCALL halts unless its target is an active precompile that
@@ -71,8 +79,7 @@ func newPureInstructionSet(base *JumpTable) *JumpTable {
 	staticCall := *base[STATICCALL]
 	callGas := staticCall.dynamicGas
 	staticCall.dynamicGas = func(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
-		precompile, active := evm.precompiles[common.Address(stack.back(1).Bytes20())]
-		if _, stateful := precompile.(statefulPrecompile); !active || stateful {
+		if !evm.IsPurePrecompile(common.Address(stack.back(1).Bytes20())) {
 			return GasCosts{}, ErrInvalidInPureContext
 		}
 		return callGas(evm, contract, stack, mem, memorySize)

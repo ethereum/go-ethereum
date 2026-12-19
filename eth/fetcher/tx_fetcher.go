@@ -395,6 +395,31 @@ type deliveryMetrics struct {
 	noCapacityMeter  *metrics.Meter
 }
 
+// addBatch ends each pool call at the next frame transaction. A failed
+// protocol proof must not buy the peer another batch of proof verifications.
+// Keep the single-call fast path for deliveries without frame transactions.
+func (f *TxFetcher) addBatch(peer string, poolTxs, blobTxs []*types.Transaction) []error {
+	var errs []error
+	for i, tx := range poolTxs {
+		if tx.Type() != types.FrameTxType {
+			continue
+		}
+		if errs == nil {
+			errs = make([]error, 0, len(poolTxs)+len(blobTxs))
+		}
+		errs = append(errs, f.addTxs(poolTxs[len(errs):i+1])...)
+		if errors.Is(errs[i], txpool.ErrInvalidFrameTx) {
+			return errs
+		}
+	}
+	if errs == nil {
+		errs = f.addTxs(poolTxs)
+	} else if len(errs) < len(poolTxs) {
+		errs = append(errs, f.addTxs(poolTxs[len(errs):])...)
+	}
+	return append(errs, f.buffer.AddTx(blobTxs, peer)...)
+}
+
 // Enqueue imports a batch of received transaction into the transaction pool
 // and the fetcher. This method may be called by both transaction broadcasts and
 // direct request replies. The differentiation is important so the fetcher can
@@ -466,10 +491,10 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 		} else {
 			poolTxs = batch
 		}
-		batch = append(poolTxs, blobTxs...)
-
-		// Add regular tx to pool, blob tx to buffer.
-		errs := append(f.addTxs(poolTxs), f.buffer.AddTx(blobTxs, peer)...)
+		// A bad frame payload stops admission even within this batch. Leave
+		// the unprocessed suffix available for retrieval from other peers.
+		errs := f.addBatch(peer, poolTxs, blobTxs)
+		batch = append(poolTxs, blobTxs...)[:len(errs)]
 
 		hashes := make([]common.Hash, len(batch))
 		for j := range batch {
@@ -480,10 +505,7 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 			if err == nil {
 				accepted = append(accepted, batch[j].Hash())
 			}
-			if errors.Is(err, txpool.ErrKZGVerificationError) || errors.Is(err, txpool.ErrSidecarFormatError) {
-				// KZG verification failed, terminate transaction processing immediately.
-				// Since KZG verification is computationally expensive, this acts as a
-				// defensive measure against potential DoS attacks.
+			if errors.Is(err, txpool.ErrInvalidFrameTx) || errors.Is(err, txpool.ErrKZGVerificationError) || errors.Is(err, txpool.ErrSidecarFormatError) {
 				violation = err
 			}
 			added = append(added, batch[j].Hash())
@@ -973,6 +995,12 @@ func (f *TxFetcher) loop() {
 					delete(f.fetching, hash)
 				}
 			}
+			// Even if a request timed out, a provably invalid payload is a
+			// protocol violation.
+			if delivery.violation != nil {
+				log.Warn("Disconnect peer for protocol violation", "peer", delivery.origin, "error", delivery.violation)
+				f.dropPeer(delivery.origin)
+			}
 			// In case of a direct delivery, also reschedule anything missing
 			// from the original query
 			if delivery.direct {
@@ -1031,11 +1059,6 @@ func (f *TxFetcher) loop() {
 				}
 				// Something was delivered, try to reschedule requests
 				f.scheduleFetches(timeoutTimer, timeoutTrigger, nil) // Partial delivery may enable others to deliver too
-			}
-			// If we encountered a protocol violation, disconnect the peer
-			if delivery.violation != nil {
-				log.Warn("Disconnect peer for protocol violation", "peer", delivery.origin, "error", delivery.violation)
-				f.dropPeer(delivery.origin)
 			}
 
 		case drop := <-f.drop:

@@ -432,40 +432,20 @@ func ApplyMessage(evm *vm.EVM, msg *Message, gp *GasPool) (*ExecutionResult, err
 	return newStateTransition(evm, msg, gp).execute()
 }
 
-// FramePrefixResult identifies the payment approval reached during simulation.
-type FramePrefixResult struct {
-	Payer common.Address
-	// PayerFrame is the index of the frame that approved payment.
-	PayerFrame int
-}
-
-// ApplyFramePrefix executes at most the validation prefix ending at prefixEnd,
-// stopping after a successful frame sets the payer. Callers must have
-// classified the prefix and verified the claims of the proof frames evaluated
-// by protocol verifiers, which depend on no state: the simulation checks those
-// frames' gas but takes their claims as holding. Proof frames with contract
-// verifiers run in the pure context as in a block. The complete message is
-// retained for introspection and maximum-cost accounting. Unlike ApplyMessage,
-// the fee cap may be below the block base fee, any failed prefix frame fails
-// the simulation, and nothing is settled.
-//
-// Execution mutates the supplied StateDB and gas pool, including the APPROVE
-// nonce increment and maximum-cost debit. Callers must discard both on every
-// exit.
-func ApplyFramePrefix(evm *vm.EVM, msg *Message, gp *GasPool, prefixEnd int) (*FramePrefixResult, error) {
-	if prefixEnd < 0 || prefixEnd >= len(msg.Frames) {
-		return nil, fmt.Errorf("%w: invalid validation prefix end", ErrFrameTxInvalidExecution)
-	}
-	if gp == nil {
-		gp = NewGasPool(msg.GasLimit)
+// ApplyFramePrefix simulates a self-paying validation prefix through end
+// (inclusive). The caller must have classified the prefix and verified all
+// protocol proofs. The full message remains visible to introspection, but no
+// body operation or settlement runs. Simulation escrows the entire fee budget
+// even below the current base fee. Discard the supplied state on every exit.
+func ApplyFramePrefix(evm *vm.EVM, msg *Message, end int) error {
+	if end < 0 || end >= len(msg.Frames) {
+		return fmt.Errorf("%w: invalid validation prefix end", ErrFrameTxInvalidExecution)
 	}
 	evm.SetTxContext(NewEVMTxContext(msg))
-	st := newStateTransition(evm, msg, gp)
-	st.prefixOnly, st.prefixEnd = true, prefixEnd
-	if _, err := st.execute(); err != nil {
-		return nil, err
-	}
-	return &st.prefixResult, nil
+	st := newStateTransition(evm, msg, NewGasPool(msg.GasLimit))
+	st.prefixLen = end + 1
+	_, err := st.execute()
+	return err
 }
 
 // stateTransition represents a state transition.
@@ -496,9 +476,7 @@ type stateTransition struct {
 	gasRemaining vm.GasBudget
 	state        vm.StateDB
 	evm          *vm.EVM
-	prefixOnly   bool
-	prefixEnd    int
-	prefixResult FramePrefixResult
+	prefixLen    int // Nonzero only when simulating a frame validation prefix.
 
 	// frameMaxCost is the escrow a frame transaction's payer pays on
 	// payment approval, derived from its fee budget in preCheck.
@@ -925,7 +903,7 @@ func (st *stateTransition) executeFrameTx(rules params.Rules) (*ExecutionResult,
 	defer func() {
 		st.evm.Origin, st.evm.FrameContext = prevOrigin, prevContext
 	}()
-	if err := st.applyFrames(precompiles); err != nil || st.prefixOnly {
+	if err := st.applyFrames(precompiles); err != nil || st.prefixLen != 0 {
 		return nil, err
 	}
 	return st.settleFrameGas(intrinsicGas, floorDataGas)
@@ -1526,7 +1504,7 @@ func (st *stateTransition) checkFrameFeeBudget() error {
 	}
 	maxCost, gasPrice, ok := types.FrameTxFeeBudget(maxFee, msg.GasTipCap, msg.GasLimit, st.blobGasUsed(), baseFee, blobBaseFee)
 	switch {
-	case st.prefixOnly:
+	case st.prefixLen != 0:
 		maxCost = maxFee
 		if !ok {
 			gasPrice = baseFee
@@ -1571,14 +1549,14 @@ func (st *stateTransition) applyFrames(precompiles []common.Address) error {
 	}
 	st.evm.TxContext.FrameContext = frameCtx
 
-	frameCount := len(msg.Frames)
-	if st.prefixOnly {
-		frameCount = st.prefixEnd + 1
-	}
+	frames := msg.Frames
 	// Adjacent offsets delimit each frame's logs in the transaction's final
-	// log list. Prefix simulation never materializes logs.
-	logOffsets := make([]int, frameCount+1)
-	if !st.prefixOnly {
+	// log list. A prefix contains only proofs and static verifications.
+	var logOffsets []int
+	if st.prefixLen != 0 {
+		frames = frames[:st.prefixLen]
+	} else {
+		logOffsets = make([]int, len(frames)+1)
 		logOffsets[0] = len(st.state.GetLogs(msg.TxHash, 0, common.Hash{}, 0))
 	}
 
@@ -1588,12 +1566,18 @@ func (st *stateTransition) applyFrames(precompiles []common.Address) error {
 		batchSnapshot int
 		batchCtx      vm.FrameContextSnapshot
 	)
-	for i := range msg.Frames[:frameCount] {
-		frame := &msg.Frames[i]
+	for i := range frames {
+		frame := &frames[i]
 		frameCtx.CurrentFrame = i
 		hasBatchFlag := frame.Flags&types.AtomicBatchFlag != 0
 
-		logOffsets[i+1] = logOffsets[i] // Skipped frames and proofs emit no logs.
+		if st.prefixLen != 0 {
+			if frame.Mode != types.ModeProof && frame.Mode != types.ModeVerify {
+				return fmt.Errorf("%w: non-validation frame in prefix", ErrFrameTxInvalidExecution)
+			}
+		} else {
+			logOffsets[i+1] = logOffsets[i] // Skipped frames and proofs emit no logs.
+		}
 		if skipBatch {
 			// A frame of a failed batch never executes and uses no gas.
 			frameCtx.Receipts = append(frameCtx.Receipts, types.FrameReceipt{Status: frameStatusSkipped})
@@ -1635,11 +1619,6 @@ func (st *stateTransition) applyFrames(precompiles []common.Address) error {
 		if vmerr != nil {
 			st.state.RevertToSnapshot(frameSnapshot)
 			frameCtx.RestoreSnapshot(entryCtx)
-			// Public-mempool validation rejects every failed prefix frame,
-			// including a DEFAULT deploy that block execution can tolerate.
-			if st.prefixOnly {
-				return fmt.Errorf("%w: validation prefix frame failed", ErrFrameTxInvalidExecution)
-			}
 			// A failing VERIFY frame — reverting or halting exceptionally —
 			// invalidates the whole transaction.
 			if frame.Mode == types.ModeVerify {
@@ -1650,7 +1629,7 @@ func (st *stateTransition) applyFrames(precompiles []common.Address) error {
 			st.state.ApplyPendingDelegations()
 		}
 		frameCtx.Receipts = append(frameCtx.Receipts, receipt)
-		if !st.prefixOnly {
+		if st.prefixLen == 0 {
 			logOffsets[i+1] = len(st.state.GetLogs(msg.TxHash, 0, common.Hash{}, 0))
 		}
 
@@ -1671,20 +1650,15 @@ func (st *stateTransition) applyFrames(precompiles []common.Address) error {
 		if skipBatch || !hasBatchFlag {
 			batchStart = -1
 		}
-		if st.prefixOnly {
-			// Check for approval only after rolling back failed frames.
-			if frameCtx.Payer != nil {
-				st.prefixResult = FramePrefixResult{Payer: *frameCtx.Payer, PayerFrame: i}
-				return nil
-			}
-			if i == st.prefixEnd {
-				return fmt.Errorf("%w: validation prefix did not approve gas payment", ErrFrameTxInvalidExecution)
-			}
-		}
 	}
-
 	if frameCtx.Payer == nil {
 		return fmt.Errorf("%w: no frame approved gas payment", ErrFrameTxInvalidExecution)
+	}
+	if st.prefixLen != 0 {
+		if *frameCtx.Payer != msg.From {
+			return fmt.Errorf("%w: sender did not approve payment", ErrFrameTxInvalidExecution)
+		}
+		return nil
 	}
 
 	// Materialize the per-frame logs from the final log journal.
@@ -1811,7 +1785,7 @@ func (st *stateTransition) verifyClaim(frameCtx *vm.FrameContext, frame *types.F
 		if frame.GasLimits.Execution < params.WarmAccountAccessAmsterdam+protocol.Gas {
 			return false
 		}
-		return st.prefixOnly || protocol.Verify(frame.VerifierInput(frameCtx.SigHash))
+		return st.prefixLen != 0 || protocol.Verify(frame.VerifierInput(frameCtx.SigHash))
 	}
 	// Only precompiles and protocol verifiers start warm. Charge a contract
 	// verifier cold and discard all its effects, including warming.

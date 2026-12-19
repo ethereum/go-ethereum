@@ -57,10 +57,9 @@ type BlockChain interface {
 	StateAt(root common.Hash, number *big.Int, time uint64) (*state.StateDB, error)
 }
 
-// frameTx holds immutable admission inputs and the latest prefix simulation.
-// Only the effective-tip key, simulation result and heap index change on Reset.
+// frameTx holds the admission inputs. Only the effective tip and heap index
+// change on Reset.
 type frameTx struct {
-	*simResult
 	tx           *types.Transaction
 	sender       common.Address
 	prefix       Prefix
@@ -71,25 +70,13 @@ type frameTx struct {
 	index        int // Position in the eviction heap, -1 when not in it
 }
 
-type payerUsage struct {
-	reserved uint256.Int
-	txs      map[common.Hash]*frameTx
-	coded    int
-}
-
-func (usage *payerUsage) overLimit(balance *uint256.Int) bool {
-	return usage.reserved.Gt(balance) || usage.coded > MaxPendingTxsUsingNonCanonicalPaymaster
-}
-
 // FramePool holds one publicly valid frame transaction per sender. It never
 // queues nonce gaps and does not execute operations after the validation prefix.
 //
 // Admission rejects duplicates and uncompetitive transactions before signature
 // verification and simulation, then rechecks pool policy at the atomic commit.
 //
-// Every payer's aggregate maximum cost is bounded by its head-state balance.
-// Coded sponsors additionally obey the non-canonical paymaster cap; there is no
-// canonical-paymaster exception. Blob-carrying frames are not supported.
+// The sender pays the entire fee budget. Blob-carrying frames are not supported.
 //
 // Capacity eviction prefers the nearest expiry, then the lowest next-block
 // effective tip. Deadline equality remains valid. Reset checks every prefix
@@ -112,11 +99,10 @@ type FramePool struct {
 	closed       bool
 	simulations  atomic.Uint64 // Counts prefix executions, including rejected ones.
 
-	txs    map[common.Address]*frameTx
-	all    map[common.Hash]*frameTx
-	payers map[common.Address]*payerUsage
-	slots  uint64
-	evict  evictHeap
+	txs   map[common.Address]*frameTx
+	all   map[common.Hash]*frameTx
+	slots uint64
+	evict evictHeap
 
 	txFeed event.Feed
 	scope  event.SubscriptionScope
@@ -129,8 +115,8 @@ func New(config Config, chain BlockChain, hasPendingAuth func(common.Address) bo
 	p := &FramePool{
 		config: config.sanitize(), chain: chain, signer: types.LatestSigner(chain.Config()),
 		hasPendingAuth: hasPendingAuth,
-		txs:            make(map[common.Address]*frameTx), all: make(map[common.Hash]*frameTx),
-		payers: make(map[common.Address]*payerUsage),
+		txs:            make(map[common.Address]*frameTx),
+		all:            make(map[common.Hash]*frameTx),
 	}
 	p.gasTip.Store(new(uint256.Int))
 	return p
@@ -327,7 +313,7 @@ func (p *FramePool) Status(hash common.Hash) txpool.TxStatus {
 	return txpool.TxStatusUnknown
 }
 
-// Clear releases all transactions, payer exposure and sender holds.
+// Clear releases all transactions and sender holds.
 func (p *FramePool) Clear() {
 	p.lock.Lock()
 	defer p.lock.Unlock()
@@ -348,16 +334,6 @@ func (p *FramePool) insert(entry *frameTx) {
 	p.txs[entry.sender], p.all[hash] = entry, entry
 	p.slots += numSlots(entry.tx)
 	heap.Push(&p.evict, entry)
-	usage := p.payers[entry.payer]
-	if usage == nil {
-		usage = &payerUsage{txs: make(map[common.Hash]*frameTx)}
-		p.payers[entry.payer] = usage
-	}
-	usage.reserved.Add(&usage.reserved, &entry.maxCost) // Checked before commit.
-	usage.txs[hash] = entry
-	if entry.codedPaymaster {
-		usage.coded++
-	}
 }
 
 func (p *FramePool) remove(entry *frameTx, release bool) {
@@ -366,15 +342,6 @@ func (p *FramePool) remove(entry *frameTx, release bool) {
 	delete(p.all, hash)
 	p.slots -= numSlots(entry.tx)
 	heap.Remove(&p.evict, entry.index)
-	usage := p.payers[entry.payer]
-	usage.reserved.Sub(&usage.reserved, &entry.maxCost)
-	delete(usage.txs, hash)
-	if entry.codedPaymaster {
-		usage.coded--
-	}
-	if len(usage.txs) == 0 {
-		delete(p.payers, entry.payer)
-	}
 	if release {
 		p.reserver.Release(entry.sender)
 	}

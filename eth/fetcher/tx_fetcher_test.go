@@ -2389,6 +2389,45 @@ func testFrameTxs(nonce *uint64, count int) []*types.Transaction {
 	return txs
 }
 
+func TestTransactionFetcherInvalidFramePayload(t *testing.T) {
+	for _, direct := range []bool{false, true} {
+		t.Run(fmt.Sprintf("direct=%t", direct), func(t *testing.T) {
+			frames := testFrameTxs(new(uint64), 3)
+			txs := []*types.Transaction{testTxs[0], frames[0], frames[1], frames[2], testTxs[1]}
+			var processed []*types.Transaction
+			f, _, _ := newThrottleTestFetcher(t, func(batch []*types.Transaction) []error {
+				processed = append(processed, batch...)
+				errs := make([]error, len(batch))
+				for i, tx := range batch {
+					switch tx {
+					case frames[0]:
+						errs[i] = errValidationExecuted
+					case frames[1]:
+						errs[i] = fmt.Errorf("invalid proof: %w", txpool.ErrInvalidFrameTx)
+					}
+				}
+				return errs
+			}, func(string, []common.Hash) error { return nil }, nil)
+			dropped := make(chan string, 1)
+			f.dropPeer = func(peer string) { dropped <- peer }
+			if err := f.Enqueue("peer", eth.ETH70, txs, direct); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(processed, txs[:3]) {
+				t.Fatalf("processed %d transactions, want only the prefix through the failed proof", len(processed))
+			}
+			select {
+			case peer := <-dropped:
+				if peer != "peer" {
+					t.Fatalf("dropped %q, want delivering peer", peer)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("did not drop peer for invalid payload")
+			}
+		})
+	}
+}
+
 // Tests that rejections after executing validation code charge the delivering
 // peer 40ms each, in addition to the generic throttle for other rejections.
 func TestTransactionFetcherValidationThrottle(t *testing.T) {

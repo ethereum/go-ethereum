@@ -19,7 +19,6 @@ package framepool
 import (
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"math"
 	"testing"
 
@@ -31,87 +30,57 @@ import (
 func TestClassifyPrefixShapes(t *testing.T) {
 	sender := common.HexToAddress("0x1234")
 	sponsor := common.HexToAddress("0x5678")
-	deploy := types.Frame{Mode: types.ModeDefault}
 	self := types.Frame{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment}
-	only := types.Frame{Mode: types.ModeVerify, Flags: types.ApproveExecution, Target: &sender}
-	pay := types.Frame{Mode: types.ModeVerify, Flags: types.ApprovePayment, Target: &sponsor}
-	expiry := types.Frame{Mode: types.ModeVerify, Target: &params.FrameTxExpiryVerifier, Data: make([]byte, 8)}
-	binary.BigEndian.PutUint64(expiry.Data, 0x123456789abcdef0)
-	proof := types.Frame{Mode: types.ModeProof, Target: &params.Secp256k1VerifierAddress, Data: make([]byte, params.FrameTxClaimLength+65)}
-	// Expected positions are absolute. Include a post-op that, if counted,
-	// would blow the prefix budget.
-	for _, test := range []struct {
-		frames                      []types.Frame
-		proofs, expiry, deploy, pay int
-		payer                       common.Address
+	explicit := self
+	explicit.Target = &sender
+	proof := types.Frame{Mode: types.ModeProof, Target: &params.Secp256k1VerifierAddress}
+	otherProof := types.Frame{Mode: types.ModeProof, Target: &params.LeanSphincsVerifierAddress}
+	expiry := types.Frame{Mode: types.ModeVerify, Target: &params.FrameTxExpiryVerifier, Data: binary.BigEndian.AppendUint64(nil, 123)}
+	// Neither the mode nor the gas budget of a body operation is a prefix rule.
+	op := types.Frame{Mode: types.ModeSender, Target: &sponsor, GasLimits: types.Limits{Execution: MaxVerifyGas + 1, State: MaxVerifyStateGas + 1}}
+	for _, tc := range []struct {
+		frames []types.Frame
+		want   Prefix
 	}{
-		{[]types.Frame{self}, 0, -1, -1, -1, sender},
-		{[]types.Frame{deploy, self}, 0, -1, 0, -1, sender},
-		{[]types.Frame{only, pay}, 0, -1, -1, 1, sponsor},
-		{[]types.Frame{deploy, only, pay}, 0, -1, 0, 2, sponsor},
-		{[]types.Frame{expiry, self}, 0, 0, -1, -1, sender},
-		{[]types.Frame{proof, expiry, only, pay}, 1, 1, -1, 3, sponsor},
-		{[]types.Frame{proof, proof, expiry, deploy, only, pay}, 2, 2, 3, 5, sponsor},
+		{[]types.Frame{self}, Prefix{ExpiryFrame: -1}},
+		{[]types.Frame{explicit, op, {Mode: types.ModeDefault}}, Prefix{ExpiryFrame: -1}},
+		{[]types.Frame{expiry, self}, Prefix{ExpiryFrame: 0, ExpiryDeadline: 123, End: 1}},
+		{[]types.Frame{proof, self}, Prefix{ProofFrames: 1, ExpiryFrame: -1, End: 1}},
+		{[]types.Frame{proof, otherProof, expiry, explicit, op}, Prefix{ProofFrames: 2, ExpiryFrame: 2, ExpiryDeadline: 123, End: 3}},
 	} {
-		frames := append(test.frames, types.Frame{Mode: types.ModeDefault, GasLimits: types.Limits{Execution: math.MaxUint64}})
-		want := Prefix{
-			ProofFrames: test.proofs, ExpiryFrame: test.expiry, DeployFrame: test.deploy,
-			PayFrame: test.pay, Payer: test.payer, End: len(test.frames) - 1,
-		}
-		if test.expiry >= 0 {
-			want.ExpiryDeadline = 0x123456789abcdef0
-		}
-		if got, err := ClassifyPrefix(frames, sender); err != nil || got != want {
-			t.Errorf("got %+v (%v), want %+v", got, err, want)
+		if got, err := ClassifyPrefix(tc.frames, sender); err != nil || got != tc.want {
+			t.Errorf("prefix = %+v, %v; want %+v", got, err, tc.want)
 		}
 	}
-	type invalidCase struct {
+	exec := types.Frame{Mode: types.ModeVerify, Flags: types.ApproveExecution}
+	pay := types.Frame{Mode: types.ModeVerify, Flags: types.ApprovePayment, Target: &sponsor}
+	for _, tc := range []struct {
 		name   string
 		frames []types.Frame
-	}
-	cases := []invalidCase{
-		{"empty", nil}, {"expiry only", []types.Frame{expiry}},
-		{"expiry late", []types.Frame{self, expiry}},
-		{"expiry twice", []types.Frame{expiry, expiry, self}},
-		{"expiry before proof", []types.Frame{expiry, proof, self}},
-		{"proof after deploy", []types.Frame{deploy, proof, self}},
+	}{
+		{"empty", nil},
 		{"proof only", []types.Frame{proof}},
-		{"deploy not first", []types.Frame{only, deploy, pay}},
-		{"two deploys", []types.Frame{deploy, deploy, self}},
-		{"verify after prefix", []types.Frame{self, only}},
-		{"missing pay", []types.Frame{only}},
-		{"wrong sender target", []types.Frame{{Mode: types.ModeVerify, Flags: 3, Target: &sponsor}}},
-		{"wrong only target", []types.Frame{{Mode: types.ModeVerify, Flags: 2, Target: &sponsor}, pay}},
-		{"wrong sender mode", []types.Frame{{Mode: types.ModeSender, Flags: 3}}},
-		{"atomic deploy", []types.Frame{{Mode: types.ModeDefault, Flags: types.AtomicBatchFlag}, self}},
-		{"expiry data short", []types.Frame{{Mode: types.ModeVerify, Target: &params.FrameTxExpiryVerifier, Data: []byte{1}}, self}},
-	}
-	for flags := uint64(0); flags < 8; flags++ {
-		if flags != 2 && flags != 3 {
-			cases = append(cases, invalidCase{fmt.Sprintf("sender flags %d", flags), []types.Frame{{Mode: types.ModeVerify, Flags: flags}, pay}})
-		}
-		if flags != 1 {
-			cases = append(cases, invalidCase{fmt.Sprintf("pay flags %d", flags), []types.Frame{only, {Mode: types.ModeVerify, Flags: flags}}})
-		}
-		if flags != 0 {
-			cases = append(cases, invalidCase{fmt.Sprintf("expiry flags %d", flags), []types.Frame{{Mode: types.ModeVerify, Flags: flags, Target: &params.FrameTxExpiryVerifier, Data: make([]byte, 8)}, self}})
-		}
-	}
-	cases = append(cases, invalidCase{"pay wrong mode", []types.Frame{only, {Mode: types.ModeDefault, Flags: 1}}})
-	for _, tc := range cases {
+		{"expiry only", []types.Frame{expiry}},
+		{"contract proof", []types.Frame{{Mode: types.ModeProof, Target: &sponsor}, self}},
+		{"proof after expiry", []types.Frame{expiry, proof, self}},
+		{"proof after sender", []types.Frame{self, op, proof}},
+		{"duplicate expiry", []types.Frame{expiry, expiry, self}},
+		{"expiry after sender", []types.Frame{self, expiry}},
+		{"short expiry", []types.Frame{{Mode: types.ModeVerify, Target: &params.FrameTxExpiryVerifier, Data: make([]byte, 7)}, self}},
+		{"deploy", []types.Frame{proof, expiry, {Mode: types.ModeDefault}, self}},
+		{"sender operation first", []types.Frame{op, self}},
+		{"execution only", []types.Frame{exec}},
+		{"sponsored", []types.Frame{exec, pay}},
+		{"split self", []types.Frame{exec, {Mode: types.ModeVerify, Flags: types.ApprovePayment}}},
+		{"foreign approval", []types.Frame{{Mode: types.ModeVerify, Flags: 3, Target: &sponsor}}},
+		{"extra flags", []types.Frame{{Mode: types.ModeVerify, Flags: 3 | types.AtomicBatchFlag}}},
+		{"later verify", []types.Frame{self, op, pay}},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := ClassifyPrefix(tc.frames, sender); !errors.Is(err, ErrInvalidPrefix) {
-				t.Fatalf("got %v, want ErrInvalidPrefix", err)
+				t.Fatalf("got %v, want invalid prefix", err)
 			}
 		})
-	}
-	// Explicit sender self-verification and sender payment are valid targets too.
-	self.Target = &sender
-	pay.Target = nil
-	for _, frames := range [][]types.Frame{{self}, {only, pay}} {
-		if _, err := ClassifyPrefix(frames, sender); err != nil {
-			t.Fatal(err)
-		}
 	}
 }
 
@@ -132,14 +101,12 @@ func TestClassifyPrefixBudgets(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			// Include the leading expiry budget, with state growth budgeted
-			// in the deploy frame and execution spread across frames.
+			// The execution budget includes both the proof and expiry.
 			expiryGas := min(tc.execution, 100)
 			frames := []types.Frame{
 				{Mode: types.ModeProof, Target: &params.Secp256k1VerifierAddress, Data: make([]byte, params.FrameTxClaimLength+65), GasLimits: types.Limits{Execution: proofGas}},
 				{Mode: types.ModeVerify, Target: &params.FrameTxExpiryVerifier, Data: make([]byte, 8), GasLimits: types.Limits{Execution: expiryGas}},
-				{Mode: types.ModeDefault, GasLimits: types.Limits{State: tc.state}},
-				{Mode: types.ModeVerify, Flags: 3, GasLimits: types.Limits{Execution: tc.execution - expiryGas}},
+				{Mode: types.ModeVerify, Flags: 3, GasLimits: types.Limits{Execution: tc.execution - expiryGas, State: tc.state}},
 			}
 			got, err := ClassifyPrefix(frames, common.Address{})
 			if !errors.Is(err, tc.want) {
@@ -151,7 +118,7 @@ func TestClassifyPrefixBudgets(t *testing.T) {
 		})
 	}
 	// Cross-frame summation cannot wrap.
-	frames := []types.Frame{{Mode: types.ModeDefault, GasLimits: types.Limits{Execution: 1}}, {Mode: types.ModeVerify, Flags: 3, GasLimits: types.Limits{Execution: math.MaxUint64}}}
+	frames := []types.Frame{{Mode: types.ModeProof, Target: &params.Secp256k1VerifierAddress, GasLimits: types.Limits{Execution: 1}}, {Mode: types.ModeVerify, Flags: 3, GasLimits: types.Limits{Execution: math.MaxUint64}}}
 	if _, err := ClassifyPrefix(frames, common.Address{}); !errors.Is(err, ErrPrefixGasLimit) {
 		t.Fatal(err)
 	}

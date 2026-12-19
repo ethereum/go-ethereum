@@ -64,12 +64,12 @@ func TestCrossPoolRoutingAndReservations(t *testing.T) {
 		ChainID: config.ChainID, To: &victim, Gas: params.TxGas, GasFeeCap: big.NewInt(3e9), GasTipCap: big.NewInt(1e9),
 	})
 	add(legacyTx, nil)
-	forged := signedPoolTx(t, 2, 0, 0, 4e9, 2e9, nil, func(tx *types.FrameTx) { tx.Sender = victim })
-	add(forged, core.ErrFrameTxInvalidExecution)
+	forged := signedPoolTx(t, 2, 0, 4e9, 2e9, nil, func(tx *types.FrameTx) { tx.Sender = victim })
+	add(forged, txpool.ErrAlreadyReserved)
 	// The transaction fetcher reads the execution marker of a failed prefix
 	// from the aggregate pool's error.
-	add(signedPoolTx(t, 3, 0, 0, 4e9, 2e9, nil, nil), txpool.ErrValidationExecuted)
-	valid := signedPoolTx(t, 1, 0, 0, 4e9, 2e9, nil, nil)
+	add(signedPoolTx(t, 3, 0, 4e9, 2e9, nil, nil), txpool.ErrValidationExecuted)
+	valid := signedPoolTx(t, 1, 0, 4e9, 2e9, nil, nil)
 	add(valid, txpool.ErrAlreadyReserved)
 	if !legacy.Has(legacyTx.Hash()) || legacy.Status(legacyTx.Hash()) != txpool.TxStatusPending {
 		t.Fatal("victim's pending legacy transaction displaced")
@@ -80,7 +80,7 @@ func TestCrossPoolRoutingAndReservations(t *testing.T) {
 	if legacy.FilterType(types.FrameTxType) {
 		t.Fatal("legacy routes frame type")
 	}
-	candidate := signedPoolTx(t, 2, 0, 0, 3e9, 1e9, nil, nil)
+	candidate := signedPoolTx(t, 2, 0, 3e9, 1e9, nil, nil)
 	add(candidate, nil)
 	if legacy.Has(candidate.Hash()) || !frames.Has(candidate.Hash()) {
 		t.Fatal("frame transaction routed to wrong subpool")
@@ -106,7 +106,7 @@ func TestCrossPoolRoutingAndReservations(t *testing.T) {
 	// Below-basefee frame transactions stay admissible and retrievable, but
 	// cannot be selected by the block producer at the current base fee.
 	frames.Clear()
-	belowBaseFee := signedPoolTx(t, 2, 0, 0, 10, 2, nil, nil)
+	belowBaseFee := signedPoolTx(t, 2, 0, 10, 2, nil, nil)
 	add(belowBaseFee, nil)
 	pending, _ = pool.Pending(txpool.PendingFilter{BaseFee: uint256.MustFromBig(chain.CurrentBlock().BaseFee)})
 	if len(pending[poolAddress(t, 2)]) != 0 || pool.Get(belowBaseFee.Hash()) == nil {

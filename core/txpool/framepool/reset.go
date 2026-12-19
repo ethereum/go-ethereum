@@ -18,7 +18,6 @@ package framepool
 
 import (
 	"container/heap"
-	"maps"
 	"slices"
 	"time"
 
@@ -58,7 +57,7 @@ func (p *FramePool) Reset(_, newHead *types.Header) {
 		p.unreconciled = true
 		// Expiry depends on the observed timestamp alone, even across a reorg.
 		for _, entry := range p.txs {
-			if entry.prefix.ExpiryFrame >= 0 && entry.prefix.ExpiryDeadline < newHead.Time {
+			if entry.prefix.expired(newHead.Time) {
 				p.remove(entry, true)
 				evictedMeter.Mark(1)
 			}
@@ -68,18 +67,18 @@ func (p *FramePool) Reset(_, newHead *types.Header) {
 		return
 	}
 	var resimulated int64
-	results := make([]*simResult, len(snapshot))
-	for i, entry := range snapshot {
-		if entry.prefix.ExpiryFrame >= 0 && entry.prefix.ExpiryDeadline < newHead.Time {
+	invalid := snapshot[:0]
+	for _, entry := range snapshot {
+		if entry.prefix.expired(newHead.Time) || p.validatePolicy(entry.tx, newHead) != nil {
+			invalid = append(invalid, entry)
 			continue
 		}
-		if p.validatePolicy(entry.tx, newHead) != nil {
-			continue
-		}
-		// Immutable signatures were checked at admission. A nil result
-		// means the prefix failed on this head.
+		// The protocol proofs were verified at admission. Replay only the
+		// state-dependent checks, including the sender's full fee budget.
 		resimulated++
-		results[i], _ = p.simulate(newHead, statedb.Copy(), entry.tx, entry.prefix)
+		if err := p.simulate(newHead, statedb.Copy(), entry.tx, entry.prefix); err != nil {
+			invalid = append(invalid, entry)
+		}
 	}
 	resetresimulatedMeter.Mark(resimulated)
 	// After the simulations, which copy this state: the nonces read stay cached in it.
@@ -88,43 +87,16 @@ func (p *FramePool) Reset(_, newHead *types.Header) {
 
 	p.lock.Lock()
 	before := len(p.txs)
-	for i, entry := range snapshot {
+	for _, entry := range invalid {
 		// Clear, Close and SetGasTip may have removed this entry.
-		if p.all[entry.tx.Hash()] == entry && results[i] == nil {
+		if p.txs[entry.sender] == entry {
 			p.remove(entry, true)
 		}
 	}
-	// The prefix fixes the payer and max fee at admission. Only the
-	// classification as a coded paymaster can change under us.
-	for _, usage := range p.payers {
-		usage.coded = 0
-	}
-	for i, entry := range snapshot {
-		if p.all[entry.tx.Hash()] != entry {
-			continue
-		}
-		entry.simResult = results[i]
+	for _, entry := range p.txs {
 		entry.effectiveTip = entry.tx.EffectiveGasTipValue(baseFee)
-		if entry.codedPaymaster {
-			p.payers[entry.payer].coded++
-		}
 	}
 	heap.Init(&p.evict)
-
-	// Only sort the transactions of payers that exceed a limit. Drop
-	// their lowest priorities until the entire remaining prefix fits.
-	for _, entry := range p.txs {
-		usage := p.payers[entry.payer]
-		if !usage.overLimit(entry.payerBalance) {
-			continue
-		}
-		for _, victim := range slices.SortedFunc(maps.Values(usage.txs), compareEviction) {
-			p.remove(victim, true)
-			if !usage.overLimit(entry.payerBalance) {
-				break
-			}
-		}
-	}
 	p.state, p.baseFee = statedb, baseFee
 	p.head.Store(newHead)
 	p.unreconciled = false
