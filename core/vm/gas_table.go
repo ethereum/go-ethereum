@@ -89,6 +89,7 @@ func memoryCopierGas(stackpos int) gasFunc {
 
 var (
 	gasCallDataCopy   = memoryCopierGas(2)
+	gasHasClaimRead   = memoryCopierGas(2)
 	gasCodeCopy       = memoryCopierGas(2)
 	gasMcopy          = memoryCopierGas(2)
 	gasExtCodeCopy    = memoryCopierGas(3)
@@ -272,6 +273,15 @@ func gasKeccak256(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memor
 		return GasCosts{}, ErrGasUintOverflow
 	}
 	return GasCosts{ExecutionGas: gas}, nil
+}
+
+// gasHasClaim charges HASCLAIM a word cost and memory expansion, both only for
+// a length a claim can have.
+func gasHasClaim(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
+	if !hasClaimLength(stack.back(2)) {
+		return GasCosts{}, nil
+	}
+	return gasHasClaimRead(evm, contract, stack, mem, memorySize)
 }
 
 // pureMemoryGascost is used by several operations, which aside from their

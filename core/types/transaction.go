@@ -632,6 +632,16 @@ func (tx *Transaction) FrameMaxFee() *uint256.Int {
 	return new(uint256.Int).Set(frametx.Fees.MaxFee)
 }
 
+// FrameSigHash40 returns the 40-byte signature hash of a frame transaction,
+// whose first 32 bytes are its signature hash, or zero for other types.
+func (tx *Transaction) FrameSigHash40() [40]byte {
+	frametx, ok := tx.inner.(*FrameTx)
+	if !ok {
+		return [40]byte{}
+	}
+	return frametx.sigHash40(nil)
+}
+
 // SetCodeAuthorities returns a list of unique authorities from the
 // authorization list.
 func (tx *Transaction) SetCodeAuthorities() []common.Address {

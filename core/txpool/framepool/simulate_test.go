@@ -57,8 +57,7 @@ const secp256k1ProofGas = params.WarmAccountAccessAmsterdam + params.Secp256k1Ve
 // for signProofFrame to fill in.
 func secp256k1ProofFrame(signer common.Address) types.Frame {
 	verifier := params.Secp256k1VerifierAddress
-	data := make([]byte, params.FrameTxClaimLength+65)
-	copy(data[common.HashLength-common.AddressLength:], signer[:])
+	data := append(types.Secp256k1Claim(signer, common.Hash{}), make([]byte, 65)...)
 	return types.Frame{Mode: types.ModeProof, Target: &verifier, GasLimits: types.Limits{Execution: secp256k1ProofGas}, Value: new(uint256.Int), Data: data}
 }
 
@@ -70,7 +69,7 @@ func signProofFrame(t testing.TB, frame *types.Frame, hash common.Hash, key *ecd
 	if err != nil {
 		t.Fatal(err)
 	}
-	proof := frame.Data[params.FrameTxClaimLength:]
+	proof := frame.Data[len(frame.Data)-65:]
 	proof[0] = sig[64]
 	copy(proof[1:], sig[:64])
 }

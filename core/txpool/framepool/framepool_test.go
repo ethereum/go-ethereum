@@ -217,7 +217,7 @@ func forgeProof(tx *types.Transaction) *types.Transaction {
 		Fees:   types.Fees{MaxFee: tx.FrameMaxFee(), MaxPriorityFeePerGas: uint256.MustFromBig(tx.GasTipCap())},
 	}
 	data := slices.Clone(inner.Frames[0].Data)
-	clear(data[params.FrameTxClaimLength:])
+	clear(data[len(data)-65:])
 	inner.Frames[0].Data = data
 	return types.NewTx(inner)
 }

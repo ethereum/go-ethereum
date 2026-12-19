@@ -65,14 +65,14 @@ func (p *FramePool) verifyProtocolClaims(tx *types.Transaction, head *types.Head
 		return nil
 	}
 	rules := p.chain.Config().Rules(head.Number, head.Difficulty == nil || head.Difficulty.Sign() == 0, head.Time)
-	// The same canonical signature hash core.TransactionToMessage installs;
-	// types.Sender alone verifies nothing.
-	return verifyProtocolClaims(tx.Frames()[:prefix.ProofFrames], *tx.FrameSender(), p.signer.Hash(tx), rules)
+	// The same signature hash core.TransactionToMessage installs; types.Sender
+	// alone verifies nothing.
+	return verifyProtocolClaims(tx.Frames()[:prefix.ProofFrames], *tx.FrameSender(), tx.FrameSigHash40(), rules)
 }
 
 // verifyProtocolClaims evaluates the protocol verifiers among the given proof
 // frames natively, in frame order, failing a frame whose budget cannot cover it.
-func verifyProtocolClaims(proofs []types.Frame, sender common.Address, sigHash common.Hash, rules params.Rules) error {
+func verifyProtocolClaims(proofs []types.Frame, sender common.Address, sigHash [40]byte, rules params.Rules) error {
 	for i := range proofs {
 		frame := &proofs[i]
 		verifier, ok := vm.LookupProtocolVerifier(rules, frame.ResolvedTarget(sender))

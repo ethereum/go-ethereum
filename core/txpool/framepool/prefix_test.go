@@ -37,7 +37,7 @@ func TestClassifyPrefixShapes(t *testing.T) {
 	pay := types.Frame{Mode: types.ModeVerify, Flags: types.ApprovePayment, Target: &sponsor}
 	expiry := types.Frame{Mode: types.ModeVerify, Target: &params.FrameTxExpiryVerifier, Data: make([]byte, 8)}
 	binary.BigEndian.PutUint64(expiry.Data, 0x123456789abcdef0)
-	proof := types.Frame{Mode: types.ModeProof, Target: &params.Secp256k1VerifierAddress, Data: make([]byte, params.FrameTxClaimLength+65)}
+	proof := types.Frame{Mode: types.ModeProof, Target: &params.Secp256k1VerifierAddress, Data: append(types.Secp256k1Claim(common.Address{0x1}, common.Hash{}), make([]byte, 65)...)}
 	// Expected positions are absolute. Include a post-op that, if counted,
 	// would blow the prefix budget.
 	for _, test := range []struct {
@@ -136,7 +136,7 @@ func TestClassifyPrefixBudgets(t *testing.T) {
 			// in the deploy frame and execution spread across frames.
 			expiryGas := min(tc.execution, 100)
 			frames := []types.Frame{
-				{Mode: types.ModeProof, Target: &params.Secp256k1VerifierAddress, Data: make([]byte, params.FrameTxClaimLength+65), GasLimits: types.Limits{Execution: proofGas}},
+				{Mode: types.ModeProof, Target: &params.Secp256k1VerifierAddress, Data: append(types.Secp256k1Claim(common.Address{0x1}, common.Hash{}), make([]byte, 65)...), GasLimits: types.Limits{Execution: proofGas}},
 				{Mode: types.ModeVerify, Target: &params.FrameTxExpiryVerifier, Data: make([]byte, 8), GasLimits: types.Limits{Execution: expiryGas}},
 				{Mode: types.ModeDefault, GasLimits: types.Limits{State: tc.state}},
 				{Mode: types.ModeVerify, Flags: 3, GasLimits: types.Limits{Execution: tc.execution - expiryGas}},
