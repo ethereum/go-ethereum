@@ -29,9 +29,8 @@ import (
 
 // Public-mempool policy limits from EIP-8141 (not consensus parameters).
 const (
-	MaxVerifyGas                            uint64 = 100_000
-	MaxVerifyStateGas                       uint64 = 500_000
-	MaxPendingTxsUsingNonCanonicalPaymaster        = 1
+	MaxVerifyGas      uint64 = 100_000
+	MaxVerifyStateGas uint64 = 500_000
 )
 
 var (
@@ -39,82 +38,64 @@ var (
 	ErrPrefixGasLimit = errors.New("frame validation prefix exceeds gas limit")
 )
 
-// Prefix describes validation through the payment approval at End (inclusive).
-// Payer is that frame's resolved target. Budgets include all leading proofs.
-// Absent indexes are -1. An expiry deadline equal to the head time is valid.
+// Prefix ends at the sender's combined approval (inclusive). ExpiryFrame is
+// -1 if absent. The gas limits include the proofs and optional expiry.
 type Prefix struct {
 	ProofFrames    int
 	ExpiryFrame    int
 	ExpiryDeadline uint64
-	DeployFrame    int
-	PayFrame       int
 	End            int
-	Payer          common.Address
 	ExecutionGas   uint64
 	StateGas       uint64
 }
 
-// ClassifyPrefix recognizes public-mempool prefixes without state access or
-// proof verification. A deploy must immediately follow the leading proofs
-// and optional expiry. Later DEFAULT frames are post-ops.
+func (p Prefix) expired(timestamp uint64) bool {
+	return p.ExpiryFrame >= 0 && p.ExpiryDeadline < timestamp
+}
+
+// ClassifyPrefix recognizes protocol proofs, optional expiry and exactly one
+// self-paying VERIFY. It does not read state or verify the proofs.
 func ClassifyPrefix(frames []types.Frame, sender common.Address) (Prefix, error) {
-	prefix := Prefix{ExpiryFrame: -1, DeployFrame: -1, PayFrame: -1, End: -1}
+	prefix := Prefix{ExpiryFrame: -1}
 	invalid := func(reason string) (Prefix, error) {
 		return Prefix{}, fmt.Errorf("%w: %s", ErrInvalidPrefix, reason)
 	}
-	start := 0
-	for start < len(frames) && frames[start].Mode == types.ModeProof {
-		start++
-	}
-	prefix.ProofFrames = start
-	for i := range frames {
-		if frames[i].IsExpiryVerifier() {
-			if i != prefix.ProofFrames || frames[i].Flags != 0 || len(frames[i].Data) != params.FrameTxExpiryDataLen {
-				return invalid("expiry must follow the proof frames with zero flags and an 8-byte deadline")
-			}
-			prefix.ExpiryFrame = i
-			prefix.ExpiryDeadline = binary.BigEndian.Uint64(frames[i].Data)
-			start = i + 1
+	i := 0
+	for i < len(frames) && frames[i].Mode == types.ModeProof {
+		target := frames[i].ResolvedTarget(sender)
+		if frames[i].Flags != 0 || (target != params.Secp256k1VerifierAddress && target != params.LeanSphincsVerifierAddress) {
+			return invalid("expected a protocol proof")
 		}
+		i++
 	}
-	if start < len(frames) && frames[start].Mode == types.ModeDefault && frames[start].Flags == 0 {
-		prefix.DeployFrame = start
-		start++
+	prefix.ProofFrames = i
+	if i < len(frames) && frames[i].IsExpiryVerifier() {
+		if frames[i].Flags != 0 || len(frames[i].Data) != params.FrameTxExpiryDataLen {
+			return invalid("expiry requires zero flags and an 8-byte deadline")
+		}
+		prefix.ExpiryFrame = i
+		prefix.ExpiryDeadline = binary.BigEndian.Uint64(frames[i].Data)
+		i++
 	}
-	if start >= len(frames) {
+	if i == len(frames) {
 		return invalid("missing sender verification")
 	}
-	verify := &frames[start]
-	if verify.Mode != types.ModeVerify || verify.ResolvedTarget(sender) != sender {
-		return invalid("sender verification must target sender")
+	verify := &frames[i]
+	if verify.Mode != types.ModeVerify || verify.Flags != types.ApproveExecutionAndPayment || verify.ResolvedTarget(sender) != sender {
+		return invalid("sender must approve execution and payment together")
 	}
-	switch verify.Flags {
-	case types.ApproveExecutionAndPayment:
-		prefix.End = start
-	case types.ApproveExecution:
-		pay := start + 1
-		if pay >= len(frames) || frames[pay].Mode != types.ModeVerify || frames[pay].Flags != types.ApprovePayment {
-			return invalid("missing payment verification")
+	prefix.End = i
+	for _, frame := range frames[:i+1] {
+		// Check before adding so even uint64 limits cannot wrap the sums.
+		if frame.GasLimits.Execution > MaxVerifyGas-prefix.ExecutionGas || frame.GasLimits.State > MaxVerifyStateGas-prefix.StateGas {
+			return Prefix{}, ErrPrefixGasLimit
 		}
-		prefix.PayFrame, prefix.End = pay, pay
-	default:
-		return invalid("invalid sender verification flags")
+		prefix.ExecutionGas += frame.GasLimits.Execution
+		prefix.StateGas += frame.GasLimits.State
 	}
-	prefix.Payer = frames[prefix.End].ResolvedTarget(sender)
-	for i := range frames {
-		if i <= prefix.End {
-			if frames[i].Flags&types.AtomicBatchFlag != 0 {
-				return invalid("atomic batch in validation prefix")
-			}
-			// Subtract before adding so even malicious uint64 budgets cannot
-			// wrap the totals. The running totals never exceed their caps.
-			if frames[i].GasLimits.Execution > MaxVerifyGas-prefix.ExecutionGas || frames[i].GasLimits.State > MaxVerifyStateGas-prefix.StateGas {
-				return Prefix{}, ErrPrefixGasLimit
-			}
-			prefix.ExecutionGas += frames[i].GasLimits.Execution
-			prefix.StateGas += frames[i].GasLimits.State
-		} else if frames[i].Mode == types.ModeVerify {
-			return invalid("VERIFY after validation prefix")
+	for _, frame := range frames[i+1:] {
+		if frame.Mode == types.ModeVerify || frame.Mode == types.ModeProof {
+			return invalid("validation frame after sender approval")
 		}
 	}
 	return prefix, nil

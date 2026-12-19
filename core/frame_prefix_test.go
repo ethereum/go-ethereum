@@ -48,9 +48,8 @@ func TestFramePrefixExecution(t *testing.T) {
 	sdb := mkState(alloc)
 	evm := frameTestEVM(sdb, 5, 100)
 	msg := frameTestMessage(t, evm, tx)
-	prefix, err := ApplyFramePrefix(evm, msg, nil, 2)
-	if err != nil || prefix.Payer != senderAddr || prefix.PayerFrame != 2 {
-		t.Fatalf("wrong prefix: %+v, err %v", prefix, err)
+	if err := ApplyFramePrefix(evm, msg, 2); err != nil {
+		t.Fatal(err)
 	}
 	if sdb.GetState(target, slot) != (common.Hash{}) || sdb.GetBalance(target).Uint64() != 100 {
 		t.Fatal("prefix executed user operation")
@@ -77,7 +76,7 @@ func TestFramePrefixFeeChecks(t *testing.T) {
 	// Simulation accepts a transaction below the current base fee.
 	tx := frameTestTx(t, []types.Frame{frameTestVerify()}, 4, 2)
 	evm := frameTestEVM(mkState(senderAlloc(nil)), 5, 0)
-	if _, err := ApplyFramePrefix(evm, frameTestMessage(t, evm, tx), nil, 1); err != nil {
+	if err := ApplyFramePrefix(evm, frameTestMessage(t, evm, tx), 1); err != nil {
 		t.Fatal(err)
 	}
 	evm = frameTestEVM(mkState(senderAlloc(nil)), 5, 0)
@@ -107,9 +106,8 @@ func TestFramePrefixFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			sdb := mkState(types.GenesisAlloc{senderAddr: {Balance: new(big.Int).SetUint64(tc.balance), Code: tc.code}})
 			evm := frameTestEVM(sdb, 5, 0)
-			result, err := ApplyFramePrefix(evm, frameTestMessage(t, evm, tx), nil, 1)
-			if result != nil || !errors.Is(err, ErrFrameTxInvalidExecution) {
-				t.Fatalf("result=%+v err=%v, want invalid execution", result, err)
+			if err := ApplyFramePrefix(evm, frameTestMessage(t, evm, tx), 1); !errors.Is(err, ErrFrameTxInvalidExecution) {
+				t.Fatalf("got %v, want invalid execution", err)
 			}
 			if sdb.GetNonce(senderAddr) != 0 || sdb.GetBalance(senderAddr).Uint64() != tc.balance {
 				t.Fatal("payment approval survived in state")
@@ -134,9 +132,8 @@ func TestFramePrefixFailedDeploy(t *testing.T) {
 				frameTestVerify(),
 			}, 10, 2)
 			evm := frameTestEVM(mkState(alloc), 5, 0)
-			result, err := ApplyFramePrefix(evm, frameTestMessage(t, evm, tx), nil, 2)
-			if result != nil || !errors.Is(err, ErrFrameTxInvalidExecution) {
-				t.Fatalf("failed deploy prefix: result=%+v err=%v", result, err)
+			if err := ApplyFramePrefix(evm, frameTestMessage(t, evm, tx), 2); !errors.Is(err, ErrFrameTxInvalidExecution) {
+				t.Fatalf("deploy prefix: got %v, want invalid execution", err)
 			}
 			// Block execution retains its non-fatal DEFAULT-frame semantics.
 			evm = frameTestEVM(mkState(alloc), 5, 0)
@@ -164,7 +161,7 @@ func TestFramePrefixBound(t *testing.T) {
 	tx := frameTestTx(t, []types.Frame{frameTestVerify(), {Mode: types.ModeSender, Flags: types.ApprovePayment, Target: &payer, GasLimits: types.Limits{Execution: 100_000, State: 200_000}, Value: new(uint256.Int)}}, 10, 2)
 	sdb := mkState(alloc)
 	evm := frameTestEVM(sdb, 5, 0)
-	if _, err := ApplyFramePrefix(evm, frameTestMessage(t, evm, tx), nil, 1); !errors.Is(err, ErrFrameTxInvalidExecution) {
+	if err := ApplyFramePrefix(evm, frameTestMessage(t, evm, tx), 1); !errors.Is(err, ErrFrameTxInvalidExecution) {
 		t.Fatalf("got %v, want invalid execution", err)
 	}
 	slot := common.BigToHash(big.NewInt(42))
@@ -207,8 +204,7 @@ func TestFramePrefixIntrospection(t *testing.T) {
 	code.Push(8).Op(vm.TXPARAM).Push(senderAddr.Bytes()).Push(params.Secp256k1VerifierAddress.Bytes()).Op(vm.HASCLAIM, vm.AND)
 	code.Push(3).Op(vm.MUL).Push(0).Push(0).Op(vm.APPROVE)
 	sdb.SetCode(senderAddr, code.Bytes(), tracing.CodeChangeUnspecified)
-	result, err := ApplyFramePrefix(evm, msg, nil, 1)
-	if err != nil || result.Payer != senderAddr {
-		t.Fatalf("introspection approval: result=%+v err=%v", result, err)
+	if err := ApplyFramePrefix(evm, msg, 1); err != nil {
+		t.Fatalf("introspection approval: %v", err)
 	}
 }

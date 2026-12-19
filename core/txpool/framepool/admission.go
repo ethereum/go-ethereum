@@ -17,10 +17,10 @@
 package framepool
 
 import (
+	"errors"
 	"fmt"
 	"math/big"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -52,38 +52,47 @@ func (p *FramePool) validatePolicy(tx *types.Transaction, head *types.Header) er
 
 func (p *FramePool) classify(tx *types.Transaction, head *types.Header) (Prefix, error) {
 	if err := p.validatePolicy(tx, head); err != nil {
+		// For a frame transaction the signer only checks the chain ID.
+		if errors.Is(err, types.ErrFrameTxInvalidFormat) || errors.Is(err, txpool.ErrInvalidSender) {
+			return Prefix{}, p.invalidPayload(head, err)
+		}
 		return Prefix{}, err
 	}
 	sender := *tx.FrameSender() // Shared validation checked the type and sender.
 	return ClassifyPrefix(tx.Frames(), sender)
 }
 
-// verifyProtocolClaims checks stateless proofs, leaving contract verifiers
-// to the prefix simulation.
+// invalidPayload marks only stateless consensus failures for disconnection.
+// Around a fork peers may legitimately validate under different rules.
+func (p *FramePool) invalidPayload(head *types.Header, err error) error {
+	const margin = 120 // seconds on either side of activation
+	config := p.chain.Config()
+	if config.LatestFork(head.Time-min(head.Time, margin)) != config.LatestFork(head.Time+margin) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", txpool.ErrInvalidFrameTx, err)
+}
+
+// verifyProtocolClaims checks every proof before reading sender state. A
+// valid claim is not sufficient: the sender must authorize it in VERIFY.
 func (p *FramePool) verifyProtocolClaims(tx *types.Transaction, head *types.Header, prefix Prefix) error {
 	if prefix.ProofFrames == 0 {
 		return nil
 	}
-	rules := p.chain.Config().Rules(head.Number, head.Difficulty == nil || head.Difficulty.Sign() == 0, head.Time)
-	// The same canonical signature hash core.TransactionToMessage installs;
-	// types.Sender alone verifies nothing.
-	return verifyProtocolClaims(tx.Frames()[:prefix.ProofFrames], *tx.FrameSender(), p.signer.Hash(tx), rules)
-}
-
-// verifyProtocolClaims evaluates the protocol verifiers among the given proof
-// frames natively, in frame order, failing a frame whose budget cannot cover it.
-func verifyProtocolClaims(proofs []types.Frame, sender common.Address, sigHash common.Hash, rules params.Rules) error {
+	rules := p.chain.Config().Rules(head.Number, head.Difficulty.Sign() == 0, head.Time)
+	sender, sigHash := *tx.FrameSender(), p.signer.Hash(tx)
+	proofs := tx.Frames()[:prefix.ProofFrames]
 	for i := range proofs {
 		frame := &proofs[i]
 		verifier, ok := vm.LookupProtocolVerifier(rules, frame.ResolvedTarget(sender))
 		if !ok {
-			continue
+			return ErrInvalidPrefix
 		}
 		if frame.GasLimits.Execution < params.WarmAccountAccessAmsterdam+verifier.Gas {
-			return fmt.Errorf("%w: proof frame %d cannot cover its verifier", core.ErrFrameTxInvalidExecution, i)
+			return p.invalidPayload(head, fmt.Errorf("%w: proof frame %d cannot cover its verifier", core.ErrFrameTxInvalidExecution, i))
 		}
 		if !verifier.Verify(frame.VerifierInput(sigHash)) {
-			return fmt.Errorf("%w: proof frame %d claim does not hold", core.ErrFrameTxInvalidExecution, i)
+			return p.invalidPayload(head, fmt.Errorf("%w: proof frame %d claim does not hold", core.ErrFrameTxInvalidExecution, i))
 		}
 	}
 	return nil
@@ -128,7 +137,7 @@ func (p *FramePool) add(tx *types.Transaction) error {
 	// Read-state checks populate StateDB caches, so take a write lock.
 	p.lock.Lock()
 	head := p.head.Load()
-	err = p.precheckState(entry)
+	err = p.precheckState(entry, head.Time)
 	p.lock.Unlock()
 	if err != nil {
 		return err
@@ -144,7 +153,7 @@ func (p *FramePool) add(tx *types.Transaction) error {
 	if err != nil {
 		return err
 	}
-	entry.simResult, err = p.simulate(head, statedb, tx, prefix)
+	err = p.simulate(head, statedb, tx, prefix)
 
 	p.lock.Lock()
 	defer p.lock.Unlock()
@@ -163,9 +172,9 @@ func (p *FramePool) add(tx *types.Transaction) error {
 // errUnreconciled rejects admissions while the pool's read state is stale.
 var errUnreconciled = fmt.Errorf("%w: head state unavailable", ErrHeadChanged)
 
-// precheckState checks the pool and the static payer after waiting for simLock.
+// precheckState checks the sender against the head protected by simLock.
 // The caller holds the write lock.
-func (p *FramePool) precheckState(entry *frameTx) error {
+func (p *FramePool) precheckState(entry *frameTx, timestamp uint64) error {
 	if p.closed {
 		return ErrClosed
 	}
@@ -175,6 +184,9 @@ func (p *FramePool) precheckState(entry *frameTx) error {
 	if p.all[entry.tx.Hash()] != nil {
 		return txpool.ErrAlreadyKnown
 	}
+	if entry.prefix.expired(timestamp) {
+		return fmt.Errorf("%w: expiry deadline passed", core.ErrFrameTxInvalidExecution)
+	}
 	nonce, next := p.state.GetNonce(entry.sender), entry.tx.Nonce()
 	if next < nonce {
 		return fmt.Errorf("%w: address %v, tx: %d state: %d", core.ErrNonceTooLow, entry.sender, next, nonce)
@@ -182,31 +194,13 @@ func (p *FramePool) precheckState(entry *frameTx) error {
 	if next > nonce {
 		return fmt.Errorf("%w: address %v, tx: %d state: %d", core.ErrNonceTooHigh, entry.sender, next, nonce)
 	}
-	payer := entry.prefix.Payer
-	coded := entry.prefix.PayFrame >= 0 && p.state.GetCodeSize(payer) != 0
-	return p.checkPayer(entry, p.txs[entry.sender], payer, p.state.GetBalance(payer), coded)
-}
-
-// checkPayer checks aggregate payer exposure and the non-canonical paymaster
-// cap, crediting a same-payer replacement. The caller holds at least a read lock.
-func (p *FramePool) checkPayer(entry, old *frameTx, payer common.Address, balance *uint256.Int, coded bool) error {
-	var exposure uint256.Int
-	var count int
-	if usage := p.payers[payer]; usage != nil {
-		exposure.Set(&usage.reserved)
-		count = usage.coded
-	}
-	if old != nil && old.payer == payer {
-		exposure.Sub(&exposure, &old.maxCost)
-		if old.codedPaymaster {
-			count--
-		}
-	}
-	if _, overflow := exposure.AddOverflow(&exposure, &entry.maxCost); overflow || exposure.Gt(balance) {
+	// Only one transaction can use this balance. A replacement must cover
+	// its own max_fee, not the sum of both transactions' budgets.
+	if entry.maxCost.Gt(p.state.GetBalance(entry.sender)) {
 		return core.ErrInsufficientFunds
 	}
-	if coded && count >= MaxPendingTxsUsingNonCanonicalPaymaster {
-		return txpool.ErrInflightTxLimitReached
+	if p.reserver.Has(entry.sender) {
+		return txpool.ErrAlreadyReserved
 	}
 	return nil
 }
@@ -222,9 +216,8 @@ func (p *FramePool) precheck(entry *frameTx) error {
 	if p.all[entry.tx.Hash()] != nil {
 		return txpool.ErrAlreadyKnown
 	}
-	// The payer's reservation is the transaction's max_fee, the upper bound
-	// of its escrow at any base fees (EIP-8141). feeCap is that budget's
-	// per-gas view, which the miner prices against the base fee.
+	// Check the sender against the total budget. The miner uses its
+	// per-gas equivalent to filter against the base fee.
 	entry.maxCost.Set(entry.tx.FrameMaxFee())
 	entry.feeCap.Set(uint256.MustFromBig(entry.tx.GasFeeCap()))
 	entry.tipCap.Set(uint256.MustFromBig(entry.tx.GasTipCap()))
@@ -265,9 +258,6 @@ func (p *FramePool) commit(entry *frameTx) error {
 	if err != nil {
 		return err
 	}
-	if err := p.checkPayer(entry, old, entry.payer, entry.payerBalance, entry.codedPaymaster); err != nil {
-		return err
-	}
 	entry.effectiveTip = entry.tx.EffectiveGasTipValue(p.baseFee)
 	victims, err := p.capacityVictims(entry, old, true)
 	if err != nil {
@@ -278,8 +268,7 @@ func (p *FramePool) commit(entry *frameTx) error {
 			return err
 		}
 	}
-	// No fallible operations remain after the hold. In particular capacity
-	// selection did not pop the eviction heap or change payer accounting.
+	// No fallible operations remain after the hold.
 	for _, victim := range victims {
 		p.remove(victim, true)
 		evictedMeter.Mark(1)

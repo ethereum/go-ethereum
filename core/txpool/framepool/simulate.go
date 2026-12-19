@@ -29,7 +29,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/params"
-	"github.com/holiman/uint256"
 )
 
 // ErrTraceViolation marks validation prefixes forbidden by public mempool policy.
@@ -38,46 +37,22 @@ var ErrTraceViolation = errors.New("frame validation trace violation")
 // frameParamGasUsed is the FRAMEPARAM selector of a frame's execution gas usage.
 const frameParamGasUsed = 0x0a
 
-type simResult struct {
-	payer          common.Address
-	payerBalance   *uint256.Int // Head balance, before APPROVE's maximum-cost debit.
-	codedPaymaster bool
-}
-
 // simulate is the common pool execution path for admission and revalidation.
-func (p *FramePool) simulate(head *types.Header, statedb *state.StateDB, tx *types.Transaction, prefix Prefix) (*simResult, error) {
+func (p *FramePool) simulate(head *types.Header, statedb *state.StateDB, tx *types.Transaction, prefix Prefix) error {
 	p.simulations.Add(1)
 	return simulate(p.chain.Config(), head, statedb, tx, prefix)
 }
 
-// simulate runs a classified prefix after protocol proof verification.
-// Contract verifiers still run here. The full transaction is needed for
-// introspection and escrow. Discard statedb even on success: APPROVE
-// increments the nonce and charges the payer.
-func simulate(config *params.ChainConfig, head *types.Header, statedb *state.StateDB, tx *types.Transaction, prefix Prefix) (*simResult, error) {
+// simulate runs a classified prefix with verified proofs. The full transaction
+// is needed for introspection and escrow. Discard statedb even on success:
+// APPROVE increments the sender's nonce and charges its fee budget.
+func simulate(config *params.ChainConfig, head *types.Header, statedb *state.StateDB, tx *types.Transaction, prefix Prefix) error {
 	msg, err := core.TransactionToMessage(tx, types.MakeSigner(config, head.Number, head.Time), head.BaseFee)
 	if err != nil {
-		return nil, err
-	}
-	sender := msg.From
-	result := &simResult{
-		payer:          prefix.Payer,
-		payerBalance:   statedb.GetBalance(prefix.Payer).Clone(),
-		codedPaymaster: prefix.PayFrame >= 0 && len(statedb.GetCode(prefix.Payer)) != 0,
-	}
-	if prefix.DeployFrame >= 0 {
-		if len(statedb.GetCode(sender)) != 0 {
-			return nil, fmt.Errorf("%w: deploy sender already has code", ErrTraceViolation)
-		}
-		// Stricter than EIP-8141: one authorization could re-delegate a shared
-		// factory and invalidate every pending deploy through it.
-		factory := msg.Frames[prefix.DeployFrame].ResolvedTarget(sender)
-		if _, delegated := types.ParseDelegation(statedb.GetCode(factory)); delegated {
-			return nil, fmt.Errorf("%w: delegated deploy factory", ErrTraceViolation)
-		}
+		return err
 	}
 	if prefix.ExpiryFrame >= 0 && !bytes.Equal(statedb.GetCode(params.FrameTxExpiryVerifier), params.FrameTxExpiryVerifierCode) {
-		return nil, fmt.Errorf("%w: non-canonical expiry verifier", ErrTraceViolation)
+		return fmt.Errorf("%w: non-canonical expiry verifier", ErrTraceViolation)
 	}
 	// Only head number/time and merge status affect fork selection. Other block
 	// reads are banned, but safe values let execution finish after a violation.
@@ -97,120 +72,43 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 	if ctx.Difficulty.Sign() == 0 {
 		ctx.Random = &head.MixDigest
 	}
-	precompiles := make(map[common.Address]struct{})
-	for _, address := range vm.ActivePrecompiles(config.Rules(head.Number, ctx.Random != nil, head.Time)) {
-		precompiles[address] = struct{}{}
-	}
 	var evm *vm.EVM
 	var violation error
-	reject := func(reason string) {
-		if violation == nil {
-			violation = fmt.Errorf("%w: %s", ErrTraceViolation, reason)
-		}
-	}
-	checkTarget := func(target common.Address) {
-		if target == sender {
-			return
-		}
-		code := statedb.GetCode(target)
-		if _, delegated := types.ParseDelegation(code); delegated {
-			reject("delegated nested target")
-		} else if _, precompile := precompiles[target]; !precompile && len(code) == 0 {
-			reject("empty nested target")
-		}
-	}
 	hooks := &tracing.Hooks{
-		OnEnter: func(depth int, typ byte, from, to common.Address, input []byte, gas uint64, value *big.Int) {
-			switch vm.OpCode(typ) {
-			case vm.CREATE, vm.CREATE2:
-				if evm.TxContext.FrameContext.CurrentFrame != prefix.DeployFrame || to != sender {
-					reject("creation outside sender deploy")
-				}
-			case vm.CALL, vm.CALLCODE, vm.DELEGATECALL, vm.STATICCALL:
-				if depth >= 1 {
-					checkTarget(to)
-				}
-			}
-		},
 		OnOpcode: func(pc uint64, raw byte, gas, cost uint64, scope tracing.OpContext, data []byte, depth int, opcodeErr error) {
-			frame := evm.TxContext.FrameContext.CurrentFrame
+			// The only other code in the prefix is the canonical expiry
+			// verifier checked above. It alone may read TIMESTAMP.
+			if violation != nil || evm.TxContext.FrameContext.CurrentFrame != prefix.End {
+				return
+			}
 			op := vm.OpCode(raw)
 			switch op {
-			case vm.GASPRICE, vm.BLOCKHASH, vm.COINBASE, vm.NUMBER, vm.PREVRANDAO, vm.GASLIMIT, vm.BASEFEE, vm.BLOBBASEFEE, vm.SLOTNUM, vm.INVALID, vm.SELFDESTRUCT, vm.SETSELFDELEGATE, vm.BALANCE, vm.SELFBALANCE:
-				reject("banned opcode " + op.String())
-			case vm.TIMESTAMP:
-				if frame != prefix.ExpiryFrame || scope.Address() != params.FrameTxExpiryVerifier || !bytes.Equal(scope.ContractCode(), params.FrameTxExpiryVerifierCode) {
-					reject("timestamp outside canonical expiry verifier")
+			case vm.GASPRICE, vm.BLOCKHASH, vm.COINBASE, vm.TIMESTAMP, vm.NUMBER, vm.PREVRANDAO, vm.GASLIMIT, vm.BASEFEE, vm.BLOBBASEFEE, vm.SLOTNUM,
+				vm.BALANCE, vm.SELFBALANCE, vm.EXTCODESIZE, vm.EXTCODECOPY, vm.EXTCODEHASH, vm.CALL, vm.CALLCODE, vm.DELEGATECALL,
+				vm.CREATE, vm.CREATE2, vm.SSTORE, vm.SELFDESTRUCT, vm.SETSELFDELEGATE, vm.INVALID:
+				violation = fmt.Errorf("%w: banned opcode %s", ErrTraceViolation, op)
+			case vm.STATICCALL:
+				stack := scope.StackData()
+				if len(stack) >= 2 && !evm.IsPurePrecompile(common.Address(stack[len(stack)-2].Bytes20())) {
+					violation = fmt.Errorf("%w: STATICCALL outside pure precompiles", ErrTraceViolation)
 				}
 			case vm.GAS:
-				// A proof frame's gas depends only on the transaction.
-				if msg.Frames[frame].Mode == types.ModeProof {
-					break
-				}
 				code := scope.ContractCode()
-				if pc+1 >= uint64(len(code)) {
-					reject("gas not followed by call")
-					break
-				}
-				switch vm.OpCode(code[pc+1]) {
-				case vm.CALL, vm.CALLCODE, vm.DELEGATECALL, vm.STATICCALL:
-				default:
-					reject("gas not followed by call")
-				}
-			case vm.CALL, vm.CALLCODE:
-				// Values are checked before execution, see CREATE.
-				if stack := scope.StackData(); len(stack) >= 3 && !stack[len(stack)-3].IsZero() {
-					reject("value-bearing call or creation")
-				}
-			case vm.CREATE, vm.CREATE2:
-				if frame != prefix.DeployFrame {
-					reject("creation outside deploy frame")
-				}
-				// An unaffordable endowment can fail before OnEnter.
-				if stack := scope.StackData(); len(stack) > 0 && !stack[len(stack)-1].IsZero() {
-					reject("value-bearing call or creation")
-				}
-			case vm.SSTORE, vm.SLOAD:
-				if op == vm.SSTORE && (frame != prefix.DeployFrame || scope.Address() != sender) {
-					reject("storage write outside sender deploy")
-				} else if scope.Address() != sender {
-					reject("foreign storage read")
-				}
-			case vm.EXTCODESIZE, vm.EXTCODECOPY, vm.EXTCODEHASH:
-				if stack := scope.StackData(); len(stack) > 0 {
-					checkTarget(common.Address(stack[len(stack)-1].Bytes20()))
+				if pc+1 >= uint64(len(code)) || vm.OpCode(code[pc+1]) != vm.STATICCALL {
+					violation = fmt.Errorf("%w: GAS not followed by STATICCALL", ErrTraceViolation)
 				}
 			case vm.FRAMEPARAM:
-				// An earlier frame's gas usage reveals gas, see OnExit.
-				if stack := scope.StackData(); len(stack) >= 2 && stack[len(stack)-2].IsUint64() && stack[len(stack)-2].Uint64() == frameParamGasUsed {
-					reject("frame gas usage read")
+				stack := scope.StackData()
+				if len(stack) >= 2 && stack[len(stack)-2].IsUint64() && stack[len(stack)-2].Uint64() == frameParamGasUsed {
+					violation = fmt.Errorf("%w: frame gas usage read", ErrTraceViolation)
 				}
-			}
-		},
-		// Stricter than the pinned EIP-8141 trace rules, like ERC-7562 OP-020:
-		// the author's account is warm during inclusion (EIP-3651) but not here,
-		// so observed gas may differ by builder. A nested out-of-gas is one such
-		// observation, as are GAS, except before *CALL, and an earlier frame's
-		// FRAMEPARAM gas usage.
-		OnExit: func(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
-			if depth >= 1 && (errors.Is(err, vm.ErrOutOfGas) || errors.Is(err, vm.ErrCodeStoreOutOfGas)) {
-				reject("out of gas in nested call")
 			}
 		},
 	}
 	evm = vm.NewEVM(ctx, statedb, config, vm.Config{Tracer: hooks})
-	approval, err := core.ApplyFramePrefix(evm, msg, nil, prefix.End)
+	err = core.ApplyFramePrefix(evm, msg, prefix.End)
 	if violation != nil {
-		return nil, violation
+		return violation
 	}
-	if err != nil {
-		return nil, err
-	}
-	if approval.Payer != prefix.Payer {
-		return nil, fmt.Errorf("%w: unexpected prefix payer", core.ErrFrameTxInvalidExecution)
-	}
-	if prefix.DeployFrame >= 0 && len(statedb.GetCode(sender)) == 0 {
-		return nil, fmt.Errorf("%w: deploy installed no sender code", ErrTraceViolation)
-	}
-	return result, nil
+	return err
 }
