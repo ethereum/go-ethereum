@@ -124,15 +124,16 @@ func TestFrameContextCallAllocs(t *testing.T) {
 	}
 }
 
-// TestHasClaim checks that HASCLAIM compares the claim in memory with the
-// transaction's resolved claims, and expands memory only for a length a claim
-// can have.
+// TestHasClaim checks that HASCLAIM compares the claim in memory, resolved as
+// in a proof frame, with the transaction's resolved claims, and expands memory
+// only for a length a claim can have.
 func TestHasClaim(t *testing.T) {
 	var (
 		caller   = common.BytesToAddress([]byte("caller"))
 		contract = common.BytesToAddress([]byte("contract"))
 		signer   = common.BytesToAddress([]byte("signer"))
-		claim    = types.Secp256k1Claim(signer, common.Hash{1})
+		sigHash  = [40]byte{1, 2, 3}
+		claim    = types.Secp256k1Claim(signer, common.Hash(sigHash[:32]))
 		verifier = common.LeftPadBytes(params.Secp256k1VerifierAddress[:], 32)
 	)
 	// Copy the input to memory, run HASCLAIM(verifier, offset, length) and
@@ -158,6 +159,8 @@ func TestHasClaim(t *testing.T) {
 		memBytes uint64
 	}{
 		{"match", claim, code(verifier, 0, 66), true, 96},
+		{"zero msg", types.Secp256k1Claim(signer, common.Hash{}), code(verifier, 0, 66), true, 96},
+		{"claim lengths disagree", append([]byte{32, 33}, claim[2:]...), code(verifier, 0, 66), false, 96},
 		{"other verifier", claim, code(otherVerifier, 0, 66), false, 96},
 		{"verifier upper bytes set", claim, code(dirtyVerifier, 0, 66), false, 96},
 		{"other msg", changed, code(verifier, 0, 66), false, 96},
@@ -171,8 +174,9 @@ func TestHasClaim(t *testing.T) {
 		cfg.BogotaTime = new(uint64)
 		evm := NewEVM(amsterdam8037EVM(statedb).Context, statedb, cfg, Config{})
 		evm.TxContext.FrameContext = &FrameContext{
-			Frames: []types.Frame{{Mode: types.ModeVerify}},
-			Claims: map[types.Claim]struct{}{{Verifier: params.Secp256k1VerifierAddress, Claim: string(claim)}: {}},
+			SigHash: sigHash,
+			Frames:  []types.Frame{{Mode: types.ModeVerify}},
+			Claims:  map[types.Claim]struct{}{{Verifier: params.Secp256k1VerifierAddress, Claim: string(claim)}: {}},
 		}
 		ret, _, err := evm.Call(caller, contract, test.input, NewGasBudget(100_000, 0), new(uint256.Int))
 		if err != nil {

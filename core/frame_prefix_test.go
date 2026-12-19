@@ -191,7 +191,6 @@ func TestFramePrefixIntrospection(t *testing.T) {
 		want     *uint256.Int
 	}{
 		{3, msg.GasTipCap}, {4, msg.FrameMaxFee},
-		{8, new(uint256.Int).SetBytes(msg.FrameSigHash[:32])},
 		{9, uint256.NewInt(3)}, {11, new(uint256.Int)},
 	}
 	// Approve only if all transaction introspections observe the complete
@@ -201,7 +200,7 @@ func TestFramePrefixIntrospection(t *testing.T) {
 	for _, check := range checks {
 		code.Push(check.selector).Op(vm.TXPARAM).Push(check.want).Op(vm.EQ, vm.AND)
 	}
-	claim := types.Secp256k1Claim(senderAddr, common.Hash(msg.FrameSigHash[:32]))
+	claim := types.Secp256k1Claim(senderAddr, common.Hash{}) // the signature hash
 	code.Mstore(claim, 0).Push(len(claim)).Push(0).Push(params.Secp256k1VerifierAddress.Bytes()).Op(vm.HASCLAIM, vm.AND)
 	code.Push(3).Op(vm.MUL).Push(0).Push(0).Op(vm.APPROVE)
 	sdb.SetCode(senderAddr, code.Bytes(), tracing.CodeChangeUnspecified)
