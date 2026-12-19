@@ -17,6 +17,7 @@
 package types
 
 import (
+	"bytes"
 	"errors"
 	"runtime"
 	"strings"
@@ -105,5 +106,34 @@ func TestFrameTxFloorGas(t *testing.T) {
 	// the handle of the pooled encoder buffer.
 	if allocs := testing.AllocsPerRun(100, func() { FrameTxFloorGas(frames) }); allocs > 1 {
 		t.Fatalf("floor computation allocates %v times, want at most 1", allocs)
+	}
+}
+
+func shakeTestTx() *FrameTx {
+	verifier, target := common.Address{0x81, 0xa1}, common.Address{0xbb}
+	return &FrameTx{
+		ChainID: uint256.NewInt(1),
+		Nonce:   7,
+		Sender:  common.Address{0xaa},
+		Frames: []Frame{
+			{Mode: ModeProof, Target: &verifier, GasLimits: Limits{Execution: 3100}, Value: new(uint256.Int), Data: append(bytes.Repeat([]byte{0x11}, 64), 1, 2, 3)},
+			{Mode: ModeSender, Target: &target, GasLimits: Limits{Execution: 21000}, Value: uint256.NewInt(5), Data: []byte{0xff}},
+		},
+		Fees: Fees{MaxFee: uint256.NewInt(1e9), MaxPriorityFeePerGas: uint256.NewInt(2)},
+	}
+}
+
+// TestFrameTxSigHashShake checks the signature hash against SHAKE256 of its
+// preimage computed independently, with Python's hashlib.shake_256: the
+// 32-byte hash is the first 32 bytes of the 40-byte one.
+func TestFrameTxSigHashShake(t *testing.T) {
+	tx := shakeTestTx()
+	want := common.FromHex("0x51164073791fd02cf9faa532acf1817249dab033cd0e456df046466b641fed45e6215ce77989b6ec")
+	got := tx.sigHash40(nil)
+	if !bytes.Equal(got[:], want) {
+		t.Fatalf("40-byte sig hash %x, want %x", got, want)
+	}
+	if h := tx.sigHash(nil); !bytes.Equal(h[:], want[:32]) {
+		t.Fatalf("sig hash %x, want %x", h, want[:32])
 	}
 }
