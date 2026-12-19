@@ -272,6 +272,55 @@ func TestSupplyEip1559Burn(t *testing.T) {
 	compareAsJSON(t, expected, actual)
 }
 
+// TestSupplyEip1559BurnAmsterdam checks that the EIP-1559 burn is the base fee
+// times the gas the transactions paid for. From Amsterdam on, the header's
+// gasUsed is the larger of the execution and state gas dimensions (EIP-8037)
+// and no longer equals it.
+func TestSupplyEip1559BurnAmsterdam(t *testing.T) {
+	var (
+		config  = *params.MergedTestChainConfig
+		key1, _ = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		addr1   = crypto.PubkeyToAddress(key1.PublicKey)
+		alloc   = core.SystemContractAllocs()
+	)
+	config.AmsterdamTime = new(uint64)
+	alloc[addr1] = types.Account{Balance: big.NewInt(params.Ether)}
+	gspec := &core.Genesis{Config: &config, Alloc: alloc, Difficulty: common.Big0, BaseFee: big.NewInt(params.InitialBaseFee)}
+	signer := types.LatestSigner(gspec.Config)
+
+	// A transfer to a new account, which is mostly state gas.
+	to := common.HexToAddress("0x000000000000000000000000000000000000aaaa")
+	out, chain, err := testSupplyTracer(t, gspec, func(b *core.BlockGen) {
+		b.SetPoS()
+		b.AddTx(types.MustSignNewTx(key1, signer, &types.DynamicFeeTx{
+			ChainID:   gspec.Config.ChainID,
+			Nonce:     0,
+			To:        &to,
+			Value:     big.NewInt(1),
+			Gas:       300_000,
+			GasFeeCap: big.NewInt(5 * params.GWei),
+			GasTipCap: big.NewInt(2),
+		}))
+	}, 1)
+	if err != nil {
+		t.Fatalf("failed to test supply tracer: %v", err)
+	}
+	head := chain.CurrentBlock()
+	receipts := chain.GetReceiptsByHash(head.Hash())
+	if head.GasUsed == receipts[0].GasUsed {
+		t.Fatalf("header gasUsed equals the receipt's gas used (%d), the test does not cover Amsterdam accounting", head.GasUsed)
+	}
+	expected := supplyInfo{
+		Burn: &supplyInfoBurn{
+			EIP1559: (*hexutil.Big)(new(big.Int).Mul(new(big.Int).SetUint64(receipts[0].GasUsed), head.BaseFee)),
+		},
+		Number:     1,
+		Hash:       head.Hash(),
+		ParentHash: head.ParentHash,
+	}
+	compareAsJSON(t, expected, out[expected.Number])
+}
+
 func TestSupplyWithdrawals(t *testing.T) {
 	var (
 		config = *params.MergedTestChainConfig
