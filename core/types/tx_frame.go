@@ -18,6 +18,7 @@ package types
 
 import (
 	"bytes"
+	"crypto/sha3"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -220,11 +221,18 @@ type elidedProofData struct {
 	Length uint64
 }
 
-// sigHash returns the canonical signature hash of the frame transaction.
-// The proof of every PROOF frame is elided and replaced by its byte length,
-// so a proof over the hash can commit to its own size without containing
-// itself.
+// sigHash returns the canonical signature hash of the frame transaction, the
+// first 32 bytes of its 40-byte signature hash.
 func (tx *FrameTx) sigHash(chainID *big.Int) common.Hash {
+	h := tx.sigHash40(chainID)
+	return common.Hash(h[:common.HashLength])
+}
+
+// sigHash40 returns the 40-byte signature hash of the frame transaction, the
+// SHAKE256 hash of its encoding with the proof of every PROOF frame elided and
+// replaced by its byte length, so a proof over the hash can commit to its own
+// size without containing itself.
+func (tx *FrameTx) sigHash40(chainID *big.Int) (h [40]byte) {
 	if chainID == nil {
 		chainID = tx.chainID()
 	}
@@ -244,18 +252,19 @@ func (tx *FrameTx) sigHash(chainID *big.Int) common.Hash {
 			frames[i].Data = elidedProofData{Claim: claim, Length: uint64(len(proof))}
 		}
 	}
-	return prefixedRlpHash(
-		FrameTxType,
-		[]any{
-			chainID,
-			tx.NonceKeys,
-			tx.Nonce,
-			tx.Sender,
-			frames,
-			tx.Fees,
-			tx.BlobVersionedHashes,
-		},
-	)
+	shake := sha3.NewSHAKE256()
+	shake.Write([]byte{FrameTxType})
+	rlp.Encode(shake, []any{
+		chainID,
+		tx.NonceKeys,
+		tx.Nonce,
+		tx.Sender,
+		frames,
+		tx.Fees,
+		tx.BlobVersionedHashes,
+	})
+	shake.Read(h[:])
+	return h
 }
 
 // hash computes the identifying hash. Unlike sigHash, it commits to the
