@@ -158,6 +158,7 @@ func (bc *testBlockChain) CurrentBlock() *types.Header {
 		GasLimit:      gasLimit,
 		BaseFee:       baseFee,
 		ExcessBlobGas: &excessBlobGas,
+		BlobGasUsed:   new(uint64),
 		Difficulty:    common.Big0,
 	}
 }
@@ -2622,4 +2623,99 @@ func TestGetRLPCache(t *testing.T) {
 	if got := pool.GetRLP(tx1.Hash(), 71); got != nil {
 		t.Fatalf("expected nil after the tx left the pool, got %d bytes", len(got))
 	}
+}
+
+// Tests that a blob transaction is announced once its fee caps reach both fees
+// of the next block, built on the head or on the head's parent, and its
+// account's earlier transactions are announced, and that a head lowering those
+// fees releases it.
+func TestAnnounceLowestFees(t *testing.T) {
+	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+
+	keys := make([]*ecdsa.PrivateKey, 5)
+	for i := range keys {
+		keys[i], _ = crypto.GenerateKey()
+		statedb.AddBalance(crypto.PubkeyToAddress(keys[i].PublicKey), uint256.NewInt(params.Ether), tracing.BalanceChangeUnspecified)
+	}
+	statedb.Commit(params.Rules{IsEIP158: true}, 0)
+
+	chain := &testBlockChain{
+		config:  params.MainnetChainConfig,
+		basefee: uint256.NewInt(1000),
+		blobfee: uint256.NewInt(1000),
+		statedb: statedb,
+	}
+	// A full head without blobs: the next block pays a higher base fee on the
+	// head than on its parent, and a lower blob fee
+	head := chain.CurrentBlock()
+	head.GasUsed = head.GasLimit
+
+	pool := New(Config{Datadir: t.TempDir()}, chain, nil)
+	if err := pool.Init(1, head, newReserver()); err != nil {
+		t.Fatalf("failed to create blob pool: %v", err)
+	}
+	defer pool.Close()
+
+	events := make(chan core.NewTxsEvent, 16)
+	sub := pool.SubscribeTransactions(events, false)
+	defer sub.Unsubscribe()
+
+	var (
+		baseOnHead   = eip1559.CalcBaseFee(chain.config, head).Uint64()
+		blobOnHead   = eip4844.CalcNextBlobFee(chain.config, head).Uint64()
+		baseOnParent = head.BaseFee.Uint64()
+		blobOnParent = eip4844.CalcBlobFee(chain.config, head).Uint64()
+	)
+	if baseOnHead <= baseOnParent || blobOnHead >= blobOnParent {
+		t.Fatalf("next block's fees %d and %d on the head, not one higher and one lower than %d and %d on its parent", baseOnHead, blobOnHead, baseOnParent, blobOnParent)
+	}
+	txs := []*types.Transaction{
+		makeTx(0, 1, baseOnHead, blobOnHead, keys[0]),       // Fits the next block on the head
+		makeTx(0, 1, baseOnParent, blobOnParent, keys[1]),   // Fits it on the head's parent
+		makeTx(0, 1, baseOnParent, blobOnHead, keys[2]),     // Each fee cap fits one of them, the pair neither
+		makeTx(0, 1, baseOnHead, blobOnHead-1, keys[3]),     // Fits neither
+		makeTx(0, 1, baseOnParent-1, blobOnParent, keys[4]), // Fits neither, and holding back
+		makeTx(1, 1, baseOnHead, blobOnParent, keys[4]),     // the next one
+	}
+	for i, err := range pool.Add(txs, true) {
+		if err != nil {
+			t.Fatalf("tx %d: failed to add: %v", i, err)
+		}
+	}
+	announced := make(map[common.Hash]bool)
+	check := func(when string, want []bool) {
+		t.Helper()
+		for len(events) > 0 {
+			for _, tx := range (<-events).Txs {
+				announced[tx.Hash()] = true
+			}
+		}
+		for i, tx := range txs {
+			from, _ := types.Sender(pool.signer, tx)
+			if meta := pool.index[from][tx.Nonce()]; meta.announced != want[i] {
+				t.Errorf("%s, tx %d: announced mismatch: have %v, want %v", when, i, meta.announced, want[i])
+			}
+			if announced[tx.Hash()] != want[i] {
+				t.Errorf("%s, tx %d: announcement event mismatch: have %v, want %v", when, i, announced[tx.Hash()], want[i])
+			}
+		}
+		verifyPoolInternals(t, pool)
+	}
+	check("at the first head", []bool{true, true, false, false, false, false})
+
+	// The next block, empty, lowers both fees on it and releases the rest
+	excess := eip4844.CalcExcessBlobGas(chain.config, head, head.Time)
+	next := &types.Header{
+		Number:        new(big.Int).Add(head.Number, common.Big1),
+		Time:          head.Time + 12,
+		GasLimit:      head.GasLimit,
+		BaseFee:       new(big.Int).SetUint64(baseOnHead),
+		ExcessBlobGas: &excess,
+		BlobGasUsed:   new(uint64),
+		Difficulty:    common.Big0,
+	}
+	chain.blocks = map[uint64]*types.Block{next.Number.Uint64(): types.NewBlockWithHeader(next)}
+	pool.Reset(head, next)
+
+	check("at the next head", []bool{true, true, true, true, true, true})
 }

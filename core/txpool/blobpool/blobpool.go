@@ -111,15 +111,14 @@ const (
 	// This is a safety limit to avoid DoS vectors.
 	maxGapped = 128
 
-	// notifyThreshold is the eviction priority threshold above which a transaction
-	// is considered close enough to being includable to be announced to peers.
-	// Setting this to zero will disable announcements for anything not immediately
-	// includable. Setting it to -1 allows transactions that are close to being
-	// includable, maybe already in the next block if fees go down, to be announced.
-
-	// Note, this threshold is in the abstract eviction priority space, so its
-	// meaning depends on the current basefee/blobfee and the transaction's fees.
-	announceThreshold = -1
+	// announceHeadstart is the number of blocks after the next one whose lowest
+	// fees a transaction's fee caps must reach for it to be announced, the next
+	// block being built on the head or on the head's parent. At 0, fee caps the
+	// next block can include are announced, and nothing less. At 1, a transaction
+	// held back for its fee caps at one head and released at the head's child is
+	// announced at least a block before a block can include it, while the blob
+	// fee rules stay the same.
+	announceHeadstart = 0
 )
 
 var errLegacyTx = errors.New("legacy transaction format")
@@ -444,10 +443,11 @@ func (p *BlobPool) updateBlocked(addr common.Address) {
 //   - It is not the role of the blobpool to serve as a storage for limit orders
 //     below market: blob transactions with fee caps way below base fee or blob fee.
 //     Therefore, the propagation of blob transactions that are far from being
-//     includable is suppressed. The pool will only announce blob transactions that
-//     are close to being includable (based on the current fees and the transaction's
-//     fee caps), and will delay the announcement of blob transactions that are far
-//     from being includable until base fee and/or blob fee is reduced.
+//     includable is suppressed. The pool will only announce a blob transaction once
+//     its fee caps reach the lowest fees that a block can have announceHeadstart
+//     blocks after the next one (with the next block built on the head, or on its
+//     parent if it reorgs the head out), and will delay the announcement of the
+//     others until base fee and/or blob fee is reduced.
 //
 //   - Local txs are meaningless. Mining pools historically used local transactions
 //     for payouts or for backdoor deals. With 1559 in place, the basefee usually
@@ -616,6 +616,8 @@ type BlobPool struct {
 	spent  map[common.Address]*uint256.Int  // Expenditure tracking for individual accounts
 	evict  *evictHeap                       // Heap of cheapest accounts for eviction when full
 
+	reach [2]struct{ baseFee, blobFee *uint256.Int } // Lowest fees announced transactions reach, one pair of them
+
 	discoverFeed event.Feed // Event feed to send out new tx events on pool discovery (reorg excluded)
 	insertFeed   event.Feed // Event feed to send out new tx events on pool inclusion (reorg included)
 
@@ -756,6 +758,7 @@ func (p *BlobPool) Init(gasTip uint64, head *types.Header, reserver txpool.Reser
 		blobfee = uint256.MustFromBig(eip4844.CalcBlobFee(p.chain.Config(), head))
 	}
 	p.evict = newPriceHeap(basefee, blobfee, p.index, p.blockedAccount)
+	p.setReach(head)
 
 	// Guess what was announced. This is needed because we don't want to
 	// participate in the diffusion of transactions where inclusion is blocked by
@@ -1316,6 +1319,7 @@ func (p *BlobPool) Reset(oldHead, newHead *types.Header) {
 		blobfee = uint256.MustFromBig(eip4844.CalcBlobFee(p.chain.Config(), newHead))
 	}
 	p.evict.reinit(basefee, blobfee, false)
+	p.setReach(newHead)
 
 	// Recheck buffered senders and promote transactions whose gaps are filled.
 	for from := range p.gapped {
@@ -2693,10 +2697,32 @@ func (p *BlobPool) evictGapped() {
 	gappedGauge.Update(int64(len(p.gappedSource)))
 }
 
-// isAnnouncable checks whether a transaction is announcable based on its
-// fee parameters and announceThreshold.
+// setReach sets the lowest fees that a block can have announceHeadstart blocks
+// after the next one, a pair with the next block built on the head and one with
+// it built on the head's parent. A transaction's fee caps must reach both fees
+// of a pair for it to be announced.
+func (p *BlobPool) setReach(head *types.Header) {
+	for i, fees := range txpool.LowestFees(p.chain.Config(), head, announceHeadstart) {
+		p.reach[i].baseFee, p.reach[i].blobFee = new(uint256.Int), new(uint256.Int)
+		if fees.BaseFee != nil {
+			p.reach[i].baseFee.SetFromBig(fees.BaseFee)
+		}
+		if fees.BlobFee != nil {
+			p.reach[i].blobFee.SetFromBig(fees.BlobFee)
+		}
+	}
+}
+
+// isAnnouncable reports whether a transaction's fee caps reach both lowest fees
+// that a block can have announceHeadstart blocks after the next one, with the
+// next block built on the head or on the head's parent.
 func (p *BlobPool) isAnnouncable(meta *blobTxMeta) bool {
-	return evictionPriority(p.evict.basefeeJumps, meta.basefeeJumps, p.evict.blobfeeJumps, meta.blobfeeJumps) >= announceThreshold
+	for _, fees := range p.reach {
+		if meta.execFeeCap.Cmp(fees.baseFee) >= 0 && meta.blobFeeCap.Cmp(fees.blobFee) >= 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // Stats retrieves the current pool stats, namely the number of pending and the
