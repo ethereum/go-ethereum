@@ -631,8 +631,9 @@ func (api *BlockChainAPI) GetStorageAt(ctx context.Context, address common.Addre
 
 // GetStorageValues returns multiple storage slot values for multiple accounts
 // at the given block. When the block parameter is omitted, it defaults to the
-// latest block.
-func (api *BlockChainAPI) GetStorageValues(ctx context.Context, requests map[common.Address][]common.Hash, blockNrOrHash *rpc.BlockNumberOrHash) (map[common.Address][]hexutil.Bytes, error) {
+// latest block. Storage keys are parsed like the key of eth_getStorageAt, so
+// they may have fewer than 32 bytes.
+func (api *BlockChainAPI) GetStorageValues(ctx context.Context, requests map[common.Address][]string, blockNrOrHash *rpc.BlockNumberOrHash) (map[common.Address][]hexutil.Bytes, error) {
 	// Count total slots requested.
 	var totalSlots int
 	for _, keys := range requests {
@@ -644,14 +645,26 @@ func (api *BlockChainAPI) GetStorageValues(ctx context.Context, requests map[com
 	if totalSlots == 0 {
 		return nil, &invalidParamsError{message: "empty request"}
 	}
+	slots := make(map[common.Address][]common.Hash, len(requests))
+	for addr, hexKeys := range requests {
+		keys := make([]common.Hash, len(hexKeys))
+		for i, hexKey := range hexKeys {
+			key, _, err := decodeStorageKey(hexKey)
+			if err != nil {
+				return nil, &invalidParamsError{fmt.Sprintf("%v: %q", err, hexKey)}
+			}
+			keys[i] = key
+		}
+		slots[addr] = keys
+	}
 
 	state, _, err := api.b.StateAndHeaderByNumberOrHash(ctx, blockNrOrHashOrLatest(blockNrOrHash))
 	if state == nil || err != nil {
 		return nil, err
 	}
 
-	result := make(map[common.Address][]hexutil.Bytes, len(requests))
-	for addr, keys := range requests {
+	result := make(map[common.Address][]hexutil.Bytes, len(slots))
+	for addr, keys := range slots {
 		vals := make([]hexutil.Bytes, len(keys))
 		for i, key := range keys {
 			v := state.GetState(addr, key)
