@@ -194,6 +194,10 @@ func (c *Client) sendHTTP(ctx context.Context, op *requestOp, msg *jsonrpcMessag
 	}
 	defer cleanlyCloseBody(respBody)
 
+	if msg.isNotification() {
+		return nil
+	}
+
 	var resp jsonrpcMessage
 	batch := [1]*jsonrpcMessage{&resp}
 	if err := json.NewDecoder(respBody).Decode(&resp); err != nil {
