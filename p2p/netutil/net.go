@@ -206,6 +206,8 @@ func CheckRelayAddr(sender, addr netip.Addr) error {
 	if !addr.IsValid() {
 		return errInvalid
 	}
+	sender = sender.Unmap()
+	addr = addr.Unmap()
 	if addr.IsUnspecified() {
 		return errUnspecified
 	}
