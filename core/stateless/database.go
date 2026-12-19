@@ -17,11 +17,16 @@
 package stateless
 
 import (
+	"errors"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb"
 )
+
+// errNotFound is returned for a trie node the witness does not hold.
+var errNotFound = errors.New("not found")
 
 // MakeHashDB imports tries, codes and block hashes from a witness into a new
 // hash-based memory db. We could eventually rewrite this into a pathdb, but
@@ -35,13 +40,16 @@ import (
 // Acceleration structures built would need to explicitly validate the witness.
 func (w *Witness) MakeHashDB() ethdb.Database {
 	var (
-		memdb  = rawdb.NewMemoryDatabase()
+		db = &hashDB{
+			Database: rawdb.NewMemoryDatabase(),
+			nodes:    make(map[common.Hash][]byte, len(w.State)),
+		}
 		hasher = crypto.NewKeccakState()
 		hash   = make([]byte, 32)
 	)
 	// Inject all the "block hashes" (i.e. headers) into the ephemeral database
 	for _, header := range w.Headers {
-		rawdb.WriteHeader(memdb, header)
+		rawdb.WriteHeader(db, header)
 	}
 	// Inject all the bytecodes into the ephemeral database
 	for code := range w.Codes {
@@ -51,7 +59,7 @@ func (w *Witness) MakeHashDB() ethdb.Database {
 		hasher.Write(blob)
 		hasher.Read(hash)
 
-		rawdb.WriteCode(memdb, common.BytesToHash(hash), blob)
+		rawdb.WriteCode(db, common.BytesToHash(hash), blob)
 	}
 	// Inject all the MPT trie nodes into the ephemeral database
 	for node := range w.State {
@@ -61,7 +69,52 @@ func (w *Witness) MakeHashDB() ethdb.Database {
 		hasher.Write(blob)
 		hasher.Read(hash)
 
-		rawdb.WriteLegacyTrieNode(memdb, common.BytesToHash(hash), blob)
+		db.nodes[common.BytesToHash(hash)] = blob
 	}
-	return memdb
+	return db
+}
+
+// hashDB is the database behind a stateless execution. The trie nodes, which
+// the execution reads by hash many times over, live in a map keyed by hash
+// and are handed out without copying (the witness is immutable, and the trie
+// never writes to a node blob); everything else (headers, code) lives in the
+// memory database it embeds. A trie-node key is a bare 32-byte hash, which
+// no other key is.
+type hashDB struct {
+	ethdb.Database
+	nodes map[common.Hash][]byte
+}
+
+func (db *hashDB) Has(key []byte) (bool, error) {
+	if len(key) == common.HashLength {
+		_, ok := db.nodes[common.Hash(key)]
+		return ok, nil
+	}
+	return db.Database.Has(key)
+}
+
+func (db *hashDB) Get(key []byte) ([]byte, error) {
+	if len(key) == common.HashLength {
+		if blob, ok := db.nodes[common.Hash(key)]; ok {
+			return blob, nil
+		}
+		return nil, errNotFound
+	}
+	return db.Database.Get(key)
+}
+
+func (db *hashDB) Put(key []byte, value []byte) error {
+	if len(key) == common.HashLength {
+		db.nodes[common.Hash(key)] = common.CopyBytes(value)
+		return nil
+	}
+	return db.Database.Put(key, value)
+}
+
+func (db *hashDB) Delete(key []byte) error {
+	if len(key) == common.HashLength {
+		delete(db.nodes, common.Hash(key))
+		return nil
+	}
+	return db.Database.Delete(key)
 }
