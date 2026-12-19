@@ -17,12 +17,16 @@
 package vm
 
 import (
+	"bytes"
 	"math/big"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/params"
+	"github.com/holiman/uint256"
 )
 
 func frameChargeKey(i int) FrameChargeKey {
@@ -117,5 +121,66 @@ func TestFrameContextCallAllocs(t *testing.T) {
 	}
 	if none, many := measure(0), measure(4096); many > none {
 		t.Fatalf("a call allocates %v times with 4096 charge owners, %v with none", many, none)
+	}
+}
+
+// TestHasClaim checks that HASCLAIM compares the claim in memory with the
+// transaction's resolved claims, and expands memory only for a length a claim
+// can have.
+func TestHasClaim(t *testing.T) {
+	var (
+		caller   = common.BytesToAddress([]byte("caller"))
+		contract = common.BytesToAddress([]byte("contract"))
+		signer   = common.BytesToAddress([]byte("signer"))
+		claim    = types.Secp256k1Claim(signer, common.Hash{1})
+		verifier = common.LeftPadBytes(params.Secp256k1VerifierAddress[:], 32)
+	)
+	// Copy the input to memory, run HASCLAIM(verifier, offset, length) and
+	// return its result and the memory size it leaves.
+	code := func(verifier []byte, offset, length uint64) []byte {
+		code := []byte{byte(CALLDATASIZE), byte(PUSH0), byte(PUSH0), byte(CALLDATACOPY)}
+		code = append(code, byte(PUSH32))
+		code = append(code, new(uint256.Int).SetUint64(length).PaddedBytes(32)...)
+		code = append(code, byte(PUSH8))
+		code = append(code, new(uint256.Int).SetUint64(offset).PaddedBytes(8)...)
+		code = append(code, byte(PUSH32))
+		code = append(code, verifier...)
+		return append(code, byte(HASCLAIM), byte(MSIZE), byte(PUSH1), 32, byte(MSTORE), byte(PUSH0), byte(MSTORE), byte(PUSH1), 64, byte(PUSH0), byte(RETURN))
+	}
+	otherVerifier := common.LeftPadBytes([]byte{0x81, 0xa3}, 32)
+	dirtyVerifier := append([]byte{1}, verifier[1:]...)
+	changed := append(bytes.Clone(claim[:65]), claim[65]^1)
+	for _, test := range []struct {
+		name     string
+		input    []byte
+		code     []byte
+		found    bool
+		memBytes uint64
+	}{
+		{"match", claim, code(verifier, 0, 66), true, 96},
+		{"other verifier", claim, code(otherVerifier, 0, 66), false, 96},
+		{"verifier upper bytes set", claim, code(dirtyVerifier, 0, 66), false, 96},
+		{"other msg", changed, code(verifier, 0, 66), false, 96},
+		{"length 65", nil, code(verifier, 0, 65), false, 0},
+		{"length 131", nil, code(verifier, 0, 131), false, 0},
+		{"miss expands memory", nil, code(verifier, 100, 66), false, 192},
+	} {
+		statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		statedb.SetCode(contract, test.code, tracing.CodeChangeUnspecified)
+		cfg := amsterdam8037Config()
+		cfg.BogotaTime = new(uint64)
+		evm := NewEVM(amsterdam8037EVM(statedb).Context, statedb, cfg, Config{})
+		evm.TxContext.FrameContext = &FrameContext{
+			Frames: []types.Frame{{Mode: types.ModeVerify}},
+			Claims: map[types.Claim]struct{}{{Verifier: params.Secp256k1VerifierAddress, Claim: string(claim)}: {}},
+		}
+		ret, _, err := evm.Call(caller, contract, test.input, NewGasBudget(100_000, 0), new(uint256.Int))
+		if err != nil {
+			t.Fatalf("%s: %v", test.name, err)
+		}
+		found := new(uint256.Int).SetBytes(ret[:32]).Uint64() == 1
+		if memBytes := new(uint256.Int).SetBytes(ret[32:]).Uint64(); found != test.found || memBytes != test.memBytes {
+			t.Errorf("%s: found %v with %d bytes of memory, want %v with %d", test.name, found, memBytes, test.found, test.memBytes)
+		}
 	}
 }

@@ -519,7 +519,9 @@ func enable8141(jt *JumpTable) {
 	jt[HASCLAIM] = &operation{
 		execute:     opHasClaim,
 		constantGas: GasFastestStep,
+		dynamicGas:  gasHasClaim,
 		minStack:    minStack(3, 1),
 		maxStack:    maxStack(3, 1),
+		memorySize:  memoryHasClaim,
 	}
 }

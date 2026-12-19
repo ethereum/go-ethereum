@@ -104,7 +104,7 @@ func TestClassifyPrefixBudgets(t *testing.T) {
 			// The execution budget includes both the proof and expiry.
 			expiryGas := min(tc.execution, 100)
 			frames := []types.Frame{
-				{Mode: types.ModeProof, Target: &params.Secp256k1VerifierAddress, Data: make([]byte, params.FrameTxClaimLength+65), GasLimits: types.Limits{Execution: proofGas}},
+				{Mode: types.ModeProof, Target: &params.Secp256k1VerifierAddress, Data: append(types.Secp256k1Claim(common.Address{0x1}, common.Hash{}), make([]byte, 65)...), GasLimits: types.Limits{Execution: proofGas}},
 				{Mode: types.ModeVerify, Target: &params.FrameTxExpiryVerifier, Data: make([]byte, 8), GasLimits: types.Limits{Execution: expiryGas}},
 				{Mode: types.ModeVerify, Flags: 3, GasLimits: types.Limits{Execution: tc.execution - expiryGas, State: tc.state}},
 			}

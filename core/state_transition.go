@@ -294,7 +294,7 @@ type Message struct {
 	// per-gas view. TxHash, the hash of the transaction of any type, keys
 	// the logs the frame loop splits per frame.
 	Frames       []types.Frame
-	FrameSigHash common.Hash
+	FrameSigHash [40]byte
 	FrameMaxFee  *uint256.Int
 	TxHash       common.Hash
 
@@ -399,7 +399,7 @@ func TransactionToMessage(tx *types.Transaction, s types.Signer, baseFee *big.In
 			return nil, err
 		}
 		msg.Frames = tx.Frames()
-		msg.FrameSigHash = s.Hash(tx)
+		msg.FrameSigHash = tx.FrameSigHash40()
 		msg.FrameMaxFee = tx.FrameMaxFee()
 	}
 	// If baseFee provided, set gasPrice to effectiveGasPrice.

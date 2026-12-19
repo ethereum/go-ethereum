@@ -79,8 +79,8 @@ func (p *FramePool) verifyProtocolClaims(tx *types.Transaction, head *types.Head
 	if prefix.ProofFrames == 0 {
 		return nil
 	}
-	rules := p.chain.Config().Rules(head.Number, head.Difficulty.Sign() == 0, head.Time)
-	sender, sigHash := *tx.FrameSender(), p.signer.Hash(tx)
+	rules := p.chain.Config().Rules(head.Number, head.Difficulty == nil || head.Difficulty.Sign() == 0, head.Time)
+	sender, sigHash := *tx.FrameSender(), tx.FrameSigHash40()
 	proofs := tx.Frames()[:prefix.ProofFrames]
 	for i := range proofs {
 		frame := &proofs[i]

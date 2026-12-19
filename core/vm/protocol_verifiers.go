@@ -28,9 +28,10 @@ import (
 )
 
 // ProtocolVerifier is an EIP-8141 protocol verifier: a reserved claim-only
-// address, not a precompile. A proof frame evaluates it natively on the input
-// key || msg || proof, and its claim holds if Verify accepts the input and the
-// frame's remaining gas covers Gas. Any message call to the address halts.
+// address, not a precompile. A proof frame evaluates it natively on its
+// resolved claim and proof, k || m || key || msg || proof, and its claim holds
+// if Verify accepts the input and the frame's remaining gas covers Gas. Any
+// message call to the address halts.
 type ProtocolVerifier struct {
 	Gas    uint64
 	Verify func(input []byte) bool
@@ -71,37 +72,34 @@ func (claimOnly) Run(input []byte) ([]byte, error) { return nil, errCallToProtoc
 func (claimOnly) Name() string                     { return "PROTOCOL_VERIFIER" }
 
 // secp256k1Verifier implements the SECP256K1_VERIFIER protocol verifier: it
-// reports whether proof, v || r || s with low s, is a secp256k1 signature of msg
-// by the address key.
+// reports whether proof, v || r || s with low s, is a secp256k1 signature of
+// the 32-byte msg by the address key, left-padded to 32 bytes.
 func secp256k1Verifier(input []byte) bool {
-	if len(input) != params.FrameTxClaimLength+65 {
+	if len(input) != 2+2*common.HashLength+65 || input[0] != common.HashLength || input[1] != common.HashLength {
 		return false
 	}
-	v, r, s := input[64], new(big.Int).SetBytes(input[65:97]), new(big.Int).SetBytes(input[97:129])
+	key, msg, proof := input[2:34], input[34:66], input[66:]
+	v, r, s := proof[0], new(big.Int).SetBytes(proof[1:33]), new(big.Int).SetBytes(proof[33:65])
 	if !crypto.ValidateSignatureValues(v, r, s, true) {
 		return false
 	}
-	sig := append(bytes.Clone(input[65:129]), v)
-	pub, err := crypto.Ecrecover(input[32:64], sig)
+	sig := append(bytes.Clone(proof[1:65]), v)
+	pub, err := crypto.Ecrecover(msg, sig)
 	if err != nil {
 		return false
 	}
-	return bytes.Equal(input[:32], common.LeftPadBytes(crypto.Keccak256(pub[1:])[12:], 32))
+	return bytes.Equal(key, common.LeftPadBytes(crypto.Keccak256(pub[1:])[12:], 32))
 }
 
 // leanSphincsVerifier implements the LEANSPHINCS_VERIFIER protocol verifier: it
-// reports whether proof, pk || signature, is a leanSPHINCS signature of msg
-// followed by four zero bytes under the public key pk whose hash, keccak256(pk),
-// is key.
+// reports whether proof is a leanSPHINCS signature of the 32-byte msg followed
+// by four zero bytes under the public key key, PK.seed || PK.root.
 func leanSphincsVerifier(input []byte) bool {
-	if len(input) != params.FrameTxClaimLength+params.LeanSphincsPublicKeyLength+params.LeanSphincsSignatureLength {
-		return false
-	}
-	pk := input[64 : 64+params.LeanSphincsPublicKeyLength]
-	if !bytes.Equal(input[:32], crypto.Keccak256(pk)) {
+	const claimLength = 2 + params.LeanSphincsPublicKeyLength + common.HashLength
+	if len(input) != claimLength+params.LeanSphincsSignatureLength || input[0] != params.LeanSphincsPublicKeyLength || input[1] != common.HashLength {
 		return false
 	}
 	var msg [leansphincs.MessageSize]byte
-	copy(msg[:], input[32:64])
-	return leansphincs.Verify(pk, msg[:], input[64+params.LeanSphincsPublicKeyLength:])
+	copy(msg[:], input[2+params.LeanSphincsPublicKeyLength:claimLength])
+	return leansphincs.Verify(input[2:2+params.LeanSphincsPublicKeyLength], msg[:], input[claimLength:])
 }

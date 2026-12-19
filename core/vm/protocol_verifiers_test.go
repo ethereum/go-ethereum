@@ -77,7 +77,7 @@ func TestLeanSphincsVerifier(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := v.Verify(bytes.Join([][]byte{crypto.Keccak256(pk), msg, pk, sig}, nil)); got != want {
+		if got := v.Verify(bytes.Join([][]byte{{36, 32}, pk, msg, sig}, nil)); got != want {
 			t.Errorf("message padded with %d: got %v, want %v", pad, got, want)
 		}
 	}
@@ -89,7 +89,7 @@ func TestSecp256k1Verifier(t *testing.T) {
 	sig, _ := crypto.Sign(msg, key) // r || s || v, with low s
 	signer := common.LeftPadBytes(crypto.PubkeyToAddress(key.PublicKey).Bytes(), 32)
 	input := func(key []byte, v byte, rs []byte) []byte {
-		return bytes.Join([][]byte{key, msg, {v}, rs}, nil)
+		return bytes.Join([][]byte{{32, 32}, key, msg, {v}, rs}, nil)
 	}
 	highS := new(big.Int).Sub(crypto.S256().Params().N, new(big.Int).SetBytes(sig[32:64]))
 	verify := protocolVerifiersBogota[params.Secp256k1VerifierAddress].Verify
@@ -104,6 +104,7 @@ func TestSecp256k1Verifier(t *testing.T) {
 		{"no curve point at r", input(signer, 0, []byte{31: 5, 63: 1}), false},
 		{"other signer", input(make([]byte, 32), sig[64], sig[:64]), false},
 		{"one byte long", append(input(signer, sig[64], sig[:64]), 0), false},
+		{"key length 36", append([]byte{36, 32}, input(signer, sig[64], sig[:64])[2:]...), false},
 	} {
 		if got := verify(test.input); got != test.want {
 			t.Errorf("%s: got %v, want %v", test.name, got, test.want)

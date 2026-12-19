@@ -128,11 +128,8 @@ func (tx *FrameTx) ValidateStatic() error {
 			if frame.GasLimits.State != 0 {
 				return fmt.Errorf("%w: proof frame with state gas", ErrFrameTxInvalidFormat)
 			}
-			if len(frame.Data) < params.FrameTxClaimLength {
-				return fmt.Errorf("%w: proof frame data must hold a claim", ErrFrameTxInvalidFormat)
-			}
-			if common.Hash(frame.Data[:common.HashLength]) == (common.Hash{}) {
-				return fmt.Errorf("%w: proof frame key cannot be zero", ErrFrameTxInvalidFormat)
+			if _, err := claimLength(frame.Data); err != nil {
+				return fmt.Errorf("%w: %v", ErrFrameTxInvalidFormat, err)
 			}
 		}
 		// The two budgets together must fit the encoding limit.
@@ -504,65 +501,96 @@ type Limits struct {
 	State     uint64
 }
 
-// Claim records a verifier's attestation that key authorizes msg.
-// For signatures, key identifies the signer and msg is the signed digest.
+// Claim records a verifier's attestation that key authorizes msg. Claim holds
+// the resolved claim, k || m || key || msg, as compared by HASCLAIM.
 type Claim struct {
-	Verifier common.Hash
-	Key      common.Hash
-	Msg      common.Hash
+	Verifier common.Address
+	Claim    string
 }
 
-// AddressClaimKey returns the 32-byte claim key or verifier naming the
-// 20-byte address, left-padded.
-func AddressClaimKey(addr common.Address) common.Hash {
-	return common.BytesToHash(addr[:])
+// Secp256k1Claim returns the claim that signer signed msg, as proven to the
+// SECP256K1_VERIFIER: the address left-padded to a 32-byte key.
+func Secp256k1Claim(signer common.Address, msg common.Hash) []byte {
+	claim := []byte{common.HashLength, common.HashLength}
+	claim = append(claim, common.LeftPadBytes(signer[:], common.HashLength)...)
+	return append(claim, msg[:]...)
+}
+
+// claimLength returns the length of the claim, k || m || key || msg, leading
+// a PROOF frame's data, after checking its key and message lengths and that
+// its key is not zero.
+func claimLength(data []byte) (int, error) {
+	if len(data) < 2 {
+		return 0, errors.New("proof frame data must hold a claim")
+	}
+	k, m := int(data[0]), int(data[1])
+	if k < params.FrameTxClaimFieldMin || k > params.FrameTxClaimFieldMax || m < params.FrameTxClaimFieldMin || m > params.FrameTxClaimFieldMax {
+		return 0, errors.New("claim key or message length out of range")
+	}
+	if len(data) < 2+k+m {
+		return 0, errors.New("proof frame data must hold a claim")
+	}
+	if isZeroBytes(data[2 : 2+k]) {
+		return 0, errors.New("proof frame key cannot be zero")
+	}
+	return 2 + k + m, nil
+}
+
+func isZeroBytes(b []byte) bool {
+	return bytes.Count(b, []byte{0}) == len(b)
 }
 
 // splitProofData splits a PROOF frame's data into its claim and proof. Data
-// too short to hold a claim is statically invalid; the hashes of such a
-// transaction are still defined, so the short data is taken as the claim.
+// without a valid claim is statically invalid; the hashes of such a
+// transaction are still defined, so the whole data is taken as the claim.
 func splitProofData(data []byte) (claim, proof []byte) {
-	if len(data) < params.FrameTxClaimLength {
+	n, err := claimLength(data)
+	if err != nil {
 		return data, nil
 	}
-	return data[:params.FrameTxClaimLength], data[params.FrameTxClaimLength:]
+	return data[:n], data[n:]
 }
 
-func (f *Frame) claimMessage() common.Hash {
-	return common.Hash(f.Data[common.HashLength:params.FrameTxClaimLength])
+// ResolveClaim returns the claim leading data, k || m || key || msg, with a
+// zero msg of 32 or 40 bytes replaced by the signature hash of that length.
+// Every other msg is literal.
+func ResolveClaim(data []byte, sigHash [40]byte) ([]byte, error) {
+	n, err := claimLength(data)
+	if err != nil {
+		return nil, err
+	}
+	start, m := 2+int(data[0]), int(data[1])
+	if (m == common.HashLength || m == len(sigHash)) && isZeroBytes(data[start:n]) {
+		return append(bytes.Clone(data[:start]), sigHash[:m]...), nil
+	}
+	return data[:n:n], nil
 }
 
-// VerifierInput returns the read-only input of a statically valid PROOF
-// frame, substituting the signature hash for a zero message.
-func (f *Frame) VerifierInput(sigHash common.Hash) []byte {
-	if f.claimMessage() != (common.Hash{}) || sigHash == (common.Hash{}) {
+// VerifierInput returns the input of a statically valid PROOF frame's
+// verifier: its resolved claim followed by its proof.
+func (f *Frame) VerifierInput(sigHash [40]byte) []byte {
+	claim, err := ResolveClaim(f.Data, sigHash)
+	if err != nil {
 		return f.Data
 	}
-	input := bytes.Clone(f.Data)
-	copy(input[common.HashLength:], sigHash[:])
-	return input
+	return append(claim, f.Data[len(claim):]...)
 }
 
 // FrameTxClaims returns the set of claims tested by HASCLAIM.
-func FrameTxClaims(frames []Frame, sender common.Address, sigHash common.Hash) map[Claim]struct{} {
+func FrameTxClaims(frames []Frame, sender common.Address, sigHash [40]byte) map[Claim]struct{} {
 	var claims map[Claim]struct{}
 	for i := range frames {
 		if frames[i].Mode != ModeProof {
 			break // Proof frames lead the frame list.
 		}
+		claim, err := ResolveClaim(frames[i].Data, sigHash)
+		if err != nil {
+			continue // statically invalid, so never executed
+		}
 		if claims == nil {
 			claims = make(map[Claim]struct{})
 		}
-		frame := &frames[i]
-		claim := Claim{
-			Verifier: AddressClaimKey(frame.ResolvedTarget(sender)),
-			Key:      common.Hash(frame.Data[:common.HashLength]),
-			Msg:      frame.claimMessage(),
-		}
-		if claim.Msg == (common.Hash{}) {
-			claim.Msg = sigHash
-		}
-		claims[claim] = struct{}{}
+		claims[Claim{Verifier: frames[i].ResolvedTarget(sender), Claim: string(claim)}] = struct{}{}
 	}
 	return claims
 }
