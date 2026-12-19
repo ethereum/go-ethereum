@@ -278,8 +278,6 @@ func opTxParam(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 		scope.Stack.get().Set(fc.MaxFee)
 	case 0x07:
 		scope.Stack.get().SetUint64(uint64(len(evm.TxContext.BlobHashes)))
-	case 0x08:
-		scope.Stack.get().SetBytes32(fc.SigHash[:common.HashLength])
 	case 0x09:
 		scope.Stack.get().SetUint64(uint64(len(fc.Frames)))
 	case 0x0a:
@@ -386,16 +384,20 @@ func opFrameParam(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 
 // opHasClaim implements the HASCLAIM instruction (EIP-8141), pushing 1 if the
 // transaction proves the claim k || m || key || msg in memory under verifier
-// and 0 otherwise. The claim is compared byte for byte with the resolved
-// claims, and a verifier with any of its upper 12 bytes set matches none.
+// and 0 otherwise. As in a proof frame, a zero msg of 32 or 40 bytes stands for
+// the signature hash of that length. A verifier with any of its upper 12 bytes
+// set matches no claim.
 func opHasClaim(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	fc := evm.TxContext.FrameContext
 	if fc == nil {
 		return nil, errNoFrameContext
 	}
 	verifier, offset, length := scope.Stack.pop3()
-	found := hasClaimLength(length) && verifier.BitLen() <= 160 &&
-		fc.HasClaim(common.Address(verifier.Bytes20()), scope.Memory.GetPtr(offset.Uint64(), length.Uint64()))
+	var found bool
+	if hasClaimLength(length) && verifier.BitLen() <= 160 {
+		claim, err := types.ResolveClaim(scope.Memory.GetPtr(offset.Uint64(), length.Uint64()), fc.SigHash)
+		found = err == nil && uint64(len(claim)) == length.Uint64() && fc.HasClaim(common.Address(verifier.Bytes20()), claim)
+	}
 	if found {
 		scope.Stack.get().SetOne()
 	} else {
