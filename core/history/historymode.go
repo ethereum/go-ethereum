@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/params"
@@ -159,47 +160,50 @@ func ChainHistoryNames() string {
 // staticPrunePoints contains the pre-defined history pruning cutoff blocks for
 // known networks, keyed by history mode and genesis hash. They point to the first
 // block after the respective fork. Any pruning should truncate *up to* but
-// excluding the given block.
-var staticPrunePoints = map[HistoryMode]map[common.Hash]*PrunePoint{
-	KeepPostMerge: {
-		params.MainnetGenesisHash: {
-			BlockNumber: 15537393,
-			BlockHash:   common.HexToHash("0x55b11b918355b1ef9c5db810302ebad0bf2544255b530cdce90674d5887bb286"),
+// excluding the given block. The table is built on first use: a process that
+// never prunes does not decode its hashes at package init.
+var staticPrunePoints = sync.OnceValue(func() map[HistoryMode]map[common.Hash]*PrunePoint {
+	return map[HistoryMode]map[common.Hash]*PrunePoint{
+		KeepPostMerge: {
+			params.MainnetGenesisHash: {
+				BlockNumber: 15537393,
+				BlockHash:   common.HexToHash("0x55b11b918355b1ef9c5db810302ebad0bf2544255b530cdce90674d5887bb286"),
+			},
+			params.SepoliaGenesisHash: {
+				BlockNumber: 1450409,
+				BlockHash:   common.HexToHash("0x229f6b18ca1552f1d5146deceb5387333f40dc6275aebee3f2c5c4ece07d02db"),
+			},
 		},
-		params.SepoliaGenesisHash: {
-			BlockNumber: 1450409,
-			BlockHash:   common.HexToHash("0x229f6b18ca1552f1d5146deceb5387333f40dc6275aebee3f2c5c4ece07d02db"),
+		KeepPostPrague: {
+			params.MainnetGenesisHash: {
+				BlockNumber: 22431084,
+				BlockHash:   common.HexToHash("0x50c8cab760b2948349c590461b166773c45d8f4858cccf5a43025ab2960152e8"),
+			},
+			params.SepoliaGenesisHash: {
+				BlockNumber: 7836331,
+				BlockHash:   common.HexToHash("0xe6571beb68bf24dbd8a6ba354518996920c55a3f8d8fdca423e391b8ad071f22"),
+			},
+			params.HoodiGenesisHash: {
+				BlockNumber: 60412,
+				BlockHash:   common.HexToHash("0x1562792812ef418eaafc8f1f093d84d9634971e9dd6b0771302eb5b9fd4d2c46"),
+			},
 		},
-	},
-	KeepPostPrague: {
-		params.MainnetGenesisHash: {
-			BlockNumber: 22431084,
-			BlockHash:   common.HexToHash("0x50c8cab760b2948349c590461b166773c45d8f4858cccf5a43025ab2960152e8"),
+		KeepPostOsaka: {
+			params.MainnetGenesisHash: {
+				BlockNumber: 23935694,
+				BlockHash:   common.HexToHash("0x8281db4990564caca17e620a70847c7b001ad70cd7bb5e64aa78adea16747677"),
+			},
+			params.SepoliaGenesisHash: {
+				BlockNumber: 9408577,
+				BlockHash:   common.HexToHash("0xae5366ffdd520588a2a1c01e179c127903eac47e781602368ff88308a5583208"),
+			},
+			params.HoodiGenesisHash: {
+				BlockNumber: 1507304,
+				BlockHash:   common.HexToHash("0xff88199acc4b4e29b6129b2fe691e4c84c1bfde3b75727eba2ec2dde89847d24"),
+			},
 		},
-		params.SepoliaGenesisHash: {
-			BlockNumber: 7836331,
-			BlockHash:   common.HexToHash("0xe6571beb68bf24dbd8a6ba354518996920c55a3f8d8fdca423e391b8ad071f22"),
-		},
-		params.HoodiGenesisHash: {
-			BlockNumber: 60412,
-			BlockHash:   common.HexToHash("0x1562792812ef418eaafc8f1f093d84d9634971e9dd6b0771302eb5b9fd4d2c46"),
-		},
-	},
-	KeepPostOsaka: {
-		params.MainnetGenesisHash: {
-			BlockNumber: 23935694,
-			BlockHash:   common.HexToHash("0x8281db4990564caca17e620a70847c7b001ad70cd7bb5e64aa78adea16747677"),
-		},
-		params.SepoliaGenesisHash: {
-			BlockNumber: 9408577,
-			BlockHash:   common.HexToHash("0xae5366ffdd520588a2a1c01e179c127903eac47e781602368ff88308a5583208"),
-		},
-		params.HoodiGenesisHash: {
-			BlockNumber: 1507304,
-			BlockHash:   common.HexToHash("0xff88199acc4b4e29b6129b2fe691e4c84c1bfde3b75727eba2ec2dde89847d24"),
-		},
-	},
-}
+	}
+})
 
 // HistoryPolicy describes the configured history pruning strategy. It captures
 // user intent as opposed to the actual DB state.
@@ -268,7 +272,7 @@ func (p HistoryPolicy) Resolve(genesisHash common.Hash) (HistoryPolicy, error) {
 		return HistoryPolicy{Mode: KeepAll}, nil
 
 	case KeepPostMerge, KeepPostPrague, KeepPostOsaka:
-		point := staticPrunePoints[p.Mode][genesisHash]
+		point := staticPrunePoints()[p.Mode][genesisHash]
 		if point == nil {
 			return HistoryPolicy{}, fmt.Errorf("%s history pruning not available for network %s", p.Mode, genesisHash.Hex())
 		}
