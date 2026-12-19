@@ -83,6 +83,10 @@ type PendingFilter struct {
 	BlobTxs      bool
 	PartialCells bool
 	BlobVersion  byte // Blob tx version to include. 0 means pre-Osaka, 1 means Osaka and later
+
+	// When OnlyAnnounced is true, return only transactions the pool has announced,
+	// leaving out the ones whose announcement it delays (peer-join announces)
+	OnlyAnnounced bool
 }
 
 // TxMetadata denotes the metadata of a transaction.
@@ -185,6 +189,12 @@ type SubPool interface {
 	// Status returns the known status (unknown/pending/queued) of a transaction
 	// identified by their hashes.
 	Status(hash common.Hash) TxStatus
+
+	// Withheld returns the status of a transaction and, if it is pending,
+	// whether it is withheld from peers and why, read together. If its own fee
+	// caps are too low, it also returns the fees they must reach for it to be
+	// announced: every fee of one of them.
+	Withheld(hash common.Hash) (TxStatus, Withholding, []Fees)
 
 	// Clear removes all tracked transactions from the pool
 	Clear()
