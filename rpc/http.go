@@ -27,6 +27,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -286,7 +287,13 @@ func (s *Server) newHTTPServerConn(r *http.Request, w http.ResponseWriter) Serve
 		return httpWrite(ctx, w, buf, isError)
 	}
 	encodeBatch := func(ctx context.Context, msgs []*jsonrpcMessage, isError bool) error {
-		buf = appendBatch(buf[:0], msgs)
+		// A result's envelope and comma take 34 bytes besides the ID and
+		// payload. Errors take one byte less. The last comma covers ']'.
+		size := 1 + 34*len(msgs)
+		for _, msg := range msgs {
+			size += len(msg.ID) + len(msg.Result) + len(msg.Error)
+		}
+		buf = appendBatch(slices.Grow(buf[:0], size), msgs)
 		return httpWrite(ctx, w, buf, isError)
 	}
 

@@ -465,3 +465,54 @@ func TestHTTPBatchRequestFraming(t *testing.T) {
 		}
 	}
 }
+
+// TestHTTPBatchResponse checks the body and Content-Length of a batch with
+// a result, a notification (no reply) and an application error.
+func TestHTTPBatchResponse(t *testing.T) {
+	srv := newTestServer()
+	defer srv.Stop()
+
+	const body = `[
+		{"jsonrpc":"2.0","id":"first","method":"test_repeat","params":["ab",3]},
+		{"jsonrpc":"2.0","method":"test_noArgsRets"},
+		{"jsonrpc":"2.0","id":42,"method":"test_returnError"}
+	]`
+	const want = `[{"jsonrpc":"2.0","id":"first","result":"ababab"},` +
+		`{"jsonrpc":"2.0","id":42,"error":{"code":444,"message":"testError","data":"testError data"}}]`
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	confirmStatusCode(t, rec.Code, http.StatusOK)
+	if got := rec.Body.String(); got != want {
+		t.Fatalf("got %s, want %s", got, want)
+	}
+	if got := rec.Header().Get("Content-Length"); got != fmt.Sprint(len(want)) {
+		t.Errorf("Content-Length = %s, want %d", got, len(want))
+	}
+}
+
+func BenchmarkHTTPBatchResponse(b *testing.B) {
+	srv := newTestServer()
+	defer srv.Stop()
+
+	for _, tc := range []struct{ calls, size int }{{2, 64}, {100, 64}, {100, 2048}} {
+		b.Run(fmt.Sprintf("%dx%d", tc.calls, tc.size), func(b *testing.B) {
+			calls := make([]string, tc.calls)
+			for i := range calls {
+				calls[i] = fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"test_repeat","params":["x",%d]}`, i, tc.size)
+			}
+			body := "[" + strings.Join(calls, ",") + "]"
+			b.ReportAllocs()
+			for b.Loop() {
+				req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				srv.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					b.Fatal(rec.Code)
+				}
+			}
+		})
+	}
+}
