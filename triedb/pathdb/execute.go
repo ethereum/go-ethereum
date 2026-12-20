@@ -39,6 +39,7 @@ type context struct {
 	storages      map[common.Address]map[common.Hash][]byte
 	nodes         *trienode.MergedNodeSet
 	rawStorageKey bool
+	merged        bool // the diff spans more than one history
 
 	// TODO (rjl493456442) abstract out the state hasher
 	// for supporting binary tree.
@@ -56,21 +57,22 @@ type accountRevert struct {
 	nodes *trienode.NodeSet // modified storage trie nodes, set by the worker
 }
 
-// apply processes the given state diffs, updates the corresponding post-state
-// and returns the trie nodes that have been modified.
-func apply(db database.NodeDatabase, prevRoot common.Hash, postRoot common.Hash, rawStorageKey bool, accounts map[common.Address][]byte, storages map[common.Address]map[common.Hash][]byte) (map[common.Hash]map[string]*trienode.Node, error) {
-	tr, err := trie.New(trie.TrieID(postRoot), db)
+// apply reverts a state history spanning count transitions and returns the
+// modified trie nodes.
+func apply(db database.NodeDatabase, h *stateHistory, count uint64) (map[common.Hash]map[string]*trienode.Node, error) {
+	tr, err := trie.New(trie.TrieID(h.meta.root), db)
 	if err != nil {
 		return nil, err
 	}
 	ctx := &context{
-		prevRoot:      prevRoot,
-		postRoot:      postRoot,
-		accounts:      accounts,
-		storages:      storages,
+		prevRoot:      h.meta.parent,
+		postRoot:      h.meta.root,
+		accounts:      h.accounts,
+		storages:      h.storages,
 		accountTrie:   tr,
-		rawStorageKey: rawStorageKey,
+		rawStorageKey: h.meta.version != stateHistoryV0,
 		nodes:         trienode.NewMergedNodeSet(),
+		merged:        count > 1,
 	}
 	reverts, err := revertAccounts(ctx, db)
 	if err != nil {
@@ -93,11 +95,13 @@ func apply(db database.NodeDatabase, prevRoot common.Hash, postRoot common.Hash,
 		}
 	}
 	root, result := tr.Commit(false)
-	if root != prevRoot {
-		return nil, fmt.Errorf("failed to revert state, want %#x, got %#x", prevRoot, root)
+	if root != ctx.prevRoot {
+		return nil, fmt.Errorf("failed to revert state, want %#x, got %#x", ctx.prevRoot, root)
 	}
-	if err := ctx.nodes.Merge(result); err != nil {
-		return nil, err
+	if result != nil {
+		if err := ctx.nodes.Merge(result); err != nil {
+			return nil, err
+		}
 	}
 	return ctx.nodes.Nodes(), nil
 }
@@ -144,9 +148,13 @@ func revertAccounts(ctx *context, db database.NodeDatabase) ([]*accountRevert, e
 }
 
 // prepareRevert decodes the account's prev-state value and resolves its
-// post-state storage root. An account absent in prev-state must have only
-// storage deletions. If it is also absent in post-state, as can happen in a
-// merged history, nil is returned because there is nothing to revert.
+// post-state storage root.
+//
+// An account absent in prev-state must have only storage deletions. It must
+// exist in post-state for a single history (null->null is disallowed).
+//
+// In a merged history (null->x->null is a valid transition), if it is also
+// absent in post-state, nil is returned because there is nothing to revert.
 func prepareRevert(ctx *context, addr common.Address) (*accountRevert, common.Hash, error) {
 	r := &accountRevert{
 		addr:     addr,
@@ -172,6 +180,9 @@ func prepareRevert(ctx *context, addr common.Address) (*accountRevert, common.Ha
 		}
 	}
 	if r.prev == nil {
+		if len(blob) == 0 && !ctx.merged {
+			return nil, common.Hash{}, fmt.Errorf("account is non-existent %#x", r.addrHash)
+		}
 		for _, val := range ctx.storages[addr] {
 			if len(val) == 0 {
 				continue

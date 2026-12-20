@@ -616,7 +616,7 @@ func readMergedStateHistory(freezer ethdb.AncientReader, last uint64, count uint
 		if err := m.decode(mData); err != nil {
 			return nil, 0, err
 		}
-		if n > 0 && (m.version != stateHistoryV0) != (newest.meta.version != stateHistoryV0) {
+		if n > 0 && m.version != newest.meta.version {
 			break
 		}
 		size += encoded
