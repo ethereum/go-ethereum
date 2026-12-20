@@ -17,6 +17,8 @@
 package trie
 
 import (
+	"bufio"
+	"encoding/binary"
 	"encoding/json"
 	"math/rand"
 	"os"
@@ -103,6 +105,10 @@ func TestInspect(t *testing.T) {
 }
 
 type inspectJSONOutput struct {
+	TopByDepth      []storageStats
+	TopByTotalNodes []storageStats
+	TopByValueNodes []storageStats
+
 	// Reuse storageStats for AccountTrie JSON to avoid introducing a parallel
 	// account summary test type. AccountTrie JSON includes Levels+Summary,
 	// which map directly; other storageStats fields remain zero-values.
@@ -114,6 +120,92 @@ type inspectJSONOutput struct {
 		Levels            []jsonLevel            `json:"Levels"`
 		DepthHistogram    [trieStatLevels]uint64 `json:"DepthHistogram"`
 	} `json:"StorageSummary"`
+}
+
+// writeInspectDump writes storage records followed by the account sentinel.
+func writeInspectDump(t testing.TB, write func(*inspector)) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "trie-dump.bin")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	in := &inspector{dumpBuf: bufio.NewWriter(f)}
+	write(in)
+	in.writeDumpRecord(common.Hash{}, NewLevelStats())
+	if err := in.getError(); err != nil {
+		t.Fatal(err)
+	}
+	if err := in.dumpBuf.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestSummarizeTopN(t *testing.T) {
+	path := writeInspectDump(t, func(in *inspector) {
+		add := func(id byte, depth int, short, value uint64) {
+			stats := NewLevelStats()
+			stats.level[depth-1].short.Store(short)
+			stats.level[depth].value.Store(value)
+			in.writeDumpRecord(common.Hash{31: id}, stats)
+		}
+		add(1, 4, 1, 4)
+		add(2, 2, 13, 2)
+		add(3, 3, 2, 8)
+		add(4, 4, 1, 4) // Tied with 1, ordered by owner.
+		add(5, 1, 0, 1) // Outside all three lists.
+	})
+	out := filepath.Join(t.TempDir(), "summary.json")
+	if err := Summarize(path, &InspectConfig{TopN: 2, Path: out}); err != nil {
+		t.Fatal(err)
+	}
+	summary := loadInspectJSON(t, out)
+	check := func(name string, got []storageStats, first, second byte) {
+		t.Helper()
+		var owners []common.Hash
+		for _, entry := range got {
+			owners = append(owners, entry.Owner)
+		}
+		want := []common.Hash{{31: first}, {31: second}}
+		if !reflect.DeepEqual(owners, want) {
+			t.Errorf("%s: got owners %v, want %v", name, owners, want)
+		}
+	}
+	check("depth", summary.TopByDepth, 4, 1)
+	check("total nodes", summary.TopByTotalNodes, 2, 3)
+	check("value nodes", summary.TopByValueNodes, 3, 4)
+}
+
+func BenchmarkSummarize(b *testing.B) {
+	const records = 16384
+	path := writeInspectDump(b, func(in *inspector) {
+		rng := rand.New(rand.NewSource(1))
+		for i := 1; i <= records; i++ {
+			var owner common.Hash
+			binary.BigEndian.PutUint64(owner[24:], uint64(i))
+			stats := NewLevelStats()
+			// Most storage tries are shallow (see the distribution in #28892).
+			depth := 1
+			if p := rng.Intn(100); p >= 84 {
+				depth = 3 + rng.Intn(6)
+			} else if p >= 55 {
+				depth = 2
+			}
+			stats.level[depth-1].short.Store(1)
+			stats.level[depth].value.Store(uint64(1 + rng.Intn(1<<(depth-1))))
+			in.writeDumpRecord(owner, stats)
+		}
+	})
+	cfg := &InspectConfig{TopN: 10, Path: filepath.Join(b.TempDir(), "summary.json")}
+	b.ReportAllocs()
+	b.SetBytes((records + 1) * inspectDumpRecordSize)
+	for b.Loop() {
+		if err := Summarize(path, cfg); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
 func loadInspectJSON(t *testing.T, path string) inspectJSONOutput {

@@ -532,7 +532,10 @@ func Summarize(dumpPath string, config *InspectConfig) error {
 
 	summary := &inspectSummary{}
 	reader := bufio.NewReaderSize(file, 1<<20)
-	var buf [inspectDumpRecordSize]byte
+	var (
+		buf      [inspectDumpRecordSize]byte
+		snapshot *storageStats
+	)
 
 	for {
 		_, err := io.ReadFull(reader, buf[:])
@@ -547,9 +550,13 @@ func Summarize(dumpPath string, config *InspectConfig) error {
 		}
 
 		record := decodeDumpRecord(buf[:])
-		snapshot := newStorageStats(record.Owner, record.Levels)
+		if snapshot == nil {
+			snapshot = new(storageStats)
+		}
+		snapshot.set(&record)
 		if record.Owner == (common.Hash{}) {
 			summary.Account = snapshot
+			snapshot = nil
 			continue
 		}
 		summary.StorageCount++
@@ -561,9 +568,13 @@ func Summarize(dumpPath string, config *InspectConfig) error {
 			summary.StorageLevels[i].Size += record.Levels[i].Size
 		}
 
-		depthTop.TryInsert(snapshot)
-		totalTop.TryInsert(snapshot)
-		valueTop.TryInsert(snapshot)
+		// Reuse the snapshot unless at least one ranking retained it.
+		byDepth := depthTop.TryInsert(snapshot)
+		byTotal := totalTop.TryInsert(snapshot)
+		byValue := valueTop.TryInsert(snapshot)
+		if byDepth || byTotal || byValue {
+			snapshot = nil
+		}
 	}
 	if summary.Account == nil {
 		return fmt.Errorf("dump file %s does not contain the account trie sentinel record", dumpPath)
@@ -617,10 +628,10 @@ type storageStats struct {
 	TotalSize  uint64
 }
 
-func newStorageStats(owner common.Hash, levels [trieStatLevels]jsonLevel) *storageStats {
-	snapshot := &storageStats{Owner: owner, Levels: levels}
+func (snapshot *storageStats) set(record *dumpRecord) {
+	*snapshot = storageStats{Owner: record.Owner, Levels: record.Levels}
 	for i := 0; i < trieStatLevels; i++ {
-		level := levels[i]
+		level := snapshot.Levels[i]
 		if level.Short != 0 || level.Full != 0 || level.Value != 0 {
 			snapshot.MaxDepth = i
 		}
@@ -631,7 +642,6 @@ func newStorageStats(owner common.Hash, levels [trieStatLevels]jsonLevel) *stora
 	}
 	snapshot.TotalNodes = snapshot.Summary.Short + snapshot.Summary.Full + snapshot.Summary.Value
 	snapshot.TotalSize = snapshot.Summary.Size
-	return snapshot
 }
 
 func trimLevels(levels [trieStatLevels]jsonLevel) []jsonLevel {
@@ -712,19 +722,21 @@ func newStorageStatsTopN(limit int, cmp storageStatsCompare) *storageStatsTopN {
 	return &storageStatsTopN{limit: limit, cmp: cmp, heap: h}
 }
 
-func (t *storageStatsTopN) TryInsert(item *storageStats) {
+// TryInsert reports whether the ranking retained item.
+func (t *storageStatsTopN) TryInsert(item *storageStats) bool {
 	if t.limit <= 0 {
-		return
+		return false
 	}
 	if t.heap.Len() < t.limit {
 		heap.Push(&t.heap, item)
-		return
+		return true
 	}
 	if t.cmp(item, t.heap.items[0]) <= 0 {
-		return
+		return false
 	}
 	heap.Pop(&t.heap)
 	heap.Push(&t.heap, item)
+	return true
 }
 
 func (t *storageStatsTopN) Sorted() []*storageStats {
