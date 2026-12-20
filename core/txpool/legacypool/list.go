@@ -20,10 +20,10 @@ import (
 	"container/heap"
 	"math"
 	"math/big"
+	"math/bits"
 	"slices"
 	"sort"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -585,79 +585,43 @@ func (l *list) subTotalCost(txs []*types.Transaction) {
 	}
 }
 
-// priceHeap is a heap.Interface implementation over transactions for retrieving
-// price-sorted transactions to discard when the pool fills up. If baseFee is set
-// then the heap is sorted based on the effective tip based on the given base fee.
-// If baseFee is nil then the sorting is based on gasFeeCap.
-type priceHeap struct {
-	baseFee *uint256.Int // heap should always be re-sorted after baseFee is changed
-	list    []*types.Transaction
-}
-
-func (h *priceHeap) Len() int      { return len(h.list) }
-func (h *priceHeap) Swap(i, j int) { h.list[i], h.list[j] = h.list[j], h.list[i] }
-
-func (h *priceHeap) Less(i, j int) bool {
-	switch h.cmp(h.list[i], h.list[j]) {
-	case -1:
-		return true
-	case 1:
-		return false
-	default:
-		return h.list[i].Nonce() > h.list[j].Nonce()
-	}
-}
-
-// cmp orders transactions by effective tip if the heap has a base fee, then by
-// fee cap, then by tip cap. tipEntry.cmp repeats this order for reheaps;
-// TestReheapByTip checks it.
-func (h *priceHeap) cmp(a, b *types.Transaction) int {
-	if h.baseFee != nil {
-		// Compare effective tips if baseFee is specified
-		if c := a.EffectiveGasTipCmp(b, h.baseFee); c != 0 {
-			return c
-		}
-	}
-	// Compare fee caps if baseFee is not specified or effective tips are equal
-	if c := a.GasFeeCapCmp(b); c != 0 {
-		return c
-	}
-	// Compare tips if effective tips and fee caps are equal
-	return a.GasTipCapCmp(b)
-}
-
-func (h *priceHeap) Push(x interface{}) {
-	tx := x.(*types.Transaction)
-	h.list = append(h.list, tx)
-}
-
-func (h *priceHeap) Pop() interface{} {
-	old := h.list
-	n := len(old)
-	x := old[n-1]
-	old[n-1] = nil
-	h.list = old[0 : n-1]
-	return x
-}
-
-// pricedList is a price-sorted heap to allow operating on transactions pool
-// contents in a price-incrementing way. It's built upon the all transactions
-// in txpool but only interested in the remote part. It means only remote transactions
-// will be considered for tracking, sorting, eviction, etc.
+// pricedList is a price-sorted index of the pool's transactions, to evict the
+// cheapest when the pool fills up.
 //
-// Two heaps are used for sorting: the urgent heap (based on effective tip in the next
-// block) and the floating heap (based on gasFeeCap). Always the bigger heap is chosen for
-// eviction. Transactions evicted from the urgent heap are first demoted into the floating heap.
-// In some cases (during a congestion, when blocks are full) the urgent heap can provide
-// better candidates for inclusion while in other cases (at the top of the baseFee peak)
-// the floating heap is better. When baseFee is decreasing they behave similarly.
+// It keeps two sets: the urgent set, ordered by effective tip at the next
+// block's base fee, and the floating set, ordered by fee cap. New transactions
+// join the urgent set. Each new head restores the floating set to the cheapest
+// fifth of the transactions by the urgent order, and Discard moves the urgent
+// set's cheapest over to keep it at most four times the floating set, before
+// it evicts the floating set's cheapest. In some cases (during a congestion,
+// when blocks are full) the urgent set can provide better candidates for
+// inclusion while in other cases (at the top of the baseFee peak) the floating
+// set is better.
+//
+// A transaction's effective tip at base fee b, min(tipCap, feeCap-b), is its
+// tip cap while b is below its kink, feeCap-tipCap, and falls one for one from
+// there. Two transactions both below their kinks are thus ordered by tip cap at
+// any base fee, and two at or above them by fee cap. Each set is kept as two
+// heaps, one per group, with keys that don't depend on the base fee, and its
+// cheapest is the cheaper of the two heads. A new base fee moves only the
+// transactions whose kinks it crossed to their other group, then restores the
+// cheapest fifth by moving only the transactions on the wrong side of it.
+//
+// Transactions leave the list as they leave the pool (lookup.Remove). Admission
+// compares prices only. For eviction, of two transactions of the same price the
+// one with the higher nonce is the cheaper, and of two with the same nonce too,
+// the one with the lower hash.
+//
+// Callers must hold the pool's lock.
 type pricedList struct {
-	// Number of stale price points to (re-heap trigger).
-	stales atomic.Int64
+	all     *lookup                      // Pointer to the map of all transactions
+	baseFee *uint256.Int                 // Base fee of the urgent order, nil until set: the fee cap's order
+	entries map[common.Hash]*pricedEntry // The listed transactions with their caps
 
-	all              *lookup    // Pointer to the map of all transactions
-	urgent, floating priceHeap  // Heaps of prices of all the stored **remote** transactions
-	reheapMu         sync.Mutex // Mutex asserts that only one routine is reheaping the list
+	heaps  [2][2]*entryHeap // By set (urgent, floating) and group (tip-bound, fee-bound)
+	kinks  [2]*entryHeap    // By group: tip-bound by kink ascending, fee-bound descending
+	evict  *entryHeap       // The floating set by fee cap, for Discard
+	counts [2]int           // Transactions per set
 }
 
 const (
@@ -666,249 +630,481 @@ const (
 	floatingRatio = 1
 )
 
-// newPricedList creates a new price-sorted transaction heap.
-func newPricedList(all *lookup) *pricedList {
-	return &pricedList{
-		all: all,
+const (
+	urgentSet   = 0
+	floatingSet = 1
+
+	tipBound = 0 // the base fee is below the kink: the effective tip is the tip cap
+	feeBound = 1 // at or above it: the fee cap less the base fee
+
+	posPrice = 0 // position in the heap of the entry's set and group
+	posKink  = 1 // in the heap of its group by kink
+	posEvict = 2 // in the floating set's heap by fee cap
+)
+
+// pricedEntry is a listed transaction with its caps.
+type pricedEntry struct {
+	tx             *types.Transaction
+	fee, tip, kink uint256.Int // the caps, and the fee cap less the tip cap (zero if below)
+	nonce          uint64
+	set, group     uint8
+	listed         bool   // false while Discard holds it out
+	pos            [3]int // positions in the heaps, -1 if not in one
+}
+
+func newPricedEntry(tx *types.Transaction) *pricedEntry {
+	e := &pricedEntry{tx: tx, nonce: tx.Nonce(), pos: [3]int{-1, -1, -1}}
+	// The pool doesn't admit caps beyond 256 bits; such a cap counts as the largest.
+	var overflow bool
+	if e.fee, overflow = tx.GasFeeCapUint256(); overflow {
+		e.fee.SetAllOne()
 	}
+	if e.tip, overflow = tx.GasTipCapUint256(); overflow {
+		e.tip.SetAllOne()
+	}
+	if e.fee.Gt(&e.tip) {
+		e.kink.Sub(&e.fee, &e.tip)
+	}
+	return e
 }
 
-// Put inserts a new transaction into the heap.
-func (l *pricedList) Put(tx *types.Transaction) {
-	// Insert every new transaction to the urgent heap first; Discard will balance the heaps
-	heap.Push(&l.urgent, tx)
+// newPricedList creates an empty price list over the pool's lookup, which
+// reports every removal to it.
+func newPricedList(all *lookup) *pricedList {
+	l := &pricedList{all: all}
+	l.reset()
+	all.onRemove = l.remove
+	return l
 }
 
-// Removed notifies the prices transaction list that an old transaction dropped
-// from the pool. The list will just keep a counter of stale objects and update
-// the heap if a large enough ratio of transactions go stale.
-func (l *pricedList) Removed(count int) {
-	// Bump the stale counter, but exit if still too low (< 25%)
-	stales := l.stales.Add(int64(count))
-	if int(stales) <= (len(l.urgent.list)+len(l.floating.list))/4 {
+// reset empties the list.
+func (l *pricedList) reset() {
+	l.entries = make(map[common.Hash]*pricedEntry)
+	for set := range l.heaps {
+		for group := range l.heaps[set] {
+			less := l.less
+			if set == floatingSet {
+				less = func(a, b *pricedEntry) bool { return l.less(b, a) } // dearest first
+			}
+			l.heaps[set][group] = &entryHeap{slot: posPrice, less: less}
+		}
+	}
+	l.kinks[tipBound] = &entryHeap{slot: posKink, less: func(a, b *pricedEntry) bool { return a.kink.Lt(&b.kink) }}
+	l.kinks[feeBound] = &entryHeap{slot: posKink, less: func(a, b *pricedEntry) bool { return a.kink.Gt(&b.kink) }}
+	l.evict = &entryHeap{slot: posEvict, less: lessByFee}
+	l.counts = [2]int{}
+}
+
+// groupOf returns the group of e at the current base fee. Without a base fee
+// every transaction is ordered by fee cap, as the fee-bound group is.
+func (l *pricedList) groupOf(e *pricedEntry) uint8 {
+	if l.baseFee != nil && l.baseFee.Lt(&e.kink) {
+		return tipBound
+	}
+	return feeBound
+}
+
+// cmp orders two entries in their groups by effective tip at the current base
+// fee, signed, then by fee cap, then by tip cap.
+func (l *pricedList) cmp(a, b *pricedEntry) int {
+	if l.baseFee != nil {
+		var c int
+		switch {
+		case a.group == tipBound && b.group == tipBound:
+			c = a.tip.Cmp(&b.tip)
+		case a.group == feeBound && b.group == feeBound:
+			c = a.fee.Cmp(&b.fee)
+		case a.group == tipBound: // a.tip against b.fee-baseFee
+			c = cmpSum(&a.tip, l.baseFee, &b.fee)
+		default:
+			c = -cmpSum(&b.tip, l.baseFee, &a.fee)
+		}
+		if c != 0 {
+			return c
+		}
+	}
+	return cmpByFee(a, b)
+}
+
+// cmpByFee orders two entries by fee cap, then by tip cap.
+func cmpByFee(a, b *pricedEntry) int {
+	if c := a.fee.Cmp(&b.fee); c != 0 {
+		return c
+	}
+	return a.tip.Cmp(&b.tip)
+}
+
+// cmpSum compares x+y with z, without overflowing.
+func cmpSum(x, y, z *uint256.Int) int {
+	var s uint256.Int
+	if _, overflow := s.AddOverflow(x, y); overflow {
+		return 1
+	}
+	return s.Cmp(z)
+}
+
+// less reports whether a is cheaper than b by the urgent order.
+func (l *pricedList) less(a, b *pricedEntry) bool {
+	if c := l.cmp(a, b); c != 0 {
+		return c < 0
+	}
+	return tieLess(a, b)
+}
+
+// lessByFee reports whether a is cheaper than b by fee cap, then by tip cap.
+func lessByFee(a, b *pricedEntry) bool {
+	if c := cmpByFee(a, b); c != 0 {
+		return c < 0
+	}
+	return tieLess(a, b)
+}
+
+// tieLess orders two entries of the same price: the higher nonce first, then
+// the lower hash.
+func tieLess(a, b *pricedEntry) bool {
+	if a.nonce != b.nonce {
+		return a.nonce > b.nonce
+	}
+	return a.tx.Hash().Cmp(b.tx.Hash()) < 0
+}
+
+// attach lists e in set, in its group at the current base fee.
+func (l *pricedList) attach(e *pricedEntry, set uint8) {
+	e.set, e.group, e.listed = set, l.groupOf(e), true
+	heap.Push(l.heaps[set][e.group], e)
+	heap.Push(l.kinks[e.group], e)
+	if set == floatingSet {
+		heap.Push(l.evict, e)
+	}
+	l.counts[set]++
+}
+
+// detach takes e out of every heap. The entry is kept until its transaction
+// leaves the pool.
+func (l *pricedList) detach(e *pricedEntry) {
+	if !e.listed {
 		return
 	}
-	// Seems we've reached a critical number of stale transactions, reheap
-	l.Reheap()
+	heap.Remove(l.heaps[e.set][e.group], e.pos[posPrice])
+	heap.Remove(l.kinks[e.group], e.pos[posKink])
+	if e.set == floatingSet {
+		heap.Remove(l.evict, e.pos[posEvict])
+	}
+	l.counts[e.set]--
+	e.listed = false
+}
+
+func (l *pricedList) move(e *pricedEntry, set uint8) {
+	l.detach(e)
+	l.attach(e, set)
+}
+
+// Put inserts a new transaction into the urgent set, or puts back one that
+// Discard took out.
+func (l *pricedList) Put(tx *types.Transaction) {
+	hash := tx.Hash()
+	e := l.entries[hash]
+	if e == nil {
+		e = newPricedEntry(tx)
+		l.entries[hash] = e
+	}
+	if !e.listed {
+		l.attach(e, urgentSet)
+	}
+}
+
+// remove forgets a transaction that left the pool.
+func (l *pricedList) remove(tx *types.Transaction) {
+	hash := tx.Hash()
+	if e := l.entries[hash]; e != nil {
+		l.detach(e)
+		delete(l.entries, hash)
+	}
+}
+
+// cheapestUrgent returns the urgent set's cheapest transaction.
+func (l *pricedList) cheapestUrgent() *pricedEntry {
+	a, b := l.heaps[urgentSet][tipBound].top(), l.heaps[urgentSet][feeBound].top()
+	if a == nil || (b != nil && l.less(b, a)) {
+		return b
+	}
+	return a
+}
+
+// dearestFloating returns the floating set's dearest transaction by the urgent
+// order.
+func (l *pricedList) dearestFloating() *pricedEntry {
+	a, b := l.heaps[floatingSet][tipBound].top(), l.heaps[floatingSet][feeBound].top()
+	if a == nil || (b != nil && l.less(a, b)) {
+		return b
+	}
+	return a
 }
 
 // Underpriced checks whether a transaction is cheaper than (or as cheap as) the
-// lowest priced (remote) transaction currently being tracked.
+// cheapest transaction of each non-empty set, by the set's own order. If both
+// sets are empty then nothing is underpriced.
 func (l *pricedList) Underpriced(tx *types.Transaction) bool {
-	// Note: with two queues, being underpriced is defined as being worse than the worst item
-	// in all non-empty queues if there is any. If both queues are empty then nothing is underpriced.
-	return (l.underpricedFor(&l.urgent, tx) || len(l.urgent.list) == 0) &&
-		(l.underpricedFor(&l.floating, tx) || len(l.floating.list) == 0) &&
-		(len(l.urgent.list) != 0 || len(l.floating.list) != 0)
+	urgent, floating := l.counts[urgentSet] > 0, l.counts[floatingSet] > 0
+	if !urgent && !floating {
+		return false
+	}
+	e := newPricedEntry(tx)
+	e.group = l.groupOf(e)
+	if urgent && l.cmp(l.cheapestUrgent(), e) < 0 {
+		return false
+	}
+	return !floating || cmpByFee(l.evict.top(), e) >= 0
 }
 
-// underpricedFor checks whether a transaction is cheaper than (or as cheap as) the
-// lowest priced (remote) transaction in the given heap.
-func (l *pricedList) underpricedFor(h *priceHeap, tx *types.Transaction) bool {
-	// Discard stale price points if found at the heap start
-	for len(h.list) > 0 {
-		head := h.list[0]
-		if l.all.Get(head.Hash()) == nil { // Removed or migrated
-			l.stales.Add(-1)
-			heap.Pop(h)
-			continue
-		}
-		break
-	}
-	// Check if the transaction is underpriced or not
-	if len(h.list) == 0 {
-		return false // There is no remote transaction at all.
-	}
-	// If the remote transaction is even cheaper than the
-	// cheapest one tracked locally, reject it.
-	return h.cmp(h.list[0], tx) >= 0
-}
-
-// Discard finds a number of most underpriced transactions, removes them from the
-// priced list and returns them for further removal from the entire pool.
-// If noPending is set to true, we will only consider the floating list
+// Discard finds a number of most underpriced transactions, takes them out of
+// the priced list and returns them for further removal from the entire pool.
+// If there aren't enough to free the slots, it puts them back in the urgent
+// set. The caller removes the returned transactions from the pool, or puts them
+// back, before the next head.
 func (l *pricedList) Discard(slots int) (types.Transactions, bool) {
 	drop := make(types.Transactions, 0, slots) // Remote underpriced transactions to drop
 	for slots > 0 {
-		if len(l.urgent.list)*floatingRatio > len(l.floating.list)*urgentRatio {
-			// Discard stale transactions if found during cleanup
-			tx := heap.Pop(&l.urgent).(*types.Transaction)
-			if l.all.Get(tx.Hash()) == nil { // Removed or migrated
-				l.stales.Add(-1)
-				continue
-			}
-			// Non stale transaction found, move to floating heap
-			heap.Push(&l.floating, tx)
-		} else {
-			if len(l.floating.list) == 0 {
-				// Stop if both heaps are empty
-				break
-			}
-			// Discard stale transactions if found during cleanup
-			tx := heap.Pop(&l.floating).(*types.Transaction)
-			if l.all.Get(tx.Hash()) == nil { // Removed or migrated
-				l.stales.Add(-1)
-				continue
-			}
-			// Non stale transaction found, discard it
-			drop = append(drop, tx)
-			slots -= numSlots(tx)
+		if l.counts[urgentSet]*floatingRatio > l.counts[floatingSet]*urgentRatio {
+			l.move(l.cheapestUrgent(), floatingSet)
+			continue
 		}
+		if l.counts[floatingSet] == 0 {
+			// Stop if both sets are empty
+			break
+		}
+		e := l.evict.top()
+		l.detach(e)
+		drop = append(drop, e.tx)
+		slots -= numSlots(e.tx)
 	}
 	// If we still can't make enough room for the new transaction
 	if slots > 0 {
 		for _, tx := range drop {
-			heap.Push(&l.urgent, tx)
+			l.Put(tx)
 		}
 		return nil, false
 	}
 	return drop, true
 }
 
-// Reheap forcibly rebuilds the heap based on the current remote transaction set.
+// Reheap rebuilds the list from the pool's transactions.
 func (l *pricedList) Reheap() {
-	l.reheapMu.Lock()
-	defer l.reheapMu.Unlock()
 	start := time.Now()
-	l.stales.Store(0)
-	txs := make([]*types.Transaction, 0, l.all.Count())
-	l.all.Range(func(hash common.Hash, tx *types.Transaction) bool {
-		txs = append(txs, tx)
-		return true
-	})
-	l.rebuild(txs)
+	l.rebuild()
 	reheapTimer.Update(time.Since(start))
 }
 
-// rebuild builds both heaps from txs, in the order given.
-func (l *pricedList) rebuild(txs []*types.Transaction) {
-	// balance out the two heaps by moving the worse half of transactions into the
-	// floating heap
-	// Note: Discard would also do this before the first eviction but Reheap can do
-	// is more efficiently. Also, Underpriced would work suboptimally the first time
-	// if the floating queue was empty.
-	floatingCount := len(txs) * floatingRatio / (urgentRatio + floatingRatio)
-	if l.urgent.baseFee != nil {
-		l.urgent.list, l.floating.list = heapsByTip(txs, l.urgent.baseFee, floatingCount)
-	} else {
-		l.urgent.list = txs
-		heap.Init(&l.urgent)
-		l.floating.list = make([]*types.Transaction, floatingCount)
-		for i := 0; i < floatingCount; i++ {
-			l.floating.list[i] = heap.Pop(&l.urgent).(*types.Transaction)
+// SetBaseFee updates the base fee: the transactions whose kinks it crossed
+// change group, then the cheapest fifth is restored. Where that would take more
+// moves than headBudget allows, the list is rebuilt instead.
+func (l *pricedList) SetBaseFee(baseFee *big.Int) {
+	if !l.update(baseFee) {
+		l.Reheap()
+	}
+}
+
+// update sets the base fee, moves the transactions whose kinks it crossed to
+// their other group and restores the cheapest fifth, in at most headBudget
+// moves. It reports whether they were enough.
+func (l *pricedList) update(baseFee *big.Int) bool {
+	l.baseFee = new(uint256.Int)
+	if baseFee != nil {
+		l.baseFee.SetFromBig(baseFee)
+	}
+	budget := headBudget(l.counts[urgentSet] + l.counts[floatingSet])
+	crossed, ok := l.regroup(budget)
+	return ok && l.repartition(budget-crossed)
+}
+
+// headBudget returns how many transactions a new head may move in a list of n
+// before it rebuilds the list instead. A move takes a few heap operations of
+// O(log n), so the budget of about n/log n bounds a head's moves by O(n).
+func headBudget(n int) int {
+	return n/max(bits.Len(uint(n)), 1) + 8 // bits.Len(0) is 0
+}
+
+// regroup moves the transactions whose kinks the base fee crossed to their
+// other group, at most budget of them. It returns how many it moved, and
+// whether that was all.
+func (l *pricedList) regroup(budget int) (int, bool) {
+	n := 0
+	for group := range l.kinks {
+		for e := l.kinks[group].top(); e != nil && l.groupOf(e) != uint8(group); e = l.kinks[group].top() {
+			if n == budget {
+				return n, false
+			}
+			l.move(e, e.set)
+			n++
 		}
 	}
-	heap.Init(&l.floating)
+	return n, true
 }
 
-// tipEntry is a transaction with its effective tip at a base fee, computed once.
-type tipEntry struct {
-	tx    *types.Transaction
-	tip   uint256.Int // the effective tip, or the fee cap if below
-	below bool        // the fee cap is below the base fee: the tip is negative
+// repartition restores the cheapest fifth in the floating set, moving only the
+// transactions on the wrong side of it, at most budget of them. It reports
+// whether that was enough.
+func (l *pricedList) repartition(budget int) bool {
+	n := l.counts[urgentSet] + l.counts[floatingSet]
+	target := n * floatingRatio / (urgentRatio + floatingRatio)
+	budget -= max(l.counts[floatingSet]-target, target-l.counts[floatingSet])
+	if budget < 0 {
+		return false
+	}
+	for l.counts[floatingSet] > target {
+		l.move(l.dearestFloating(), urgentSet)
+	}
+	for l.counts[floatingSet] < target {
+		l.move(l.cheapestUrgent(), floatingSet)
+	}
+	for l.counts[floatingSet] > 0 && l.counts[urgentSet] > 0 {
+		u, f := l.cheapestUrgent(), l.dearestFloating()
+		if !l.less(u, f) {
+			break
+		}
+		if budget < 2 {
+			return false
+		}
+		l.move(u, floatingSet)
+		l.move(f, urgentSet)
+		budget -= 2
+	}
+	return true
 }
 
-// set sets the entry to tx and its effective tip at baseFee: the tip cap, or the
-// fee cap minus the base fee if that is less. If the fee cap is below the base
-// fee, the tip would be negative: the entry holds the fee cap instead and is
-// marked below. So is a fee beyond 256 bits, which the pool doesn't admit.
-func (a *tipEntry) set(tx *types.Transaction, baseFee *uint256.Int) {
-	a.tx = tx
-	feeCap, overflow := tx.GasFeeCapUint256()
-	if !overflow && !feeCap.Lt(baseFee) {
-		if tipCap, overflow := tx.GasTipCapUint256(); !overflow {
-			a.tip.Sub(&feeCap, baseFee)
-			if tipCap.Lt(&a.tip) {
-				a.tip = tipCap
-			}
-			a.below = false
+// rebuild makes the list again from the pool's transactions, keeping the
+// entries it has: it selects the cheapest fifth in expected linear time and
+// builds each heap at once.
+func (l *pricedList) rebuild() {
+	if l.all.Count() == 0 {
+		l.reset() // the lookup was cleared, which reports no removals
+		return
+	}
+	es := make([]*pricedEntry, 0, l.all.Count())
+	l.all.Range(func(hash common.Hash, tx *types.Transaction) bool {
+		e := l.entries[hash]
+		if e == nil {
+			e = newPricedEntry(tx)
+			l.entries[hash] = e
+		}
+		e.group, e.pos = l.groupOf(e), [3]int{-1, -1, -1}
+		es = append(es, e)
+		return true
+	})
+	heaps := []*entryHeap{l.kinks[tipBound], l.kinks[feeBound], l.evict}
+	for set := range l.heaps {
+		heaps = append(heaps, l.heaps[set][tipBound], l.heaps[set][feeBound])
+	}
+	for _, h := range heaps {
+		clear(h.items)
+		h.items = h.items[:0]
+	}
+	l.counts = [2]int{}
+
+	target := len(es) * floatingRatio / (urgentRatio + floatingRatio)
+	selectCheapest(es, target, l.less)
+	for i, e := range es {
+		set := uint8(urgentSet)
+		if i < target {
+			set = floatingSet
+		}
+		e.set, e.listed = set, true
+		l.heaps[set][e.group].append(e)
+		l.kinks[e.group].append(e)
+		if set == floatingSet {
+			l.evict.append(e)
+		}
+		l.counts[set]++
+	}
+	for _, h := range heaps {
+		heap.Init(h)
+	}
+}
+
+// selectCheapest reorders es so that its first k are the k cheapest by less, a
+// strict order. It runs quickselect, in expected linear time, and sorts what is
+// left past twice the expected depth, so it is O(n log n) at worst.
+func selectCheapest(es []*pricedEntry, k int, less func(a, b *pricedEntry) bool) {
+	if k <= 0 || k >= len(es) {
+		return
+	}
+	lo, hi := 0, len(es) // the k-th cheapest lies in es[lo:hi]
+	for depth := 2 * bits.Len(uint(len(es))); hi-lo > 1; depth-- {
+		if depth == 0 {
+			rest := es[lo:hi]
+			sort.Slice(rest, func(i, j int) bool { return less(rest[i], rest[j]) })
 			return
 		}
-	}
-	a.tip, a.below = feeCap, true
-}
-
-// cmp orders tip entries as priceHeap.cmp orders their transactions at the same
-// base fee: by effective tip, then fee cap, then tip cap. Negative tips rank
-// below the others and order as their fee caps do.
-func (a *tipEntry) cmp(b *tipEntry) int {
-	if a.below != b.below {
-		if a.below {
-			return -1
+		// Move the median of three to hi-1 as the pivot
+		m := lo + (hi-lo)/2
+		if less(es[m], es[lo]) {
+			es[m], es[lo] = es[lo], es[m]
 		}
-		return 1
-	}
-	if c := a.tip.Cmp(&b.tip); c != 0 {
-		return c
-	}
-	if c := a.tx.GasFeeCapCmp(b.tx); c != 0 {
-		return c
-	}
-	return a.tx.GasTipCapCmp(b.tx)
-}
-
-// tipHeap orders tip entries as priceHeap orders their transactions, so
-// container/heap moves them the same way.
-type tipHeap []tipEntry
-
-func (h tipHeap) Len() int      { return len(h) }
-func (h tipHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-
-func (h tipHeap) Less(i, j int) bool {
-	switch h[i].cmp(&h[j]) {
-	case -1:
-		return true
-	case 1:
-		return false
-	default:
-		return h[i].tx.Nonce() > h[j].tx.Nonce()
+		if less(es[hi-1], es[lo]) {
+			es[hi-1], es[lo] = es[lo], es[hi-1]
+		}
+		if less(es[m], es[hi-1]) {
+			es[m], es[hi-1] = es[hi-1], es[m]
+		}
+		pivot, p := es[hi-1], lo
+		for i := lo; i < hi-1; i++ {
+			if less(es[i], pivot) {
+				es[i], es[p] = es[p], es[i]
+				p++
+			}
+		}
+		es[p], es[hi-1] = es[hi-1], es[p]
+		switch {
+		case p == k || p == k-1:
+			return
+		case p < k:
+			lo = p + 1
+		default:
+			hi = p
+		}
 	}
 }
 
-// Push completes heap.Interface; heapsByTip never pushes.
-func (h *tipHeap) Push(x interface{}) {
-	*h = append(*h, x.(tipEntry))
+// entryHeap is a heap of entries that keeps each entry's position in it, at
+// pos[slot], so that any entry can be removed.
+type entryHeap struct {
+	items []*pricedEntry
+	slot  int
+	less  func(a, b *pricedEntry) bool
 }
 
-// Pop returns the transaction alone: an entry would allocate as an interface.
-func (h *tipHeap) Pop() interface{} {
-	old := *h
-	n := len(old)
-	tx := old[n-1].tx
-	old[n-1] = tipEntry{}
-	*h = old[0 : n-1]
-	return tx
+func (h *entryHeap) Len() int           { return len(h.items) }
+func (h *entryHeap) Less(i, j int) bool { return h.less(h.items[i], h.items[j]) }
+
+func (h *entryHeap) Swap(i, j int) {
+	h.items[i], h.items[j] = h.items[j], h.items[i]
+	h.items[i].pos[h.slot] = i
+	h.items[j].pos[h.slot] = j
 }
 
-// heapsByTip makes the urgent heap of txs at baseFee and moves its worst
-// floatingCount transactions out, as heap.Init and heap.Pop on a priceHeap
-// would, but with each transaction's effective tip computed once instead of at
-// every comparison. The urgent heap reuses txs.
-func heapsByTip(txs []*types.Transaction, baseFee *uint256.Int, floatingCount int) (urgent, floating []*types.Transaction) {
-	h := make(tipHeap, len(txs))
-	for i, tx := range txs {
-		h[i].set(tx, baseFee)
-	}
-	heap.Init(&h)
-	floating = make([]*types.Transaction, floatingCount)
-	for i := range floating {
-		floating[i] = heap.Pop(&h).(*types.Transaction)
-	}
-	urgent = txs[:len(h)]
-	for i := range h {
-		urgent[i] = h[i].tx
-	}
-	clear(txs[len(h):])
-	return urgent, floating
+func (h *entryHeap) Push(x any) {
+	h.append(x.(*pricedEntry))
 }
 
-// SetBaseFee updates the base fee and triggers a re-heap. Note that Removed is not
-// necessary to call right before SetBaseFee when processing a new block.
-func (l *pricedList) SetBaseFee(baseFee *big.Int) {
-	base := new(uint256.Int)
-	if baseFee != nil {
-		base.SetFromBig(baseFee)
+func (h *entryHeap) Pop() any {
+	n := len(h.items)
+	e := h.items[n-1]
+	h.items[n-1] = nil
+	h.items = h.items[:n-1]
+	e.pos[h.slot] = -1
+	return e
+}
+
+// append adds e at the end, without restoring the heap order.
+func (h *entryHeap) append(e *pricedEntry) {
+	e.pos[h.slot] = len(h.items)
+	h.items = append(h.items, e)
+}
+
+// top returns the heap's first entry, or nil if it is empty.
+func (h *entryHeap) top() *pricedEntry {
+	if len(h.items) == 0 {
+		return nil
 	}
-	l.urgent.baseFee = base
-	l.Reheap()
+	return h.items[0]
 }

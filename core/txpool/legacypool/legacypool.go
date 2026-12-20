@@ -342,7 +342,7 @@ func (pool *LegacyPool) loop() {
 	defer pool.wg.Done()
 
 	var (
-		prevPending, prevQueued, prevStales int
+		prevPending, prevQueued int
 
 		// Start the stats reporting and transaction eviction tickers
 		report = time.NewTicker(statsReportInterval)
@@ -364,18 +364,17 @@ func (pool *LegacyPool) loop() {
 			pool.mu.RLock()
 			pending, queued := pool.stats()
 			pool.mu.RUnlock()
-			stales := int(pool.priced.stales.Load())
 
-			if pending != prevPending || queued != prevQueued || stales != prevStales {
-				log.Debug("Transaction pool status report", "executable", pending, "queued", queued, "stales", stales)
-				prevPending, prevQueued, prevStales = pending, queued, stales
+			if pending != prevPending || queued != prevQueued {
+				log.Debug("Transaction pool status report", "executable", pending, "queued", queued)
+				prevPending, prevQueued = pending, queued
 			}
 
 		// Handle inactive account transaction eviction
 		case <-evict.C:
 			pool.mu.Lock()
 			for _, hash := range pool.queue.evictList() {
-				pool.removeTx(hash, true, true)
+				pool.removeTx(hash, true)
 			}
 			pool.mu.Unlock()
 		}
@@ -425,9 +424,8 @@ func (pool *LegacyPool) SetGasTip(tip *big.Int) {
 		// pool.priced is sorted by GasFeeCap, so we have to iterate through pool.all instead
 		drop := pool.all.TxsBelowTip(tip)
 		for _, tx := range drop {
-			pool.removeTx(tx.Hash(), false, true)
+			pool.removeTx(tx.Hash(), true)
 		}
-		pool.priced.Removed(len(drop))
 	}
 	log.Info("Legacy pool tip threshold updated", "tip", newTip)
 }
@@ -725,7 +723,7 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 			underpricedTxMeter.Mark(1)
 
 			sender, _ := types.Sender(pool.signer, tx)
-			dropped := pool.removeTx(tx.Hash(), false, sender != from) // Don't unreserve the sender of the tx being added if last from the acc
+			dropped := pool.removeTx(tx.Hash(), sender != from) // Don't unreserve the sender of the tx being added if last from the acc
 
 			pool.changesSinceReorg += dropped
 		}
@@ -742,7 +740,6 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 		// New transaction is better, replace old one
 		if old != nil {
 			pool.all.Remove(old.Hash())
-			pool.priced.Removed(1)
 			pendingReplaceMeter.Mark(1)
 		}
 		pool.all.Add(tx)
@@ -797,7 +794,7 @@ func (pool *LegacyPool) enqueueTx(hash common.Hash, tx *types.Transaction, addAl
 		return false, err
 	}
 	if replaced != nil {
-		pool.removeTx(*replaced, true, true)
+		pool.removeTx(*replaced, true)
 	}
 	// If the transaction isn't in lookup set but it's expected to be there,
 	// show the error log.
@@ -827,14 +824,12 @@ func (pool *LegacyPool) promoteTx(addr common.Address, hash common.Hash, tx *typ
 	if !inserted {
 		// An older transaction was better, discard this
 		pool.all.Remove(hash)
-		pool.priced.Removed(1)
 		pendingDiscardMeter.Mark(1)
 		return false
 	}
 	// Otherwise discard any previous transaction and mark this
 	if old != nil {
 		pool.all.Remove(old.Hash())
-		pool.priced.Removed(1)
 		pendingReplaceMeter.Mark(1)
 	} else {
 		// Nothing was replaced, bump the pending counter
@@ -1018,7 +1013,7 @@ func (pool *LegacyPool) Has(hash common.Hash) bool {
 // which could lead to a premature release of the lock.
 //
 // Returns the number of transactions removed from the pending queue.
-func (pool *LegacyPool) removeTx(hash common.Hash, outofbound bool, unreserve bool) int {
+func (pool *LegacyPool) removeTx(hash common.Hash, unreserve bool) int {
 	// Fetch the transaction we wish to delete
 	tx := pool.all.Get(hash)
 	if tx == nil {
@@ -1042,9 +1037,6 @@ func (pool *LegacyPool) removeTx(hash common.Hash, outofbound bool, unreserve bo
 	}
 	// Remove it from the list of known transactions
 	pool.all.Remove(hash)
-	if outofbound {
-		pool.priced.Removed(1)
-	}
 	// Remove the transaction from the pending lists and reset the account nonce
 	if pending := pool.pending[addr]; pending != nil {
 		if removed, invalids := pending.Remove(tx); removed {
@@ -1201,7 +1193,7 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 					return true
 				})
 				for _, hash := range hashes {
-					pool.removeTx(hash, true, true)
+					pool.removeTx(hash, true)
 				}
 			}
 		}
@@ -1390,7 +1382,6 @@ func (pool *LegacyPool) promoteExecutables(accounts []common.Address) []*types.T
 	for _, hash := range dropped {
 		pool.all.Remove(hash)
 	}
-	pool.priced.Removed(len(dropped))
 
 	// release all accounts that have no more transactions in the pool
 	for _, addr := range removedAddresses {
@@ -1446,7 +1437,6 @@ func (pool *LegacyPool) truncatePending() {
 						pool.pendingNonces.setIfLower(offenders[i], tx.Nonce())
 						log.Trace("Removed fairness-exceeding pending transaction", "hash", hash)
 					}
-					pool.priced.Removed(len(caps))
 					pendingGauge.Dec(int64(len(caps)))
 
 					pending--
@@ -1471,7 +1461,6 @@ func (pool *LegacyPool) truncatePending() {
 					pool.pendingNonces.setIfLower(addr, tx.Nonce())
 					log.Trace("Removed fairness-exceeding pending transaction", "hash", hash)
 				}
-				pool.priced.Removed(len(caps))
 				pendingGauge.Dec(int64(len(caps)))
 				pending--
 			}
@@ -1488,7 +1477,6 @@ func (pool *LegacyPool) truncateQueue() {
 	for _, hash := range removed {
 		pool.all.Remove(hash)
 	}
-	pool.priced.Removed(len(removed))
 
 	for _, addr := range removedAddresses {
 		_, hasPending := pool.pending[addr]
@@ -1501,10 +1489,6 @@ func (pool *LegacyPool) truncateQueue() {
 // demoteUnexecutables removes invalid and processed transactions from the pools
 // executable/pending queue and any subsequent transactions that become unexecutable
 // are moved back into the future queue.
-//
-// Note: transactions are not marked as removed in the priced list because re-heaping
-// is always explicitly triggered by SetBaseFee and it would be unnecessary and wasteful
-// to trigger a re-heap is this function
 func (pool *LegacyPool) demoteUnexecutables() {
 	// Iterate over all accounts and demote any non-executable transactions
 	gasLimit := pool.currentHead.Load().GasLimit
@@ -1534,7 +1518,6 @@ func (pool *LegacyPool) demoteUnexecutables() {
 			// Internal shuffle shouldn't touch the lookup set.
 			pool.enqueueTx(hash, tx, false)
 		}
-		pool.priced.Removed(len(olds) + len(drops))
 		pendingGauge.Dec(int64(len(olds) + len(drops) + len(invalids)))
 
 		// If there's a gap in front, alert (should never happen) and postpone all transactions
@@ -1624,6 +1607,8 @@ type lookup struct {
 	txs   map[common.Hash]*types.Transaction
 
 	auths map[common.Address][]common.Hash // All accounts with a pooled authorization
+
+	onRemove func(tx *types.Transaction) // Called with each removed transaction, for the price list
 }
 
 // newLookup returns a new lookup structure.
@@ -1684,13 +1669,14 @@ func (t *lookup) Add(tx *types.Transaction) {
 	t.addAuthorities(tx)
 }
 
-// Remove removes a transaction from the lookup.
+// Remove removes a transaction from the lookup, then reports it to onRemove
+// outside the lookup's lock. Callers hold the pool's lock, which the price list
+// needs.
 func (t *lookup) Remove(hash common.Hash) {
 	t.lock.Lock()
-	defer t.lock.Unlock()
-
 	tx, ok := t.txs[hash]
 	if !ok {
+		t.lock.Unlock()
 		log.Error("No transaction found to be deleted", "hash", hash)
 		return
 	}
@@ -1699,9 +1685,15 @@ func (t *lookup) Remove(hash common.Hash) {
 	slotsGauge.Update(int64(t.slots))
 
 	delete(t.txs, hash)
+	t.lock.Unlock()
+
+	if t.onRemove != nil {
+		t.onRemove(tx)
+	}
 }
 
-// Clear resets the lookup structure, removing all stored entries.
+// Clear resets the lookup structure, removing all stored entries. It reports
+// none of them to onRemove: the pool rebuilds its price list right after.
 func (t *lookup) Clear() {
 	t.lock.Lock()
 	defer t.lock.Unlock()
