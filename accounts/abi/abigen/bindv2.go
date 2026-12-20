@@ -113,9 +113,12 @@ type contractBinder struct {
 	callIdentifiers  map[string]bool
 	eventIdentifiers map[string]bool
 	errorIdentifiers map[string]bool
+
+	// receiver is the name of the method receiver in the generated bindings.
+	receiver string
 }
 
-func newContractBinder(binder *binder) *contractBinder {
+func newContractBinder(binder *binder, receiver string) *contractBinder {
 	return &contractBinder{
 		binder,
 		make(map[string]*tmplMethod),
@@ -124,6 +127,7 @@ func newContractBinder(binder *binder) *contractBinder {
 		make(map[string]bool),
 		make(map[string]bool),
 		make(map[string]bool),
+		receiver,
 	}
 }
 
@@ -160,7 +164,9 @@ func (cb *contractBinder) bindMethod(original abi.Method) error {
 	}
 	normalized.Name = normalizedName
 
-	normalized.Inputs = normalizeArgs(original.Inputs)
+	// The inputs become parameters of the generated Pack methods, so they must
+	// not shadow the receiver or the local variables declared in those methods.
+	normalized.Inputs = normalizeArgs(original.Inputs, cb.receiver, "enc", "err")
 	for _, input := range normalized.Inputs {
 		if hasStruct(input.Type) {
 			cb.binder.BindStructType(input.Type)
@@ -188,10 +194,14 @@ func (cb *contractBinder) bindMethod(original abi.Method) error {
 
 // normalize a set of arguments by stripping underscores, giving a generic name
 // in the case where the arg name collides with a reserved Go keyword, and finally
-// converting to camel-case.
-func normalizeArgs(args abi.Arguments) abi.Arguments {
+// converting to camel-case. Names listed in reserved are treated as already
+// taken.
+func normalizeArgs(args abi.Arguments, reserved ...string) abi.Arguments {
 	args = slices.Clone(args)
 	used := make(map[string]bool)
+	for _, name := range reserved {
+		used[name] = true
+	}
 
 	for i, input := range args {
 		if isKeyWord(input.Name) {
@@ -316,7 +326,7 @@ func BindV2(types []string, abis []string, bytecodes []string, pkg string, libs 
 			}
 		}
 
-		cb := newContractBinder(&b)
+		cb := newContractBinder(&b, decapitalise(types[i]))
 		err = iterSorted(evmABI.Methods, func(_ string, original abi.Method) error {
 			return cb.bindMethod(original)
 		})
