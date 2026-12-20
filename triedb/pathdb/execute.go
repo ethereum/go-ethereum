@@ -57,20 +57,20 @@ type accountRevert struct {
 	nodes *trienode.NodeSet // modified storage trie nodes, set by the worker
 }
 
-// apply reverts a state history spanning count transitions and returns the
+// apply reverts the state diffs for count transitions and returns the
 // modified trie nodes.
-func apply(db database.NodeDatabase, h *stateHistory, count uint64) (map[common.Hash]map[string]*trienode.Node, error) {
-	tr, err := trie.New(trie.TrieID(h.meta.root), db)
+func apply(db database.NodeDatabase, prevRoot common.Hash, postRoot common.Hash, rawStorageKey bool, accounts map[common.Address][]byte, storages map[common.Address]map[common.Hash][]byte, count uint64) (map[common.Hash]map[string]*trienode.Node, error) {
+	tr, err := trie.New(trie.TrieID(postRoot), db)
 	if err != nil {
 		return nil, err
 	}
 	ctx := &context{
-		prevRoot:      h.meta.parent,
-		postRoot:      h.meta.root,
-		accounts:      h.accounts,
-		storages:      h.storages,
+		prevRoot:      prevRoot,
+		postRoot:      postRoot,
+		accounts:      accounts,
+		storages:      storages,
 		accountTrie:   tr,
-		rawStorageKey: h.meta.version != stateHistoryV0,
+		rawStorageKey: rawStorageKey,
 		nodes:         trienode.NewMergedNodeSet(),
 		merged:        count > 1,
 	}

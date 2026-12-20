@@ -578,7 +578,7 @@ func (dl *diskLayer) revert(h *stateHistory, count uint64) (*diskLayer, error) {
 	// Apply the reverse state changes upon the current state. This must
 	// be done before holding the lock in order to access state in "this"
 	// layer.
-	nodes, err := apply(dl.db, h, count)
+	nodes, err := apply(dl.db, h.meta.parent, h.meta.root, h.meta.version != stateHistoryV0, h.accounts, h.storages, count)
 	if err != nil {
 		return nil, err
 	}
