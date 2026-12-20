@@ -150,6 +150,8 @@ type blobTxMeta struct {
 	execGas    uint64       // Needed to check inclusion validity before reading the blob
 	blobGas    uint64       // Needed to check inclusion validity before reading the blob
 
+	firstSeen time.Time // Needed to prioritize inclusion order across accounts at equal tips
+
 	basefeeJumps float64 // Absolute number of 1559 fee adjustments needed to reach the tx's fee cap
 	blobfeeJumps float64 // Absolute number of 4844 fee adjustments needed to reach the tx's blob fee cap
 
@@ -362,6 +364,7 @@ func newBlobTxMeta(id uint64, storageSize uint32, ptx *BlobTxForPool) *blobTxMet
 		blobFeeCap:      uint256.MustFromBig(ptx.Tx.BlobGasFeeCap()),
 		execGas:         ptx.Tx.Gas(),
 		blobGas:         ptx.Tx.BlobGas(),
+		firstSeen:       ptx.Tx.Time(),
 		custody:         &ptx.CellSidecar.Custody,
 	}
 	meta.basefeeJumps = dynamicFeeJumps(meta.execFeeCap)
@@ -2528,7 +2531,7 @@ func (p *BlobPool) Pending(filter txpool.PendingFilter) (map[common.Address][]*t
 			lazies = append(lazies, &txpool.LazyTransaction{
 				Pool:      p,
 				Hash:      tx.hash,
-				Time:      execStart, // TODO(karalabe): Maybe save these and use that?
+				Time:      tx.firstSeen,
 				GasFeeCap: tx.execFeeCap,
 				GasTipCap: tx.execTipCap,
 				Gas:       tx.execGas,
