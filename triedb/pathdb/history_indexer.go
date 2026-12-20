@@ -468,11 +468,11 @@ func (i *indexIniter) run(recover bool) {
 				signal.result <- fmt.Errorf("invalid history id, last: %d, got: %d", oldLastID, newLastID)
 				continue
 			}
-			i.last.Store(newLastID) // update indexing range
 
 			// The index limit is extended by one, update the limit without
 			// interrupting the current background process.
 			if newLastID == oldLastID+1 {
+				i.last.Store(newLastID)
 				signal.result <- nil
 				i.log.Debug("Extended history range", "last", newLastID)
 				continue
@@ -484,20 +484,20 @@ func (i *indexIniter) run(recover bool) {
 				<-done
 				done, interrupt = nil, nil
 			}
-			// If all state histories, including the one to be reverted, have
-			// been fully indexed, unindex it here and shut down the initializer.
-			if checkDone() {
-				i.log.Info("Truncate the extra history", "id", oldLastID)
+			// Check the committed progress after the background worker has stopped.
+			var indexed uint64
+			if metadata := loadIndexMetadata(i.disk, i.typ); metadata != nil {
+				indexed = metadata.Last
+			}
+			if indexed == oldLastID {
 				if err := unindexSingle(oldLastID, i.disk, i.freezer, i.typ); err != nil {
 					signal.result <- err
-					return
+					continue
 				}
-				close(i.done)
-				signal.result <- nil
-				i.log.Info("Histories have been fully indexed", "last", i.last.Load())
-				return
+				indexed = newLastID
 			}
-			// Adjust the indexing target
+			i.indexed.Store(indexed)
+			i.last.Store(newLastID)
 			signal.result <- nil
 			i.log.Debug("Shortened history range", "last", newLastID)
 

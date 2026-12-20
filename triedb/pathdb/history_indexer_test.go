@@ -55,3 +55,71 @@ func TestHistoryIndexerShortenDeadlock(t *testing.T) {
 		t.Fatal("timed out waiting for shorten to complete, potential deadlock")
 	}
 }
+
+func TestHistoryIndexerShorten(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		indexed uint64
+	}{
+		{name: "indexed head", indexed: 2},
+		{name: "unindexed head", indexed: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				db        = rawdb.NewMemoryDatabase()
+				histories = makeStateHistories(2)
+			)
+			defer db.Close()
+
+			freezer, err := rawdb.NewStateFreezer(t.TempDir(), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer freezer.Close()
+
+			storeIndexMetadata(db, typeStateHistory, 0)
+			for i, h := range histories {
+				id := uint64(i + 1)
+				a, s, ai, si := h.encode()
+				if err := rawdb.WriteStateHistory(freezer, id, h.meta.encode(), ai, si, a, s); err != nil {
+					t.Fatal(err)
+				}
+				if id <= tc.indexed {
+					if err := indexSingle(id, db, freezer, typeStateHistory); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			// Start while syncing so the initializer still handles rollbacks.
+			indexer := newHistoryIndexer(db, freezer, 2, typeStateHistory, false)
+			defer indexer.close()
+
+			// Shorten removes the old head from the index if it was indexed.
+			if err := indexer.shorten(2); err != nil {
+				t.Fatal(err)
+			}
+			if metadata := loadIndexMetadata(db, typeStateHistory); metadata == nil || metadata.Last != 1 {
+				t.Fatalf("unexpected index progress after rollback: %+v", metadata)
+			}
+			for elem := range histories[1].forEach() {
+				if len(readStateIndex(elem.key(), db)) != 0 {
+					t.Fatalf("stale entry for %s", elem.key())
+				}
+			}
+			if remain := indexer.initer.remain(); remain != 0 {
+				t.Fatalf("unexpected remaining history count: %d", remain)
+			}
+			// Rolling back the final record clears the index. The initializer
+			// can still accept a replacement history at ID 1.
+			if err := indexer.shorten(1); err != nil {
+				t.Fatal(err)
+			}
+			if metadata := loadIndexMetadata(db, typeStateHistory); metadata != nil {
+				t.Fatalf("unexpected index progress for empty history: %+v", metadata)
+			}
+			if err := indexer.extend(1); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
