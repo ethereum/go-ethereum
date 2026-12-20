@@ -179,10 +179,7 @@ func (b *batchIndexer) finish(force bool) error {
 			defer batchMu.Unlock()
 
 			fn(batch)
-
-			// An unindexing is written in one batch along with the metadata: an
-			// interrupted one can't be retried, as an element can't be popped twice.
-			if !b.delete && batch.ValueSize() >= ethdb.IdealBatchSize {
+			if batch.ValueSize() >= ethdb.IdealBatchSize {
 				batchSize += batch.ValueSize()
 				if err := batch.Write(); err != nil {
 					return err
