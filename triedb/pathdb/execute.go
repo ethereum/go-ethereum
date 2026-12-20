@@ -56,9 +56,9 @@ type accountRevert struct {
 	nodes *trienode.NodeSet // modified storage trie nodes, set by the worker
 }
 
-// apply processes the given state diffs, updates the corresponding post-state
-// and returns the trie nodes that have been modified.
-func apply(db database.NodeDatabase, prevRoot common.Hash, postRoot common.Hash, rawStorageKey bool, accounts map[common.Address][]byte, storages map[common.Address]map[common.Hash][]byte) (map[common.Hash]map[string]*trienode.Node, error) {
+// ApplyStateHistory reverses a state transition from postRoot and checks prevRoot.
+// It returns modified trie nodes keyed by trie owner and path for the caller to store.
+func ApplyStateHistory(db database.NodeDatabase, prevRoot common.Hash, postRoot common.Hash, rawStorageKey bool, accounts map[common.Address][]byte, storages map[common.Address]map[common.Hash][]byte) (map[common.Hash]map[string]*trienode.Node, error) {
 	tr, err := trie.New(trie.TrieID(postRoot), db)
 	if err != nil {
 		return nil, err
