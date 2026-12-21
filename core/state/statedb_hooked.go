@@ -114,6 +114,14 @@ func (s *hookedStateDB) SetTransientState(addr common.Address, key, value common
 	s.inner.SetTransientState(addr, key, value)
 }
 
+func (s *hookedStateDB) GetVouchState(addr common.Address, key common.Hash) common.Hash {
+	return s.inner.GetVouchState(addr, key)
+}
+
+func (s *hookedStateDB) SetVouchState(addr common.Address, key, value common.Hash) {
+	s.inner.SetVouchState(addr, key, value)
+}
+
 func (s *hookedStateDB) GetPendingDelegation(addr common.Address) common.Address {
 	return s.inner.GetPendingDelegation(addr)
 }

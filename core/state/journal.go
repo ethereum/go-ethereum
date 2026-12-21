@@ -341,6 +341,14 @@ func (j *journal) transientStateChange(addr common.Address, key, prev common.Has
 	})
 }
 
+func (j *journal) vouchStateChange(addr common.Address, key, prev common.Hash) {
+	j.append(vouchStorageChange{
+		account:  addr,
+		key:      key,
+		prevalue: prev,
+	})
+}
+
 func (j *journal) pendingDelegationChange(addr, prev common.Address) {
 	j.append(pendingDelegationChange{
 		account: addr,
@@ -465,6 +473,12 @@ type (
 
 	// Changes to transient storage
 	transientStorageChange struct {
+		account       common.Address
+		key, prevalue common.Hash
+	}
+
+	// Changes to EIP-8565 vouch storage
+	vouchStorageChange struct {
 		account       common.Address
 		key, prevalue common.Hash
 	}
@@ -608,6 +622,22 @@ func (ch transientStorageChange) mutation() (common.Address, journalMutationKind
 
 func (ch transientStorageChange) copy() journalEntry {
 	return transientStorageChange{
+		account:  ch.account,
+		key:      ch.key,
+		prevalue: ch.prevalue,
+	}
+}
+
+func (ch vouchStorageChange) revert(s *StateDB) {
+	s.setVouchState(ch.account, ch.key, ch.prevalue)
+}
+
+func (ch vouchStorageChange) mutation() (common.Address, journalMutationKind, bool) {
+	return common.Address{}, journalMutationKindNone, false
+}
+
+func (ch vouchStorageChange) copy() journalEntry {
+	return vouchStorageChange{
 		account:  ch.account,
 		key:      ch.key,
 		prevalue: ch.prevalue,

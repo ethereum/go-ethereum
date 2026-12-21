@@ -57,6 +57,9 @@ type StateDB interface {
 	SetTransientState(addr common.Address, key, value common.Hash)
 	ClearTransientStorage()
 
+	GetVouchState(addr common.Address, key common.Hash) common.Hash
+	SetVouchState(addr common.Address, key, value common.Hash)
+
 	// GetPendingDelegation returns the pending EIP-7851 target, or zero if unset.
 	GetPendingDelegation(addr common.Address) common.Address
 

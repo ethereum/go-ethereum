@@ -137,6 +137,9 @@ type StateDB struct {
 	// Transient storage
 	transientStorage transientStorage
 
+	// EIP-8565 vouch storage
+	vouchStorage transientStorage
+
 	// EIP-7851 delegations recorded by SETSELFDELEGATE, keyed by account
 	pendingDelegations map[common.Address]common.Address
 
@@ -200,6 +203,7 @@ func NewWithReader(root common.Hash, db Database, reader Reader) (*StateDB, erro
 		journal:              newJournal(),
 		accessList:           newAccessList(0),
 		transientStorage:     newTransientStorage(),
+		vouchStorage:         newTransientStorage(),
 	}
 	return sdb, nil
 }
@@ -581,6 +585,29 @@ func (s *StateDB) ClearTransientStorage() {
 	s.transientStorage = newTransientStorage()
 }
 
+// SetVouchState sets EIP-8565 vouch storage for a given account. It adds the
+// change to the journal so that it can be rolled back to its previous value
+// if there is a revert.
+func (s *StateDB) SetVouchState(addr common.Address, key, value common.Hash) {
+	prev := s.GetVouchState(addr, key)
+	if prev == value {
+		return
+	}
+	s.journal.vouchStateChange(addr, key, prev)
+	s.setVouchState(addr, key, value)
+}
+
+// setVouchState is a lower level setter for vouch storage. It is called during
+// a revert to prevent modifications to the journal.
+func (s *StateDB) setVouchState(addr common.Address, key, value common.Hash) {
+	s.vouchStorage.Set(addr, key, value)
+}
+
+// GetVouchState gets EIP-8565 vouch storage for a given account.
+func (s *StateDB) GetVouchState(addr common.Address, key common.Hash) common.Hash {
+	return s.vouchStorage.Get(addr, key)
+}
+
 // GetPendingDelegation returns the pending EIP-7851 target, or zero if unset.
 func (s *StateDB) GetPendingDelegation(addr common.Address) common.Address {
 	return s.pendingDelegations[addr]
@@ -780,6 +807,7 @@ func (s *StateDB) Copy() *StateDB {
 		// in the middle of a transaction.
 		accessList:         s.accessList.Copy(),
 		transientStorage:   s.transientStorage.Copy(),
+		vouchStorage:       s.vouchStorage.Copy(),
 		pendingDelegations: maps.Clone(s.pendingDelegations),
 		journal:            s.journal.copy(),
 	}
@@ -1601,8 +1629,9 @@ func (s *StateDB) Prepare(rules params.Rules, sender, coinbase common.Address, d
 			al.AddAddress(coinbase)
 		}
 	}
-	// Reset transient storage at the beginning of transaction execution
+	// Reset transient and vouch storage at the beginning of transaction execution
 	s.transientStorage = newTransientStorage()
+	s.vouchStorage = newTransientStorage()
 
 	if rules.IsAmsterdam {
 		s.stateAccessList = bal.NewConstructionBlockAccessList()
