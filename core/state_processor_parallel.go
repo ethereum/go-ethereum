@@ -486,6 +486,7 @@ func (p *StateProcessor) executeTransactionsParallel(ctx context.Context, block 
 				if dbErr := sdb.Error(); dbErr != nil {
 					return fmt.Errorf("database error while applying tx %d [%v]: %w", i, tx.Hash().Hex(), dbErr)
 				}
+				deriveFullReceipt(receipt, evm, sdb, blockNumber, blockHash, context.Time, tx)
 				results[i] = txExecResult{
 					receipt:    receipt,
 					accessList: accessList,

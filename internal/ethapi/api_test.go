@@ -4280,6 +4280,36 @@ func TestRPCGetBlockReceipts(t *testing.T) {
 	}
 }
 
+// Pending receipt derivation must not annotate the miner's shared receipts or logs.
+func TestRPCGetPendingReceiptsDoesNotMutate(t *testing.T) {
+	t.Parallel()
+	backend, _ := setupReceiptBackend(t, 6)
+	api := NewBlockChainAPI(backend)
+	ctx := t.Context()
+	block, err := backend.BlockByNumber(ctx, 3) // Contract call with a log.
+	require.NoError(t, err)
+	want, err := api.GetBlockReceipts(ctx, rpc.BlockNumberOrHashWithNumber(3))
+	require.NoError(t, err)
+	receipts, err := backend.GetReceipts(ctx, block.Hash())
+	require.NoError(t, err)
+	backend.pending = block
+	backend.pendingReceipts = make(types.Receipts, len(receipts))
+	for i, receipt := range receipts {
+		data, err := receipt.MarshalBinary()
+		require.NoError(t, err)
+		backend.pendingReceipts[i] = new(types.Receipt)
+		require.NoError(t, backend.pendingReceipts[i].UnmarshalBinary(data))
+	}
+	before, err := json.Marshal(backend.pendingReceipts)
+	require.NoError(t, err)
+	got, err := api.GetBlockReceipts(ctx, rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber))
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	after, err := json.Marshal(backend.pendingReceipts)
+	require.NoError(t, err)
+	require.Equal(t, before, after, "RPC derivation mutated the miner's receipts")
+}
+
 func testRPCResponseWithFile(t *testing.T, testid int, result interface{}, rpc string, file string) {
 	data, err := json.MarshalIndent(result, "", "  ")
 	if err != nil {
