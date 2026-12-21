@@ -726,7 +726,7 @@ func TestExecuteRollback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Failed to read history, err: %v", err)
 		}
-		nodes, err := apply(tester.db, h.meta.parent, h.meta.root, h.meta.version == stateHistoryV1, h.accounts, h.storages)
+		nodes, err := ApplyStateHistory(tester.db, h.meta.parent, h.meta.root, h.meta.version == stateHistoryV1, h.accounts, h.storages)
 		if err != nil {
 			t.Fatalf("Failed to apply history, err: %v", err)
 		}
