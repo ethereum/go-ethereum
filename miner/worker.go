@@ -679,6 +679,10 @@ func totalFees(block *types.Block, receipts []*types.Receipt) *big.Int {
 	feesWei := new(big.Int)
 	var gasUsed, product big.Int
 	for i, tx := range block.Transactions() {
+		if paid, ok := tx.FrameTxPriorityFeePaid(receipts[i].GasUsed, baseFee, receipts[i].BlobGasPrice); ok {
+			feesWei.Add(feesWei, paid)
+			continue
+		}
 		minerFee, _ := tx.EffectiveGasTip(baseFee)
 		gasUsed.SetUint64(receipts[i].GasUsed)
 		product.Mul(&gasUsed, minerFee)

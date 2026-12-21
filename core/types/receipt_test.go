@@ -743,3 +743,43 @@ func TestFrameTxUnmarshalRPCNames(t *testing.T) {
 		}
 	}
 }
+
+// TestSlimReceiptFrameRoundTrip checks that SlimReceipt (used by era archives)
+// preserves frame payer, per-frame receipts, logs, and consensus receipt root.
+func TestSlimReceiptFrameRoundTrip(t *testing.T) {
+	payer := common.HexToAddress("0xbeef")
+	orig := &Receipt{
+		Type:              FrameTxType,
+		Status:            ReceiptStatusSuccessful,
+		CumulativeGasUsed: 55000,
+		Payer:             &payer,
+		FrameReceipts: []FrameReceipt{
+			{Status: 1, GasUsed: 30000, StateGasUsed: 1530},
+			{Status: 1, GasUsed: 25000, Logs: []*Log{{Address: payer, Data: []byte{0x42}}}},
+		},
+		Logs: []*Log{{Address: payer, Data: []byte{0x42}}},
+	}
+	encoded, err := rlp.EncodeToBytes((*SlimReceipt)(orig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded SlimReceipt
+	if err := rlp.DecodeBytes(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	got := (*Receipt)(&decoded)
+	if got.Type != FrameTxType || got.Payer == nil || *got.Payer != payer || len(got.FrameReceipts) != 2 || len(got.Logs) != 1 {
+		t.Fatalf("slim frame receipt lost fields: %+v", got)
+	}
+	gotBin, err := got.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	origBin, err := orig.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotBin, origBin) {
+		t.Fatalf("consensus receipt encoding mismatch: got %x want %x", gotBin, origBin)
+	}
+}

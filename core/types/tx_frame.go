@@ -744,3 +744,48 @@ func (tx *Transaction) EffectiveGasPrice(baseFee, blobBaseFee *big.Int) *big.Int
 	}
 	return gasPrice.ToBig()
 }
+
+// FrameTxPriorityFeePaid returns the settled priority fee in wei credited to
+// the coinbase for a frame transaction using gasUsed gas, per EIP-8141:
+// priority_fee_paid = min(max_priority_fee_per_gas * gas_used, max_cost - base_fee_paid).
+func (tx *Transaction) FrameTxPriorityFeePaid(gasUsed uint64, baseFee, blobBaseFee *big.Int) (*big.Int, bool) {
+	frametx, ok := tx.inner.(*FrameTx)
+	if !ok || baseFee == nil {
+		return nil, false
+	}
+	base, overflow := uint256.FromBig(baseFee)
+	if overflow {
+		return nil, false
+	}
+	blobBase := new(uint256.Int)
+	if blobBaseFee != nil {
+		if blobBase, overflow = uint256.FromBig(blobBaseFee); overflow {
+			return nil, false
+		}
+	}
+	maxFee, tip := frametx.Fees.MaxFee, frametx.Fees.MaxPriorityFeePerGas
+	if maxFee == nil {
+		maxFee = new(uint256.Int)
+	}
+	if tip == nil {
+		tip = new(uint256.Int)
+	}
+	blobGas := tx.BlobGas()
+	maxCost, _, ok := FrameTxFeeBudget(maxFee, tip, frametx.gas(), blobGas, base, blobBase)
+	if !ok {
+		return nil, false
+	}
+	baseFeePaid := new(uint256.Int).Mul(new(uint256.Int).SetUint64(gasUsed), base)
+	if blobGas > 0 {
+		baseFeePaid.Add(baseFeePaid, new(uint256.Int).Mul(new(uint256.Int).SetUint64(blobGas), blobBase))
+	}
+	if maxCost.Lt(baseFeePaid) {
+		return new(big.Int), true
+	}
+	remaining := new(uint256.Int).Sub(maxCost, baseFeePaid)
+	priority := new(uint256.Int).Mul(tip, new(uint256.Int).SetUint64(gasUsed))
+	if priority.Gt(remaining) {
+		priority = remaining
+	}
+	return priority.ToBig(), true
+}
