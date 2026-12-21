@@ -26,6 +26,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/types/bal"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/holiman/uint256"
 )
 
@@ -170,9 +171,10 @@ func TestEIP8151Vouch(t *testing.T) {
 	// and needs no vouch. The signer is now warm, so the call costs 3000 gas.
 	checkECRecover(t, evm, otherSig, 3000, 3000, true, nil)
 
-	slot := common.HexToHash("0x93ab845d612d81f858c3ef3d743d2b4051a59215aeae54534c271a352b93b7ff")
-	db.SetCode(eip8151Signer, asm(PUSH1, 2, PUSH32, slot[:], TSTORE, STOP), tracing.CodeChangeUnspecified)
-	db.SetTransientState(common.Address{}, slot, common.Hash{1}) // The caller cannot vouch for the signer.
+	key := crypto.Keccak256Hash(input)
+	db.SetCode(eip8151Signer, asm(PUSH1, 2, PUSH32, key[:], VOUCH, STOP), tracing.CodeChangeUnspecified)
+	db.SetVouchState(common.Address{}, key, common.Hash{1}) // The caller cannot vouch for the signer.
+	db.SetTransientState(eip8151Signer, key, common.Hash{1}) // TSTORE does not vouch.
 	checkECRecover(t, evm, input, 3000, 3000, false, nil)
 	if _, _, err := evm.Call(common.Address{}, eip8151Signer, nil, NewGasBudget(1000, 0), new(uint256.Int)); err != nil {
 		t.Fatal(err)
@@ -186,7 +188,7 @@ func TestEIP8151Vouch(t *testing.T) {
 	// The appended byte is ignored, so the signature still matches the vouch.
 	checkECRecover(t, evm, append(bytes.Clone(input), 0xff), 3000, 3000, true, nil)
 
-	// The other signature uses a different slot and returns empty output.
+	// The other signature uses a different key and returns empty output.
 	checkECRecover(t, evm, otherSig, 3000, 3000, false, nil)
 
 	// The next transaction starts cold and the previous vouch has expired.

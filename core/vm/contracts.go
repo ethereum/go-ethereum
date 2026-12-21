@@ -343,8 +343,6 @@ type ecrecover struct{}
 // inputs are right padded and longer ones are ignored past this point.
 const ecRecoverInputLength = 128
 
-var ecRecoverVouchPrefix = crypto.Keccak256Hash([]byte("EIP-8151 vouch"))
-
 // ecrecover8151 uses the same signature recovery as ecrecover, then checks the
 // recovered account's code and vouch in the current state.
 type ecrecover8151 struct{ ecrecover }
@@ -379,11 +377,12 @@ func (c *ecrecover8151) runWithState(stateDB StateDB, input, recovered []byte, g
 
 	code := stateDB.GetCode(addr)
 	if len(code) != 0 && !types.IsEIP7702Delegation(code) {
-		// Hash the same four words used for recovery, including right padding.
+		// EIP-8565: hash the same four words used for recovery (right-padded
+		// with zeros if shorter, trailing bytes ignored) and check vouch storage.
 		var words [ecRecoverInputLength]byte
 		copy(words[:], input)
-		slot := crypto.Keccak256Hash(ecRecoverVouchPrefix[:], words[:])
-		if stateDB.GetTransientState(addr, slot) == (common.Hash{}) {
+		key := crypto.Keccak256Hash(words[:])
+		if stateDB.GetVouchState(addr, key) == (common.Hash{}) {
 			return nil, gas, nil
 		}
 	}

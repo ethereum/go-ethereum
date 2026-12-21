@@ -39,6 +39,7 @@ import (
 	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/ethereum/go-ethereum/eth/tracers/logger"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/holiman/uint256"
 
 	// force-load js tracers to trigger registration
 	_ "github.com/ethereum/go-ethereum/eth/tracers/js"
@@ -1219,6 +1220,161 @@ func TestSetSelfDelegateGas(t *testing.T) {
 				}
 				if repeated, replaced := run(target), run(setter); replaced != repeated+writeGas {
 					t.Errorf("repeating used %d gas and replacing used %d gas, want difference of %d", repeated, replaced, writeGas)
+				}
+			})
+		})
+	}
+}
+
+// TestSetSelfDelegateInitcodeGas checks that SETSELFDELEGATE during account
+// creation charges only SETSELFDELEGATE_ACCESS_GAS (100), and that creation
+// charges the 23-byte code deposit execution and EIP-8037 state gas.
+func TestSetSelfDelegateInitcodeGas(t *testing.T) {
+	const (
+		accessGas     = 100
+		writeGas      = 9000
+		depositExec   = params.Keccak256WordGas // toWordSize(23) == 1 word -> 6 gas
+		depositState  = 23 * params.CostPerStateByte
+		push20Gas     = 3
+		directInitGas = push20Gas + accessGas
+	)
+	config := *params.MergedTestChainConfig
+	config.AmsterdamTime = new(uint64)
+	config.BogotaTime = new(uint64)
+
+	var (
+		x       = common.HexToAddress("0xc0de")
+		y       = common.HexToAddress("0xbeef")
+		helperX = common.HexToAddress("0xa1")
+		helperY = common.HexToAddress("0xa2")
+	)
+	// Direct initcode: PUSH20 x, SETSELFDELEGATE.
+	directInit := program.New().Push(x).Op(vm.SETSELFDELEGATE).Bytes()
+
+	for _, mode := range []struct {
+		name   string
+		tracer *tracing.Hooks
+	}{
+		{name: "untraced"},
+		{name: "traced", tracer: &tracing.Hooks{}},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Run("exact gas without write surcharge", func(t *testing.T) {
+				// With state gas spilling into execution gas (gasLimit < MaxTxGas so reservoir == 0),
+				// exact total cost is directInitGas + depositExec + depositState.
+				exactTotal := directInitGas + depositExec + depositState
+				st, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+				cfg := &Config{
+					ChainConfig: &config,
+					State:       st,
+					GasLimit:    exactTotal,
+					EVMConfig:   vm.Config{Tracer: mode.tracer},
+				}
+				code, addr, left, err := Create(directInit, cfg)
+				if err != nil {
+					t.Fatalf("exact gas create failed: %v", err)
+				}
+				if left != 0 {
+					t.Fatalf("leftover gas = %d, want 0 (used %d, want %d)", left, exactTotal-left, exactTotal)
+				}
+				want := types.AddressToEIP7851Delegation(x)
+				if !bytes.Equal(code, want) || !bytes.Equal(st.GetCode(addr), want) {
+					t.Fatalf("deployed code = %x / %x, want %x", code, st.GetCode(addr), want)
+				}
+			})
+
+			t.Run("insufficient execution gas for 23-byte code deposit", func(t *testing.T) {
+				// Enough for initcode + SETSELFDELEGATE + 5 of 6 hash execution gas, with full state reservoir.
+				st, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+				cfg := &Config{
+					ChainConfig: &config,
+					State:       st,
+					EVMConfig:   vm.Config{Tracer: mode.tracer},
+				}
+				setDefaults(cfg)
+				vmenv := NewEnv(cfg)
+				rules := config.Rules(cfg.BlockNumber, cfg.Random != nil, cfg.Time)
+				st.Prepare(rules, cfg.Origin, cfg.Coinbase, nil, vm.ActivePrecompiles(rules), nil)
+
+				_, addr, _, err := vmenv.Create(cfg.Origin, directInit, vm.NewGasBudget(directInitGas+depositExec-1, depositState), new(uint256.Int))
+				if !errors.Is(err, vm.ErrCodeStoreOutOfGas) {
+					t.Fatalf("err = %v, want ErrCodeStoreOutOfGas", err)
+				}
+				if len(st.GetCode(addr)) != 0 || st.GetPendingDelegation(addr) != (common.Address{}) {
+					t.Fatalf("failed create left code=%x or pending=%x", st.GetCode(addr), st.GetPendingDelegation(addr))
+				}
+			})
+
+			t.Run("insufficient state gas for 23-byte code deposit in NoSpill frame", func(t *testing.T) {
+				st, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+				cfg := &Config{
+					ChainConfig: &config,
+					State:       st,
+					EVMConfig:   vm.Config{Tracer: mode.tracer},
+				}
+				setDefaults(cfg)
+				vmenv := NewEnv(cfg)
+				rules := config.Rules(cfg.BlockNumber, cfg.Random != nil, cfg.Time)
+				st.Prepare(rules, cfg.Origin, cfg.Coinbase, nil, vm.ActivePrecompiles(rules), nil)
+
+				// Plenty of execution gas, but 1 byte-gas short on state pool (NoSpill).
+				_, addr, _, err := vmenv.Create(cfg.Origin, directInit, vm.NewFrameGasBudget(100_000, depositState-1), new(uint256.Int))
+				if !errors.Is(err, vm.ErrCodeStoreOutOfGas) {
+					t.Fatalf("err = %v, want ErrCodeStoreOutOfGas", err)
+				}
+				if len(st.GetCode(addr)) != 0 || st.GetPendingDelegation(addr) != (common.Address{}) {
+					t.Fatalf("failed create left code=%x or pending=%x", st.GetCode(addr), st.GetPendingDelegation(addr))
+				}
+
+				// Exact state pool succeeds.
+				_, addr2, result, err := vmenv.Create(cfg.Origin, directInit, vm.NewFrameGasBudget(100_000, depositState), new(uint256.Int))
+				if err != nil {
+					t.Fatalf("exact state pool create failed: %v", err)
+				}
+				if result.StateGas != 0 || result.UsedExecutionGas != directInitGas+depositExec {
+					t.Fatalf("remaining state=%d, used exec=%d; want 0 and %d", result.StateGas, result.UsedExecutionGas, directInitGas+depositExec)
+				}
+				if !bytes.Equal(st.GetCode(addr2), types.AddressToEIP7851Delegation(x)) {
+					t.Fatalf("code = %x, want %x", st.GetCode(addr2), types.AddressToEIP7851Delegation(x))
+				}
+			})
+
+			t.Run("two DELEGATECALLs with different targets never charge write gas", func(t *testing.T) {
+				run := func(second common.Address) uint64 {
+					t.Helper()
+					st, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+					st.SetCode(helperX, program.New().Push(x).Op(vm.SETSELFDELEGATE).Bytes(), tracing.CodeChangeUnspecified)
+					st.SetCode(helperY, program.New().Push(y).Op(vm.SETSELFDELEGATE).Bytes(), tracing.CodeChangeUnspecified)
+
+					// Prewarm both helpers so cold/warm access doesn't skew comparison.
+					initcode := program.New().
+						DelegateCall(nil, helperX, 0, 0, 0, 0).Op(vm.POP).
+						DelegateCall(nil, second, 0, 0, 0, 0).Op(vm.POP).
+						Op(vm.STOP).Bytes()
+
+					cfg := &Config{
+						ChainConfig: &config,
+						State:       st,
+						EVMConfig:   vm.Config{Tracer: mode.tracer},
+					}
+					setDefaults(cfg)
+					vmenv := NewEnv(cfg)
+					rules := config.Rules(cfg.BlockNumber, cfg.Random != nil, cfg.Time)
+					st.Prepare(rules, cfg.Origin, cfg.Coinbase, nil, vm.ActivePrecompiles(rules), types.AccessList{
+						{Address: helperX},
+						{Address: helperY},
+					})
+
+					_, _, result, err := vmenv.Create(cfg.Origin, initcode, vm.NewFrameGasBudget(100_000, depositState), new(uint256.Int))
+					if err != nil {
+						t.Fatalf("create failed: %v", err)
+					}
+					return result.UsedExecutionGas
+				}
+				sameTarget := run(helperX)
+				diffTarget := run(helperY)
+				if sameTarget != diffTarget {
+					t.Fatalf("different target in initcode used %d gas vs %d for same target (charged write gas %d?)", diffTarget, sameTarget, writeGas)
 				}
 			})
 		})

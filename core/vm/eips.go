@@ -46,6 +46,7 @@ var activators = map[int]func(*JumpTable){
 	8141: enable8141,
 	8038: enable8037And8038,
 	7851: enable7851,
+	8565: enable8565,
 }
 
 // EnableEIP enables the given EIP on the config.
@@ -418,14 +419,17 @@ func checkSelfDelegate(evm *EVM, addr, target common.Address) ([]byte, error) {
 	if evm.readOnly {
 		return nil, ErrWriteProtection
 	}
-	// Code is not a 23-byte delegation indicator starting with 0xef0100 or 0xef0101,
-	// exceptional halt.
-	//
-	// Let code be the raw account code stored in state for authority, not the code
-	// obtained by following the delegation indicator for the current frame.
-	code := evm.StateDB.GetCode(addr)
-	if _, ok := types.ParseDelegation(code); !ok {
-		return nil, ErrSelfDelegateNoDelegation
+	var code []byte
+	if !evm.isCreating(addr) {
+		// Code is not a 23-byte delegation indicator starting with 0xef0100 or 0xef0101,
+		// exceptional halt.
+		//
+		// Let code be the raw account code stored in state for authority, not the code
+		// obtained by following the delegation indicator for the current frame.
+		code = evm.StateDB.GetCode(addr)
+		if _, ok := types.ParseDelegation(code); !ok {
+			return nil, ErrSelfDelegateNoDelegation
+		}
 	}
 	// delegate_address == address(0) => exceptional halt
 	if target == (common.Address{}) {
@@ -439,6 +443,11 @@ func gasSetSelfDelegate(evm *EVM, contract *Contract, stack *Stack, _ *Memory, _
 		addr   = contract.Address()
 		target = common.Address(stack.peek().Bytes20())
 	)
+	// When the account is being created, SETSELFDELEGATE charges only the
+	// access gas; code deposit gas is charged when creation completes.
+	if evm.isCreating(addr) {
+		return GasCosts{}, nil
+	}
 	code, err := checkSelfDelegate(evm, addr, target)
 	if err != nil {
 		return GasCosts{}, nil
@@ -477,6 +486,26 @@ func enable7851(jt *JumpTable) {
 		dynamicGas:  gasSetSelfDelegate,
 		minStack:    minStack(1, 0),
 		maxStack:    maxStack(1, 0),
+	}
+}
+
+// opVouch implements the VOUCH opcode (EIP-8565).
+func opVouch(_ *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+	if evm.readOnly {
+		return nil, ErrWriteProtection
+	}
+	key, val := scope.Stack.pop2()
+	evm.StateDB.SetVouchState(scope.Contract.Address(), key.Bytes32(), val.Bytes32())
+	return nil, nil
+}
+
+// enable8565 enables the VOUCH opcode as specified in EIP-8565.
+func enable8565(jt *JumpTable) {
+	jt[VOUCH] = &operation{
+		execute:     opVouch,
+		constantGas: params.VouchGas,
+		minStack:    minStack(2, 0),
+		maxStack:    maxStack(2, 0),
 	}
 }
 

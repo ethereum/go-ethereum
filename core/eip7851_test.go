@@ -436,3 +436,498 @@ func TestEIP7851FrameTx(t *testing.T) {
 		}
 	}
 }
+
+// TestEIP7851Initcode covers SETSELFDELEGATE executed while an account is being
+// created: CREATE, CREATE2 counterfactual deploy + immediate call & redelegation,
+// contract-creation transactions, DELEGATECALL/CALLCODE helpers, subcall rollback,
+// non-empty return halt, zero delegate halt, and EIP-3541 preservation.
+func TestEIP7851Initcode(t *testing.T) {
+	var (
+		x       = common.HexToAddress("0xc0de")
+		y       = common.HexToAddress("0xbeef")
+		helperX = common.HexToAddress("0xa1")
+		helperY = common.HexToAddress("0xa2")
+		helper0 = common.HexToAddress("0xa3")
+		set     = common.HexToAddress("0xa4")
+		extAcc  = common.HexToAddress("0x1001")
+		factory = common.HexToAddress("0xf001")
+
+		slot1   = common.BigToHash(big.NewInt(1))
+		slot2   = common.BigToHash(big.NewInt(2))
+		slot3   = common.BigToHash(big.NewInt(3))
+		ind7851 = types.AddressToEIP7851Delegation
+		ind7702 = types.AddressToEIP7702Delegation
+	)
+
+	// Delegate x reads slot 1, adds 1, stores at slot 2; if calldata != 0, redelegates to calldata word 0.
+	delegateXPrefix := program.New().
+		Push(1).Op(vm.SLOAD).Push(1).Op(vm.ADD).Push(2).Op(vm.SSTORE).
+		Op(vm.CALLDATASIZE, vm.ISZERO).Bytes()
+	delegateXBody := program.New().Push0().Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Bytes()
+	delegateXJumpDest := len(delegateXPrefix) + 3 + len(delegateXBody) // PUSH1(2) + JUMPI(1)
+	delegateXCode := slices.Concat(
+		delegateXPrefix,
+		program.New().Push(delegateXJumpDest).Op(vm.JUMPI).Bytes(),
+		delegateXBody,
+		[]byte{byte(vm.JUMPDEST), byte(vm.STOP)},
+	)
+
+	// Base alloc with helpers and delegates.
+	baseAlloc := senderAlloc(types.GenesisAlloc{
+		x:       {Code: delegateXCode},
+		y:       {Code: program.New().Sstore(2, 0x99).Bytes()},
+		helperX: {Code: program.New().Push(x).Op(vm.SETSELFDELEGATE).ReturnData([]byte{1}).Bytes()},
+		helperY: {Code: program.New().Push(y).Op(vm.SETSELFDELEGATE).Bytes()},
+		helper0: {Code: program.New().Push0().Op(vm.SETSELFDELEGATE).Bytes()},
+		set:     {Code: program.New().Push0().Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Bytes()},
+		extAcc:  {Code: ind7702(set)},
+	})
+
+	t.Run("contract-creation tx deposits indicator directly and emits CodeChangeContractCreation", func(t *testing.T) {
+		// Initcode also checks EXTCODESIZE(ADDRESS) is 0 during creation, then runs SETSELFDELEGATE(x).
+		// Trailing RETURN data must not execute because SETSELFDELEGATE exits the initcode frame.
+		initcode := program.New().
+			Op(vm.ADDRESS, vm.EXTCODESIZE).Push(3).Op(vm.SSTORE). // should stay 0
+			Sstore(1, 0x10).
+			Push(x).Op(vm.SETSELFDELEGATE).
+			ReturnData([]byte{0x60, 0x00}).Bytes()
+
+		sdb := mkState(baseAlloc)
+		var (
+			addrs   []common.Address
+			codes   [][]byte
+			reasons []tracing.CodeChangeReason
+		)
+		hooks := &tracing.Hooks{
+			OnCodeChangeV2: func(addr common.Address, _ common.Hash, _ []byte, _ common.Hash, code []byte, reason tracing.CodeChangeReason) {
+				addrs, codes, reasons = append(addrs, addr), append(codes, code), append(reasons, reason)
+			},
+		}
+		res, err := apply7851(t, sdb, createTx(0, 500_000, initcode), hooks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Err != nil {
+			t.Fatalf("unexpected execution error: %v", res.Err)
+		}
+		created := crypto.CreateAddress(senderAddr, 0)
+		if got := sdb.GetCode(created); !bytes.Equal(got, ind7851(x)) {
+			t.Fatalf("created code = %x, want %x", got, ind7851(x))
+		}
+		if got := sdb.GetPendingDelegation(created); got != (common.Address{}) {
+			t.Fatalf("pending delegation not cleared: %x", got)
+		}
+		if got := sdb.GetState(created, slot1); got != common.BigToHash(big.NewInt(0x10)) {
+			t.Fatalf("storage slot 1 = %x, want 0x10", got)
+		}
+		if got := sdb.GetState(created, slot3); got != (common.Hash{}) {
+			t.Fatalf("EXTCODESIZE(self) during initcode = %x, want 0", got)
+		}
+		if len(addrs) != 1 || addrs[0] != created || !bytes.Equal(codes[0], ind7851(x)) || reasons[0] != tracing.CodeChangeContractCreation {
+			t.Fatalf("code changes: addrs=%x codes=%x reasons=%v; want one for %x with CodeChangeContractCreation", addrs, codes, reasons, created)
+		}
+	})
+
+	t.Run("creation tx sets both self and external delegated account", func(t *testing.T) {
+		initcode := program.New().
+			Mstore(pad7851(y), 0).Call(nil, extAcc, 0, 0, 32, 0, 0).Op(vm.POP).
+			Push(x).Op(vm.SETSELFDELEGATE).Bytes()
+
+		sdb := mkState(baseAlloc)
+		var reasons = make(map[common.Address]tracing.CodeChangeReason)
+		hooks := &tracing.Hooks{
+			OnCodeChangeV2: func(addr common.Address, _ common.Hash, _ []byte, _ common.Hash, _ []byte, reason tracing.CodeChangeReason) {
+				reasons[addr] = reason
+			},
+		}
+		res, err := apply7851(t, sdb, createTx(0, 500_000, initcode), hooks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Err != nil {
+			t.Fatalf("unexpected error: %v", res.Err)
+		}
+		created := crypto.CreateAddress(senderAddr, 0)
+		if !bytes.Equal(sdb.GetCode(created), ind7851(x)) {
+			t.Fatalf("created code = %x, want %x", sdb.GetCode(created), ind7851(x))
+		}
+		if !bytes.Equal(sdb.GetCode(extAcc), ind7851(y)) {
+			t.Fatalf("extAcc code = %x, want %x", sdb.GetCode(extAcc), ind7851(y))
+		}
+		if reasons[created] != tracing.CodeChangeContractCreation {
+			t.Fatalf("created reason = %v, want CodeChangeContractCreation", reasons[created])
+		}
+		if reasons[extAcc] != tracing.CodeChangeSetSelfDelegate {
+			t.Fatalf("extAcc reason = %v, want CodeChangeSetSelfDelegate", reasons[extAcc])
+		}
+	})
+
+	t.Run("CREATE opcode deposits indicator and is callable immediately in same tx", func(t *testing.T) {
+		initcode := program.New().Sstore(1, 0x20).Push(x).Op(vm.SETSELFDELEGATE).Bytes()
+		expectedAddr := crypto.CreateAddress(factory, 0)
+
+		// Factory runs CREATE with initcode, then immediately CALLs created address (empty calldata).
+		factoryProg := program.New().
+			Mstore(initcode, 0).
+			Push(len(initcode)).Push0().Push0().Op(vm.CREATE). // stack: [addr]
+			Op(vm.DUP1, vm.EXTCODESIZE).Push(1).Op(vm.SSTORE).
+			Push0().Push0().Push0().Push0().Push0().Op(vm.DUP6, vm.GAS, vm.CALL, vm.POP).
+			Op(vm.POP, vm.STOP)
+
+		alloc := mapsCloneAlloc(baseAlloc)
+		alloc[factory] = types.Account{Code: factoryProg.Bytes()}
+
+		sdb := mkState(alloc)
+		res, err := apply7851(t, sdb, callTx(0, factory, 0, 2_000_000, nil), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Err != nil {
+			t.Fatalf("unexpected error: %v", res.Err)
+		}
+		if got := sdb.GetState(factory, slot1); got != common.BigToHash(big.NewInt(23)) {
+			t.Fatalf("factory observed EXTCODESIZE = %x, want 23", got)
+		}
+		if got := sdb.GetState(expectedAddr, slot2); got != common.BigToHash(big.NewInt(0x21)) {
+			t.Fatalf("deployed account slot 2 = %x, want 0x21", got)
+		}
+		if got := sdb.GetCode(expectedAddr); !bytes.Equal(got, ind7851(x)) {
+			t.Fatalf("final code = %x, want %x", got, ind7851(x))
+		}
+	})
+
+	t.Run("CREATE2 counterfactual deploy + immediate call + immediate redelegation in same tx", func(t *testing.T) {
+		salt := common.HexToHash("0x1234")
+		// Initcode writes signer config (0x10) to slot 1, then SETSELFDELEGATE(x).
+		initcode := program.New().Sstore(1, 0x10).Push(x).Op(vm.SETSELFDELEGATE).Bytes()
+		expectedAddr := crypto.CreateAddress2(factory, salt, crypto.Keccak256(initcode))
+
+		// Factory:
+		// 1. CREATE2(initcode, salt) -> addr
+		// 2. Check EXTCODESIZE(addr) -> store at factory slot 1 (want 23)
+		// 3. CALL(addr, pad7851(y)) -> delegateX runs immediately! Writes slot 2 = 0x11 and schedules pending delegation y!
+		// 4. Check EXTCODEHASH(addr) immediately after CALL -> store at factory slot 2 (still keccak256(ind7851(x)) because redelegation is deferred!)
+		factoryProg := program.New().
+			Create2(initcode, salt). // stack: [addr]
+			Op(vm.DUP1, vm.EXTCODESIZE).Push(1).Op(vm.SSTORE).
+			Mstore(pad7851(y), 0).
+			Push0().Push0().Push(32).Push0().Push0().Op(vm.DUP6, vm.GAS, vm.CALL, vm.POP).
+			Op(vm.EXTCODEHASH).Push(2).Op(vm.SSTORE).
+			Op(vm.STOP)
+
+		alloc := mapsCloneAlloc(baseAlloc)
+		alloc[factory] = types.Account{Code: factoryProg.Bytes()}
+
+		sdb := mkState(alloc)
+		res, err := apply7851(t, sdb, callTx(0, factory, 0, 2_000_000, nil), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Err != nil {
+			t.Fatalf("unexpected error: %v", res.Err)
+		}
+		// Immediately after CREATE2, factory saw code size 23.
+		if got := sdb.GetState(factory, slot1); got != common.BigToHash(big.NewInt(23)) {
+			t.Fatalf("factory observed EXTCODESIZE = %x, want 23", got)
+		}
+		// Immediately after CALL to deployed account, delegate x ran and set slot 2 = 0x11.
+		if got := sdb.GetState(expectedAddr, slot2); got != common.BigToHash(big.NewInt(0x11)) {
+			t.Fatalf("deployed account slot 2 = %x, want 0x11 (delegate did not run immediately)", got)
+		}
+		// During the tx (before top-level frame ended), EXTCODEHASH still saw ind7851(x).
+		if got, want := sdb.GetState(factory, slot2), crypto.Keccak256Hash(ind7851(x)); got != want {
+			t.Fatalf("factory observed EXTCODEHASH = %x, want %x", got, want)
+		}
+		// After top-level frame ended, the deferred redelegation to y was applied.
+		if got := sdb.GetCode(expectedAddr); !bytes.Equal(got, ind7851(y)) {
+			t.Fatalf("final code = %x, want %x", got, ind7851(y))
+		}
+	})
+
+	t.Run("DELEGATECALL and CALLCODE helpers in initcode", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			initcode []byte
+			wantCode []byte
+			wantErr  error
+		}{
+			{
+				name: "DELEGATECALL helper sets indicator and initcode stops",
+				initcode: program.New().
+					DelegateCall(nil, helperX, 0, 0, 0, 0).Op(vm.POP).
+					Sstore(1, 0x77). // proves initcode continued after DELEGATECALL
+					Op(vm.STOP).Bytes(),
+				wantCode: ind7851(x),
+			},
+			{
+				name: "CALLCODE helper sets indicator and initcode stops",
+				initcode: program.New().
+					CallCode(nil, helperX, 0, 0, 0, 0, 0).Op(vm.POP).
+					Sstore(1, 0x77).
+					Op(vm.STOP).Bytes(),
+				wantCode: ind7851(x),
+			},
+			{
+				name: "second DELEGATECALL overwrites pending indicator",
+				initcode: program.New().
+					DelegateCall(nil, helperX, 0, 0, 0, 0).Op(vm.POP).
+					DelegateCall(nil, helperY, 0, 0, 0, 0).Op(vm.POP).
+					Op(vm.STOP).Bytes(),
+				wantCode: ind7851(y),
+			},
+			{
+				name: "reverting DELEGATECALL subcall restores previous pending indicator",
+				initcode: func() []byte {
+					// Revert helper sets y via DELEGATECALL then reverts.
+					return program.New().
+						DelegateCall(nil, helperX, 0, 0, 0, 0).Op(vm.POP).
+						DelegateCall(nil, common.HexToAddress("0xa5"), 0, 0, 0, 0).Op(vm.POP).
+						Op(vm.STOP).Bytes()
+				}(),
+				wantCode: ind7851(x),
+			},
+			{
+				name: "reverting only helper leaves no pending indicator so normal code deploys",
+				initcode: program.New().
+					DelegateCall(nil, common.HexToAddress("0xa5"), 0, 0, 0, 0).Op(vm.POP).
+					ReturnData([]byte{0x60, 0x00}).Bytes(),
+				wantCode: []byte{0x60, 0x00},
+			},
+			{
+				name: "non-empty return with pending indicator halts creation",
+				initcode: program.New().
+					DelegateCall(nil, helperX, 0, 0, 0, 0).Op(vm.POP).
+					Sstore(1, 0x77).
+					ReturnData([]byte{0x60, 0x00}).Bytes(),
+				wantCode: nil,
+				wantErr:  vm.ErrInvalidCode,
+			},
+			{
+				name:     "zero delegate in initcode halts",
+				initcode: program.New().Push0().Op(vm.SETSELFDELEGATE).Bytes(),
+				wantCode: nil,
+				wantErr:  vm.ErrSelfDelegateZeroTarget,
+			},
+			{
+				name: "zero delegate in DELEGATECALL helper halts subcall only",
+				initcode: program.New().
+					DelegateCall(nil, helper0, 0, 0, 0, 0).Op(vm.POP).
+					ReturnData([]byte{0x60, 0x00}).Bytes(),
+				wantCode: []byte{0x60, 0x00},
+			},
+			{
+				name:     "returning 0xef0101 directly without SETSELFDELEGATE still rejected by EIP-3541",
+				initcode: program.New().ReturnData(ind7851(x)).Bytes(),
+				wantCode: nil,
+				wantErr:  vm.ErrInvalidCode,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				alloc := mapsCloneAlloc(baseAlloc)
+				// 0xa5: helper that sets pending delegation to y via DELEGATECALL and reverts.
+				alloc[common.HexToAddress("0xa5")] = types.Account{
+					Code: program.New().DelegateCall(nil, helperY, 0, 0, 0, 0).Op(vm.POP).Push0().Push0().Op(vm.REVERT).Bytes(),
+				}
+				sdb := mkState(alloc)
+				res, err := apply7851(t, sdb, createTx(0, 500_000, tc.initcode), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !errors.Is(res.Err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", res.Err, tc.wantErr)
+				}
+				created := crypto.CreateAddress(senderAddr, 0)
+				if got := sdb.GetCode(created); !bytes.Equal(got, tc.wantCode) {
+					t.Fatalf("code = %x, want %x", got, tc.wantCode)
+				}
+				if tc.wantErr != nil {
+					if got := sdb.GetState(created, slot1); got != (common.Hash{}) {
+						t.Fatalf("storage not rolled back on failed creation: %x", got)
+					}
+					if got := sdb.GetPendingDelegation(created); got != (common.Address{}) {
+						t.Fatalf("pending delegation not cleared on failed creation: %x", got)
+					}
+				}
+			})
+		}
+	})
+}
+
+func mapsCloneAlloc(in types.GenesisAlloc) types.GenesisAlloc {
+	out := make(types.GenesisAlloc, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+// TestEIP8565FrameTxVouch checks that VOUCH storage persists across frames of
+// an EIP-8141 frame transaction (unlike TSTORE), rolls back on frame failure
+// and atomic-batch rollback, and is cleared before the next transaction.
+func TestEIP8565FrameTxVouch(t *testing.T) {
+	// Sign a digest with senderKey so ecRecover recovers senderAddr.
+	digest := crypto.Keccak256Hash([]byte("eip-8565 frame tx vouch test"))
+	sig, err := crypto.Sign(digest[:], senderKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Construct 128-byte ecRecover input: hash || v(32B) || r(32B) || s(32B).
+	var ecInput [128]byte
+	copy(ecInput[0:32], digest[:])
+	ecInput[63] = sig[64] + 27
+	copy(ecInput[64:96], sig[0:32])
+	copy(ecInput[96:128], sig[32:64])
+	vouchKey := crypto.Keccak256Hash(ecInput[:])
+
+	var (
+		wallet   = common.HexToAddress("0x2001")
+		consumer = common.HexToAddress("0x2002")
+		reverter = common.HexToAddress("0x2003")
+		slot0    = common.Hash{}
+		slot1    = common.BigToHash(big.NewInt(1))
+		limits   = types.Limits{Execution: 200_000, State: 500_000}
+	)
+
+	// consumer:
+	// - runs STATICCALL to ecRecover(0x01) with ecInput in calldata
+	// - stores returndatasize at slot 0 and recovered word at slot 1
+	consumerCode := program.New().
+		Op(vm.CALLDATASIZE).Push0().Push0().Op(vm.CALLDATACOPY).
+		Push(32).Push(128).Op(vm.CALLDATASIZE).Push0().Push(1).Op(vm.GAS, vm.STATICCALL, vm.POP).
+		Op(vm.RETURNDATASIZE).Push0().Op(vm.SSTORE).
+		Push(128).Op(vm.MLOAD).Push(1).Op(vm.SSTORE).
+		Op(vm.STOP).Bytes()
+
+	// wallet (delegated by senderAddr with 0xef0101):
+	// - CALLDATASIZE == 0 (VERIFY frame): APPROVE(0, 0, 2) (execution + payment)
+	// - CALLDATASIZE != 0 (SENDER frame): TSTORE(vouchKey, 1), VOUCH(vouchKey, 1), revert if word 0 != 0
+	walletCode := func() []byte {
+		approveBranch := program.New().Push(types.ApproveExecutionAndPayment).Push0().Push0().Op(vm.APPROVE).Bytes()
+		mainBranch := program.New().
+			Push(1).Push(vouchKey[:]).Op(vm.TSTORE).
+			Push(1).Push(vouchKey[:]).Op(vm.VOUCH).
+			Push0().Op(vm.CALLDATALOAD, vm.ISZERO).Bytes()
+		revertBranch := program.New().Push0().Push0().Op(vm.REVERT).Bytes()
+
+		// prefix: CALLDATASIZE(1) + ISZERO(1) + PUSH1(2) + JUMPI(1) = 5
+		stopOffset := 5 + len(mainBranch) + 3 + len(revertBranch) // + PUSH1(2) + JUMPI(1)
+		approveOffset := stopOffset + 2                           // JUMPDEST(1) + STOP(1)
+
+		return slices.Concat(
+			program.New().Op(vm.CALLDATASIZE, vm.ISZERO).Push(approveOffset).Op(vm.JUMPI).Bytes(),
+			mainBranch,
+			program.New().Push(stopOffset).Op(vm.JUMPI).Bytes(),
+			revertBranch,
+			[]byte{byte(vm.JUMPDEST), byte(vm.STOP), byte(vm.JUMPDEST)},
+			approveBranch,
+		)
+	}()
+
+	alloc := senderAlloc(types.GenesisAlloc{
+		senderAddr: {Balance: big.NewInt(1e18), Code: types.AddressToEIP7851Delegation(wallet)},
+		wallet:     {Code: walletCode},
+		consumer:   {Code: consumerCode},
+		reverter:   {Code: program.New().Push0().Push0().Op(vm.REVERT).Bytes()},
+	})
+
+	// 1. Frame 1 vouches, Frame 2 consumes via ecRecover across frames.
+	t.Run("vouch persists across frames and clears on next tx", func(t *testing.T) {
+		sdb := mkState(alloc)
+		evm := frameTestEVM(sdb, 5, 0)
+		frames := []types.Frame{
+			frameTestVerify(),
+			{Mode: types.ModeSender, GasLimits: limits, Value: new(uint256.Int), Data: make([]byte, 32)}, // vouch
+			{Mode: types.ModeDefault, Target: &consumer, GasLimits: limits, Value: new(uint256.Int), Data: ecInput[:]},
+		}
+		res, err := ApplyMessage(evm, frameTestMessage(t, evm, frameTestTx(t, frames, 10, 2)), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, rc := range res.FrameReceipts {
+			if rc.Status != frameStatusSuccess {
+				t.Fatalf("frame %d failed with status %d", i, rc.Status)
+			}
+		}
+		if got := sdb.GetState(consumer, slot0); got != common.BigToHash(big.NewInt(32)) {
+			t.Fatalf("ecRecover returndatasize = %x, want 32", got)
+		}
+		if got := common.BytesToAddress(sdb.GetState(consumer, slot1).Bytes()); got != senderAddr {
+			t.Fatalf("ecRecover returned %x, want %x", got, senderAddr)
+		}
+		// TSTORE was cleared between frames.
+		if got := sdb.GetTransientState(senderAddr, vouchKey); got != (common.Hash{}) {
+			t.Fatalf("transient storage not cleared between frames: %x", got)
+		}
+
+		// Next tx (no vouch frame) must NOT see the previous transaction's vouch.
+		sdb.Finalise(evm.GetRules())
+		otherKey, err := crypto.HexToECDSA(authKeyA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherCaller := crypto.PubkeyToAddress(otherKey.PublicKey)
+		sdb.AddBalance(otherCaller, uint256.NewInt(1e18), tracing.BalanceChangeUnspecified)
+		tx2, err := types.SignTx(types.NewTx(&types.LegacyTx{
+			Nonce:    0,
+			To:       &consumer,
+			Gas:      500_000,
+			GasPrice: big.NewInt(0),
+			Data:     ecInput[:],
+		}), types.LatestSigner(bogotaConfig()), otherKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res2, err := apply7851(t, sdb, tx2, nil); err != nil || res2.Err != nil {
+			t.Fatalf("tx2 failed: err=%v vmerr=%v", err, res2.Err)
+		}
+		if got := sdb.GetState(consumer, slot0); got != (common.Hash{}) {
+			t.Fatalf("next tx still saw previous tx vouch: returndatasize=%x", got)
+		}
+	})
+
+	// 2. Reverting frame rolls back vouch.
+	t.Run("failed frame rolls back vouch", func(t *testing.T) {
+		sdb := mkState(alloc)
+		evm := frameTestEVM(sdb, 5, 0)
+		frames := []types.Frame{
+			frameTestVerify(),
+			{Mode: types.ModeSender, GasLimits: limits, Value: new(uint256.Int), Data: common.LeftPadBytes([]byte{1}, 32)}, // vouch + revert
+			{Mode: types.ModeDefault, Target: &consumer, GasLimits: limits, Value: new(uint256.Int), Data: ecInput[:]},
+		}
+		res, err := ApplyMessage(evm, frameTestMessage(t, evm, frameTestTx(t, frames, 10, 2)), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.FrameReceipts[2].Status != frameStatusFailed {
+			t.Fatalf("vouch+revert frame status = %d, want failed", res.FrameReceipts[2].Status)
+		}
+		if got := sdb.GetState(consumer, slot0); got != (common.Hash{}) {
+			t.Fatalf("ecRecover succeeded after reverted vouch: returndatasize=%x", got)
+		}
+	})
+
+	// 3. Unrolled atomic batch rolls back vouch from earlier frame in the batch.
+	t.Run("atomic batch rollback undoes vouch", func(t *testing.T) {
+		sdb := mkState(alloc)
+		evm := frameTestEVM(sdb, 5, 0)
+		frames := []types.Frame{
+			frameTestVerify(),
+			{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: limits, Value: new(uint256.Int), Data: make([]byte, 32)}, // vouch
+			{Mode: types.ModeDefault, Target: &reverter, GasLimits: limits, Value: new(uint256.Int)},                                     // fails -> unrolls batch
+			{Mode: types.ModeDefault, Target: &consumer, GasLimits: limits, Value: new(uint256.Int), Data: ecInput[:]},                   // must see empty ecRecover
+		}
+		res, err := ApplyMessage(evm, frameTestMessage(t, evm, frameTestTx(t, frames, 10, 2)), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.FrameReceipts[3].Status != frameStatusFailed {
+			t.Fatalf("reverter frame status = %d, want failed", res.FrameReceipts[3].Status)
+		}
+		if res.FrameReceipts[4].Status != frameStatusSuccess {
+			t.Fatalf("consumer frame status = %d, want success", res.FrameReceipts[4].Status)
+		}
+		if got := sdb.GetState(consumer, slot0); got != (common.Hash{}) {
+			t.Fatalf("ecRecover succeeded after atomic batch rollback: returndatasize=%x", got)
+		}
+	})
+}

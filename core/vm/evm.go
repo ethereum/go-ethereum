@@ -19,6 +19,7 @@ package vm
 import (
 	"errors"
 	"math/big"
+	"slices"
 	"sync/atomic"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -143,8 +144,9 @@ type EVM struct {
 	// precompileCache stores outputs of pure precompile runs, may be nil.
 	precompileCache *PrecompileCache
 
-	readOnly   bool   // Whether to throw on stateful modifications
-	returnData []byte // Last CALL's return data for subsequent reuse
+	readOnly   bool             // Whether to throw on stateful modifications
+	returnData []byte           // Last CALL's return data for subsequent reuse
+	creating   []common.Address // Stack of accounts currently executing initcode (EIP-7851)
 
 	arena *stackArena
 
@@ -677,47 +679,70 @@ func (evm *EVM) create(caller common.Address, code []byte, gas GasBudget, value 
 	return ret, address, contract.Gas.ExitSuccess(), err
 }
 
+// isCreating reports whether addr's initcode is currently executing.
+func (evm *EVM) isCreating(addr common.Address) bool {
+	return slices.Contains(evm.creating, addr)
+}
+
 // initNewContract runs a new contract's creation code, performs checks on the
 // resulting code that is to be deployed, and consumes necessary gas.
 func (evm *EVM) initNewContract(contract *Contract, address common.Address) ([]byte, error) {
+	evm.creating = append(evm.creating, address)
+	defer func() {
+		evm.creating = evm.creating[:len(evm.creating)-1]
+	}()
+
 	ret, err := evm.Run(contract, nil, false)
 	if err != nil {
 		return ret, err
 	}
-	// Check prefix before gas calculation.
-	// Reject code starting with 0xEF if EIP-3541 is enabled.
-	if len(ret) >= 1 && ret[0] == 0xEF && evm.chainRules.IsLondon {
+	// EIP-7851: if initcode recorded a pending delegation for the account
+	// being created, deposit that indicator instead of returned code.
+	// Returning non-empty data alongside a pending indicator halts creation.
+	pending := evm.StateDB.GetPendingDelegation(address)
+	code := ret
+	if pending != (common.Address{}) {
+		if len(ret) > 0 {
+			return ret, ErrInvalidCode
+		}
+		code = types.AddressToEIP7851Delegation(pending)
+	} else if len(ret) >= 1 && ret[0] == 0xEF && evm.chainRules.IsLondon {
+		// Check prefix before gas calculation.
+		// Reject code starting with 0xEF if EIP-3541 is enabled.
 		return ret, ErrInvalidCode
 	}
 	if evm.chainRules.IsAmsterdam {
 		// Check max code size BEFORE charging gas so over-max code
 		// does not consume state gas (which would inflate tx_state).
-		if err := CheckMaxCodeSize(&evm.chainRules, uint64(len(ret))); err != nil {
+		if err := CheckMaxCodeSize(&evm.chainRules, uint64(len(code))); err != nil {
 			return ret, err
 		}
 		// Charge execution gas (hash cost) before state gas.
-		executionCost := toWordSize(uint64(len(ret))) * params.Keccak256WordGas
+		executionCost := toWordSize(uint64(len(code))) * params.Keccak256WordGas
 		if !contract.chargeExecution(executionCost, evm.Config.Tracer, tracing.GasChangeCallCodeStorage) {
 			return ret, ErrCodeStoreOutOfGas
 		}
 		// Charge state gas (code-deposit) afterwards.
-		stateCost := uint64(len(ret)) * evm.Context.CostPerStateByte
+		stateCost := uint64(len(code)) * evm.Context.CostPerStateByte
 		if !contract.chargeState(stateCost, evm.Config.Tracer, tracing.GasChangeCallCodeStorage) {
 			return ret, ErrCodeStoreOutOfGas
 		}
 	} else {
-		createDataCost := uint64(len(ret)) * params.CreateDataGas
+		createDataCost := uint64(len(code)) * params.CreateDataGas
 		if !contract.chargeExecution(createDataCost, evm.Config.Tracer, tracing.GasChangeCallCodeStorage) {
 			return ret, ErrCodeStoreOutOfGas
 		}
-		if err := CheckMaxCodeSize(&evm.chainRules, uint64(len(ret))); err != nil {
+		if err := CheckMaxCodeSize(&evm.chainRules, uint64(len(code))); err != nil {
 			return ret, err
 		}
 	}
-	if len(ret) > 0 {
-		evm.StateDB.SetCode(address, ret, tracing.CodeChangeContractCreation)
+	if len(code) > 0 {
+		evm.StateDB.SetCode(address, code, tracing.CodeChangeContractCreation)
 	}
-	return ret, nil
+	if pending != (common.Address{}) {
+		evm.StateDB.SetPendingDelegation(address, common.Address{})
+	}
+	return code, nil
 }
 
 // Create creates a new contract using code as deployment code.

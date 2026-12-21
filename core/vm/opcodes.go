@@ -213,6 +213,11 @@ const (
 	LOG4
 )
 
+// 0xa5 - vouch operations (EIP-8565).
+const (
+	VOUCH OpCode = 0xa5
+)
+
 // 0xa7 - delegation operations.
 const (
 	SETSELFDELEGATE OpCode = 0xa7
@@ -433,6 +438,9 @@ var opCodeToString = [256]string{
 	LOG3: "LOG3",
 	LOG4: "LOG4",
 
+	// 0xa5 - vouch ops.
+	VOUCH: "VOUCH",
+
 	// 0xa7 - delegation ops.
 	SETSELFDELEGATE: "SETSELFDELEGATE",
 
@@ -633,6 +641,7 @@ var stringToOp = map[string]OpCode{
 	"LOG2":            LOG2,
 	"LOG3":            LOG3,
 	"LOG4":            LOG4,
+	"VOUCH":           VOUCH,
 	"SETSELFDELEGATE": SETSELFDELEGATE,
 	"APPROVE":         APPROVE,
 	"TXPARAM":         TXPARAM,
