@@ -741,9 +741,9 @@ func (evm *EVM) resolveCode(addr common.Address) []byte {
 		return code
 	}
 	if target, ok := types.ParseDelegationForFork(code, evm.chainRules.IsBogota); ok {
-		// A delegation to a protocol verifier resolves to empty code, as one
-		// to a precompile does (EIP-8141).
-		if evm.IsProtocolVerifier(target) {
+		// A delegation to a precompile or protocol verifier resolves to empty
+		// code even if code sits at that address (EIP-7702, EIP-8141).
+		if _, isPrecompile := evm.precompile(target); isPrecompile || evm.IsProtocolVerifier(target) {
 			return nil
 		}
 		// Note we only follow one level of delegation.
@@ -760,7 +760,7 @@ func (evm *EVM) resolveCodeHash(addr common.Address) common.Hash {
 	if evm.chainRules.IsPrague {
 		code := evm.StateDB.GetCode(addr)
 		if target, ok := types.ParseDelegationForFork(code, evm.chainRules.IsBogota); ok {
-			if evm.IsProtocolVerifier(target) {
+			if _, isPrecompile := evm.precompile(target); isPrecompile || evm.IsProtocolVerifier(target) {
 				return types.EmptyCodeHash
 			}
 			// Note we only follow one level of delegation.
