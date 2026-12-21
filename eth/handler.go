@@ -238,7 +238,7 @@ func newHandler(config *handlerConfig) (*handler, error) {
 		return h.txpool.Add(txs, false)
 	}
 	validateMeta := func(tx common.Hash, kind byte) error {
-		if h.txpool.Has(tx) || blobBuffer.HasTx(tx) {
+		if h.txpool.HasPayload(tx) || blobBuffer.HasTx(tx) {
 			return txpool.ErrAlreadyKnown
 		}
 		if !h.txpool.FilterType(kind) {
@@ -580,16 +580,17 @@ func (h *handler) BroadcastTransactions(txs types.Transactions) {
 			directSet = choice.choosePeers(peers, txSender)
 		}
 
+		wireHash := tx.PayloadHash()
 		for _, peer := range peers {
-			if peer.KnownTransaction(tx.Hash()) {
+			if peer.KnownTransaction(wireHash) {
 				continue
 			}
 			if _, ok := directSet[peer]; ok {
 				// Send direct.
-				txset[peer] = append(txset[peer], tx.Hash())
+				txset[peer] = append(txset[peer], wireHash)
 			} else {
 				// Send announcement.
-				annos[peer] = append(annos[peer], tx.Hash())
+				annos[peer] = append(annos[peer], wireHash)
 			}
 		}
 	}

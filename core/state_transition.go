@@ -1889,10 +1889,7 @@ func (st *stateTransition) runDefaultFrame(fc *vm.FrameContext, frame *types.Fra
 		if !budget.ChargeExecutionOnly(params.VouchGas) {
 			return vm.ErrOutOfGas
 		}
-		type vouchSetter interface {
-			SetVouchState(common.Address, common.Hash, common.Hash)
-		}
-		st.state.(vouchSetter).SetVouchState(target, common.Hash(data[1:33]), common.Hash(data[33:]))
+		st.state.SetVouchState(target, common.Hash(data[1:33]), common.Hash(data[33:]))
 	}
 	return nil
 }

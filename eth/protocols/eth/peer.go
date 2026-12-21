@@ -170,7 +170,7 @@ func (p *Peer) SendTransactions(txs types.Transactions) error {
 		return err
 	}
 	for _, tx := range txs {
-		p.knownTxs.Add(tx.Hash())
+		p.knownTxs.Add(tx.PayloadHash())
 	}
 	return nil
 }

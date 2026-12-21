@@ -99,16 +99,20 @@ type FramePool struct {
 	closed       bool
 	simulations  atomic.Uint64 // Counts prefix executions, including rejected ones.
 
-	txs   map[common.Address]*frameTx
-	all   map[common.Hash]*frameTx
-	slots uint64
-	evict evictHeap
+	txs       map[common.Address]*frameTx
+	all       map[common.Hash]*frameTx // indexed by canonical transaction hash (tx.Hash())
+	byPayload map[common.Hash]*frameTx // indexed by exact wire payload hash (tx.PayloadHash())
+	slots     uint64
+	evict     evictHeap
 
 	txFeed event.Feed
 	scope  event.SubscriptionScope
 }
 
-var _ txpool.SubPool = (*FramePool)(nil)
+var (
+	_ txpool.SubPool       = (*FramePool)(nil)
+	_ txpool.PayloadLookup = (*FramePool)(nil)
+)
 
 // New constructs a frame pool. Init puts it in lockstep with the other subpools.
 func New(config Config, chain BlockChain, hasPendingAuth func(common.Address) bool) *FramePool {
@@ -117,6 +121,7 @@ func New(config Config, chain BlockChain, hasPendingAuth func(common.Address) bo
 		hasPendingAuth: hasPendingAuth,
 		txs:            make(map[common.Address]*frameTx),
 		all:            make(map[common.Hash]*frameTx),
+		byPayload:      make(map[common.Hash]*frameTx),
 	}
 	p.gasTip.Store(new(uint256.Int))
 	return p
@@ -182,7 +187,13 @@ func (p *FramePool) Has(hash common.Hash) bool {
 	return p.Get(hash) != nil
 }
 
-// Get retrieves a live accepted transaction.
+// HasPayload reports whether the pool holds a transaction with the given exact
+// wire payload hash.
+func (p *FramePool) HasPayload(hash common.Hash) bool {
+	return p.GetPayload(hash) != nil
+}
+
+// Get retrieves a live accepted transaction by canonical transaction hash.
 func (p *FramePool) Get(hash common.Hash) *types.Transaction {
 	p.lock.RLock()
 	defer p.lock.RUnlock()
@@ -192,9 +203,19 @@ func (p *FramePool) Get(hash common.Hash) *types.Transaction {
 	return nil
 }
 
-// GetRLP retrieves a live transaction's network encoding.
+// GetPayload retrieves a live accepted transaction by exact wire payload hash.
+func (p *FramePool) GetPayload(hash common.Hash) *types.Transaction {
+	p.lock.RLock()
+	defer p.lock.RUnlock()
+	if entry := p.byPayload[hash]; entry != nil {
+		return entry.tx
+	}
+	return nil
+}
+
+// GetRLP retrieves a live transaction's network encoding by exact payload hash.
 func (p *FramePool) GetRLP(hash common.Hash, _ uint) []byte {
-	tx := p.Get(hash)
+	tx := p.GetPayload(hash)
 	if tx == nil {
 		return nil
 	}
@@ -206,9 +227,10 @@ func (p *FramePool) GetRLP(hash common.Hash, _ uint) []byte {
 	return encoded
 }
 
-// GetMetadata retrieves a live transaction's type and encoded size.
+// GetMetadata retrieves a live transaction's type and encoded size by exact
+// payload hash.
 func (p *FramePool) GetMetadata(hash common.Hash) *txpool.TxMetadata {
-	if tx := p.Get(hash); tx != nil {
+	if tx := p.GetPayload(hash); tx != nil {
 		return &txpool.TxMetadata{Type: types.FrameTxType, Size: tx.Size(), SizeWithoutBlob: tx.Size()}
 	}
 	return nil
@@ -245,7 +267,7 @@ func (p *FramePool) Pending(filter txpool.PendingFilter) (map[common.Address][]*
 			}
 		}
 		pending[sender] = []*txpool.LazyTransaction{{
-			Pool: p, Hash: entry.tx.Hash(), Time: entry.tx.Time(),
+			Pool: p, Hash: entry.tx.Hash(), PayloadHash: entry.tx.PayloadHash(), Time: entry.tx.Time(),
 			GasFeeCap: new(uint256.Int).Set(&entry.feeCap), GasTipCap: new(uint256.Int).Set(&entry.tipCap),
 			Gas: entry.tx.Gas(),
 		}}
@@ -331,15 +353,18 @@ func (p *FramePool) clear() {
 // write lock and have completed every fallible policy and reservation check.
 func (p *FramePool) insert(entry *frameTx) {
 	hash := entry.tx.Hash()
-	p.txs[entry.sender], p.all[hash] = entry, entry
+	payloadHash := entry.tx.PayloadHash()
+	p.txs[entry.sender], p.all[hash], p.byPayload[payloadHash] = entry, entry, entry
 	p.slots += numSlots(entry.tx)
 	heap.Push(&p.evict, entry)
 }
 
 func (p *FramePool) remove(entry *frameTx, release bool) {
 	hash := entry.tx.Hash()
+	payloadHash := entry.tx.PayloadHash()
 	delete(p.txs, entry.sender)
 	delete(p.all, hash)
+	delete(p.byPayload, payloadHash)
 	p.slots -= numSlots(entry.tx)
 	heap.Remove(&p.evict, entry.index)
 	if release {

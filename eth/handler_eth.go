@@ -146,8 +146,9 @@ func handleTransactions(peer *eth.Peer, list []*types.Transaction, directBroadca
 			}
 		}
 
-		// Check for duplicates.
-		hash := tx.Hash()
+		// Check for duplicates. Frame transactions are tracked on the wire by
+		// their exact-payload hash so proof variants remain distinct.
+		hash := tx.PayloadHash()
 		if _, exists := seen[hash]; exists {
 			return fmt.Errorf("multiple copies of the same hash %v", hash)
 		}

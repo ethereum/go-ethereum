@@ -516,10 +516,13 @@ func TestPendingFiltersAndLiveRetrieval(t *testing.T) {
 		})
 	}
 	var decoded types.Transaction
-	if err := rlp.DecodeBytes(pool.GetRLP(tx.Hash(), 72), &decoded); err != nil || decoded.Hash() != tx.Hash() {
+	if err := rlp.DecodeBytes(pool.GetRLP(tx.PayloadHash(), 72), &decoded); err != nil || decoded.Hash() != tx.Hash() || decoded.PayloadHash() != tx.PayloadHash() {
 		t.Fatalf("network transaction retrieval failed: %v", err)
 	}
-	if pool.GetMetadata(tx.Hash()).Size != tx.Size() || pool.Status(tx.Hash()) != txpool.TxStatusPending {
+	if pool.GetRLP(tx.Hash(), 72) != nil || pool.GetMetadata(tx.Hash()) != nil || pool.HasPayload(tx.Hash()) {
+		t.Fatal("network lookup matched canonical tx hash instead of payload hash")
+	}
+	if !pool.HasPayload(tx.PayloadHash()) || pool.GetPayload(tx.PayloadHash()) != tx || pool.GetMetadata(tx.PayloadHash()).Size != tx.Size() || pool.Status(tx.Hash()) != txpool.TxStatusPending {
 		t.Fatal("live metadata or status incorrect")
 	}
 	pending, queued := pool.Content()
@@ -531,7 +534,7 @@ func TestPendingFiltersAndLiveRetrieval(t *testing.T) {
 	if from, _ = pool.ContentFrom(poolAddress(t, 1)); len(from) != 0 {
 		t.Fatal("removed transaction remains in the sender's content")
 	}
-	if pool.Get(tx.Hash()) != nil || pool.GetRLP(tx.Hash(), 72) != nil || pool.GetMetadata(tx.Hash()) != nil || pool.Status(tx.Hash()) != txpool.TxStatusUnknown {
+	if pool.Get(tx.Hash()) != nil || pool.HasPayload(tx.PayloadHash()) || pool.GetRLP(tx.PayloadHash(), 72) != nil || pool.GetMetadata(tx.PayloadHash()) != nil || pool.Status(tx.Hash()) != txpool.TxStatusUnknown {
 		t.Fatal("removed transaction remains exposed to retrieval or announcements")
 	}
 }

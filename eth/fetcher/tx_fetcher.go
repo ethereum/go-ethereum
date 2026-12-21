@@ -498,17 +498,17 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 
 		hashes := make([]common.Hash, len(batch))
 		for j := range batch {
-			hashes[j] = batch[j].Hash()
+			hashes[j] = batch[j].PayloadHash()
 		}
 		var accepted []common.Hash
 		for j, err := range errs {
 			if err == nil {
-				accepted = append(accepted, batch[j].Hash())
+				accepted = append(accepted, batch[j].PayloadHash())
 			}
 			if errors.Is(err, txpool.ErrInvalidFrameTx) || errors.Is(err, txpool.ErrKZGVerificationError) || errors.Is(err, txpool.ErrSidecarFormatError) {
 				violation = err
 			}
-			added = append(added, batch[j].Hash())
+			added = append(added, batch[j].PayloadHash())
 			size := uint32(batch[j].Size())
 			meta := txDeliveryMeta{
 				kind:            batch[j].Type(),
@@ -1134,7 +1134,7 @@ func (f *TxFetcher) loop() {
 			oldHead = newHead
 			// Add all transactions from the new block to the on-chain cache
 			for _, tx := range ev.Transactions {
-				f.txOnChainCache.Add(tx.Hash(), struct{}{})
+				f.txOnChainCache.Add(tx.PayloadHash(), struct{}{})
 			}
 
 		case <-f.quit:

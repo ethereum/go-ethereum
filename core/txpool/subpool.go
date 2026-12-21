@@ -31,9 +31,10 @@ import (
 // enough for the miner and other APIs to handle large batches of transactions;
 // and supports pulling up the entire transaction when really needed.
 type LazyTransaction struct {
-	Pool LazyResolver       // Transaction resolver to pull the real transaction up
-	Hash common.Hash        // Transaction hash to pull up if needed
-	Tx   *types.Transaction // Transaction if already resolved
+	Pool        LazyResolver       // Transaction resolver to pull the real transaction up
+	Hash        common.Hash        // Canonical transaction hash (RPC / duplicate identity)
+	PayloadHash common.Hash        // Exact wire payload hash for gossip; zero means Hash
+	Tx          *types.Transaction // Transaction if already resolved
 
 	Time      time.Time    // Time when the transaction was first seen
 	GasFeeCap *uint256.Int // Maximum fee per gas the transaction may consume
@@ -56,6 +57,23 @@ func (ltx *LazyTransaction) Resolve() *types.Transaction {
 		return ltx.Tx
 	}
 	return ltx.Pool.Get(ltx.Hash)
+}
+
+// WireHash returns the hash used to announce and request this transaction over
+// P2P. For frame transactions this is the exact-payload hash; for all other
+// transaction types it equals Hash.
+func (ltx *LazyTransaction) WireHash() common.Hash {
+	if ltx.PayloadHash != (common.Hash{}) {
+		return ltx.PayloadHash
+	}
+	return ltx.Hash
+}
+
+// PayloadLookup is optionally implemented by subpools whose wire payload hash
+// differs from the canonical transaction hash (EIP-8141 frame transactions).
+type PayloadLookup interface {
+	HasPayload(hash common.Hash) bool
+	GetPayload(hash common.Hash) *types.Transaction
 }
 
 // LazyResolver is a minimal interface needed for a transaction pool to satisfy

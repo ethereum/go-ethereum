@@ -112,10 +112,10 @@ func TestCrossPoolRoutingAndReservations(t *testing.T) {
 	if len(pending[poolAddress(t, 2)]) != 0 || pool.Get(belowBaseFee.Hash()) == nil {
 		t.Fatal("below-basefee admission or producer filtering incorrect")
 	}
-	if pool.Get(candidate.Hash()) != nil || pool.GetRLP(candidate.Hash(), 72) != nil || pool.GetMetadata(candidate.Hash()) != nil {
+	if pool.Get(candidate.Hash()) != nil || pool.HasPayload(candidate.PayloadHash()) || pool.GetRLP(candidate.PayloadHash(), 72) != nil || pool.GetMetadata(candidate.PayloadHash()) != nil {
 		t.Fatal("removed frame transaction remains exposed to network retrieval")
 	}
-	if pool.GetMetadata(belowBaseFee.Hash()) == nil || len(pool.GetRLP(belowBaseFee.Hash(), 72)) == 0 {
+	if !pool.HasPayload(belowBaseFee.PayloadHash()) || pool.GetMetadata(belowBaseFee.PayloadHash()) == nil || len(pool.GetRLP(belowBaseFee.PayloadHash(), 72)) == 0 {
 		t.Fatal("live frame transaction missing from network retrieval")
 	}
 }
