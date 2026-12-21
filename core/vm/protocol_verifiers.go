@@ -43,6 +43,15 @@ var protocolVerifiersBogota = map[common.Address]ProtocolVerifier{
 	params.LeanSphincsVerifierAddress: {Gas: params.LeanSphincsVerifierGas, Verify: leanSphincsVerifier},
 }
 
+// ActiveProtocolVerifiers returns the protocol verifier addresses active under
+// the given rules.
+func ActiveProtocolVerifiers(rules params.Rules) []common.Address {
+	if !rules.IsBogota {
+		return nil
+	}
+	return []common.Address{params.Secp256k1VerifierAddress, params.LeanSphincsVerifierAddress}
+}
+
 // LookupProtocolVerifier returns the protocol verifier at addr under the
 // given rules, if any.
 func LookupProtocolVerifier(rules params.Rules, addr common.Address) (ProtocolVerifier, bool) {

@@ -59,6 +59,7 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 	ctx := vm.BlockContext{
 		CanTransfer: core.CanTransfer, Transfer: core.Transfer,
 		GetHash:     func(uint64) common.Hash { return common.Hash{} },
+		Coinbase:    head.Coinbase,
 		BlockNumber: new(big.Int).Set(head.Number), Time: head.Time,
 		Difficulty: new(big.Int), BaseFee: new(big.Int), BlobBaseFee: new(big.Int),
 		GasLimit: head.GasLimit, CostPerStateByte: params.CostPerStateByte,

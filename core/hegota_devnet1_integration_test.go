@@ -266,3 +266,150 @@ func TestHegotaDevnet1CounterfactualPQAccount(t *testing.T) {
 		t.Fatalf("recipient balance = %v, want 12345", got)
 	}
 }
+
+// TestHegotaDevnet1AuditRegressions pins consensus and interop fixes surfaced
+// during multi-model review: proof-frame access-list isolation, SystemAddress
+// as a SENDER frame caller, empty ContractAddress on frame receipts, and nested
+// CREATE inside initcode executing SETSELFDELEGATE.
+func TestHegotaDevnet1AuditRegressions(t *testing.T) {
+	t.Run("proof frame isolates access list from tx coinbase", func(t *testing.T) {
+		// Identity precompile (0x04) holds a delegation indicator pointing to D.
+		// Contract verifier STATICCALLs 0x04 with 1500 gas: enough if D were
+		// warm (100+100+15) but insufficient when D is cold (100+3000+15).
+		// Changing block coinbase to D must NOT make the proof frame pass.
+		idAddr := common.BytesToAddress([]byte{0x04})
+		verifier := common.HexToAddress("0xbeef10")
+		delegateD := common.HexToAddress("0xbeef11")
+		// Build exact bytecode: STATICCALL(gas=1500, 0x04); if returns 0, revert; else stop.
+		verifierCode := []byte{
+			byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0),
+			byte(vm.PUSH1), 0x04,
+			byte(vm.PUSH2), 0x05, 0xdc, // 1500 gas
+			byte(vm.STATICCALL),
+			byte(vm.PUSH1), 16, byte(vm.JUMPI),
+			byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT),
+			byte(vm.JUMPDEST), byte(vm.STOP),
+		}
+
+		alloc := types.GenesisAlloc{
+			senderAddr: {Balance: new(big.Int).Mul(big.NewInt(10), big.NewInt(params.Ether))},
+			verifier:   {Code: verifierCode},
+			idAddr:     {Code: types.AddressToEIP7702Delegation(delegateD)},
+			delegateD:  {Code: []byte{byte(vm.STOP)}},
+		}
+		claim := slices.Concat([]byte{32, 32}, common.LeftPadBytes(senderAddr[:], 32), make([]byte, 32))
+		ftx := &types.FrameTx{
+			ChainID: uint256.NewInt(1),
+			Nonce:   0,
+			Sender:  senderAddr,
+			Frames: []types.Frame{
+				// Cold verifier entry (3000) + small verifier code (~400) + staticcall (cold D needs 3000+100 > 1500)
+				{Mode: types.ModeProof, Target: &verifier, GasLimits: types.Limits{Execution: 10_000}, Value: new(uint256.Int), Data: claim},
+				{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int)},
+			},
+			Fees: types.Fees{MaxFee: uint256.NewInt(1e15), MaxPriorityFeePerGas: uint256.NewInt(1)},
+		}
+		tx := types.NewTx(ftx)
+
+		for _, coinbase := range []common.Address{common.HexToAddress("0x1111"), delegateD} {
+			sdb := mkState(alloc)
+			evm := frameTestEVM(sdb, 5, 0)
+			evm.Context.Coinbase = coinbase
+			_, err := ApplyMessage(evm, frameTestMessage(t, evm, tx), nil)
+			if err == nil {
+				t.Fatalf("coinbase=%x: proof frame unexpectedly succeeded (leaked tx access list)", coinbase)
+			}
+		}
+	})
+
+	t.Run("SystemAddress as SENDER frame transfers value and emits EIP-7708 log", func(t *testing.T) {
+		sys := params.SystemAddress
+		recipient := common.HexToAddress("0xbeef20")
+		// Wallet at SystemAddress approves unconditionally in VERIFY.
+		approveAll := []byte{
+			byte(vm.PUSH1), byte(types.ApproveExecutionAndPayment),
+			byte(vm.PUSH0), byte(vm.PUSH0),
+			byte(vm.APPROVE),
+		}
+		alloc := types.GenesisAlloc{
+			sys: {
+				Balance: new(big.Int).Mul(big.NewInt(10), big.NewInt(params.Ether)),
+				Code:    approveAll,
+			},
+			recipient: {Balance: big.NewInt(1)},
+		}
+		ftx := &types.FrameTx{
+			ChainID: uint256.NewInt(1),
+			Nonce:   0,
+			Sender:  sys,
+			Frames: []types.Frame{
+				{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int)},
+				{Mode: types.ModeSender, Target: &recipient, GasLimits: types.Limits{Execution: 50_000}, Value: uint256.NewInt(1234)},
+			},
+			Fees: types.Fees{MaxFee: uint256.NewInt(1e15), MaxPriorityFeePerGas: uint256.NewInt(1)},
+		}
+		tx := types.NewTx(ftx)
+		sdb := mkState(alloc)
+		sdb.SetTxContext(tx.Hash(), 0, 1)
+		evm := frameTestEVM(sdb, 5, 0)
+		res, err := ApplyMessage(evm, frameTestMessage(t, evm, tx), nil)
+		if err != nil {
+			t.Fatalf("SystemAddress frame tx failed: %v", err)
+		}
+		if res.FrameReceipts[1].Status != frameStatusSuccess {
+			t.Fatalf("SENDER frame status = %d, want success", res.FrameReceipts[1].Status)
+		}
+		if got := sdb.GetBalance(recipient).Uint64(); got != 1235 {
+			t.Fatalf("recipient balance = %d, want 1235", got)
+		}
+		if len(res.FrameReceipts[1].Logs) != 1 {
+			t.Fatalf("expected 1 EIP-7708 transfer log, got %d", len(res.FrameReceipts[1].Logs))
+		}
+	})
+
+	t.Run("frame tx receipt leaves ContractAddress empty", func(t *testing.T) {
+		alloc := senderAlloc(nil)
+		sdb := mkState(alloc)
+		evm := frameTestEVM(sdb, 5, 0)
+		tx := frameTestTx(t, []types.Frame{frameTestVerify()}, 10, 2)
+		msg, err := TransactionToMessage(tx, types.LatestSigner(bogotaConfig()), evm.Context.BaseFee)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt, _, err := ApplyTransactionWithEVM(t.Context(), msg, NewGasPool(10_000_000), sdb, big.NewInt(1), common.Hash{1}, 100, tx, evm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if receipt.ContractAddress != (common.Address{}) {
+			t.Fatalf("frame receipt ContractAddress = %x, want zero", receipt.ContractAddress)
+		}
+	})
+
+	t.Run("nested CREATE inside initcode with SETSELFDELEGATE", func(t *testing.T) {
+		delegateX := common.HexToAddress("0xbeef30")
+		delegateY := common.HexToAddress("0xbeef31")
+		// Inner initcode Y: SETSELFDELEGATE(delegateY).
+		initY := program.New().Push(delegateY[:]).Op(vm.SETSELFDELEGATE).Bytes()
+		// Outer initcode X: stores initY in memory, CREATEs Y, then SETSELFDELEGATE(delegateX).
+		initX := program.New().
+			Mstore(initY, 0).
+			Push(len(initY)).Push(0).Push(0).Op(vm.CREATE).Op(vm.POP).
+			Push(delegateX[:]).Op(vm.SETSELFDELEGATE).
+			Bytes()
+
+		sdb := mkState(senderAlloc(nil))
+		evm := frameTestEVM(sdb, 5, 0)
+		sdb.Prepare(evm.GetRules(), senderAddr, evm.Context.Coinbase, nil, vm.ActivePrecompiles(evm.GetRules()), nil)
+		_, addrX, _, err := evm.Create(senderAddr, initX, vm.NewGasBudget(500_000, 1_000_000), new(uint256.Int))
+		if err != nil {
+			t.Fatalf("nested initcode CREATE failed: %v", err)
+		}
+		addrY := crypto.CreateAddress(addrX, 1)
+		if got, want := sdb.GetCode(addrX), types.AddressToEIP7851Delegation(delegateX); !bytes.Equal(got, want) {
+			t.Fatalf("outer X code = %x, want %x", got, want)
+		}
+		if got, want := sdb.GetCode(addrY), types.AddressToEIP7851Delegation(delegateY); !bytes.Equal(got, want) {
+			t.Fatalf("inner Y code = %x, want %x", got, want)
+		}
+	})
+}

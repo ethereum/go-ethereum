@@ -1929,6 +1929,10 @@ func (st *stateTransition) verifyClaim(frameCtx *vm.FrameContext, frame *types.F
 	if _, delegated := types.ParseDelegation(code); delegated || len(code) == 0 {
 		return false
 	}
+	warm := append(slices.Clone(precompiles), vm.ActiveProtocolVerifiers(st.evm.GetRules())...)
+	restore := st.state.SwapAccessList(warm)
+	defer restore()
+
 	snapshot := st.state.Snapshot()
 	_, _, err := st.evm.StaticCall(params.FrameTxEntryPoint, verifier, frame.VerifierInput(frameCtx.SigHash), budget)
 	st.state.RevertToSnapshot(snapshot)

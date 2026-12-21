@@ -1638,6 +1638,22 @@ func (s *StateDB) Prepare(rules params.Rules, sender, coinbase common.Address, d
 	}
 }
 
+// SwapAccessList installs a fresh EIP-2929 access list populated only with
+// warm addresses and returns a restore callback that reinstates the previous
+// access list. Used by EIP-8141 pure-context proof frames so contract
+// verifiers cannot observe transaction-level warming.
+func (s *StateDB) SwapAccessList(warm []common.Address) func() {
+	prev := s.accessList
+	al := newAccessList(len(warm))
+	for _, addr := range warm {
+		al.AddAddress(addr)
+	}
+	s.accessList = al
+	return func() {
+		s.accessList = prev
+	}
+}
+
 // AddAddressToAccessList adds the given address to the access list
 func (s *StateDB) AddAddressToAccessList(addr common.Address) {
 	if s.accessList.AddAddress(addr) {

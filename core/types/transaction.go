@@ -256,6 +256,9 @@ func validateDecoded(inner TxData) error {
 func (tx *Transaction) setDecoded(inner TxData, size uint64) {
 	tx.inner = inner
 	tx.time = time.Now()
+	tx.hash.Store(nil)
+	tx.frameSigHash.Store(nil)
+	tx.from.Store(nil)
 	if size > 0 {
 		tx.size.Store(size)
 	}

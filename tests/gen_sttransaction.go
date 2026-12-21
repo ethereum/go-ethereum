@@ -31,7 +31,7 @@ func (s stTransaction) MarshalJSON() ([]byte, error) {
 		BlobVersionedHashes  []common.Hash         `json:"blobVersionedHashes,omitempty"`
 		BlobGasFeeCap        *stBig                `json:"maxFeePerBlobGas,omitempty"`
 		AuthorizationList    []*stAuthorization    `json:"authorizationList,omitempty"`
-		ChainID              *math.HexOrDecimal256 `json:"chainId,omitempty"`
+		ChainID              *stBig                `json:"chainId,omitempty"`
 		MaxFee               *stBig                `json:"maxFee,omitempty"`
 		NonceKeys            []*stBig              `json:"nonceKeys,omitempty"`
 		Frames               []stFrame             `json:"frames,omitempty"`
@@ -56,7 +56,7 @@ func (s stTransaction) MarshalJSON() ([]byte, error) {
 	enc.BlobVersionedHashes = s.BlobVersionedHashes
 	enc.BlobGasFeeCap = (*stBig)(s.BlobGasFeeCap)
 	enc.AuthorizationList = s.AuthorizationList
-	enc.ChainID = (*math.HexOrDecimal256)(s.ChainID)
+	enc.ChainID = (*stBig)(s.ChainID)
 	enc.MaxFee = (*stBig)(s.MaxFee)
 	if s.NonceKeys != nil {
 		enc.NonceKeys = make([]*stBig, len(s.NonceKeys))
@@ -85,7 +85,7 @@ func (s *stTransaction) UnmarshalJSON(input []byte) error {
 		BlobVersionedHashes  []common.Hash         `json:"blobVersionedHashes,omitempty"`
 		BlobGasFeeCap        *stBig                `json:"maxFeePerBlobGas,omitempty"`
 		AuthorizationList    []*stAuthorization    `json:"authorizationList,omitempty"`
-		ChainID              *math.HexOrDecimal256 `json:"chainId,omitempty"`
+		ChainID              *stBig                `json:"chainId,omitempty"`
 		MaxFee               *stBig                `json:"maxFee,omitempty"`
 		NonceKeys            []*stBig              `json:"nonceKeys,omitempty"`
 		Frames               []stFrame             `json:"frames,omitempty"`

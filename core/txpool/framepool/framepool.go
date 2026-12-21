@@ -247,7 +247,11 @@ func (p *FramePool) Pending(filter txpool.PendingFilter) (map[common.Address][]*
 	defer p.lock.RUnlock()
 	pending := make(map[common.Address][]*txpool.LazyTransaction, len(p.txs))
 	for sender, entry := range p.txs {
-		if filter.GasLimitCap != 0 && entry.tx.Gas() > filter.GasLimitCap {
+		execRes, stateRes, err := types.FrameTxGasReservation(entry.tx.Frames(), sender)
+		if err != nil {
+			continue
+		}
+		if filter.GasLimitCap != 0 && execRes > filter.GasLimitCap {
 			continue
 		}
 		if filter.BaseFee != nil && entry.feeCap.Lt(filter.BaseFee) {
@@ -269,7 +273,7 @@ func (p *FramePool) Pending(filter txpool.PendingFilter) (map[common.Address][]*
 		pending[sender] = []*txpool.LazyTransaction{{
 			Pool: p, Hash: entry.tx.Hash(), PayloadHash: entry.tx.PayloadHash(), Time: entry.tx.Time(),
 			GasFeeCap: new(uint256.Int).Set(&entry.feeCap), GasTipCap: new(uint256.Int).Set(&entry.tipCap),
-			Gas: entry.tx.Gas(),
+			Gas: execRes, StateGas: stateRes,
 		}}
 	}
 	return pending, len(pending)

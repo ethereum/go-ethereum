@@ -40,8 +40,9 @@ type LazyTransaction struct {
 	GasFeeCap *uint256.Int // Maximum fee per gas the transaction may consume
 	GasTipCap *uint256.Int // Maximum miner tip per gas the transaction can pay
 
-	Gas     uint64 // Amount of gas required by the transaction
-	BlobGas uint64 // Amount of blob gas required by the transaction
+	Gas      uint64 // Amount of gas required by the transaction (execution reservation for frame txs)
+	StateGas uint64 // Separate state-gas reservation for EIP-8141 frame transactions (zero for other types)
+	BlobGas  uint64 // Amount of blob gas required by the transaction
 }
 
 // Resolve retrieves the full transaction belonging to a lazy handle if it is still

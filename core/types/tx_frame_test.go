@@ -305,3 +305,35 @@ func TestFrameTxProofClaims(t *testing.T) {
 		}
 	}
 }
+
+// TestFrameTxSetDecodedClearsHashCache checks that decoding a second frame
+// transaction into a reused Transaction clears cached Hash/FrameSigHash40/PayloadHash.
+func TestFrameTxSetDecodedClearsHashCache(t *testing.T) {
+	txA := NewTx(testFrameTx(nil))
+	ftxB := testFrameTx(nil)
+	ftxB.Nonce = 99
+	txB := NewTx(ftxB)
+
+	rawA, err := txA.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawB, err := txB.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var reused Transaction
+	if err := reused.UnmarshalBinary(rawA); err != nil {
+		t.Fatal(err)
+	}
+	if reused.Hash() != txA.Hash() || reused.PayloadHash() != txA.PayloadHash() || reused.FrameSigHash40() != txA.FrameSigHash40() {
+		t.Fatal("initial decode hashes mismatch")
+	}
+	if err := reused.UnmarshalBinary(rawB); err != nil {
+		t.Fatal(err)
+	}
+	if reused.Hash() != txB.Hash() || reused.PayloadHash() != txB.PayloadHash() || reused.FrameSigHash40() != txB.FrameSigHash40() {
+		t.Fatalf("reused Transaction retained stale hash cache: got %x want %x", reused.Hash(), txB.Hash())
+	}
+}

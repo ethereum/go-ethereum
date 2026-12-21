@@ -143,7 +143,7 @@ type stTransactionMarshaling struct {
 	GasLimit             []math.HexOrDecimal64
 	PrivateKey           hexutil.Bytes
 	BlobGasFeeCap        *stBig
-	ChainID              *math.HexOrDecimal256
+	ChainID              *stBig
 	MaxFee               *stBig
 	NonceKeys            []*stBig
 }
@@ -184,7 +184,7 @@ type stFrame struct {
 	Target        *common.Address       `json:"target,omitempty"`
 	GasLimit      *math.HexOrDecimal256 `json:"gasLimit"`
 	StateGasLimit *math.HexOrDecimal256 `json:"stateGasLimit"`
-	Value         *math.HexOrDecimal256 `json:"value"`
+	Value         *stBig                `json:"value"`
 	Data          hexutil.Bytes         `json:"data"`
 }
 
@@ -367,7 +367,7 @@ func (t *StateTest) RunNoVerify(subtest StateSubtest, vmconfig vm.Config, snapsh
 		}
 	}
 	post := t.json.Post[subtest.Fork][subtest.Index]
-	msg, err := t.json.Tx.toMessage(post, baseFee, types.LatestSigner(config))
+	msg, err := t.json.Tx.toMessage(post, baseFee, types.MakeSigner(config, block.Number(), block.Time()))
 	if err != nil {
 		return st, common.Hash{}, 0, err
 	}
@@ -446,7 +446,11 @@ func (t *StateTest) RunNoVerify(subtest StateSubtest, vmconfig vm.Config, snapsh
 }
 
 func (t *StateTest) gasLimit(subtest StateSubtest) uint64 {
-	return t.json.Tx.GasLimit[t.json.Post[subtest.Fork][subtest.Index].Indexes.Gas]
+	idx := t.json.Post[subtest.Fork][subtest.Index].Indexes.Gas
+	if idx >= len(t.json.Tx.GasLimit) {
+		return 0
+	}
+	return t.json.Tx.GasLimit[idx]
 }
 
 func (t *StateTest) genesis(config *params.ChainConfig) *core.Genesis {
