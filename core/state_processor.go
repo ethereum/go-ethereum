@@ -129,13 +129,12 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 			return nil, fmt.Errorf("could not apply tx %d [%v]: %w", i, tx.Hash().Hex(), err)
 		}
 		statedb.SetTxContext(tx.Hash(), i, uint32(i+1))
-		previousGas := gp.CumulativeUsed()
 		receipt, bal, err := applyTransactionWithEVM(ctx, msg, gp, statedb, blockNumber, blockHash, context.Time, tx, evm, eagerBloom)
 		if err != nil {
 			return nil, fmt.Errorf("could not apply tx %d [%v]: %w", i, tx.Hash().Hex(), err)
 		}
 		if cfg.Tracer == nil || !cfg.Tracer.HasTxEndHook() {
-			deriveFullReceipt(receipt, evm, statedb, blockNumber, blockHash, context.Time, tx, gp.CumulativeUsed()-previousGas)
+			deriveFullReceipt(receipt, evm, statedb, blockNumber, blockHash, context.Time, tx)
 		}
 		receipts = append(receipts, receipt)
 		pipeline.feedReceipt(receipt)
@@ -302,7 +301,7 @@ func applyTransactionWithEVM(ctx context.Context, msg *Message, gp *GasPool, sta
 				var usage *tracing.TxGasUsage
 				if err == nil {
 					usage = result.GasUsage
-					deriveFullReceipt(receipt, evm, statedb, blockNumber, blockHash, blockTime, tx, result.UsedGas)
+					deriveFullReceipt(receipt, evm, statedb, blockNumber, blockHash, blockTime, tx)
 				}
 				hooks.EmitTxEnd(receipt, usage, err)
 			}()
@@ -349,17 +348,18 @@ func makeReceipt(result *ExecutionResult, statedb *state.StateDB, tx *types.Tran
 		receipt.Status = types.ReceiptStatusSuccessful
 	}
 	receipt.Logs = statedb.GetLogs(tx.Hash())
+
+	// GasUsed = max(tx_gas_used - gas_refund, calldata_floor_gas_cost), unchanged
+	// in the Amsterdam fork.
+	receipt.GasUsed = result.UsedGas
 	return receipt
 }
 
 // deriveFullReceipt adds metadata for tracing and imported-block consumers.
 // Mining leaves these fields unset until the completed block is available.
-func deriveFullReceipt(receipt *types.Receipt, evm *vm.EVM, statedb *state.StateDB, blockNumber *big.Int, blockHash common.Hash, blockTime uint64, tx *types.Transaction, gasUsed uint64) {
+func deriveFullReceipt(receipt *types.Receipt, evm *vm.EVM, statedb *state.StateDB, blockNumber *big.Int, blockHash common.Hash, blockTime uint64, tx *types.Transaction) {
 	receipt.TxHash = tx.Hash()
 
-	// GasUsed = max(tx_gas_used - gas_refund, calldata_floor_gas_cost), unchanged
-	// in the Amsterdam fork.
-	receipt.GasUsed = gasUsed
 	receipt.EffectiveGasPrice = evm.TxContext.GasPrice.ToBig()
 
 	if tx.Type() == types.BlobTxType {

@@ -663,11 +663,9 @@ func totalFees(block *types.Block, receipts []*types.Receipt) *big.Int {
 	baseFee := block.BaseFee()
 	feesWei := new(big.Int)
 	var gasUsed, product big.Int
-	var cumulativeGasUsed uint64
 	for i, tx := range block.Transactions() {
 		minerFee, _ := tx.EffectiveGasTip(baseFee)
-		gasUsed.SetUint64(receipts[i].CumulativeGasUsed - cumulativeGasUsed)
-		cumulativeGasUsed = receipts[i].CumulativeGasUsed
+		gasUsed.SetUint64(receipts[i].GasUsed)
 		product.Mul(&gasUsed, minerFee)
 		feesWei.Add(feesWei, &product)
 	}

@@ -107,6 +107,7 @@ func TestApplyTransactionReceiptFields(t *testing.T) {
 				want := &types.Receipt{
 					Type: types.LegacyTxType, Status: types.ReceiptStatusSuccessful,
 					CumulativeGasUsed: uint64(i+1) * gasUsed,
+					GasUsed:           gasUsed,
 					Logs:              []*types.Log{{Address: to}},
 				}
 				want.Bloom = types.CreateBloom(want)
