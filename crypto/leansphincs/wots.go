@@ -18,9 +18,9 @@ package leansphincs
 
 import "encoding/binary"
 
-// WOTS+C (Winternitz One-Time Signature with Counter) signs an n-byte (144-bit)
+// WOTS+C (Winternitz One-Time Signature with Counter) signs an n-byte (160-bit)
 // message node m — either a FORS public key at layer 0 or a child Merkle tree
-// root at upper layers — using 36 parallel hash chains of 16 positions (0..15).
+// root at upper layers — using 40 parallel hash chains of 16 positions (0..15).
 //
 // How a single chain works for a 4-bit digit d_i in [0, 15]:
 //
@@ -29,27 +29,27 @@ import "encoding/binary"
 //
 // Instead of appending explicit checksum chains (as in standard WOTS+), WOTS+C
 // prevents forward-hashing forgeries by grinding a 4-byte big-endian counter
-// until the 36 digits sum to targetSum (340): increasing any digit would force
+// until the 40 digits sum to targetSum (375): increasing any digit would force
 // another digit to decrease, requiring a preimage on its hash chain.
 //
-// Serialized WOTS+C signature layout (wotsSigSize = 4 + 36*18 = 652 bytes):
+// Serialized WOTS+C signature layout (wotsSigSize = 4 + 40*20 = 804 bytes):
 //
 //	+-----------------------+---------------+---------------+-----+----------------+
-//	| counter (4B, big-end) | chain[0] (18B)| chain[1] (18B)| ... | chain[35] (18B)|
+//	| counter (4B, big-end) | chain[0] (20B)| chain[1] (20B)| ... | chain[39] (20B)|
 //	+-----------------------+---------------+---------------+-----+----------------+
 const (
-	chains      = 2 * n           // 36 chains: two 4-bit nibbles per byte of an 18-byte digest
+	chains      = 2 * n           // 40 chains: two 4-bit nibbles per byte of a 20-byte digest
 	chainLength = 16              // positions 0..15 per chain (Winternitz parameter w = 16)
 	chainEnd    = chainLength - 1 // position 15: public endpoint of every chain
-	targetSum   = 340             // required sum of all 36 digits (verifier walks 36*15 - 340 = 200 steps)
+	targetSum   = 375             // required sum of all 40 digits (verifier walks 40*15 - 375 = 225 steps)
 	counterLen  = 4               // byte length of the big-endian grinding counter
 
-	wotsSigSize = counterLen + chains*n // 652 bytes total
+	wotsSigSize = counterLen + chains*n // 804 bytes total
 )
 
 // digits hashes msgNode with counter under addressEncoding and unpacks the
-// first n bytes (144 bits) of Keccak-256(P || address || msgNode || counter)
-// into 36 4-bit chain positions (most-significant nibble first), returning the
+// first n bytes (160 bits) of Keccak-256(P || address || msgNode || counter)
+// into 40 4-bit chain positions (most-significant nibble first), returning the
 // digits and their sum.
 func (h *hasher) digits(layer byte, tree uint64, leaf uint32, msgNode *node, counter []byte) (chainDigits [chains]byte, sum int) {
 	// layer=layer, tree=tree, typ=ENCODING,
@@ -82,7 +82,7 @@ func (h *hasher) chain(layer byte, tree uint64, leaf, chainIdx uint32, currNode 
 	return currNode
 }
 
-// wotsStarts derives all 36 secret chain start nodes (position 0, 18 bytes each)
+// wotsStarts derives all 40 secret chain start nodes (position 0, 20 bytes each)
 // for the one-time key at (layer, tree, leaf) via SHAKE256(P || address || seed).
 func (h *hasher) wotsStarts(seed []byte, layer byte, tree uint64, leaf uint32) (starts [chains * n]byte) {
 	// layer=layer, tree=tree, typ=WOTS_PRF,
@@ -92,8 +92,8 @@ func (h *hasher) wotsStarts(seed []byte, layer byte, tree uint64, leaf uint32) (
 	return starts
 }
 
-// wotsPkFromEnds compresses the 36 chain end nodes (position 15, 648 bytes total)
-// of a one-time key into a single 18-byte Merkle leaf public key.
+// wotsPkFromEnds compresses the 40 chain end nodes (position 15, 800 bytes total)
+// of a one-time key into a single 20-byte Merkle leaf public key.
 func (h *hasher) wotsPkFromEnds(layer byte, tree uint64, leaf uint32, ends *[chains * n]byte) node {
 	// layer=layer, tree=tree, typ=WOTS_PK,
 	// keypair=leaf, word2=0, word3=0.
@@ -102,8 +102,8 @@ func (h *hasher) wotsPkFromEnds(layer byte, tree uint64, leaf uint32, ends *[cha
 	return h.th(chains * n)
 }
 
-// wotsPk computes the 18-byte Merkle leaf public key of the one-time key at
-// (layer, tree, leaf) by deriving its 36 secret chain starts (position 0),
+// wotsPk computes the 20-byte Merkle leaf public key of the one-time key at
+// (layer, tree, leaf) by deriving its 40 secret chain starts (position 0),
 // walking every chain to chainEnd (position 15), and compressing the ends.
 func (h *hasher) wotsPk(seed []byte, layer byte, tree uint64, leaf uint32) node {
 	starts := h.wotsStarts(seed, layer, tree, leaf)
@@ -116,20 +116,20 @@ func (h *hasher) wotsPk(seed []byte, layer byte, tree uint64, leaf uint32) node 
 	return h.wotsPkFromEnds(layer, tree, leaf, &ends)
 }
 
-// wotsSign computes a 652-byte WOTS+C one-time signature of msgNode using the
+// wotsSign computes an 804-byte WOTS+C one-time signature of msgNode using the
 // key at (layer, tree, leaf) and appends it to dst.
 //
 // Signing proceeds in two phases:
 //
 //  1. Counter grinding: try counter = 0, 1, 2, ... (big-endian uint32) until
-//     the 36 4-bit digits of Keccak-256(P || address || msgNode || counter) sum
-//     to targetSum (340). Fixing the digit sum eliminates separate checksum chains.
+//     the 40 4-bit digits of Keccak-256(P || address || msgNode || counter) sum
+//     to targetSum (375). Fixing the digit sum eliminates separate checksum chains.
 //
-//  2. Chain walking: derive the 36 secret chain starts (position 0) from seed,
+//  2. Chain walking: derive the 40 secret chain starts (position 0) from seed,
 //     walk each chain forward by targetDigits[chainIdx] steps, and append
-//     counter (4B) || chain[0] (18B) || ... || chain[35] (18B).
+//     counter (4B) || chain[0] (20B) || ... || chain[39] (20B).
 func (h *hasher) wotsSign(dst, seed []byte, layer byte, tree uint64, leaf uint32, msgNode *node) ([]byte, error) {
-	// Phase 1: Grind a 4-byte counter until the 36 message digits sum to targetSum.
+	// Phase 1: Grind a 4-byte counter until the 40 message digits sum to targetSum.
 	var (
 		counter      [counterLen]byte
 		targetDigits [chains]byte
@@ -157,21 +157,21 @@ func (h *hasher) wotsSign(dst, seed []byte, layer byte, tree uint64, leaf uint32
 	return dst, nil
 }
 
-// wotsPkFromSig verifies a 652-byte WOTS+C signature of msgNode by recovering
-// the 18-byte Merkle leaf public key of the one-time key at (layer, tree, leaf).
+// wotsPkFromSig verifies an 804-byte WOTS+C signature of msgNode by recovering
+// the 20-byte Merkle leaf public key of the one-time key at (layer, tree, leaf).
 // It returns (_, false) if the counter's digit sum does not equal targetSum.
 //
 // Verification mirrors wotsSign:
-//  1. Split sig into its 4-byte counter and 36 18-byte chain nodes, recompute
-//     the 36 4-bit digits for (msgNode, counter), and enforce sum == targetSum (340).
+//  1. Split sig into its 4-byte counter and 40 20-byte chain nodes, recompute
+//     the 40 4-bit digits for (msgNode, counter), and enforce sum == targetSum (375).
 //  2. For each chain, walk from the signed node (at position targetDigits[chainIdx])
 //     the remaining (15 - targetDigits[chainIdx]) steps to reach chainEnd (position 15).
-//     Across all 36 chains, verification always performs 36*15 - 340 = 200 hashes.
-//  3. Compress all 36 recovered chain endpoints into the candidate Merkle leaf.
+//     Across all 40 chains, verification always performs 40*15 - 375 = 225 hashes.
+//  3. Compress all 40 recovered chain endpoints into the candidate Merkle leaf.
 func (h *hasher) wotsPkFromSig(layer byte, tree uint64, leaf uint32, msgNode *node, sig []byte) (node, bool) {
 	counter, chainNodes := sig[:counterLen], sig[counterLen:]
 
-	// Step 1: Recompute the 36 chain digits and enforce the fixed targetSum.
+	// Step 1: Recompute the 40 chain digits and enforce the fixed targetSum.
 	targetDigits, sum := h.digits(layer, tree, leaf, msgNode, counter)
 	if sum != targetSum {
 		return node{}, false
@@ -185,6 +185,6 @@ func (h *hasher) wotsPkFromSig(layer byte, tree uint64, leaf uint32, msgNode *no
 		copy(ends[chainIdx*n:(chainIdx+1)*n], end[:])
 	}
 
-	// Step 3: Compress the 36 chain endpoints into the WOTS+C leaf public key.
+	// Step 3: Compress the 40 chain endpoints into the WOTS+C leaf public key.
 	return h.wotsPkFromEnds(layer, tree, leaf, &ends), true
 }
