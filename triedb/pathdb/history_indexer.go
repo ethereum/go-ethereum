@@ -484,14 +484,18 @@ func (i *indexIniter) run(recover bool) {
 				<-done
 				done, interrupt = nil, nil
 			}
-			// If all state histories, including the one to be reverted, have
-			// been fully indexed, unindex it here and shut down the initializer.
-			if checkDone() {
+			// Unindex the reverted history if it has been indexed already.
+			if metadata := loadIndexMetadata(i.disk, i.typ); metadata != nil && metadata.Last == oldLastID {
 				i.log.Info("Truncate the extra history", "id", oldLastID)
 				if err := unindexSingle(oldLastID, i.disk, i.freezer, i.typ); err != nil {
+					i.last.Store(oldLastID)
 					signal.result <- err
-					return
+					continue
 				}
+				i.indexed.Store(newLastID)
+			}
+			// Shut down the initializer if the initial indexing has completed.
+			if canExit() {
 				close(i.done)
 				signal.result <- nil
 				i.log.Info("Histories have been fully indexed", "last", i.last.Load())

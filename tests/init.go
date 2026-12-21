@@ -784,6 +784,15 @@ func init() {
 	binaryTree := *Forks["Amsterdam"]
 	binaryTree.PBTTime = u64(0)
 	Forks["BinaryTree"] = &binaryTree
+
+	// Bogota is Amsterdam plus EIP-7851, at genesis or at timestamp 15k.
+	bogota := *Forks["Amsterdam"]
+	bogota.BogotaTime = u64(0)
+	Forks["Bogota"] = &bogota
+
+	amsterdamToBogota := *Forks["Amsterdam"]
+	amsterdamToBogota.BogotaTime = u64(15_000)
+	Forks["AmsterdamToBogotaAtTime15k"] = &amsterdamToBogota
 }
 
 // AvailableForks returns the set of defined fork names

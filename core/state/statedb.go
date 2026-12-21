@@ -137,6 +137,9 @@ type StateDB struct {
 	// Transient storage
 	transientStorage transientStorage
 
+	// EIP-7851 delegations recorded by SETSELFDELEGATE, keyed by account
+	pendingDelegations map[common.Address]common.Address
+
 	// Journal of state modifications. This is the backbone of
 	// Snapshot and RevertToSnapshot.
 	journal *journal
@@ -251,23 +254,18 @@ func (s *StateDB) Error() error {
 func (s *StateDB) AddLog(log *types.Log) {
 	s.journal.logChange(s.thash)
 
-	log.TxHash = s.thash
-	log.TxIndex = uint(s.txIndex)
-	log.Index = s.logSize
 	s.logs[s.thash] = append(s.logs[s.thash], log)
 	s.logSize++
 }
 
-// GetLogs returns the logs matching the specified transaction hash, and annotates
-// them with the given blockNumber and blockHash.
-func (s *StateDB) GetLogs(hash common.Hash, blockNumber uint64, blockHash common.Hash, blockTime uint64) []*types.Log {
-	logs := s.logs[hash]
-	for _, l := range logs {
-		l.BlockNumber = blockNumber
-		l.BlockHash = blockHash
-		l.BlockTimestamp = blockTime
-	}
-	return logs
+// GetLogs returns the logs matching the specified transaction hash.
+func (s *StateDB) GetLogs(hash common.Hash) []*types.Log {
+	return s.logs[hash]
+}
+
+// LogCount returns the total number of logs recorded in the scope of the block.
+func (s *StateDB) LogCount() uint {
+	return s.logSize
 }
 
 func (s *StateDB) Logs() []*types.Log {
@@ -572,6 +570,58 @@ func (s *StateDB) GetTransientState(addr common.Address, key common.Hash) common
 	return s.transientStorage.Get(addr, key)
 }
 
+// GetPendingDelegation returns the pending EIP-7851 target, or zero if unset.
+func (s *StateDB) GetPendingDelegation(addr common.Address) common.Address {
+	return s.pendingDelegations[addr]
+}
+
+// SetPendingDelegation records an EIP-7851 delegation of addr to target,
+// replacing any earlier one for addr. The change is journaled, so a revert
+// restores the earlier value.
+func (s *StateDB) SetPendingDelegation(addr, target common.Address) {
+	prev := s.pendingDelegations[addr]
+	if prev == target {
+		return
+	}
+	s.journal.pendingDelegationChange(addr, prev)
+	s.setPendingDelegation(addr, target)
+}
+
+// setPendingDelegation is a lower level setter for pending delegations. It
+// is called during a revert to prevent modifications to the journal. A zero
+// target means there was no pending delegation before, so it deletes the entry.
+func (s *StateDB) setPendingDelegation(addr, target common.Address) {
+	if target == (common.Address{}) {
+		delete(s.pendingDelegations, addr)
+		return
+	}
+	if s.pendingDelegations == nil {
+		s.pendingDelegations = make(map[common.Address]common.Address)
+	}
+	s.pendingDelegations[addr] = target
+}
+
+// ApplyPendingDelegations writes the pending EIP-7851 delegations as code and
+// clears them. It is called when a top-level frame ends without error.
+func (s *StateDB) ApplyPendingDelegations() {
+	s.applyPendingDelegations(s.SetCode)
+}
+
+// applyPendingDelegations writes the pending delegations through setCode, so
+// the hooked state can trace them. Address order keeps the trace stable.
+func (s *StateDB) applyPendingDelegations(setCode func(common.Address, []byte, tracing.CodeChangeReason) []byte) {
+	for _, addr := range slices.SortedFunc(maps.Keys(s.pendingDelegations), common.Address.Cmp) {
+		// Skip unchanged code, like EIP-7702 authorizations do.
+		code := types.AddressToEIP7851Delegation(s.pendingDelegations[addr])
+		if !bytes.Equal(s.GetCode(addr), code) {
+			setCode(addr, code, tracing.CodeChangeSetSelfDelegate)
+		}
+	}
+	// Nothing can revert once the top-level frame is done, so the clear
+	// isn't journaled.
+	clear(s.pendingDelegations)
+}
+
 //
 // Setting, updating & deleting state object methods.
 //
@@ -717,9 +767,10 @@ func (s *StateDB) Copy() *StateDB {
 		// in the middle of a transaction. However, it doesn't cost us much to copy
 		// empty lists, so we do it anyway to not blow up if we ever decide copy them
 		// in the middle of a transaction.
-		accessList:       s.accessList.Copy(),
-		transientStorage: s.transientStorage.Copy(),
-		journal:          s.journal.copy(),
+		accessList:         s.accessList.Copy(),
+		transientStorage:   s.transientStorage.Copy(),
+		pendingDelegations: maps.Clone(s.pendingDelegations),
+		journal:            s.journal.copy(),
 	}
 	if s.trie != nil {
 		state.trie = mustCopyTrie(s.trie)
@@ -1148,6 +1199,7 @@ func (s *StateDB) SetTxContext(thash common.Hash, ti int, blockAccessIndex uint3
 func (s *StateDB) clearInternal() {
 	s.journal.reset()
 	s.refund = 0
+	clear(s.pendingDelegations)
 
 	// The access list built during this scope has been handed off to the caller,
 	// which merges it into the block-level list by adopting the account objects
@@ -1176,7 +1228,8 @@ func (s *StateDB) deleteStorage(addrHash common.Hash, root common.Hash) (map[com
 	defer it.Release()
 
 	stack := trie.NewStackTrie(func(path []byte, hash common.Hash, blob []byte) {
-		nodes.AddNode(path, trienode.NewDeletedWithPrev(blob))
+		// StackTrie reuses the callback's blob buffer.
+		nodes.AddNode(path, trienode.NewDeletedWithPrev(common.CopyBytes(blob)))
 	})
 	for it.Next() {
 		slot := it.Slot()

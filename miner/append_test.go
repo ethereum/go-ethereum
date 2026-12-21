@@ -19,6 +19,7 @@ package miner
 import (
 	"context"
 	"crypto/ecdsa"
+	"encoding/json"
 	"math/big"
 	"slices"
 	"testing"
@@ -36,6 +37,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/trie"
 	"github.com/holiman/uint256"
 )
 
@@ -281,20 +283,23 @@ func (at *appendTest) checkFresh(block *types.Block, receipts []*types.Receipt) 
 	at.checkReceipts("Block", block, receipts)
 }
 
-// checkReceipts checks that the receipts of block carry its hash, and their
-// logs its hash, number and time.
+// receiptsJSON returns receipts with all their fields and their logs', to
+// compare them before and after a later block's seal.
+func receiptsJSON(t *testing.T, receipts []*types.Receipt) string {
+	t.Helper()
+	enc, err := json.Marshal(receipts)
+	if err != nil {
+		t.Fatalf("Failed to encode receipts: %v", err)
+	}
+	return string(enc)
+}
+
+// checkReceipts checks that the receipts of block, their logs among them,
+// derive its receipt root.
 func (at *appendTest) checkReceipts(name string, block *types.Block, receipts []*types.Receipt) {
 	at.t.Helper()
-	for i, receipt := range receipts {
-		if receipt.BlockHash != block.Hash() {
-			at.t.Errorf("%s's receipt %d: block hash %x, want %x", name, i, receipt.BlockHash, block.Hash())
-		}
-		for j, l := range receipt.Logs {
-			if l.BlockHash != block.Hash() || l.BlockNumber != block.NumberU64() || l.BlockTimestamp != block.Time() {
-				at.t.Errorf("%s's receipt %d, log %d: block hash %x, number %d, time %d; want %x, %d, %d",
-					name, i, j, l.BlockHash, l.BlockNumber, l.BlockTimestamp, block.Hash(), block.NumberU64(), block.Time())
-			}
-		}
+	if have, want := types.DeriveSha(types.Receipts(receipts), trie.NewStackTrie(nil)), block.ReceiptHash(); have != want {
+		at.t.Errorf("%s's receipts: root %x, want %x", name, have, want)
 	}
 }
 
@@ -319,6 +324,7 @@ func testAppendPayload(t *testing.T, configure func(*params.ChainConfig)) {
 	open := at.recreate(payload, nil)
 	firstBlock, firstReceipts, _ := at.holds(payload, first)
 	at.checkFresh(firstBlock, firstReceipts)
+	firstJSON := receiptsJSON(t, firstReceipts)
 
 	// The pool's replacement of the block's first transaction isn't tried.
 	request, transfer := at.withdrawalRequest(0), at.transfer(0, 1, at.args.Withdrawals[0].Address)
@@ -329,6 +335,7 @@ func testAppendPayload(t *testing.T, configure func(*params.ChainConfig)) {
 		t.Fatalf("Withdrawal request failed")
 	}
 	at.checkFresh(secondBlock, secondReceipts)
+	secondJSON := receiptsJSON(t, secondReceipts)
 
 	last := at.tx(0, 2, 2)
 	at.add(last)
@@ -341,6 +348,9 @@ func testAppendPayload(t *testing.T, configure func(*params.ChainConfig)) {
 	// Sealing a later block must not change an earlier one's receipts.
 	at.checkReceipts("First block", firstBlock, firstReceipts)
 	at.checkReceipts("Second block", secondBlock, secondReceipts)
+	if receiptsJSON(t, firstReceipts) != firstJSON || receiptsJSON(t, secondReceipts) != secondJSON {
+		t.Errorf("Sealing a later block changed an earlier one's receipts")
+	}
 	if _, err := at.chain.InsertChain(types.Blocks{block}); err != nil {
 		t.Fatalf("Failed to import the block: %v", err)
 	}

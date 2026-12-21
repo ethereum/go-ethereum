@@ -48,7 +48,7 @@ func (env *environment) copy(miner *Miner) *environment {
 		evm:         miner.newEVM(header, statedb, env.coinbase),
 		header:      header,
 		txs:         slices.Clone(env.txs),
-		receipts:    copyReceipts(env.receipts, statedb),
+		receipts:    copyReceipts(env.txs, env.receipts, statedb),
 		sidecars:    slices.Clone(env.sidecars),
 		blobs:       env.blobs,
 		bal:         env.bal.Copy(),
@@ -58,17 +58,15 @@ func (env *environment) copy(miner *Miner) *environment {
 	}
 }
 
-// copyReceipts copies the receipts for statedb, a copy of their block's state.
-// As core.MakeReceipt does, it gives each receipt the state's logs of its
-// transaction. They keep their block number, hash and time, which a receipt's
-// logs share.
-func copyReceipts(receipts []*types.Receipt, statedb *state.StateDB) []*types.Receipt {
+// copyReceipts copies the receipts of txs for statedb, a copy of their block's
+// state. As core.MakeReceipt does, it gives each receipt the state's logs of
+// its transaction.
+func copyReceipts(txs []*types.Transaction, receipts []*types.Receipt, statedb *state.StateDB) []*types.Receipt {
 	cpy := make([]*types.Receipt, len(receipts))
 	for i, receipt := range receipts {
 		r := *receipt
 		if len(r.Logs) > 0 {
-			l := r.Logs[0]
-			r.Logs = statedb.GetLogs(r.TxHash, l.BlockNumber, l.BlockHash, l.BlockTimestamp)
+			r.Logs = statedb.GetLogs(txs[i].Hash())
 		}
 		cpy[i] = &r
 	}

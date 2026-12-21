@@ -667,6 +667,10 @@ func DefaultHoodiGenesisBlock() *Genesis {
 // SystemContractAllocs returns the genesis allocation of the system contracts
 // that the post-shanghai forks issue system calls into.
 func SystemContractAllocs() types.GenesisAlloc {
+	var (
+		pqRegistrationExcessSlot    = common.Hash{}
+		pqRegistrationPreForkExcess = common.HexToHash("0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe")
+	)
 	return types.GenesisAlloc{
 		// EIP-4788 - Beacon block root in the EVM
 		params.BeaconRootsAddress: {Nonce: 1, Code: params.BeaconRootsCode, Balance: common.Big0},
@@ -681,6 +685,25 @@ func SystemContractAllocs() types.GenesisAlloc {
 		// EIP-8282 - Builder execution requests
 		params.BuilderDepositAddress: {Nonce: 1, Code: params.BuilderDepositCode, Balance: common.Big0},
 		params.BuilderExitAddress:    {Nonce: 1, Code: params.BuilderExitCode, Balance: common.Big0},
+
+		// EIP-8483 - Post-quantum material registration
+		// Mirror the constructors so the fixed fee applies until the first system call.
+		params.ValidatorPQRegistrationAddress: {
+			Nonce:   1,
+			Code:    params.ValidatorPQRegistrationCode,
+			Balance: common.Big0,
+			Storage: map[common.Hash]common.Hash{
+				pqRegistrationExcessSlot: pqRegistrationPreForkExcess,
+			},
+		},
+		params.BuilderPQRegistrationAddress: {
+			Nonce:   1,
+			Code:    params.BuilderPQRegistrationCode,
+			Balance: common.Big0,
+			Storage: map[common.Hash]common.Hash{
+				pqRegistrationExcessSlot: pqRegistrationPreForkExcess,
+			},
+		},
 
 		// EIP-7997 - Deterministic deployment factory
 		params.DeterministicFactoryAddress: {Nonce: 1, Code: params.DeterministicFactoryCode, Balance: common.Big0},

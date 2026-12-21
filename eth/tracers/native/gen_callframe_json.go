@@ -29,7 +29,7 @@ func (c callFrame) MarshalJSON() ([]byte, error) {
 		Logs              []callLog       `json:"logs,omitempty" rlp:"optional"`
 		Value             *hexutil.Big    `json:"value,omitempty" rlp:"optional"`
 		RegularGasUsed    *hexutil.Uint64 `json:"regularGasUsed,omitempty" rlp:"-"`
-		StateGasUsed      *hexutil.Uint64 `json:"stateGasUsed,omitempty" rlp:"-"`
+		StateGasUsed      *hexutil.Big    `json:"stateGasUsed,omitempty" rlp:"-"`
 		GasRefund         *hexutil.Uint64 `json:"gasRefund,omitempty" rlp:"-"`
 		StateGasReservoir *hexutil.Uint64 `json:"stateGasReservoir,omitempty" rlp:"-"`
 		TypeString        string          `json:"type"`
@@ -48,7 +48,7 @@ func (c callFrame) MarshalJSON() ([]byte, error) {
 	enc.Logs = c.Logs
 	enc.Value = (*hexutil.Big)(c.Value)
 	enc.RegularGasUsed = (*hexutil.Uint64)(c.RegularGasUsed)
-	enc.StateGasUsed = (*hexutil.Uint64)(c.StateGasUsed)
+	enc.StateGasUsed = (*hexutil.Big)(c.StateGasUsed)
 	enc.GasRefund = (*hexutil.Uint64)(c.GasRefund)
 	enc.StateGasReservoir = (*hexutil.Uint64)(c.StateGasReservoir)
 	enc.TypeString = c.TypeString()
@@ -71,7 +71,7 @@ func (c *callFrame) UnmarshalJSON(input []byte) error {
 		Logs              []callLog       `json:"logs,omitempty" rlp:"optional"`
 		Value             *hexutil.Big    `json:"value,omitempty" rlp:"optional"`
 		RegularGasUsed    *hexutil.Uint64 `json:"regularGasUsed,omitempty" rlp:"-"`
-		StateGasUsed      *hexutil.Uint64 `json:"stateGasUsed,omitempty" rlp:"-"`
+		StateGasUsed      *hexutil.Big    `json:"stateGasUsed,omitempty" rlp:"-"`
 		GasRefund         *hexutil.Uint64 `json:"gasRefund,omitempty" rlp:"-"`
 		StateGasReservoir *hexutil.Uint64 `json:"stateGasReservoir,omitempty" rlp:"-"`
 	}
@@ -119,7 +119,7 @@ func (c *callFrame) UnmarshalJSON(input []byte) error {
 		c.RegularGasUsed = (*uint64)(dec.RegularGasUsed)
 	}
 	if dec.StateGasUsed != nil {
-		c.StateGasUsed = (*uint64)(dec.StateGasUsed)
+		c.StateGasUsed = (*big.Int)(dec.StateGasUsed)
 	}
 	if dec.GasRefund != nil {
 		c.GasRefund = (*uint64)(dec.GasRefund)

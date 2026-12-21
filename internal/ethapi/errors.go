@@ -112,6 +112,7 @@ const (
 	ErrCodeClientLimitExceeded     = -38026
 	ErrCodeInternalError           = -32603
 	ErrCodeInvalidParams           = -32602
+	ErrCodeResourceNotFound        = -32001
 	ErrCodeVMError                 = -32015
 	ErrCodeTxSyncTimeout           = 4
 )
@@ -156,6 +157,11 @@ type invalidParamsError struct{ message string }
 
 func (e *invalidParamsError) Error() string  { return e.message }
 func (e *invalidParamsError) ErrorCode() int { return ErrCodeInvalidParams }
+
+type resourceNotFoundError struct{ message string }
+
+func (e *resourceNotFoundError) Error() string  { return e.message }
+func (e *resourceNotFoundError) ErrorCode() int { return ErrCodeResourceNotFound }
 
 type clientLimitExceededError struct{ message string }
 
