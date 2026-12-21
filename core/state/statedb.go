@@ -1233,7 +1233,8 @@ func (s *StateDB) deleteStorage(addrHash common.Hash, root common.Hash) (map[com
 	defer it.Release()
 
 	stack := trie.NewStackTrie(func(path []byte, hash common.Hash, blob []byte) {
-		nodes.AddNode(path, trienode.NewDeletedWithPrev(blob))
+		// StackTrie reuses the callback's blob buffer.
+		nodes.AddNode(path, trienode.NewDeletedWithPrev(common.CopyBytes(blob)))
 	})
 	for it.Next() {
 		slot := it.Slot()
