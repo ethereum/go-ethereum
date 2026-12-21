@@ -3572,6 +3572,18 @@ func uint256ToBytes(v *uint256.Int) *hexutil.Bytes {
 	return &r
 }
 
+// debug_getBadBlocks can marshal a header with excessBlobGas before Cancun.
+func TestBlockMarshalPreCancunExcessBlobGas(t *testing.T) {
+	tx := types.NewTx(&types.LegacyTx{GasPrice: big.NewInt(7), Gas: params.TxGas})
+	header := &types.Header{Number: big.NewInt(1), Difficulty: big.NewInt(1), ExcessBlobGas: new(uint64)}
+	block := types.NewBlockWithHeader(header).WithBody(types.Body{Transactions: []*types.Transaction{tx}})
+	fields := RPCMarshalBlock(block, true, true, params.MainnetChainConfig)
+	got := fields["transactions"].([]interface{})[0].(*RPCTransaction)
+	if got.Hash != tx.Hash() || got.BlockHash == nil || *got.BlockHash != block.Hash() || got.GasPrice.ToInt().Cmp(tx.GasPrice()) != 0 {
+		t.Fatalf("bad block lost transaction details: %+v", got)
+	}
+}
+
 func TestRPCMarshalBlock(t *testing.T) {
 	t.Parallel()
 	var (

@@ -1281,7 +1281,7 @@ func newRPCTransactionFromBlockIndex(b *types.Block, index uint64, config *param
 		return nil
 	}
 	var blobBaseFee *big.Int
-	if b.ExcessBlobGas() != nil {
+	if b.ExcessBlobGas() != nil && config.IsCancun(b.Number(), b.Time()) {
 		blobBaseFee = eip4844.CalcBlobFee(config, b.Header())
 	}
 	return newRPCTransaction(txs[index], b.Hash(), b.NumberU64(), b.Time(), index, b.BaseFee(), blobBaseFee, config)
@@ -1621,7 +1621,7 @@ func (api *TransactionAPI) GetTransactionByHash(ctx context.Context, hash common
 		return nil, err
 	}
 	var blobBaseFee *big.Int
-	if header.ExcessBlobGas != nil {
+	if header.ExcessBlobGas != nil && api.b.ChainConfig().IsCancun(header.Number, header.Time) {
 		blobBaseFee = eip4844.CalcBlobFee(api.b.ChainConfig(), header)
 	}
 	return newRPCTransaction(tx, blockHash, blockNumber, header.Time, index, header.BaseFee, blobBaseFee, api.b.ChainConfig()), nil
