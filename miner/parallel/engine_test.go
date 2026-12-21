@@ -49,6 +49,12 @@ import (
 var (
 	// counterCode increments storage slot 0: SLOAD(0) + 1, SSTORE(0).
 	counterCode = common.FromHex("0x60005460010160005500")
+	// balanceCode stores the balance of 0xe0: SSTORE(0, BALANCE(0xe0)).
+	balanceCode = common.FromHex("0x60e03160005500")
+	// coinbaseBalanceCode stores the fee recipient's balance, and the time if
+	// the balance isn't zero: SSTORE(0, BALANCE(COINBASE)), then
+	// SSTORE(1, TIMESTAMP) unless the balance is zero.
+	coinbaseBalanceCode = common.FromHex("0x41318060005515600e57426001555b00")
 	// payCode sends 1 wei to 0xe0: CALL(GAS, 0xe0, 1, 0, 0, 0, 0).
 	payCode = common.FromHex("0x6000600060006000600160e05af100")
 	// create2Code creates a contract with salt 0 and the init code 0x00,
@@ -201,6 +207,7 @@ type testBlock struct {
 	admit    func(t *Task) (Verdict, error)
 	included []int // positions
 	applied  []int
+	reads    []HeaderReads // of the applied executions
 }
 
 func (b *testBlock) State() *state.StateDB { return b.state }
@@ -221,6 +228,7 @@ func (b *testBlock) Apply(t *Task, r *speculative.Result) error {
 	r.Apply(b.state, b.env.coinbase, b.rules())
 	b.included = append(b.included, t.pos)
 	b.applied = append(b.applied, t.pos)
+	b.reads = append(b.reads, t.HeaderReads())
 	return nil
 }
 
@@ -298,8 +306,8 @@ func versioned(e *Engine, pos int) bool {
 	return false
 }
 
-// watchPublished returns a function waiting until e has published the writes
-// of the task at a position. A position publishes once.
+// watchPublished returns a function waiting until a worker has published the
+// writes of the task at a position, which workers do once.
 func watchPublished(t *testing.T, e *Engine) func(pos int) {
 	var (
 		mu        sync.Mutex
@@ -382,6 +390,60 @@ func TestEngineCommit(t *testing.T) {
 	if v := state.GetState(env.counter, common.Hash{}); v != common.BigToHash(big.NewInt(102)) {
 		t.Errorf("counter: have %x, want 102", v)
 	}
+}
+
+// TestEngineRecordAll checks that the committer records the executions it
+// runs itself, reading the balances that a transfer and the fees changed,
+// with the header values they read. The second and third tasks read those
+// balances and execute on the parent state before the first commits, so their
+// results are stale whatever the workers' timing; the third reads the time
+// only once the fee recipient has a balance.
+func TestEngineRecordAll(t *testing.T) {
+	reader, feeReader := common.HexToAddress("0xc2"), common.HexToAddress("0xc3")
+	env := newTestEnvWith(t, params.MergedTestChainConfig, 3, types.GenesisAlloc{
+		reader:    {Code: balanceCode, Nonce: 1},
+		feeReader: {Code: coinbaseBalanceCode, Nonce: 1},
+	})
+	state, cfg := env.parent(4)
+	cfg.RecordAll, cfg.TrackHeader = true, true
+	e, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait := watchPublished(t, e)
+	var tasks []*Task
+	for i, to := range []common.Address{env.payee, reader, feeReader} {
+		tasks = append(tasks, e.NewTask(env.tx(i, to, 0), env.addrs[i], nil))
+	}
+	block := &testBlock{env: env, state: state}
+	block.admit = func(t *Task) (Verdict, error) {
+		if t.pos == 0 {
+			wait(1) // the second and third executed before the first commits
+			wait(2)
+		}
+		return Include, nil
+	}
+	if stopped, err := e.Run(tasks, block); stopped || err != nil {
+		t.Fatalf("run: stopped %v, err %v", stopped, err)
+	}
+	want := Stats{Tasks: 3, Applied: 1, Stale: 2, Recorded: 2, Executions: 3}
+	have := e.Stats()
+	have.Wait = 0
+	if have != want {
+		t.Errorf("stats: have %+v, want %+v", have, want)
+	}
+	if !slices.Equal(block.applied, []int{0, 1, 2}) {
+		t.Fatalf("applied %v, want [0 1 2]", block.applied)
+	}
+	if reads := block.reads[2]; reads&ReadTime == 0 {
+		t.Errorf("the fee recipient reader's applied execution read header values %b, want the time", reads)
+	}
+	balance := common.BigToHash(big.NewInt(params.Ether + 1))
+	key := speculative.Key{Addr: reader, Field: speculative.Storage}
+	if v, pos, _ := e.store.read(key, math.MaxInt); pos != 1 || v.Hash() != balance {
+		t.Errorf("reader's newest version: position %d, value %x; want 1, %x", pos, v, balance)
+	}
+	checkSequential(t, block, tasks, 3, nil)
 }
 
 // keepingBlock is a testBlock that keeps the executions it applies.
@@ -888,11 +950,17 @@ func TestEngineLookahead(t *testing.T) {
 // one pays, or the run ends with the window, it must not.
 func TestEngineFallback(t *testing.T) {
 	for _, workers := range []int{2, 16} { // the least window, and 16 per worker
-		testEngineFallback(t, workers)
+		for _, record := range []bool{false, true} {
+			testEngineFallback(t, workers, record)
+		}
 	}
 }
 
-func testEngineFallback(t *testing.T, workers int) {
+// testEngineFallback runs the cases with Config.RecordAll set to record: the
+// committer then records the payments after the fallback, and executes the
+// counter calls without recording them, as the store lacks the counter the
+// block holds.
+func testEngineFallback(t *testing.T, workers int, record bool) {
 	window := windowSize(workers)
 	for _, tc := range []struct {
 		name  string
@@ -910,9 +978,14 @@ func testEngineFallback(t *testing.T, workers int) {
 		{"mixed", 3 * window, func(pos int) bool { return pos%2 == 1 }, -1},
 		{"one window", window, func(int) bool { return false }, -1},
 	} {
-		t.Run(fmt.Sprintf("workers=%d/%s", workers, tc.name), func(t *testing.T) {
+		t.Run(fmt.Sprintf("workers=%d/record=%v/%s", workers, record, tc.name), func(t *testing.T) {
 			env := newTestEnv(t, tc.tasks)
-			state, e := env.engine(workers)
+			state, cfg := env.parent(workers)
+			cfg.RecordAll = record
+			e, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
 			wait := watchPublished(t, e)
 			var tasks []*Task
 			calls := 0
@@ -957,6 +1030,15 @@ func testEngineFallback(t *testing.T, workers int) {
 					t.Errorf("applied %d, stale %d, executions %d; want %d results, fewer than %d executions",
 						s.Applied, s.Stale, s.Executions, tc.last+1, tc.last+1+window)
 				}
+			}
+			recorded := 0
+			for pos := tc.last + 1; record && tc.last >= 0 && pos < tc.tasks; pos++ {
+				if tc.pays(pos) {
+					recorded++
+				}
+			}
+			if s.Recorded != recorded {
+				t.Errorf("recorded %d, want %d", s.Recorded, recorded)
 			}
 			if len(block.included) != len(tasks) {
 				t.Errorf("included %d, want %d", len(block.included), len(tasks))

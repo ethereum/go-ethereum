@@ -41,6 +41,7 @@ var (
 	appliedMeter    = metrics.NewRegisteredMeter("miner/parallel/applied", nil)
 	staleMeter      = metrics.NewRegisteredMeter("miner/parallel/stale", nil)
 	failedMeter     = metrics.NewRegisteredMeter("miner/parallel/failed", nil)
+	recordedMeter   = metrics.NewRegisteredMeter("miner/parallel/recorded", nil)
 	executionsMeter = metrics.NewRegisteredMeter("miner/parallel/executions", nil)
 	waitTimer       = metrics.NewRegisteredResettingTimer("miner/parallel/wait", nil)
 )
@@ -74,6 +75,13 @@ type Config struct {
 	// Shared marks each result as one that several blocks apply
 	// (speculative.Result.Share), before the block applies it.
 	Shared bool
+
+	// RecordAll makes the committer record the executions it runs itself, as
+	// the workers do, so that the block can keep them for later builds; where
+	// recording fails, the block executes the transaction. After each result
+	// it applies, the committer also publishes the balances changed
+	// additively, for the executions after it to read.
+	RecordAll bool
 }
 
 // Verdict is what the block decides about the next candidate.
@@ -108,10 +116,11 @@ type Block interface {
 type Stats struct {
 	Tasks      int           // candidates run
 	Applied    int           // committed with their execution ahead
-	Stale      int           // executions ahead found stale, executed by the block
-	Failed     int           // executions ahead that failed, executed by the block
+	Stale      int           // executions ahead found stale
+	Failed     int           // executions ahead that failed or couldn't be applied
 	Skipped    int           // candidates left out before their commit
 	Executions int           // executions ahead
+	Recorded   int           // transactions the committer executed itself and applied as results (Config.RecordAll)
 	Wait       time.Duration // the committer's wait for executions
 	Fallbacks  int           // runs that switched to sequential execution
 }
@@ -127,7 +136,7 @@ type Engine struct {
 	dropped  map[common.Address]bool // senders left out
 	stats    Stats
 
-	published func(pos int) // test hook, run when a task's writes are published
+	published func(pos int) // test hook, run when a worker publishes a task's writes
 }
 
 // New returns an Engine filling the block of cfg.Header.
@@ -222,11 +231,12 @@ func (e *Engine) Run(tasks []*Task, block Block) (stopped bool, err error) {
 		appliedMeter.Mark(int64(s.Applied - before.Applied))
 		staleMeter.Mark(int64(s.Stale - before.Stale))
 		failedMeter.Mark(int64(s.Failed - before.Failed))
+		recordedMeter.Mark(int64(s.Recorded - before.Recorded))
 		executionsMeter.Mark(int64(r.executions))
 		waitTimer.Update(r.wait)
 		log.Debug("Committed transactions executed ahead", "number", e.cfg.Header.Number, "tasks", len(tasks),
 			"processed", i, "applied", s.Applied-before.Applied, "stale", s.Stale-before.Stale,
-			"failed", s.Failed-before.Failed, "skipped", s.Skipped-before.Skipped,
+			"failed", s.Failed-before.Failed, "recorded", s.Recorded-before.Recorded, "skipped", s.Skipped-before.Skipped,
 			"executions", r.executions, "wait", common.PrettyDuration(r.wait), "fallback", sequential,
 			"elapsed", common.PrettyDuration(time.Since(start)), "stopped", stopped, "err", err)
 	}()
@@ -251,6 +261,10 @@ func (e *Engine) Run(tasks []*Task, block Block) (stopped bool, err error) {
 			continue
 		}
 		if sequential {
+			if e.cfg.RecordAll && r.record(t, block) {
+				e.stats.Recorded++
+				continue
+			}
 			if !block.Execute(t) {
 				e.dropped[t.sender] = true
 			}
@@ -265,6 +279,9 @@ func (e *Engine) Run(tasks []*Task, block Block) (stopped bool, err error) {
 		default:
 			if block.Apply(t, res) == nil {
 				e.stats.Applied++
+				if e.cfg.RecordAll {
+					r.publishBalances(t.pos, res, block)
+				}
 				// An applied result takes back one miss, so the count grows
 				// only while most results are executed again.
 				misses = max(misses-1, 0)
@@ -273,7 +290,9 @@ func (e *Engine) Run(tasks []*Task, block Block) (stopped bool, err error) {
 			e.stats.Failed++
 		}
 		r.withdraw(t)
-		if !block.Execute(t) {
+		if e.cfg.RecordAll && r.record(t, block) {
+			e.stats.Recorded++
+		} else if !block.Execute(t) {
 			e.dropped[t.sender] = true
 			r.drop(t)
 		}

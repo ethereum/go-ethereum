@@ -39,7 +39,7 @@ type Task struct {
 	// Guarded by the run's lock.
 	state       taskState
 	dropped     bool                // left out of the block: its execution is discarded
-	result      *speculative.Result // the execution, its writes in the store; nil if none
+	result      *speculative.Result // a worker's result, its writes in the store; nil if none or withdrawn
 	headerReads HeaderReads         // the header values the execution read, if tracked
 	evm         *vm.EVM             // the EVM executing it
 }
@@ -265,6 +265,45 @@ func (r *run) result(t *Task) *speculative.Result {
 		r.wait += time.Since(started)
 	}
 	return t.result
+}
+
+// record executes t on the committer, recording the execution as a worker
+// does, and applies it if its reads hold on the block's state: they may not
+// where the block executed an earlier task itself, without publishing its
+// writes. It reports whether it applied the execution; if not, the block is
+// unchanged.
+func (r *run) record(t *Task, block Block) bool {
+	res, reads, err := r.e.execute(t, nil)
+	if err != nil || res.Stale(block.State()) {
+		return false
+	}
+	r.mu.Lock()
+	t.headerReads = reads
+	r.mu.Unlock()
+	if block.Apply(t, res) != nil {
+		return false
+	}
+	r.e.store.publish(t.pos, res.Writes(), res.Codes())
+	r.publishBalances(t.pos, res, block)
+	return true
+}
+
+// publishBalances publishes the balances the commit of the task at pos
+// changed additively, which the result's writes leave out: those it holds as
+// deltas, and the fee recipient's.
+func (r *run) publishBalances(pos int, res *speculative.Result, block Block) {
+	var (
+		sdb      = block.State()
+		deltas   = res.Deltas()
+		coinbase = r.e.cfg.Coinbase
+		writes   = make(map[speculative.Key]speculative.Value, len(deltas)+2)
+	)
+	for addr := range deltas {
+		writes[speculative.Key{Addr: addr, Field: speculative.Balance}] = speculative.BalanceValue(sdb.GetBalance(addr))
+	}
+	writes[speculative.Key{Addr: coinbase, Field: speculative.Exists}] = speculative.BoolValue(sdb.Exist(coinbase))
+	writes[speculative.Key{Addr: coinbase, Field: speculative.Balance}] = speculative.BalanceValue(sdb.GetBalance(coinbase))
+	r.e.store.publish(pos, writes, nil)
 }
 
 // withdraw withdraws the task's speculative writes.

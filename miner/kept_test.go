@@ -225,10 +225,19 @@ func testKeptExecutions(t *testing.T, config *params.ChainConfig, seed int64) {
 		t.Fatal(err)
 	}
 	callGas(probe, 73, intrinsic+1000)
-	// The payload's build writes the root the beacon reader asks for before
-	// the transactions (EIP-4788); the build ahead has none.
-	call(beacon, 74)
 	call(logger, 75)
+	// The payload's build writes the root the beacon reader asks for before
+	// the transactions (EIP-4788); the build ahead has none. Finding it, the
+	// reader stores 1 instead of 0, which costs more gas and so changes the
+	// fee recipient's balance for every later transaction: a tip below every
+	// other puts it last.
+	w.txs = append(w.txs, types.MustSignNewTx(newSender(), w.signer(), &types.DynamicFeeTx{
+		ChainID:   config.ChainID,
+		To:        &beacon,
+		Gas:       200_000,
+		GasFeeCap: big.NewInt(20 * params.GWei),
+		GasTipCap: big.NewInt(params.GWei / 2),
+	}))
 	// The "pool" case adds three transactions from lateKey after the build ahead.
 	lateKey := newSender()
 
@@ -243,12 +252,16 @@ func testKeptExecutions(t *testing.T, config *params.ChainConfig, seed int64) {
 	// the build ahead has no other.
 	target := miner.config.GasCeil
 	miner.lastPayload.Store(&nextPayload{gap: guess, feeRecipient: coinbase})
-	if built := miner.prebuild(head); built.err != nil {
+	built := miner.prebuild(head)
+	if built.err != nil {
 		t.Fatal(built.err)
 	}
 	kept := prebuilt(miner, head.Hash())
 	if kept == nil {
 		t.Fatal("no executions kept")
+	}
+	if n := built.block.Transactions().Len(); len(kept.results) != n {
+		t.Fatalf("kept %d executions of the build ahead's %d transactions", len(kept.results), n)
 	}
 	// Under Amsterdam each kept execution has an access list of its own
 	// entries, at one index, which the builds below leave as it is (checked

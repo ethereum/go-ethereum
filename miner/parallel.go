@@ -113,6 +113,7 @@ func (miner *Miner) newParallelEngine(ctx context.Context, env *environment) (*p
 		Precompiles: miner.chain.PrecompileCache(),
 		TrackHeader: env.keep != nil,
 		Shared:      env.keep != nil, // the payload's builds apply them too
+		RecordAll:   env.keep != nil,
 	})
 	if err != nil {
 		return nil, err
@@ -296,7 +297,7 @@ func (env *environment) chargeGas(tx *types.Transaction, r *speculative.Result, 
 
 // Execute implements parallel.Block with the sequential fill's execution. It
 // applies the task's kept execution instead where it holds, as the sequential
-// fill does: the committer passes every task here once it fills sequentially.
+// fill does: a payload build passes every task here once it fills sequentially.
 // A kept execution the committer found stale is checked once more, which
 // costs its reads, not an execution.
 func (b *parallelBlock) Execute(t *parallel.Task) bool {
