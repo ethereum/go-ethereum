@@ -23,9 +23,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/http"
-	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -35,7 +32,6 @@ import (
 	"github.com/ethereum/go-ethereum/p2p/enr"
 	"github.com/ethereum/go-ethereum/p2p/quic"
 	"github.com/ethereum/go-ethereum/rlp"
-	"github.com/quic-go/webtransport-go"
 )
 
 func newTestQUICListener(t *testing.T) *quicListener {
@@ -45,7 +41,8 @@ func newTestQUICListener(t *testing.T) *quicListener {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln, err := newQUICListener("127.0.0.1:0", quic.NewTLSConfig(rot), 64)
+	limits := quicListenerLimits{maxPeers: 100, maxPending: 50, maxPerIP: 8}
+	ln, err := newQUICListener("127.0.0.1:0", quic.NewTLSConfig(rot), limits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,30 +52,11 @@ func newTestQUICListener(t *testing.T) *quicListener {
 // dialQUICBrowser opens a WebTransport session like a browser, announcing the
 // capabilities in the CONNECT request.
 func dialQUICBrowser(ctx context.Context, ln *quicListener, caps ...string) (*quic.Conn, error) {
-	rot, err := quic.NewCertRotator(log.Root())
+	conn, err := quic.DialWebTransport(ctx, ln.Addr().String(), caps)
 	if err != nil {
 		return nil, err
 	}
-	wd := &webtransport.Dialer{
-		TLSClientConfig: quic.NewTLSConfig(rot),
-		QUICConfig:      quicConfig,
-	}
-	var protos []string
-	for _, c := range caps {
-		protos = append(protos, strconv.Quote(c))
-	}
-	hdr := http.Header{}
-	hdr.Set("WT-Available-Protocols", strings.Join(protos, ", "))
-	_, sess, err := wd.Dial(ctx, "https://"+ln.Addr().String()+quicWTPath, hdr)
-	if err != nil {
-		return nil, err
-	}
-	str, err := sess.AcceptStream(ctx)
-	if err != nil {
-		sess.CloseWithError(0, "")
-		return nil, err
-	}
-	return quic.NewConn(sess, str, nil), nil
+	return conn, conn.WaitSession()
 }
 
 func TestQUICListenerAccept(t *testing.T) {
@@ -115,6 +93,9 @@ func TestQUICListenerAccept(t *testing.T) {
 
 	if _, ok := conn.RemoteAddr().(*net.UDPAddr); !ok {
 		t.Fatalf("remote addr is %T, want *net.UDPAddr", conn.RemoteAddr())
+	}
+	if err := conn.(*quic.Conn).WaitSession(); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := conn.Write([]byte("hello")); err != nil {
 		t.Fatal(err)
