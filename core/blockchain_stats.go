@@ -131,9 +131,20 @@ type CommitStats struct {
 	DatabaseCommit time.Duration // Time spent on database commit
 }
 
-// reportMetrics uploads execution statistics to the metrics system.
-func (s *ExecuteStats) reportMetrics() {
-	p, v, c := &s.Process, &s.Validate, &s.Commit
+// reportMetrics records the time spent writing the block and its state.
+func (s *CommitStats) reportMetrics() {
+	accountCommitTimer.Update(s.AccountCommits)
+	storageCommitTimer.Update(s.StorageCommits)
+	triedbCommitTimer.Update(s.DatabaseCommit)
+	blockCommitTimer.Update(s.Total)
+}
+
+// reportMetrics records execution statistics and optionally commit timings.
+func (s *ExecuteStats) reportMetrics(includeCommit bool) {
+	var (
+		p = &s.Process
+		v = &s.Validate
+	)
 	if p.AccountLoaded != 0 {
 		accountReadTimer.Update(p.AccountReads)
 		accountReadSingleTimer.Update(p.AccountReads / time.Duration(p.AccountLoaded))
@@ -150,9 +161,6 @@ func (s *ExecuteStats) reportMetrics() {
 	accountUpdateTimer.Update(v.AccountUpdates) // Account updates are complete(in validation)
 	storageUpdateTimer.Update(v.StorageUpdates) // Storage updates are complete(in validation)
 	accountHashTimer.Update(v.AccountHashes)    // Account hashes are complete(in validation)
-	accountCommitTimer.Update(c.AccountCommits) // Account commits are complete, we can mark them
-	storageCommitTimer.Update(c.StorageCommits) // Storage commits are complete, we can mark them
-	triedbCommitTimer.Update(c.DatabaseCommit)  // Trie database commits are complete, we can mark them
 
 	blockExecutionTimer.Update(p.Execution)             // The critical-path time of the processing
 	blockValidationTimer.Update(v.Validation)           // The critical-path time of the validation
@@ -161,7 +169,6 @@ func (s *ExecuteStats) reportMetrics() {
 	blockInsertTimer.Update(s.TotalTime)                    // The total time spent on block execution
 	blockProcessTimer.Update(p.Total)                       // The wall-clock time of the processing phase
 	blockValidateTimer.Update(v.Total)                      // The wall-clock time of the validation phase
-	blockCommitTimer.Update(c.Total)                        // The wall-clock time of the write phase
 	chainMgaspsMeter.Update(time.Duration(s.MgasPerSecond)) // TODO(rjl493456442) generalize the ResettingTimer
 
 	// Cache hit rates
@@ -178,6 +185,10 @@ func (s *ExecuteStats) reportMetrics() {
 	storageCacheMissMeter.Mark(s.StateReadCacheStats.StateStats.StorageCacheMiss)
 	codeCacheHitMeter.Mark(s.StateReadCacheStats.CodeStats.CacheHit)
 	codeCacheMissMeter.Mark(s.StateReadCacheStats.CodeStats.CacheMiss)
+
+	if includeCommit {
+		s.Commit.reportMetrics()
+	}
 }
 
 // slowBlockLog represents the JSON structure for slow block logging.

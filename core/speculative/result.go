@@ -103,8 +103,8 @@ func (v Value) Balance() *uint256.Int { return new(uint256.Int).SetBytes32(v[:])
 // long as every value the execution read is unchanged (Stale), and is then
 // committed by Apply instead of executing the transaction again.
 type Result struct {
-	// Receipt is the receipt of the execution. Its cumulative gas, log
-	// indices and position in the block are those of the executing state.
+	// Receipt is the receipt of the execution, with the consensus fields
+	// only. Its cumulative gas is the executing state's.
 	Receipt *types.Receipt
 
 	// AccessList holds the transaction's EIP-7928 entries, nil before

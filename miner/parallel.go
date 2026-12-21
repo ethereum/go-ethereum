@@ -253,7 +253,7 @@ func (b *parallelBlock) Apply(t *parallel.Task, r *speculative.Result) error {
 // applyResult includes tx with r, an execution whose reads hold on the block's
 // state. It takes the gas from the block's gas pool as the transaction's state
 // transition does, applies the execution's writes and gives the receipt the
-// transaction's place in the block. If it returns an error, the block is
+// block's cumulative gas and the logs. If it returns an error, the block is
 // unchanged.
 func (env *environment) applyResult(tx *types.Transaction, r *speculative.Result, rules fillRules) error {
 	if err := env.chargeGas(tx, r, rules); err != nil {
@@ -264,8 +264,7 @@ func (env *environment) applyResult(tx *types.Transaction, r *speculative.Result
 
 	receipt := *r.Receipt
 	receipt.CumulativeGasUsed = env.gasPool.CumulativeUsed()
-	receipt.TransactionIndex = uint(env.tcount)
-	receipt.Logs = env.state.GetLogs(tx.Hash(), env.header.Number.Uint64(), common.Hash{}, env.header.Time)
+	receipt.Logs = env.state.GetLogs(tx.Hash())
 	env.header.GasUsed = env.gasPool.Used()
 	env.include(tx, &receipt, accessList)
 	return nil

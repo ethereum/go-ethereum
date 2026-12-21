@@ -386,7 +386,7 @@ func testKeptExecutions(t *testing.T, config *params.ChainConfig, seed int64) {
 		return types.NewBlock(header, &types.Body{Transactions: env.txs}, env.receipts, trie.NewStackTrie(nil))
 	}
 	// same compares the blocks, their access lists, the receipts with their
-	// positions and logs, and the blobs.
+	// logs, and the blobs.
 	same := func(name string, workers int, have, want *environment) {
 		if hb, wb := block(have), block(want); hb.Hash() != wb.Hash() {
 			t.Errorf("%s, %d workers: block %x, want %x\n%s", name, workers, hb.Hash(), wb.Hash(), blockDiff(hb, wb))
