@@ -39,6 +39,14 @@ const (
 	FrameTxClaimFieldMin          = 32   // Minimum length of the key and of the msg in a PROOF frame's claim (EIP-8141).
 	FrameTxClaimFieldMax          = 64   // Maximum length of the key and of the msg in a PROOF frame's claim (EIP-8141).
 
+	ProofFloorGasPerByte uint64 = 48 // Floor cost per proof byte for a protocol verifier.
+
+	FrameTxSetDelegateSelector byte = 0x00
+	FrameTxSetDelegateDataLength = 1 + common.AddressLength
+	FrameTxSetKeySelector byte = 0x01
+	FrameTxVouchSelector byte = 0x02
+	FrameTxVouchDataLength = 1 + 2*common.HashLength
+
 	// Gas the protocol verifiers of EIP-8141 charge a PROOF frame on every
 	// input, after the frame's entry access charge.
 	Secp256k1VerifierGas   uint64 = 3000
@@ -281,6 +289,11 @@ var (
 	// one directly can invoke the verifier; every message call to it halts.
 	Secp256k1VerifierAddress   = common.HexToAddress("0x81a1")
 	LeanSphincsVerifierAddress = common.HexToAddress("0x81a3")
+
+	// An ECDSA-disabled delegation to DefaultAccountAddress runs the native
+	// frame default code with the account's key stored at DefaultAccountKeySlot.
+	DefaultAccountAddress = common.HexToAddress("0x8141")
+	DefaultAccountKeySlot = common.HexToHash("0x4cf110af0614b7abfdf5bfd60516d2af6541bc1d8bea938b4179b8d8c495c500")
 
 	// FrameTxExpiryVerifier is the expiry verifier contract address
 	// (EIP-8141). The verifier is an ordinary contract deployed by a keyless
