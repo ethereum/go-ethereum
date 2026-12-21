@@ -218,6 +218,16 @@ const (
 	SETSELFDELEGATE OpCode = 0xa7
 )
 
+// 0xaa and 0xb0 range - frame transaction operations (EIP-8141).
+const (
+	APPROVE       OpCode = 0xaa
+	TXPARAM       OpCode = 0xb0
+	FRAMEDATALOAD OpCode = 0xb1
+	FRAMEDATACOPY OpCode = 0xb2
+	FRAMEPARAM    OpCode = 0xb3
+	HASCLAIM      OpCode = 0xb4
+)
+
 // 0xd0 range - eof operations.
 const (
 	DATALOAD  OpCode = 0xd0
@@ -426,6 +436,14 @@ var opCodeToString = [256]string{
 	// 0xa7 - delegation ops.
 	SETSELFDELEGATE: "SETSELFDELEGATE",
 
+	// 0xaa and 0xb0 range - frame transaction operations.
+	APPROVE:       "APPROVE",
+	TXPARAM:       "TXPARAM",
+	FRAMEDATALOAD: "FRAMEDATALOAD",
+	FRAMEDATACOPY: "FRAMEDATACOPY",
+	FRAMEPARAM:    "FRAMEPARAM",
+	HASCLAIM:      "HASCLAIM",
+
 	// 0xd range - eof ops.
 	DATALOAD:  "DATALOAD",
 	DATALOADN: "DATALOADN",
@@ -616,6 +634,12 @@ var stringToOp = map[string]OpCode{
 	"LOG3":            LOG3,
 	"LOG4":            LOG4,
 	"SETSELFDELEGATE": SETSELFDELEGATE,
+	"APPROVE":         APPROVE,
+	"TXPARAM":         TXPARAM,
+	"FRAMEDATALOAD":   FRAMEDATALOAD,
+	"FRAMEDATACOPY":   FRAMEDATACOPY,
+	"FRAMEPARAM":      FRAMEPARAM,
+	"HASCLAIM":        HASCLAIM,
 	"DATALOAD":        DATALOAD,
 	"DATALOADN":       DATALOADN,
 	"DATASIZE":        DATASIZE,

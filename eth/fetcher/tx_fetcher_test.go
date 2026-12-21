@@ -19,6 +19,7 @@ package fetcher
 import (
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"math/big"
 	"math/rand"
 	"slices"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/mclock"
+	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/txpool/blobpool"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -2339,5 +2341,234 @@ func TestTransactionForgotten(t *testing.T) {
 	// Verify final cache state
 	if size := fetcher.underpriced.Len(); size != 1 {
 		t.Errorf("wrong final underpriced cache size: got %d, want 1", size)
+	}
+}
+
+// errValidationExecuted is a pool rejection reached after executing validation.
+var errValidationExecuted = fmt.Errorf("%w (%w)", core.ErrFrameTxInvalidExecution, txpool.ErrValidationExecuted)
+
+// newThrottleTestFetcher starts a fetcher on a simulated clock. Throttle sleeps
+// are recorded and advance the clock, paying debt like real sleeping. A non-nil
+// step channel receives a notification per fetcher loop iteration.
+func newThrottleTestFetcher(t *testing.T, addTxs func([]*types.Transaction) []error, fetchTxs func(string, []common.Hash) error, step chan struct{}) (*TxFetcher, *mclock.Simulated, *[]time.Duration) {
+	t.Helper()
+	clock := new(mclock.Simulated)
+	f := NewTxFetcherForTests(
+		nil,
+		func(common.Hash, byte) error { return nil },
+		addTxs,
+		fetchTxs,
+		func(peer string) { t.Errorf("peer %s dropped", peer) },
+		nil,
+		newTestBlobBuffer(),
+		clock,
+		func() time.Time { return time.Unix(0, int64(clock.Now())) },
+		rand.New(rand.NewSource(0)),
+	)
+	sleeps := new([]time.Duration)
+	f.sleep = func(d time.Duration) {
+		*sleeps = append(*sleeps, d)
+		clock.Run(d)
+	}
+	f.step = step
+	f.Start()
+	t.Cleanup(f.Stop)
+	return f, clock, sleeps
+}
+
+// testFrameTxs gives successive batches distinct hashes.
+func testFrameTxs(nonce *uint64, count int) []*types.Transaction {
+	txs := make([]*types.Transaction, count)
+	for i := range txs {
+		txs[i] = types.NewTx(&types.FrameTx{
+			ChainID: uint256.NewInt(1), Nonce: *nonce,
+			Fees: types.Fees{MaxFee: new(uint256.Int), MaxPriorityFeePerGas: new(uint256.Int)},
+		})
+		*nonce++
+	}
+	return txs
+}
+
+// Tests that rejections after executing validation code charge the delivering
+// peer 40ms each, in addition to the generic throttle for other rejections.
+func TestTransactionFetcherValidationThrottle(t *testing.T) {
+	t.Parallel()
+
+	ms := time.Millisecond
+	tests := []struct {
+		name     string
+		count    int
+		rejected int // Length of the rejected prefix of the batch
+		err      error
+		sleeps   []time.Duration
+	}{
+		{"executed rejections", 4, 4, errValidationExecuted, []time.Duration{360 * ms}},
+		{"single executed rejection", 8, 1, errValidationExecuted, []time.Duration{40 * ms}},
+		{"executed rejections below other-reject ratio", 32, 8, errValidationExecuted, []time.Duration{320 * ms}},
+		{"executed underpriced rejections", 4, 4, fmt.Errorf("%w (%w)", txpool.ErrReplaceUnderpriced, txpool.ErrValidationExecuted), []time.Duration{160 * ms}},
+		{"unexecuted frame rejections", 4, 4, fmt.Errorf("%w: VERIFY frame failed", core.ErrFrameTxInvalidExecution), []time.Duration{200 * ms}},
+		{"other rejections", 4, 4, core.ErrNonceTooLow, []time.Duration{200 * ms}},
+		{"few other rejections", 8, 1, core.ErrNonceTooLow, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f, _, sleeps := newThrottleTestFetcher(t, func(txs []*types.Transaction) []error {
+				errs := make([]error, len(txs))
+				for i, tx := range txs {
+					if int(tx.Nonce()) < tt.rejected {
+						errs[i] = tt.err
+					}
+				}
+				return errs
+			}, func(string, []common.Hash) error { return nil }, nil)
+
+			txs := testFrameTxs(new(uint64), tt.count)
+			if err := f.Enqueue("peer", eth.ETH70, txs, false); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(*sleeps, tt.sleeps) {
+				t.Fatalf("throttle mismatch: have %v, want %v", *sleeps, tt.sleeps)
+			}
+		})
+	}
+}
+
+// debtTest rejects frames after execution. Freeze time to model simultaneous
+// deliveries, or advance it on sleep to model successive deliveries.
+func debtTest(t *testing.T, freeze bool) (*TxFetcher, *mclock.Simulated, func(string, []*types.Transaction, int, time.Duration)) {
+	t.Helper()
+	var passed int
+	fetcher, clock, sleeps := newThrottleTestFetcher(t, func(txs []*types.Transaction) []error {
+		errs := make([]error, len(txs))
+		for i, tx := range txs {
+			if tx.Type() == types.FrameTxType {
+				passed++
+				errs[i] = errValidationExecuted
+			}
+		}
+		return errs
+	}, func(string, []common.Hash) error { return nil }, nil)
+	if freeze {
+		fetcher.sleep = func(delay time.Duration) { *sleeps = append(*sleeps, delay) }
+	}
+	deliver := func(peer string, txs []*types.Transaction, wantPassed int, delay time.Duration) {
+		t.Helper()
+		passed, *sleeps = 0, nil
+		if err := fetcher.Enqueue(peer, eth.ETH70, txs, false); err != nil {
+			t.Fatal(err)
+		}
+		var want []time.Duration
+		if delay > 0 {
+			want = []time.Duration{delay}
+		}
+		if passed != wantPassed || !slices.Equal(*sleeps, want) {
+			t.Errorf("peer %s: passed %d, slept %v; want %d, %v", peer, passed, *sleeps, wantPassed, want)
+		}
+	}
+	return fetcher, clock, deliver
+}
+
+func TestTransactionFetcherValidationDebt(t *testing.T) {
+	t.Parallel()
+	fetcher, _, deliver := debtTest(t, false)
+	var nonce uint64
+	frames := func(count int) []*types.Transaction { return testFrameTxs(&nonce, count) }
+	// Repeat with a peer disconnecting before every subsequent delivery.
+	for _, peer := range []string{"A", "B"} {
+		// Two full batches owe 10.24s, less two 200ms stalls and a 2s chunk.
+		deliver(peer, frames(256), 256, 2400*time.Millisecond)
+		batch := 256
+		if peer == "B" {
+			batch = 384
+		}
+		for _, step := range []struct {
+			txs    []*types.Transaction
+			passed int
+			delay  time.Duration
+		}{
+			{frames(batch), 128, 2200 * time.Millisecond}, // Only the first batch gets through.
+			{frames(128), 0, 2 * time.Second},             // Still above 10s.
+			{frames(1), 1, 2 * time.Second},               // Below the ceiling again.
+			{testTxs[:1], 0, 2 * time.Second},             // Even valid deliveries pay debt.
+			{testTxs[:1], 0, 2 * time.Second},
+			{testTxs[:1], 0, 2 * time.Second},
+			{testTxs[:1], 0, 800 * time.Millisecond},
+			{testTxs[:1], 0, 0},
+		} {
+			if peer == "B" {
+				if err := fetcher.Drop(peer); err != nil {
+					t.Fatal(err)
+				}
+			}
+			deliver(peer, step.txs, step.passed, step.delay)
+		}
+	}
+}
+
+func TestTransactionFetcherValidationDebtNodeWide(t *testing.T) {
+	t.Parallel()
+	_, clock, deliver := debtTest(t, true)
+	var nonce uint64
+	// Each peer owes only 5.12s, but together they owe the node 10.24s.
+	for i := 1; i <= 16; i++ {
+		deliver(fmt.Sprintf("peer-%d", i), testFrameTxs(&nonce, 128), 128, 2200*time.Millisecond)
+	}
+	// A fresh peer pays node debt until it falls below the ceiling.
+	deliver("peer-17", testFrameTxs(&nonce, 128), 0, 2*time.Second)
+	clock.Run(time.Second)
+	deliver("peer-17", testFrameTxs(&nonce, 1), 1, 2*time.Second)
+}
+
+// Tests that a throttled direct response is accounted for before the stall, so
+// a stall beyond the fetch timeout does not reschedule delivered transactions.
+func TestTransactionFetcherThrottleAfterDelivery(t *testing.T) {
+	t.Parallel()
+
+	requests, steps := make(chan string, 4), make(chan struct{}, 64)
+	f, clock, _ := newThrottleTestFetcher(t, func(txs []*types.Transaction) []error {
+		errs := make([]error, len(txs))
+		for i := range errs {
+			errs[i] = errValidationExecuted
+		}
+		return errs
+	}, func(peer string, _ []common.Hash) error {
+		requests <- peer
+		return nil
+	}, steps)
+
+	txs := []*types.Transaction{testTxs[0], testTxs[1]}
+	kinds, sizes := []byte{types.LegacyTxType, types.LegacyTxType}, []uint32{uint32(txs[0].Size()), uint32(txs[1].Size())}
+	hashes := []common.Hash{txs[0].Hash(), txs[1].Hash()}
+	for _, peer := range []string{"A", "B"} {
+		if _, err := f.Notify(peer, eth.ETH70, kinds, sizes, hashes); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clock.Run(txArriveTimeout)
+	var origin string
+	select {
+	case origin = <-requests:
+	case <-time.After(5 * time.Second):
+		t.Fatal("transactions not requested")
+	}
+	for len(steps) > 0 {
+		<-steps
+	}
+	f.sleep = func(d time.Duration) {
+		// The fetcher loop must already be processing the delivery.
+		select {
+		case <-steps:
+		case <-time.After(time.Second):
+			t.Error("throttled before the delivery was accounted for")
+		}
+		clock.Run(d + txFetchTimeout) // A stall beyond the fetch timeout.
+	}
+	if err := f.Enqueue(origin, eth.ETH70, txs, true); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case peer := <-requests:
+		t.Fatalf("delivered transactions rescheduled to %s", peer)
+	case <-time.After(50 * time.Millisecond):
 	}
 }
