@@ -237,8 +237,15 @@ func newHandler(config *handlerConfig) (*handler, error) {
 	addTxs := func(txs []*types.Transaction) []error {
 		return h.txpool.Add(txs, false)
 	}
+	payloadLookup, _ := h.txpool.(txpool.PayloadLookup)
 	validateMeta := func(tx common.Hash, kind byte) error {
-		if h.txpool.HasPayload(tx) || blobBuffer.HasTx(tx) {
+		has := false
+		if payloadLookup != nil {
+			has = payloadLookup.HasPayload(tx)
+		} else {
+			has = h.txpool.Has(tx)
+		}
+		if has || blobBuffer.HasTx(tx) {
 			return txpool.ErrAlreadyKnown
 		}
 		if !h.txpool.FilterType(kind) {
