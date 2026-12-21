@@ -117,7 +117,7 @@ func (e *BlockAccessList) MarshalJSON() ([]byte, error) {
 // Validate returns an error if the contents of the access list are not ordered
 // according to the spec or any code changes are contained which exceed protocol
 // max code size.
-func (e *BlockAccessList) Validate(blockGasLimit uint64, blockTxCount int) error {
+func (e *BlockAccessList) Validate(blockGasLimit uint64, blockTxCount int, isBogota bool) error {
 	if !isStrictlySortedFunc(*e, func(a, b AccountAccess) int {
 		return bytes.Compare(a.Address[:], b.Address[:])
 	}) {
@@ -128,7 +128,7 @@ func (e *BlockAccessList) Validate(blockGasLimit uint64, blockTxCount int) error
 			return err
 		}
 	}
-	return e.ValidateSize(blockGasLimit)
+	return e.ValidateSize(blockGasLimit, isBogota)
 }
 
 // itemCount returns the number of items in the BAL for EIP-7928 size-constraint
@@ -146,10 +146,14 @@ func (e *BlockAccessList) itemCount() uint64 {
 // ValidateSize returns an error if the BAL violates the EIP-7928 size
 // constraint for the given block gas limit:
 //
-//	itemCount() <= blockGasLimit / params.BALItemCost
-func (e *BlockAccessList) ValidateSize(blockGasLimit uint64) error {
+//	itemCount() <= blockGasLimit / params.BALItemCost             (Amsterdam)
+//	itemCount() <= blockGasLimit / params.BALItemCost + BALSystemItems (Bogota, EIP-8483)
+func (e *BlockAccessList) ValidateSize(blockGasLimit uint64, isBogota bool) error {
 	items := e.itemCount()
 	limit := blockGasLimit / params.BALItemCost
+	if isBogota {
+		limit += params.BALSystemItems
+	}
 	if items > limit {
 		return fmt.Errorf("block access list exceeds size constraint: items=%d, limit=%d (block gas limit %d / %d)",
 			items, limit, blockGasLimit, params.BALItemCost)
