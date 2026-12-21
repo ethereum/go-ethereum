@@ -92,14 +92,15 @@ func secp256k1Verifier(input []byte) bool {
 }
 
 // leanSphincsVerifier implements the LEANSPHINCS_VERIFIER protocol verifier: it
-// reports whether proof is a leanSPHINCS signature of the 32-byte msg followed
-// by four zero bytes under the public key key, PK.seed || PK.root.
+// reports whether proof is a leanSPHINCS signature of the 40-byte msg under
+// the public key key, PK.seed || PK.root.
 func leanSphincsVerifier(input []byte) bool {
-	const claimLength = 2 + params.LeanSphincsPublicKeyLength + common.HashLength
-	if len(input) != claimLength+params.LeanSphincsSignatureLength || input[0] != params.LeanSphincsPublicKeyLength || input[1] != common.HashLength {
+	const (
+		keyEnd      = 2 + params.LeanSphincsPublicKeyLength
+		claimLength = keyEnd + leansphincs.MessageSize
+	)
+	if len(input) != claimLength+params.LeanSphincsSignatureLength || input[0] != params.LeanSphincsPublicKeyLength || input[1] != leansphincs.MessageSize {
 		return false
 	}
-	var msg [leansphincs.MessageSize]byte
-	copy(msg[:], input[2+params.LeanSphincsPublicKeyLength:claimLength])
-	return leansphincs.Verify(input[2:2+params.LeanSphincsPublicKeyLength], msg[:], input[claimLength:])
+	return leansphincs.Verify(input[2:keyEnd], input[keyEnd:claimLength], input[claimLength:])
 }

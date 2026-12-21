@@ -26,10 +26,16 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 )
 
-// The test vectors come from ethereum/lean-sphincs at commit 164608f:
-// python_vectors.json are the test_python_* cases of evm/test/LeanSphincs.t.sol,
-// and python_known_answer.json is evm/sphincs.py's key of the zero seed with
-// the standard profile signing the message 0x00..0x23.
+// The test vectors are made with evm/sphincs.py of ethereum/lean-sphincs at
+// commit 27c690a4, the Python reference of formal/Scheme/Spec.lean:
+// python_known_answer.json is its key of the zero seed with the standard
+// profile signing the message 0x00..0x27, and python_vectors.json has the
+// standard keys of the seeds Keccak-256("leanSPHINCS key 0") and ("... key 1")
+// signing the messages SHAKE256("leanSPHINCS message i", 40), followed by
+// signatures of key 1 that the reference rejects: a WOTS+C counter of layer 0
+// whose digits sum below or above the target, and one bit of the public key's
+// root flipped before signing. eip8141_mixed_signatures.json is the
+// leanSPHINCS proof frame of EIP-8141's mixed-signatures.json vector.
 
 type vector struct {
 	Name  string `json:"name"`
@@ -72,6 +78,29 @@ func TestPythonVectors(t *testing.T) {
 		if got := Verify(unhex(t, v.Pub), unhex(t, v.Msg), unhex(t, v.Sig)); got != v.Valid {
 			t.Errorf("%s: Verify = %v, want %v", v.Name, got, v.Valid)
 		}
+	}
+}
+
+// TestLeanSphincsMixedSignatures verifies the leanSPHINCS proof frame of the
+// EIP-8141 mixed signature vector: the frame carries 40 zero bytes for msg, so
+// the resolved claim is k (40) || m (40) || public key || wideSigHash, and the
+// proof is the signature of wideSigHash.
+func TestLeanSphincsMixedSignatures(t *testing.T) {
+	var v struct{ WideSigHash, Claim, Proof string }
+	loadJSON(t, "eip8141_mixed_signatures.json", &v)
+	claim, sig := unhex(t, v.Claim[2:]), unhex(t, v.Proof[2:])
+	if len(claim) != 2+PublicKeySize+MessageSize || claim[0] != PublicKeySize || claim[1] != MessageSize {
+		t.Fatalf("claim %x is not k (40) || m (40) || key || msg", claim)
+	}
+	pub, msg := claim[2:2+PublicKeySize], claim[2+PublicKeySize:]
+	if !bytes.Equal(msg, unhex(t, v.WideSigHash[2:])) {
+		t.Fatalf("resolved msg %x, want wideSigHash %s", msg, v.WideSigHash)
+	}
+	if !Verify(pub, msg, sig) {
+		t.Fatal("the mixed signature vector's leanSPHINCS proof does not verify")
+	}
+	if Verify(pub, append(bytes.Clone(msg[:32]), make([]byte, 8)...), sig) {
+		t.Fatal("the proof verifies the 32-byte signature hash padded with zeros")
 	}
 }
 
@@ -138,8 +167,9 @@ func (c *countingState) Read(p []byte) (int, error) {
 	return c.KeccakState.Read(p)
 }
 
-// TestVerifyCost checks the reference's 829 permutations per verification
-// (scripts/scheme.py), and that verification barely allocates.
+// TestVerifyCost checks the 920 permutations per verification that EIP-8141
+// prices (one for the digest, 190 for FORS, 699 for the three WOTS+C keys and
+// 30 for their authentication paths), and that verification barely allocates.
 func TestVerifyCost(t *testing.T) {
 	_, pub, msg, sig := knownAnswer(t)
 	h := newHasher(pub[:n])
@@ -148,8 +178,8 @@ func TestVerifyCost(t *testing.T) {
 	if !verify(h, pub, msg, sig) {
 		t.Fatal("known answer does not verify")
 	}
-	if counter.perms != 829 {
-		t.Errorf("verify used %d permutations, want 829", counter.perms)
+	if counter.perms != 920 {
+		t.Errorf("verify used %d permutations, want 920", counter.perms)
 	}
 	if allocs := testing.AllocsPerRun(10, func() { Verify(pub, msg, sig) }); allocs > 2 {
 		t.Errorf("Verify allocates %v times, want at most 2", allocs)

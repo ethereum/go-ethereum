@@ -18,6 +18,7 @@ package vm
 
 import (
 	"bytes"
+	"crypto/sha3"
 	"errors"
 	"math/big"
 	"testing"
@@ -32,11 +33,13 @@ import (
 	"github.com/holiman/uint256"
 )
 
-// TestLeanSphincsVerifier checks the verifier against the vectors of the
-// execution specs, and against the package's own signer. The eels-* vectors
-// are tests/bogota/eip8141_frame_transactions/leansphincs_vectors.json of
-// ethereum/execution-specs at commit 58942c65b: signatures py-lean-pq 0.23.0b3
-// made at a counter, leaf or digit sum a signer does not use.
+// TestLeanSphincsVerifier checks the verifier against the EIP-8141 mixed
+// signature vector, against signatures of the reference evm/sphincs.py of
+// ethereum/lean-sphincs at commit 27c690a4 (the ref-* vectors: the zero seed's
+// known answer, and the key of seed Keccak-256("leanSPHINCS key 1") signing
+// SHAKE256("leanSPHINCS message 3", 40) at a counter or digit sum the signer
+// does not use, or with a bit of its root flipped), against an automated key
+// signing at the last top leaf, and against the package's own signer.
 func TestLeanSphincsVerifier(t *testing.T) {
 	if params.LeanSphincsPublicKeyLength != leansphincs.PublicKeySize || params.LeanSphincsSignatureLength != leansphincs.SignatureSize {
 		t.Fatalf("params sizes %d/%d, crypto/leansphincs sizes %d/%d", params.LeanSphincsPublicKeyLength, params.LeanSphincsSignatureLength, leansphincs.PublicKeySize, leansphincs.SignatureSize)
@@ -64,21 +67,20 @@ func TestLeanSphincsVerifier(t *testing.T) {
 		}
 	}
 
-	// The signed message is msg || 0x00000000, which no vector tells apart
-	// from another padding of the same msg.
+	// The verifier passes the 40-byte msg to the signature scheme unchanged.
 	key, err := leansphincs.GenerateKey(crypto.Keccak256([]byte("leanSPHINCS")), leansphincs.Standard)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pk := key.PublicKey()
-	msg := crypto.Keccak256([]byte("msg"))
-	for pad, want := range []bool{true, false} {
-		sig, err := key.Sign(append(bytes.Clone(msg), 0, 0, 0, byte(pad)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := v.Verify(bytes.Join([][]byte{{36, 32}, pk, msg, sig}, nil)); got != want {
-			t.Errorf("message padded with %d: got %v, want %v", pad, got, want)
+	msgs := [][]byte{sha3.SumSHAKE256([]byte("msg 0"), leansphincs.MessageSize), sha3.SumSHAKE256([]byte("msg 1"), leansphincs.MessageSize)}
+	sig, err := key.Sign(msgs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, msg := range msgs {
+		if got, want := v.Verify(bytes.Join([][]byte{{40, 40}, pk, msg, sig}, nil)), i == 0; got != want {
+			t.Errorf("signature of msg 0 on msg %d: got %v, want %v", i, got, want)
 		}
 	}
 }

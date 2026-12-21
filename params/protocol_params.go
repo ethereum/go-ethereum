@@ -50,12 +50,12 @@ const (
 	// Gas the protocol verifiers of EIP-8141 charge a PROOF frame on every
 	// input, after the frame's entry access charge.
 	Secp256k1VerifierGas   uint64 = 3000
-	LeanSphincsVerifierGas uint64 = 21200
+	LeanSphincsVerifierGas uint64 = 23500
 
 	// Sizes of the leanSPHINCS public key, PK.seed || PK.root, and signature
 	// that a LEANSPHINCS_VERIFIER proof carries, pk || signature (EIP-8141).
-	LeanSphincsPublicKeyLength = 36
-	LeanSphincsSignatureLength = 5646
+	LeanSphincsPublicKeyLength = 40
+	LeanSphincsSignatureLength = 6772
 
 	MaximumExtraDataSize  uint64 = 32    // Maximum size extra data may be after Genesis.
 	CallValueTransferGas  uint64 = 9000  // Paid for CALL when the value transfer is non-zero.
