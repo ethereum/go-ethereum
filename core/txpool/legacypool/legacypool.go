@@ -153,11 +153,12 @@ type Config struct {
 
 	Lifetime time.Duration // Maximum amount of time an account can remain stale in the non-executable pool
 
-	// DelayAnnounce withholds a pending transaction from announcement until its
-	// fee cap is within reach of the next block's base fee and the account's
-	// earlier pending transactions are announced. Withheld transactions stay in
-	// the pool and are served on request.
-	DelayAnnounce bool
+	// NoDelayAnnounce announces every pending transaction at once. By default a
+	// pending transaction is withheld from announcement until its fee cap is
+	// within reach of the next block's base fee and the account's earlier
+	// pending transactions are announced. Withheld transactions stay in the
+	// pool and are served on request.
+	NoDelayAnnounce bool
 }
 
 // DefaultConfig contains the default configurations for the transaction pool.
@@ -536,7 +537,7 @@ func (pool *LegacyPool) Pending(filter txpool.PendingFilter) (map[common.Address
 		// If the transactions are for a peer that has just joined, leave out
 		// the ones that were not announced to the others. A head changes the
 		// marks but not the list, so the cut is made here, not cached.
-		if filter.OnlyAnnounced && pool.config.DelayAnnounce {
+		if filter.OnlyAnnounced && !pool.config.NoDelayAnnounce {
 			txs = txs[:pool.announcedPrefix(txs)]
 		}
 		if len(txs) > 0 {
@@ -1294,7 +1295,7 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 	// If announcements are delayed, review the marks: all of them at a new
 	// head, otherwise those of the new transactions.
 	var announce []*types.Transaction
-	if pool.config.DelayAnnounce {
+	if !pool.config.NoDelayAnnounce {
 		if reset != nil {
 			announce = pool.reviewAllAnnouncements()
 		} else {
@@ -1319,7 +1320,7 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 		pool.txFeed.Send(core.NewTxsEvent{Txs: txs})
 	}
 	// Unless announcements are delayed, everything new is announced
-	if !pool.config.DelayAnnounce {
+	if pool.config.NoDelayAnnounce {
 		announce = txs
 	}
 	if len(announce) > 0 {

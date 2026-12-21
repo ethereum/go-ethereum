@@ -63,7 +63,7 @@ func (pool *LegacyPool) withinReach(tx *types.Transaction) bool {
 // track marks a newly pending transaction for the next review, if
 // announcements are delayed.
 func (pool *LegacyPool) track(hash common.Hash) {
-	if pool.config.DelayAnnounce {
+	if !pool.config.NoDelayAnnounce {
 		pool.all.withhold(hash, time.Time{})
 	}
 }
@@ -71,7 +71,7 @@ func (pool *LegacyPool) track(hash common.Hash) {
 // settle forgets the mark of a transaction that leaves the pending set,
 // noting on the timer, if any, how long it was withheld.
 func (pool *LegacyPool) settle(hash common.Hash, timer *metrics.Timer) {
-	if !pool.config.DelayAnnounce {
+	if pool.config.NoDelayAnnounce {
 		return
 	}
 	if since, ok := pool.all.release(hash); ok && !since.IsZero() && timer != nil {

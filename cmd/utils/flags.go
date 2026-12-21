@@ -468,7 +468,7 @@ var (
 	TxPoolDelayAnnounceFlag = &cli.BoolFlag{
 		Name:     "txpool.delayannounce",
 		Usage:    "Announce a transaction only once the base fee is within reach of its fee cap",
-		Value:    ethconfig.Defaults.TxPool.DelayAnnounce,
+		Value:    !ethconfig.Defaults.TxPool.NoDelayAnnounce,
 		Category: flags.TxPoolCategory,
 	}
 	// Blob transaction pool settings
@@ -1724,7 +1724,7 @@ func setTxPool(ctx *cli.Context, cfg *legacypool.Config) {
 		cfg.Lifetime = ctx.Duration(TxPoolLifetimeFlag.Name)
 	}
 	if ctx.IsSet(TxPoolDelayAnnounceFlag.Name) {
-		cfg.DelayAnnounce = ctx.Bool(TxPoolDelayAnnounceFlag.Name)
+		cfg.NoDelayAnnounce = !ctx.Bool(TxPoolDelayAnnounceFlag.Name)
 	}
 }
 

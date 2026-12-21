@@ -471,7 +471,7 @@ func (test *announceTest) run(steps []announceStep) {
 			test.t.Errorf("step %d: pending event mismatch: have %v, want %v", i, have, added)
 		}
 		want := added
-		if test.pool.config.DelayAnnounce {
+		if !test.pool.config.NoDelayAnnounce {
 			want = slices.Clone(step.announce)
 			sortAnnounceTxs(want)
 		}
@@ -483,7 +483,7 @@ func (test *announceTest) run(steps []announceStep) {
 
 		// The marks are kept only if the pool acts on them
 		want = nil
-		if test.pool.config.DelayAnnounce {
+		if !test.pool.config.NoDelayAnnounce {
 			want = slices.Clone(step.withheld)
 			sortAnnounceTxs(want)
 		}
@@ -496,7 +496,7 @@ func (test *announceTest) run(steps []announceStep) {
 		// that isn't withheld, as what follows a withheld one is withheld too.
 		// Those were all announced.
 		synced, pending := test.synced()
-		if !test.pool.config.DelayAnnounce {
+		if test.pool.config.NoDelayAnnounce {
 			if len(synced) != pending {
 				test.t.Errorf("step %d: peer sync mismatch: have %d transactions, want %d", i, len(synced), pending)
 			}
@@ -522,7 +522,7 @@ func (test *announceTest) run(steps []announceStep) {
 // runAnnounceTest runs the steps with announcements delayed and not.
 func runAnnounceTest(t *testing.T, config *params.ChainConfig, poolConfig Config, steps []announceStep) {
 	for _, delay := range []bool{false, true} {
-		poolConfig.DelayAnnounce = delay
+		poolConfig.NoDelayAnnounce = !delay
 		newAnnounceTest(t, config, poolConfig).run(steps)
 	}
 }
@@ -552,7 +552,6 @@ func TestDelayedAnnouncementNoBaseFee(t *testing.T) {
 // pending set. Not parallel, as the gauges are global.
 func TestDelayedAnnouncementGauges(t *testing.T) {
 	config := testTxPoolConfig
-	config.DelayAnnounce = true
 
 	test := newAnnounceTest(t, eip1559Config, config)
 	check := func(step string, lowfee, blocked, announced int64) {
@@ -630,7 +629,7 @@ func TestDelayedAnnouncementRandom(t *testing.T) {
 	config.AccountSlots = 4
 
 	for _, delay := range []bool{false, true} {
-		config.DelayAnnounce = delay
+		config.NoDelayAnnounce = !delay
 
 		var (
 			test      = newAnnounceTest(t, eip1559Config, config)
@@ -752,7 +751,6 @@ func TestDelayedAnnouncementLondonFork(t *testing.T) {
 	t.Parallel()
 
 	config := testTxPoolConfig
-	config.DelayAnnounce = true
 	check := func(test *announceTest, step string, want []announceTx) {
 		t.Helper()
 		if have := test.withheld(); !slices.Equal(have, want) {
