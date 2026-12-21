@@ -199,6 +199,7 @@ var bindTests = []struct {
 				{"type":"event","name":"mixed","inputs":[{"name":"addr","type":"address","indexed":true},{"name":"num","type":"int256"}]},
 				{"type":"event","name":"anonymous","anonymous":true,"inputs":[]},
 				{"type":"event","name":"dynamic","inputs":[{"name":"idxStr","type":"string","indexed":true},{"name":"idxDat","type":"bytes","indexed":true},{"name":"str","type":"string"},{"name":"dat","type":"bytes"}]},
+				{"type":"event","name":"arrays","inputs":[{"name":"amounts","type":"uint256[]","indexed":true},{"name":"accounts","type":"address[2]","indexed":true}]},
 				{"type":"event","name":"unnamed","inputs":[{"name":"","type":"uint256","indexed": true},{"name":"","type":"uint256","indexed":true}]}
 			]
 		`},
@@ -208,6 +209,7 @@ var bindTests = []struct {
 			"reflect"
 
 			"github.com/ethereum/go-ethereum/common"
+			"github.com/ethereum/go-ethereum/core/types"
 		`,
 		`if e, err := NewEventChecker(common.Address{}, nil); e == nil || err != nil {
 			 t.Fatalf("binding (%v) nil or error (%v) not nil", e, nil)
@@ -255,6 +257,19 @@ var bindTests = []struct {
 			 arg0  := oit.Event.Arg0    // Make sure unnamed arguments are handled correctly
 			 arg1  := oit.Event.Arg1    // Make sure unnamed arguments are handled correctly
 			 fmt.Println(arg0, arg1)
+		 } else {
+			 parsed, err := EventCheckerMetaData.GetAbi()
+			 if err != nil {
+				 t.Fatal(err)
+			 }
+			 topics := []common.Hash{parsed.Events["arrays"].ID, {1}, {2}}
+			 event, err := e.ParseArrays(types.Log{Topics: topics})
+			 if err != nil {
+				 t.Fatal(err)
+			 }
+			 if event.Amounts != topics[1] || event.Accounts != topics[2] {
+				 t.Fatalf("wrong indexed array topics: %v, %v", event.Amounts, event.Accounts)
+			 }
 		 }
 		 // Run a tiny reflection test to ensure disallowed methods don't appear
 		 if _, ok := reflect.TypeOf(&EventChecker{}).MethodByName("FilterAnonymous"); ok {
