@@ -4452,10 +4452,10 @@ func TestCreateAccessListBlobFeeDefault(t *testing.T) {
 	})
 	api := NewBlockChainAPI(backend)
 	args := TransactionArgs{
-		From:       &funded.addr,
-		To:         &contract,
-		GasPrice:   (*hexutil.Big)(big.NewInt(params.GWei)),
-		BlobHashes: []common.Hash{{0x01}},
+		From:         &funded.addr,
+		To:           &contract,
+		MaxFeePerGas: (*hexutil.Big)(big.NewInt(params.GWei)),
+		BlobHashes:   []common.Hash{{0x01}},
 	}
 	result, err := api.CreateAccessList(context.Background(), args, nil, nil)
 	if err != nil {
