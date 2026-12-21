@@ -231,7 +231,7 @@ func (b *parallelBlock) Admit(t *parallel.Task) (parallel.Verdict, error) {
 
 // Apply implements parallel.Block. It takes the gas from the block's gas pool
 // as the transaction's state transition does, applies the execution's writes
-// and gives the receipt the transaction's place in the block.
+// and gives the receipt the block's cumulative gas and the logs.
 func (b *parallelBlock) Apply(t *parallel.Task, r *speculative.Result) error {
 	env, tx := b.env, b.tx
 	if err := b.chargeGas(tx, r); err != nil {
@@ -242,8 +242,7 @@ func (b *parallelBlock) Apply(t *parallel.Task, r *speculative.Result) error {
 
 	receipt := *r.Receipt
 	receipt.CumulativeGasUsed = env.gasPool.CumulativeUsed()
-	receipt.TransactionIndex = uint(env.tcount)
-	receipt.Logs = env.state.GetLogs(tx.Hash(), env.header.Number.Uint64(), common.Hash{}, env.header.Time)
+	receipt.Logs = env.state.GetLogs(tx.Hash())
 	env.header.GasUsed = env.gasPool.Used()
 	env.include(tx, &receipt, accessList)
 	return nil

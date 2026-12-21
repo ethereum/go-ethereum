@@ -126,6 +126,22 @@ func TestStateOverrideMovePrecompile(t *testing.T) {
 	}
 }
 
+func TestStateOverrideConflictingStorage(t *testing.T) {
+	db := state.NewDatabase(triedb.NewDatabase(rawdb.NewMemoryDatabase(), nil), nil)
+	statedb, err := state.New(types.EmptyRootHash, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	overrides := StateOverride{
+		common.Address{}: {State: map[common.Hash]common.Hash{}, StateDiff: map[common.Hash]common.Hash{}},
+	}
+	err = overrides.Apply(statedb, nil)
+	var rpcErr rpc.Error
+	if !errors.As(err, &rpcErr) || rpcErr.ErrorCode() != -32602 {
+		t.Fatalf("want RPC error -32602, have %v", err)
+	}
+}
+
 func TestBlockOverridesUnsupported(t *testing.T) {
 	for _, tt := range []struct {
 		name      string

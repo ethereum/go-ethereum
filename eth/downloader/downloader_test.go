@@ -62,22 +62,16 @@ func newTester(t *testing.T, mode ethconfig.SyncMode) *downloadTester {
 
 // newTesterWithNotification creates a new downloader test mocker (snap/1).
 func newTesterWithNotification(t *testing.T, mode ethconfig.SyncMode, success func()) *downloadTester {
-	return newTesterWithSnap(t, mode, success, false)
-}
-
-// newTesterWithSnap is like newTesterWithNotification but selects the snap/2
-// state syncer when snapV2 is set.
-func newTesterWithSnap(t *testing.T, mode ethconfig.SyncMode, success func(), snapV2 bool) *downloadTester {
 	gspec := &core.Genesis{
 		Config:  params.TestChainConfig,
 		Alloc:   types.GenesisAlloc{testAddress: {Balance: big.NewInt(1000000000000000)}},
 		BaseFee: big.NewInt(params.InitialBaseFee),
 	}
-	return newTesterWithGenesis(t, mode, success, snapV2, gspec, ethash.NewFaker())
+	return newTesterWithGenesis(t, mode, success, false, gspec, ethash.NewFaker())
 }
 
-// newTesterWithGenesis is like newTesterWithSnap, but the local chain is built
-// from an arbitrary genesis specification and consensus engine.
+// newTesterWithGenesis builds a test chain from the supplied genesis and
+// consensus engine and selects the state syncer.
 func newTesterWithGenesis(t *testing.T, mode ethconfig.SyncMode, success func(), snapV2 bool, gspec *core.Genesis, engine consensus.Engine) *downloadTester {
 	db, err := rawdb.Open(rawdb.NewMemoryDatabase(), rawdb.OpenOptions{})
 	if err != nil {
@@ -583,15 +577,14 @@ func assertOwnChain(t *testing.T, tester *downloadTester, length int) {
 	}
 }
 
-func TestCanonicalSynchronisationFull(t *testing.T)   { testCanonSync(t, eth.ETH69, FullSync, false) }
-func TestCanonicalSynchronisationSnap(t *testing.T)   { testCanonSync(t, eth.ETH69, SnapSync, false) }
-func TestCanonicalSynchronisationSnapV2(t *testing.T) { testCanonSync(t, eth.ETH69, SnapSync, true) }
+func TestCanonicalSynchronisationFull(t *testing.T) { testCanonSync(t, eth.ETH69, FullSync) }
+func TestCanonicalSynchronisationSnap(t *testing.T) { testCanonSync(t, eth.ETH69, SnapSync) }
 
-func testCanonSync(t *testing.T, protocol uint, mode SyncMode, snapV2 bool) {
+func testCanonSync(t *testing.T, protocol uint, mode SyncMode) {
 	success := make(chan struct{})
-	tester := newTesterWithSnap(t, mode, func() {
+	tester := newTesterWithNotification(t, mode, func() {
 		close(success)
-	}, snapV2)
+	})
 	defer tester.terminate()
 
 	// Create a small enough block chain to download
@@ -607,6 +600,69 @@ func testCanonSync(t *testing.T, protocol uint, mode SyncMode, snapV2 bool) {
 		assertOwnChain(t, tester, len(chain.blocks))
 	case <-time.NewTimer(time.Second * 30).C:
 		t.Fatalf("Failed to sync chain in time")
+	}
+}
+
+func TestCanonicalSynchronisationSnapV2(t *testing.T) {
+	const forkBlock = 8 // BlockGen advances timestamps by ten seconds per block.
+	var (
+		gspec, blocks = makeBALChain(fsMinFullBlocks+forkBlock, 10*forkBlock)
+		engine        = beacon.New(ethash.NewFaker())
+		success       = make(chan struct{})
+		tester        = newTesterWithGenesis(t, SnapSync, func() { close(success) }, true, gspec, engine)
+		downloader    = tester.downloader
+	)
+	defer tester.terminate()
+
+	peerChain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), gspec, engine, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peerChain.Stop()
+	if _, err := peerChain.InsertChain(blocks); err != nil {
+		t.Fatal(err)
+	}
+	tester.newPeerWithChain("peer", eth.ETH71, peerChain, nil)
+
+	// The initial beacon head is past Amsterdam, but head-64 is before it.
+	oldHead := blocks[len(blocks)-2]
+	for _, block := range blocks[:len(blocks)-1] {
+		rawdb.WriteSkeletonHeader(tester.db, block.Header())
+	}
+	status, err := json.Marshal(&skeletonProgress{
+		Subchains: []*subchain{{
+			Head: oldHead.NumberU64(),
+			Tail: blocks[0].NumberU64(),
+			Next: blocks[0].ParentHash(),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawdb.WriteSkeletonSyncStatus(tester.db, status)
+
+	if err := downloader.synchronise(nil); err == nil || err.Error() != fmt.Sprintf("snap/2 pivot %d predates Amsterdam", forkBlock-1) {
+		t.Fatalf("expected sync to wait for an Amsterdam pivot, got %v", err)
+	}
+	if pivot := rawdb.ReadLastPivotNumber(tester.db); pivot != nil {
+		t.Fatalf("unexpected pivot marker while waiting for a pivot: %d", *pivot)
+	}
+	if rawdb.ReadSnapshotDisabled(tester.db) {
+		t.Fatal("state sync disabled the snapshot while waiting for a pivot")
+	}
+
+	// Extending the head by one block moves the pivot to the first Amsterdam block.
+	if err := downloader.BeaconSync(blocks[len(blocks)-1].Header(), nil); err != nil {
+		t.Fatalf("failed to extend the beacon head: %v", err)
+	}
+	select {
+	case <-success:
+		assertOwnChain(t, tester, len(blocks)+1)
+	case <-time.After(30 * time.Second):
+		t.Fatal("failed to sync after reaching an Amsterdam pivot")
+	}
+	if pivot := rawdb.ReadLastPivotNumber(tester.db); pivot == nil || *pivot != forkBlock {
+		t.Fatalf("unexpected state sync pivot, want block %d", forkBlock)
 	}
 }
 
@@ -683,14 +739,12 @@ func TestStaleRangeAnnouncement(t *testing.T) {
 	}
 }
 
-// makeBALChain constructs a post-merge, Amsterdam-enabled chain whose blocks
-// all carry a block access list commitment, along with the genesis needed to
-// sync it. Every block contains a transaction so that no block has an empty
-// body (empty-body blocks complete without a network retrieval, voiding any
-// delivery ordering imposed by the tests).
-func makeBALChain(n int) (*core.Genesis, []*types.Block) {
+// makeBALChain constructs a post-merge chain with Amsterdam at the given
+// timestamp. Every block contains a transaction so its body must be fetched
+// from the network, allowing tests to impose a delivery order.
+func makeBALChain(n int, amsterdamTime uint64) (*core.Genesis, []*types.Block) {
 	config := *params.MergedTestChainConfig
-	config.AmsterdamTime = new(uint64)
+	config.AmsterdamTime = &amsterdamTime
 
 	gspec := &core.Genesis{
 		Config: &config,
@@ -731,7 +785,7 @@ func TestBALSynchronisationSnap(t *testing.T)       { testBALSync(t, SnapSync, e
 func TestBALSynchronisationLegacyPeer(t *testing.T) { testBALSync(t, FullSync, eth.ETH69) }
 
 func testBALSync(t *testing.T, mode SyncMode, protocol uint) {
-	gspec, blocks := makeBALChain(96) // long enough for a snap sync pivot below the head
+	gspec, blocks := makeBALChain(96, 0) // long enough for a snap sync pivot below the head
 
 	success := make(chan struct{})
 	tester := newTesterWithGenesis(t, mode, func() { close(success) }, false, gspec, beacon.New(ethash.NewFaker()))

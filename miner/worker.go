@@ -249,14 +249,6 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 	if dbErr := work.state.Error(); dbErr != nil {
 		return &newPayloadResult{err: fmt.Errorf("%w: %v", errStateReadFailure, dbErr)}
 	}
-	// The receipts were made before the block hash was known (see applyTransaction).
-	hash := block.Hash()
-	for _, receipt := range work.receipts {
-		receipt.BlockHash = hash
-		for _, l := range receipt.Logs {
-			l.BlockHash = hash
-		}
-	}
 	return &newPayloadResult{
 		block:       block,
 		fees:        totalFees(block, work.receipts),
@@ -447,7 +439,7 @@ func (env *environment) include(tx *types.Transaction, receipt *types.Receipt, a
 		tx = tx.WithoutBlobTxSidecar()
 		env.sidecars = append(env.sidecars, sc)
 		env.blobs += len(sc.Blobs)
-		*env.header.BlobGasUsed += receipt.BlobGasUsed
+		*env.header.BlobGasUsed += tx.BlobGas()
 	}
 	env.txs = append(env.txs, tx)
 	env.receipts = append(env.receipts, receipt)
@@ -457,8 +449,6 @@ func (env *environment) include(tx *types.Transaction, receipt *types.Receipt, a
 }
 
 // applyTransaction runs the transaction. If execution fails, state and gas pool are reverted.
-// The receipt and its logs get an empty block hash: generateWork sets it once the block is
-// assembled.
 func (miner *Miner) applyTransaction(ctx context.Context, env *environment, tx *types.Transaction) (*types.Receipt, *bal.ConstructionBlockAccessList, error) {
 	var (
 		snap = env.state.Snapshot()

@@ -275,9 +275,8 @@ func (pre *Prestate) Apply(vmConfig vm.Config, chainConfig *params.ChainConfig, 
 			rejectedTxs = append(rejectedTxs, &rejectedTx{i, err.Error()})
 			continue
 		}
-		txBlobGas := uint64(0)
+		txBlobGas := tx.BlobGas()
 		if tx.Type() == types.BlobTxType {
-			txBlobGas = uint64(params.BlobTxBlobGasPerBlob * len(tx.BlobHashes()))
 			max := eip4844.MaxBlobGasPerBlock(chainConfig, pre.Env.Timestamp)
 			if used := blobGasUsed + txBlobGas; used > max {
 				err := fmt.Errorf("blob gas (%d) would exceed maximum allowance %d", used, max)
@@ -353,6 +352,9 @@ func (pre *Prestate) Apply(vmConfig vm.Config, chainConfig *params.ChainConfig, 
 	root, err := statedb.Commit(rules, vmContext.BlockNumber.Uint64())
 	if err != nil {
 		return nil, nil, nil, NewError(ErrorEVM, fmt.Errorf("could not commit state: %v", err))
+	}
+	if err := receipts.DeriveFields(chainConfig, blockHash, pre.Env.Number, pre.Env.Timestamp, vmContext.BaseFee, vmContext.BlobBaseFee, includedTxs); err != nil {
+		return nil, nil, nil, NewError(ErrorEVM, fmt.Errorf("could not derive receipt fields: %v", err))
 	}
 	execRs := &ExecutionResult{
 		StateRoot:   root,
