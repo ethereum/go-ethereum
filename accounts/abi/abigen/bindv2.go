@@ -190,11 +190,17 @@ func (cb *contractBinder) bindMethod(original abi.Method) error {
 // in the case where the arg name collides with a reserved Go keyword, and finally
 // converting to camel-case.
 func normalizeArgs(args abi.Arguments) abi.Arguments {
+	return normalizeNames(args, true)
+}
+
+// normalizeNames normalizes the argument names as described for normalizeArgs.
+// Go keywords are only replaced by a generic name if renameKeywords is set.
+func normalizeNames(args abi.Arguments, renameKeywords bool) abi.Arguments {
 	args = slices.Clone(args)
 	used := make(map[string]bool)
 
 	for i, input := range args {
-		if isKeyWord(input.Name) {
+		if renameKeywords && isKeyWord(input.Name) {
 			args[i].Name = fmt.Sprintf("arg%d", i)
 		}
 		args[i].Name = abi.ToCamelCase(args[i].Name)
@@ -217,8 +223,13 @@ func normalizeArgs(args abi.Arguments) abi.Arguments {
 
 // normalizeErrorOrEventFields normalizes errors/events for emitting through
 // bindings: Any anonymous fields are given generated names.
+//
+// The fields are emitted as exported struct fields, which the abi package fills
+// by matching them against the camel-cased argument names. Go keywords are not
+// an issue there, so they are kept rather than replaced by a generic name that
+// the decoder would not find.
 func (cb *contractBinder) normalizeErrorOrEventFields(originalInputs abi.Arguments) abi.Arguments {
-	normalizedArguments := normalizeArgs(originalInputs)
+	normalizedArguments := normalizeNames(originalInputs, false)
 	for _, input := range normalizedArguments {
 		if hasStruct(input.Type) {
 			cb.binder.BindStructType(input.Type)
