@@ -108,6 +108,31 @@ func TestResetValidation(t *testing.T) {
 	}
 }
 
+func TestFrameKeyedAccountRevalidation(t *testing.T) {
+	account, signer := poolAddress(t, 2), poolAddress(t, 1)
+	// Two words: verifier || k || left-padded signer address || padding.
+	var words [64]byte
+	copy(words[:], params.Secp256k1VerifierAddress[:])
+	words[20] = 32
+	copy(words[33:], signer[:])
+	slot2 := params.DefaultAccountKeySlot
+	slot2[31]++
+	pool, chain, _ := setupFramePool(t, 10, func(s *state.StateDB) {
+		s.SetCode(account, types.AddressToEIP7851Delegation(params.DefaultAccountAddress), tracing.CodeChangeUnspecified)
+		s.SetState(account, params.DefaultAccountKeySlot, common.Hash(words[:32]))
+		s.SetState(account, slot2, common.Hash(words[32:]))
+	})
+	// Authenticate the stored signer, not the sender address's ECDSA key.
+	tx := signedPoolTx(t, 1, 0, 20, 2, nil, func(tx *types.FrameTx) { tx.Sender = account })
+	addPoolTx(t, pool, tx, nil)
+	old := chain.CurrentBlock()
+	next := chain.extend(old, old.Time+1, func(s *state.StateDB) {
+		s.SetState(account, slot2, common.Hash{})
+	})
+	pool.Reset(old, next)
+	assertLive(t, pool, tx, false)
+}
+
 func TestResetExpiry(t *testing.T) {
 	pool, chain, other := setupFramePool(t, 10, nil)
 	deadline := uint64(101)

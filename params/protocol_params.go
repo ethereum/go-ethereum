@@ -41,11 +41,11 @@ const (
 
 	ProofFloorGasPerByte uint64 = 48 // Floor cost per proof byte for a protocol verifier.
 
-	FrameTxSetDelegateSelector byte = 0x00
-	FrameTxSetDelegateDataLength = 1 + common.AddressLength
-	FrameTxSetKeySelector byte = 0x01
-	FrameTxVouchSelector byte = 0x02
-	FrameTxVouchDataLength = 1 + 2*common.HashLength
+	FrameTxSetDelegateSelector   byte = 0x00
+	FrameTxSetDelegateDataLength      = 1 + common.AddressLength
+	FrameTxSetKeySelector        byte = 0x01
+	FrameTxVouchSelector         byte = 0x02
+	FrameTxVouchDataLength            = 1 + 2*common.HashLength
 
 	// Gas the protocol verifiers of EIP-8141 charge a PROOF frame on every
 	// input, after the frame's entry access charge.

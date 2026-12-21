@@ -37,6 +37,13 @@ func (p *FramePool) ValidateTxBasics(tx *types.Transaction) error {
 	if err != nil {
 		return err
 	}
+	hash := tx.Hash()
+	p.lock.RLock()
+	known := p.all[hash] != nil
+	p.lock.RUnlock()
+	if known {
+		return txpool.ErrAlreadyKnown
+	}
 	return p.verifyProtocolClaims(tx, head, prefix)
 }
 

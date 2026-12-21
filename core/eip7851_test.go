@@ -388,7 +388,7 @@ func TestEIP7851FrameTx(t *testing.T) {
 		set:     {Code: program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Bytes()},
 		account: {Code: types.AddressToEIP7702Delegation(set)},
 	})
-	selector := types.FrameTxSetDelegateSelector
+	selector := []byte{params.FrameTxSetDelegateSelector}
 	for _, tc := range []struct {
 		name     string
 		target   *common.Address

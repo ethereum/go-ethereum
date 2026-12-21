@@ -18,6 +18,7 @@ package vm
 
 import (
 	"bytes"
+	"math"
 	"math/big"
 	"testing"
 
@@ -121,6 +122,82 @@ func TestFrameContextCallAllocs(t *testing.T) {
 	}
 	if none, many := measure(0), measure(4096); many > none {
 		t.Fatalf("a call allocates %v times with 4096 charge owners, %v with none", many, none)
+	}
+}
+
+func TestFrameSelfdestruct(t *testing.T) {
+	caller, parent, child := common.Address{1}, common.Address{2}, common.Address{3}
+	for _, table := range []bool{false, true} {
+		sdb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		evm := amsterdam8037EVM(sdb)
+		evm.forceTableLoop = table
+		evm.FrameContext = &FrameContext{Frames: []types.Frame{{Mode: types.ModeSender}}}
+		sdb.SetCode(child, []byte{byte(SELFDESTRUCT)}, tracing.CodeChangeUnspecified)
+		// No beneficiary on the stack and no gas to pay even the static charge.
+		for _, gas := range []uint64{0, 5000} {
+			ret, left, err := evm.Call(caller, child, nil, NewFrameGasBudget(gas, 0), new(uint256.Int))
+			if err != ErrExecutionReverted || len(ret) != 0 || left.ExecutionGas != gas {
+				t.Fatalf("table=%t, gas=%d: got %x, %v, %v", table, gas, ret, left, err)
+			}
+		}
+
+		// The child reverts (CALL pushes zero) and refunds its entire
+		// allowance, so the caller spends exactly as much as for a STOP.
+		code := []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH20)}
+		code = append(code, child[:]...)
+		code = append(code, byte(PUSH2), 0x10, 0, byte(CALL), byte(PUSH0), byte(MSTORE), byte(PUSH1), 32, byte(PUSH0), byte(RETURN))
+		sdb.SetCode(parent, code, tracing.CodeChangeUnspecified)
+		sdb.AddAddressToAccessList(child)
+		var wantLeft uint64
+		for i, op := range []OpCode{STOP, SELFDESTRUCT} {
+			sdb.SetCode(child, []byte{byte(op)}, tracing.CodeChangeUnspecified)
+			ret, left, err := evm.Call(caller, parent, nil, NewFrameGasBudget(50_000, 0), new(uint256.Int))
+			if err != nil || len(ret) != 32 || new(uint256.Int).SetBytes(ret).Uint64() != uint64(1-i) {
+				t.Fatalf("table=%t nested %v: got %x, %v", table, op, ret, err)
+			}
+			if i == 0 {
+				wantLeft = left.ExecutionGas
+			} else if left.ExecutionGas != wantLeft {
+				t.Fatalf("nested SELFDESTRUCT left %d gas, STOP left %d", left.ExecutionGas, wantLeft)
+			}
+		}
+		// Reusing the EVM outside a frame transaction restores ordinary stack checks.
+		evm.FrameContext = nil
+		if _, _, err := evm.Call(caller, child, nil, NewGasBudget(5000, 0), new(uint256.Int)); err == ErrExecutionReverted || err == nil {
+			t.Fatalf("ordinary SELFDESTRUCT with empty stack: %v", err)
+		}
+	}
+}
+
+func TestFrameApproveStaticAndNonce(t *testing.T) {
+	addr := common.Address{1}
+	for _, mode := range []uint64{types.ModeVerify, types.ModeSender, types.ModeDefault} {
+		sdb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		cfg := amsterdam8037Config()
+		cfg.BogotaTime = new(uint64)
+		evm := NewEVM(amsterdam8037EVM(sdb).Context, sdb, cfg, Config{})
+		evm.FrameContext = &FrameContext{Sender: addr, Frames: []types.Frame{{Mode: mode, Flags: 3}}, MaxCost: new(uint256.Int)}
+		sdb.SetCode(addr, []byte{byte(PUSH1), 3, byte(PUSH0), byte(PUSH0), byte(APPROVE)}, tracing.CodeChangeUnspecified)
+		_, _, err := evm.StaticCall(addr, addr, nil, NewFrameGasBudget(5000, 0))
+		if mode == types.ModeVerify {
+			if err != nil || sdb.GetNonce(addr) != 1 || evm.FrameContext.Payer == nil {
+				t.Fatalf("static VERIFY: %v", err)
+			}
+		} else if err != ErrWriteProtection || sdb.GetNonce(addr) != 0 || evm.FrameContext.SenderApproved {
+			t.Fatalf("static mode %d: %v", mode, err)
+		}
+	}
+	for _, scope := range []uint64{types.ApprovePayment, types.ApproveExecutionAndPayment} {
+		sdb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		evm := amsterdam8037EVM(sdb)
+		approved := scope == types.ApprovePayment
+		evm.FrameContext = &FrameContext{Sender: addr, Frames: []types.Frame{{Flags: scope}}, SenderApproved: approved, MaxCost: uint256.NewInt(1)}
+		sdb.SetNonce(addr, math.MaxUint64, tracing.NonceChangeUnspecified)
+		sdb.AddBalance(addr, uint256.NewInt(3), tracing.BalanceChangeUnspecified)
+		budget := NewFrameGasBudget(5000, 0)
+		if err := evm.FrameApprove(&budget, scope); err != ErrNonceUintOverflow || evm.FrameContext.SenderApproved != approved || evm.FrameContext.Payer != nil || sdb.GetNonce(addr) != math.MaxUint64 || sdb.GetBalance(addr).Uint64() != 3 {
+			t.Fatalf("max nonce scope %d: %v, approval effects must be atomic", scope, err)
+		}
 	}
 }
 

@@ -17,6 +17,7 @@
 package core
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"math/big"
@@ -37,12 +38,11 @@ func TestFramePrefixExecution(t *testing.T) {
 		target:                       {Code: program.New().Sstore(42, 42).Bytes(), Balance: big.NewInt(100)},
 		params.FrameTxExpiryVerifier: {Code: params.FrameTxExpiryVerifierCode},
 	})
-	// A tip above the affordable price is capped. The state budget is
-	// not bounded by MaxTxTotalGas. The expiry is inclusive.
+	// A tip above the affordable price is capped. The expiry is inclusive.
 	tx := frameTestTx(t, []types.Frame{
 		{Mode: types.ModeVerify, Target: &params.FrameTxExpiryVerifier, GasLimits: types.Limits{Execution: 10_000}, Value: new(uint256.Int), Data: binary.BigEndian.AppendUint64(nil, 100)},
 		frameTestVerify(),
-		{Mode: types.ModeSender, Target: &target, GasLimits: types.Limits{Execution: 100_000, State: params.MaxTxTotalGas + 1}, Value: uint256.NewInt(7)},
+		{Mode: types.ModeSender, Target: &target, GasLimits: types.Limits{Execution: 100_000, State: 200_000}, Value: uint256.NewInt(7)},
 	}, 10, 20)
 	slot := common.BigToHash(big.NewInt(42))
 	sdb := mkState(alloc)
@@ -69,6 +69,129 @@ func TestFramePrefixExecution(t *testing.T) {
 	}
 	if sdb.GetBalance(evm.Context.Coinbase).IsZero() {
 		t.Fatal("full execution did not pay coinbase")
+	}
+}
+
+// Exercise the two/three-slot boundary, including a transaction that installs
+// a key, authenticates with it in the next frame, and then shortens it.
+func TestFrameDefaultSetKey(t *testing.T) {
+	verifier := common.HexToAddress("0xc0ffee")
+	proof := func(k int, b byte) types.Frame {
+		data := append([]byte{byte(k), 40}, bytes.Repeat([]byte{b}, k)...)
+		return types.Frame{Mode: types.ModeProof, Target: &verifier, Value: new(uint256.Int),
+			GasLimits: types.Limits{Execution: params.ColdAccountAccessAmsterdam}, Data: append(data, make([]byte, 40)...)}
+	}
+	setKey := func(k int, b byte) types.Frame {
+		data := append([]byte{params.FrameTxSetKeySelector}, verifier[:]...)
+		return types.Frame{Mode: types.ModeSender, Value: new(uint256.Int), GasLimits: types.Limits{Execution: 100_000, State: 400_000},
+			Data: append(data, bytes.Repeat([]byte{b}, k)...)}
+	}
+	for _, rollback := range []bool{false, true} {
+		install, rotate := setKey(44, 0xaa), setKey(43, 0xbb)
+		if rollback {
+			install.Flags = types.AtomicBatchFlag
+			rotate.Data[21] ^= 1 // New key was not proved.
+		}
+		frames := []types.Frame{proof(44, 0xaa), proof(43, 0xbb), frameTestVerify(), install, rotate}
+		sdb := mkState(senderAlloc(types.GenesisAlloc{verifier: {Code: []byte{byte(vm.STOP)}}}))
+		evm := frameTestEVM(sdb, 0, 0)
+		tx := frameTestTx(t, frames, 1, 0)
+		result, err := ApplyMessage(evm, frameTestMessage(t, evm, tx), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, b := result.FrameReceipts[4], result.FrameReceipts[5]
+		if a.Status != frameStatusSuccess {
+			t.Fatalf("set-key install failed: %+v", a)
+		}
+		slot := params.DefaultAccountKeySlot
+		if rollback {
+			if b.Status != frameStatusFailed || a.StateGasUsed != 0 || len(sdb.GetCode(senderAddr)) != 0 || sdb.GetState(senderAddr, slot) != (common.Hash{}) {
+				t.Fatalf("failed key rotation did not unroll installation: %+v %+v", a, b)
+			}
+			continue
+		}
+		if b.Status != frameStatusSuccess || a.StateGasUsed != (params.AuthorizationCreationSize+3*params.StorageCreationSize)*params.CostPerStateByte || b.StateGasUsed != 0 || !bytes.Equal(sdb.GetCode(senderAddr), types.AddressToEIP7851Delegation(params.DefaultAccountAddress)) {
+			t.Fatalf("key rotation receipts: %+v %+v, code %x", a, b, sdb.GetCode(senderAddr))
+		}
+		// The 44th byte of the old key occupied the third slot. A 43-byte
+		// replacement must leave that slot untouched, including its state charge.
+		encoded := append(bytes.Clone(verifier[:]), byte(43))
+		encoded = append(encoded, bytes.Repeat([]byte{0xbb}, 43)...)
+		for i, want := range []common.Hash{common.Hash(encoded[:32]), common.Hash(encoded[32:]), {0xaa}} {
+			slot[31] = byte(i)
+			if got := sdb.GetState(senderAddr, slot); got != want {
+				t.Errorf("key word %d: %x, want %x", i, got, want)
+			}
+		}
+		// Every slot was warm after installation. Reads include all three
+		// old words; the two dirty updates have only their warm access cost.
+		if want := params.WarmAccountAccessAmsterdam + 5*params.WarmStorageAccessAmsterdam; b.GasUsed != want {
+			t.Errorf("rotate gas %d, want %d", b.GasUsed, want)
+		}
+	}
+}
+
+func TestFrameDefaultVouchCharges(t *testing.T) {
+	data := make([]byte, params.FrameTxVouchDataLength)
+	data[0] = params.FrameTxVouchSelector
+	for _, tc := range []struct {
+		data           []byte
+		limit, wantGas uint64
+	}{
+		// Invalid length reverts without a VOUCH charge. A valid operation
+		// one gas short halts exceptionally before accessing vouch storage.
+		{data[:len(data)-1], 1_000, params.WarmAccountAccessAmsterdam},
+		{data, params.WarmAccountAccessAmsterdam + params.VouchGas - 1, params.WarmAccountAccessAmsterdam + params.VouchGas - 1},
+	} {
+		frame := types.Frame{Mode: types.ModeSender, Data: tc.data, GasLimits: types.Limits{Execution: tc.limit}}
+		tx := frameTestTx(t, []types.Frame{frameTestVerify(), frame}, 1, 0)
+		evm := frameTestEVM(mkState(senderAlloc(nil)), 0, 0)
+		result, err := ApplyMessage(evm, frameTestMessage(t, evm, tx), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := result.FrameReceipts[2]
+		if r.Status != frameStatusFailed || r.StateGasUsed != 0 || r.GasUsed != tc.wantGas {
+			t.Fatalf("vouch len=%d, limit=%d: receipt %+v", len(tc.data), tc.limit, r)
+		}
+	}
+}
+
+func TestFrameDefaultKeyIndicator(t *testing.T) {
+	// Identical storage authenticates only the ECDSA-disabled indicator.
+	// A 7702 indicator follows its delegate and executes empty code.
+	key := common.BytesToHash(senderAddr[:])
+	var words [64]byte
+	copy(words[:], params.Secp256k1VerifierAddress[:])
+	words[20] = 32
+	copy(words[21:], key[:])
+	storage := map[common.Hash]common.Hash{
+		defaultKeySlot(0): common.Hash(words[:32]), defaultKeySlot(1): common.Hash(words[32:]),
+	}
+	const verifyGas = params.WarmAccountAccessAmsterdam + 2*params.ColdStorageAccessAmsterdam
+	for _, tc := range []struct {
+		code []byte
+		gas  uint64
+		ok   bool
+	}{
+		{types.AddressToEIP7851Delegation(params.DefaultAccountAddress), verifyGas, true},
+		{types.AddressToEIP7851Delegation(params.DefaultAccountAddress), verifyGas - 1, false},
+		{types.AddressToEIP7702Delegation(params.DefaultAccountAddress), verifyGas, false},
+	} {
+		sdb := mkState(types.GenesisAlloc{senderAddr: {Code: tc.code, Storage: storage, Balance: big.NewInt(1e18)}})
+		evm := frameTestEVM(sdb, 0, 0)
+		verify := frameTestVerify()
+		verify.GasLimits.Execution = tc.gas
+		tx := frameTestTx(t, []types.Frame{verify}, 1, 0)
+		result, err := ApplyMessage(evm, frameTestMessage(t, evm, tx), nil)
+		if !tc.ok {
+			if !errors.Is(err, ErrFrameTxInvalidExecution) {
+				t.Fatalf("code %x, gas %d: %v", tc.code, tc.gas, err)
+			}
+		} else if err != nil || result.FrameReceipts[1].GasUsed != verifyGas {
+			t.Fatalf("code %x, gas %d: %v, %v", tc.code, tc.gas, result, err)
+		}
 	}
 }
 

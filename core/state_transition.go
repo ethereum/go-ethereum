@@ -350,6 +350,11 @@ func TransactionToMessage(tx *types.Transaction, s types.Signer, baseFee *big.In
 	if err != nil {
 		return nil, err
 	}
+	// Check claims and resource bounds before computing frame hashes and
+	// derived gas prices. Decoding alone doesn't imply static validity.
+	if err := tx.FrameTxValidateStatic(); err != nil {
+		return nil, err
+	}
 	gasPrice, overflow := uint256.FromBig(tx.GasPrice())
 	if overflow {
 		return nil, fmt.Errorf("%w: address %v, maxFeePerGas bit length: %d", ErrFeeCapVeryHigh,
@@ -393,11 +398,6 @@ func TransactionToMessage(tx *types.Transaction, s types.Signer, baseFee *big.In
 		TxHash:                tx.Hash(),
 	}
 	if tx.Type() == types.FrameTxType {
-		// EIP-8141 static constraints are enforced at validation time, not
-		// decode time, mirroring the reference implementation.
-		if err := tx.FrameTxValidateStatic(); err != nil {
-			return nil, err
-		}
 		msg.Frames = tx.Frames()
 		msg.FrameSigHash = tx.FrameSigHash40()
 		msg.FrameMaxFee = tx.FrameMaxFee()
@@ -638,8 +638,7 @@ func (st *stateTransition) preCheck(rules params.Rules) error {
 		}
 	}
 	if !msg.skipGasLimitCapCheck && msg.Frames == nil {
-		// FrameTxValidateStatic checks the execution dimension alone.
-		// The total gas cap doesn't apply to frame transactions.
+		// FrameTxValidateStatic already checked both frame gas reservations.
 		if err := CheckGasLimitCap(msg.GasLimit, rules); err != nil {
 			return err
 		}
@@ -1706,11 +1705,6 @@ func (st *stateTransition) executeFrame(frameCtx *vm.FrameContext, frame *types.
 		}
 		return frameReceipt(frame, budget, err), err
 	}
-	isProtocolVerifier := st.evm.IsProtocolVerifier(target)
-	if frame.Mode == types.ModeVerify && len(code) == 0 && !isProtocolVerifier && !slices.Contains(precompiles, target) {
-		return defaultResult(st.runDefaultVerifyFrame(frameCtx, frame, target, &budget))
-	}
-
 	// As with an ordinary CALL, a caller that cannot cover the transferred
 	// value fails the frame, consuming the gas charged so far.
 	value := frame.Value
@@ -1720,10 +1714,6 @@ func (st *stateTransition) executeFrame(frameCtx *vm.FrameContext, frame *types.
 	if !value.IsZero() && st.state.GetBalance(caller).Cmp(value) < 0 {
 		return frameReceipt(frame, budget, vm.ErrInsufficientBalance), vm.ErrInsufficientBalance
 	}
-	// A codeless sender can install a delegation using default code (EIP-7851).
-	if frame.Mode == types.ModeSender && target == frameCtx.Sender && len(code) == 0 && bytes.HasPrefix(frame.Data, types.FrameTxSetDelegateSelector) {
-		return defaultResult(st.runDefaultSetDelegateFrame(frameCtx, frame, &budget))
-	}
 	// A value transfer reviving a dead account is permanent state growth,
 	// charged from the frame's state gas pool before its code executes.
 	if !value.IsZero() && st.state.Empty(target) {
@@ -1731,10 +1721,21 @@ func (st *stateTransition) executeFrame(frameCtx *vm.FrameContext, frame *types.
 			return types.FrameReceipt{Status: frameStatusFailed, GasUsed: frame.GasLimits.Execution}, vm.ErrOutOfGas
 		}
 	}
-	// Calls to protocol verifiers halt without following delegations.
-	if addr, ok := types.ParseDelegation(code); ok && !isProtocolVerifier {
-		if _, ok := loadCode(addr); !ok {
-			return types.FrameReceipt{Status: frameStatusFailed, GasUsed: frame.GasLimits.Execution}, vm.ErrOutOfGas
+	// Direct calls to reserved verifiers and precompiles take precedence
+	// over both the native default code and any delegation at their address.
+	if !st.evm.IsProtocolVerifier(target) && !slices.Contains(precompiles, target) {
+		keyed := bytes.Equal(code, defaultAccountDelegation)
+		if len(code) == 0 || keyed {
+			if !value.IsZero() {
+				rules := st.evm.GetRules()
+				st.evm.Context.Transfer(st.state, caller, target, value, &rules)
+			}
+			return defaultResult(st.runDefaultFrame(frameCtx, frame, target, keyed, &budget))
+		}
+		if addr, ok := types.ParseDelegation(code); ok {
+			if _, ok := loadCode(addr); !ok {
+				return types.FrameReceipt{Status: frameStatusFailed, GasUsed: frame.GasLimits.Execution}, vm.ErrOutOfGas
+			}
 		}
 	}
 
@@ -1767,14 +1768,148 @@ func frameReceipt(frame *types.Frame, leftover vm.GasBudget, err error) types.Fr
 	return receipt
 }
 
-// runDefaultVerifyFrame approves the requested scope for a codeless signer.
-// Only APPROVE can charge gas here, for creating the sender account.
-func (st *stateTransition) runDefaultVerifyFrame(frameCtx *vm.FrameContext, frame *types.Frame, target common.Address, budget *vm.GasBudget) error {
-	allowedScope := frame.Flags & types.ApproveScopeMask
-	if allowedScope == types.ApproveNone || len(frame.Data) != 0 || !frameCtx.ProvesSecp256k1Signature(target) {
+var defaultAccountDelegation = types.AddressToEIP7851Delegation(params.DefaultAccountAddress)
+
+// defaultKeySlot returns one of the consecutive storage words of the account
+// key. The base is 256-slot aligned (ERC-7201).
+func defaultKeySlot(i int) common.Hash {
+	slot := params.DefaultAccountKeySlot
+	slot[common.HashLength-1] += byte(i)
+	return slot
+}
+
+// requireAccountKey authenticates an empty or keyed default account. Charge
+// each SLOAD before reading it so an unaffordable slot isn't recorded in the BAL.
+func (st *stateTransition) requireAccountKey(fc *vm.FrameContext, target common.Address, keyed bool, budget *vm.GasBudget) error {
+	if !keyed {
+		key := common.BytesToHash(target[:])
+		if fc.ProvesKey(params.Secp256k1VerifierAddress, key[:]) {
+			return nil
+		}
 		return vm.ErrExecutionReverted
 	}
-	return vm.FrameApprove(st.state, frameCtx, budget, allowedScope)
+	var data [3 * common.HashLength]byte
+	load := func(i int) bool {
+		slot := defaultKeySlot(i)
+		_, warm := st.state.SlotInAccessList(target, slot)
+		cost := params.WarmStorageAccessAmsterdam
+		if !warm {
+			cost = params.ColdStorageAccessAmsterdam
+		}
+		if !budget.ChargeExecutionOnly(cost) {
+			return false
+		}
+		if !warm {
+			st.state.AddSlotToAccessList(target, slot)
+		}
+		word := st.state.GetState(target, slot)
+		copy(data[i*common.HashLength:], word[:])
+		return true
+	}
+	if !load(0) || !load(1) {
+		return vm.ErrOutOfGas
+	}
+	k := int(data[common.AddressLength])
+	if k < params.FrameTxClaimFieldMin || k > params.FrameTxClaimFieldMax {
+		return vm.ErrExecutionReverted
+	}
+	const prefix = common.AddressLength + 1
+	if prefix+k > 2*common.HashLength && !load(2) {
+		return vm.ErrOutOfGas
+	}
+	if !fc.ProvesKey(common.Address(data[:common.AddressLength]), data[prefix:prefix+k]) {
+		return vm.ErrExecutionReverted
+	}
+	return nil
+}
+
+// runDefaultFrame dispatches only top-level, non-proof frames. Message calls
+// to a keyed account still follow its delegation to empty code.
+func (st *stateTransition) runDefaultFrame(fc *vm.FrameContext, frame *types.Frame, target common.Address, keyed bool, budget *vm.GasBudget) error {
+	data := frame.Data
+	if frame.Mode == types.ModeVerify {
+		scope := frame.Flags & types.ApproveScopeMask
+		if scope == types.ApproveNone || len(data) != 0 {
+			return vm.ErrExecutionReverted
+		}
+		if err := st.requireAccountKey(fc, target, keyed, budget); err != nil {
+			return err
+		}
+		return st.evm.FrameApprove(budget, scope)
+	}
+	if frame.Mode != types.ModeSender || target != fc.Sender || len(data) == 0 {
+		return nil
+	}
+	switch data[0] {
+	case params.FrameTxSetDelegateSelector:
+		if len(data) != params.FrameTxSetDelegateDataLength {
+			return vm.ErrExecutionReverted
+		}
+		delegate := common.Address(data[1:])
+		if delegate == (common.Address{}) || delegate == params.DefaultAccountAddress {
+			return vm.ErrExecutionReverted
+		}
+		if err := st.requireAccountKey(fc, target, keyed, budget); err != nil {
+			return err
+		}
+		return st.writeDefaultDelegation(target, delegate, keyed, budget)
+	case params.FrameTxSetKeySelector:
+		const prefix = 1 + common.AddressLength
+		if len(data) < prefix+params.FrameTxClaimFieldMin || len(data) > prefix+params.FrameTxClaimFieldMax {
+			return vm.ErrExecutionReverted
+		}
+		if err := st.requireAccountKey(fc, target, keyed, budget); err != nil {
+			return err
+		}
+		verifier, key := common.Address(data[1:prefix]), data[prefix:]
+		if !fc.ProvesKey(verifier, key) {
+			return vm.ErrExecutionReverted
+		}
+		if !keyed {
+			if err := st.writeDefaultDelegation(target, params.DefaultAccountAddress, false, budget); err != nil {
+				return err
+			}
+		}
+		var words [3 * common.HashLength]byte
+		copy(words[:], verifier[:])
+		words[common.AddressLength] = byte(len(key))
+		copy(words[prefix:], key)
+		for pos := 0; pos < prefix+len(key); pos += common.HashLength {
+			if err := st.evm.StoreFrameSlot(target, defaultKeySlot(pos/common.HashLength), common.Hash(words[pos:pos+common.HashLength]), budget); err != nil {
+				return err
+			}
+		}
+	case params.FrameTxVouchSelector:
+		if len(data) != params.FrameTxVouchDataLength {
+			return vm.ErrExecutionReverted
+		}
+		if err := st.requireAccountKey(fc, target, keyed, budget); err != nil {
+			return err
+		}
+		if !budget.ChargeExecutionOnly(params.VouchGas) {
+			return vm.ErrOutOfGas
+		}
+		type vouchSetter interface {
+			SetVouchState(common.Address, common.Hash, common.Hash)
+		}
+		st.state.(vouchSetter).SetVouchState(target, common.Hash(data[1:33]), common.Hash(data[33:]))
+	}
+	return nil
+}
+
+func (st *stateTransition) writeDefaultDelegation(target, delegate common.Address, keyed bool, budget *vm.GasBudget) error {
+	cost := vm.GasCosts{ExecutionGas: params.SetSelfDelegateWriteGas}
+	if !keyed {
+		cost.StateGas = params.AuthorizationCreationSize * st.evm.Context.CostPerStateByte
+		if st.state.Empty(target) {
+			cost.StateGas += params.AccountCreationSize * st.evm.Context.CostPerStateByte
+		}
+	}
+	if _, ok := budget.Charge(cost); !ok {
+		return vm.ErrOutOfGas
+	}
+	st.state.SetCode(target, types.AddressToEIP7851Delegation(delegate), tracing.CodeChangeSetSelfDelegate)
+	return nil
 }
 
 // verifyClaim evaluates a proof frame. Prefix simulation has already
@@ -1802,28 +1937,3 @@ func (st *stateTransition) verifyClaim(frameCtx *vm.FrameContext, frame *types.F
 	st.state.RevertToSnapshot(snapshot)
 	return err == nil
 }
-
-// runDefaultSetDelegateFrame records an EIP-7851 delegation for a codeless
-// sender at the cost of SETSELFDELEGATE. The delegate isn't accessed.
-func (st *stateTransition) runDefaultSetDelegateFrame(frameCtx *vm.FrameContext, frame *types.Frame, budget *vm.GasBudget) error {
-	// The selector, then the address.
-	data := frame.Data
-	if len(data) != types.FrameTxSetDelegateDataLength {
-		return vm.ErrExecutionReverted
-	}
-	delegate := common.BytesToAddress(data[len(types.FrameTxSetDelegateSelector):])
-	if delegate == (common.Address{}) || !frameCtx.ProvesSecp256k1Signature(frameCtx.Sender) {
-		return vm.ErrExecutionReverted
-	}
-	stateCost := uint64(params.AuthorizationCreationSize) * st.evm.Context.CostPerStateByte
-	if st.state.Empty(frameCtx.Sender) {
-		stateCost += params.AccountCreationSize * st.evm.Context.CostPerStateByte
-	}
-	if _, ok := budget.Charge(vm.GasCosts{ExecutionGas: params.SetSelfDelegateWriteGas, StateGas: stateCost}); !ok {
-		return vm.ErrOutOfGas
-	}
-	st.state.SetPendingDelegation(frameCtx.Sender, delegate)
-	return nil
-}
-
-// validateAuthorization validates an EIP-7702 authorization against the state.

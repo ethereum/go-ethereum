@@ -98,6 +98,15 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 		if err := tx.FrameTxValidateStatic(); err != nil {
 			return err
 		}
+		// The transaction's total reservation can exceed the block limit
+		// when its execution and state reservations each fit independently.
+		execution, state, err := types.FrameTxGasReservation(tx.Frames(), *tx.FrameSender())
+		if err != nil {
+			return err
+		}
+		if max(execution, state) > head.GasLimit {
+			return ErrGasLimit
+		}
 	}
 	// Check whether the init code size has been exceeded
 	if tx.To() == nil {
@@ -106,8 +115,7 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 		}
 	}
 	if tx.Type() != types.FrameTxType {
-		// A frame transaction's execution dimension is capped by its
-		// static constraints above; its max_gas is not.
+		// Both frame gas caps are covered by static validation above.
 		if err := core.CheckGasLimitCap(tx.Gas(), rules); err != nil {
 			return err
 		}
@@ -118,7 +126,7 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 		return ErrNegativeValue
 	}
 	// Ensure the transaction doesn't exceed the current block limit gas
-	if head.GasLimit < tx.Gas() {
+	if tx.Type() != types.FrameTxType && head.GasLimit < tx.Gas() {
 		return ErrGasLimit
 	}
 	// Sanity check for extremely large numbers (supported by RLP or RPC)
@@ -150,13 +158,11 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 	}
 	// Ensure the transaction has more gas than the bare minimum needed to cover
 	// the transaction metadata.
-	if tx.Type() == types.FrameTxType {
-		_, _, err = core.CheckFrameTxIntrinsicGas(tx.Frames(), from, tx.Gas(), rules)
-	} else {
-		_, _, err = core.CheckIntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations(), from, tx.To(), value, tx.Gas(), rules, false)
-	}
-	if err != nil {
-		return err
+	// Frame validation already included the intrinsic cost and calldata floor.
+	if tx.Type() != types.FrameTxType {
+		if _, _, err := core.CheckIntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations(), from, tx.To(), value, tx.Gas(), rules, false); err != nil {
+			return err
+		}
 	}
 	// Ensure the gasprice is high enough to cover the requirement of the calling pool
 	if tx.GasTipCapIntCmp(opts.MinTip) < 0 {

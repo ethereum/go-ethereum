@@ -19,16 +19,17 @@ package types
 import (
 	"bytes"
 	"crypto/sha3"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	gomath "math"
 	"math/big"
+	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/common/math"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
@@ -82,6 +83,9 @@ func (tx *Transaction) FrameTxValidateStatic() error {
 func (tx *FrameTx) ValidateStatic() error {
 	if tx.ChainID == nil || tx.Fees.MaxFee == nil || tx.Fees.MaxPriorityFeePerGas == nil {
 		return ErrFrameTxInvalidFormat
+	}
+	if tx.Fees.MaxFee.BitLen() > 128 || tx.Fees.MaxPriorityFeePerGas.BitLen() > 128 {
+		return fmt.Errorf("%w: fees must fit in 128 bits", ErrFrameTxInvalidFormat)
 	}
 	// Blob versioned hashes follow EIP-4844, under the per-transaction blob
 	// limit of EIP-7594.
@@ -183,39 +187,19 @@ func (tx *FrameTx) ValidateStatic() error {
 	if tx.Nonce == gomath.MaxUint64 {
 		return fmt.Errorf("%w: nonce has max value", ErrFrameTxInvalidFormat)
 	}
-	// EIP-7825 caps execution gas, including the calldata floor. Only
-	// the encoding and block limits bound the state budget.
-	intrinsicGas, err := FrameTxIntrinsicGas(tx.Frames, tx.Sender)
+	// EIP-7825 caps execution including the floor; EIP-8037 caps both
+	// reservations together.
+	execution, state, err := FrameTxGasReservation(tx.Frames, tx.Sender)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrFrameTxInvalidFormat, err)
 	}
-	floorGas, err := FrameTxFloorGas(tx.Frames)
-	if err != nil {
-		return fmt.Errorf("%w: %v", ErrFrameTxInvalidFormat, err)
+	if execution > params.MaxTxGas {
+		return fmt.Errorf("%w: transaction gas limit too high (cap: %d, derived execution gas: %d)", ErrFrameTxInvalidFormat, params.MaxTxGas, execution)
 	}
-	executionGas, _ := FrameTxBudgetTotals(tx.Frames)
-	if gomath.MaxUint64-intrinsicGas < executionGas {
-		return fmt.Errorf("%w: total frame gas too high", ErrFrameTxInvalidFormat)
-	}
-	if derived := max(intrinsicGas+executionGas, floorGas); derived > params.MaxTxGas {
-		return fmt.Errorf("%w: transaction gas limit too high (cap: %d, derived execution gas: %d)", ErrFrameTxInvalidFormat, params.MaxTxGas, derived)
+	if state > params.MaxTxTotalGas-execution {
+		return fmt.Errorf("%w: transaction gas limit too high (cap: %d, execution: %d, state: %d)", ErrFrameTxInvalidFormat, params.MaxTxTotalGas, execution, state)
 	}
 	return nil
-}
-
-// elidedFrame encodes proof data as [claim, proof length] for signing.
-type elidedFrame struct {
-	Mode      uint64
-	Flags     uint64
-	Target    *common.Address `rlp:"nil"`
-	GasLimits Limits
-	Value     *uint256.Int
-	Data      any
-}
-
-type elidedProofData struct {
-	Claim  []byte
-	Length uint64
 }
 
 // sigHash returns the canonical signature hash of the frame transaction, the
@@ -233,21 +217,26 @@ func (tx *FrameTx) sigHash40(chainID *big.Int) (h [40]byte) {
 	if chainID == nil {
 		chainID = tx.chainID()
 	}
-	frames := make([]elidedFrame, len(tx.Frames))
-	for i := range tx.Frames {
-		frame := &tx.Frames[i]
-		frames[i] = elidedFrame{
-			Mode:      frame.Mode,
-			Flags:     frame.Flags,
-			Target:    frame.Target,
-			GasLimits: frame.GasLimits,
-			Value:     frame.Value,
-			Data:      frame.Data,
+	frames := tx.Frames
+	copied := false
+	for i := range frames {
+		if frames[i].Mode != ModeProof || frames[i].Flags&ElidedFlag != 0 {
+			continue
 		}
-		if frame.Mode == ModeProof {
-			claim, proof := splitProofData(frame.Data)
-			frames[i].Data = elidedProofData{Claim: claim, Length: uint64(len(proof))}
+		data := frames[i].Data
+		n, err := claimLength(data)
+		if err != nil {
+			continue // Malformed claims are rejected before execution.
 		}
+		if !copied {
+			frames = slices.Clone(frames)
+			copied = true
+		}
+		elided := make([]byte, n+4)
+		copy(elided, data[:n])
+		binary.BigEndian.PutUint32(elided[n:], uint32(len(data)-n))
+		frames[i].Flags |= ElidedFlag
+		frames[i].Data = elided
 	}
 	shake := sha3.NewSHAKE256()
 	shake.Write([]byte{FrameTxType})
@@ -262,24 +251,6 @@ func (tx *FrameTx) sigHash40(chainID *big.Int) (h [40]byte) {
 	})
 	shake.Read(h[:])
 	return h
-}
-
-// hash computes the identifying hash. Unlike sigHash, it commits to the
-// proofs themselves via the ordered list of their digests.
-func (tx *FrameTx) hash() common.Hash {
-	var (
-		hasher  = crypto.NewKeccakState()
-		digests []byte
-	)
-	for i := range tx.Frames {
-		if tx.Frames[i].Mode != ModeProof {
-			continue
-		}
-		_, proof := splitProofData(tx.Frames[i].Data)
-		digests = append(digests, crypto.HashData(hasher, proof).Bytes()...)
-	}
-	witnessHash := crypto.HashData(hasher, digests)
-	return prefixedRlpHash(FrameTxType, []common.Hash{tx.sigHash(nil), witnessHash})
 }
 
 // copyFrameInt treats missing numeric fields as zero.
@@ -401,15 +372,8 @@ const (
 	ApproveScopeMask           uint64 = 0x3
 	AtomicBatchFlag            uint64 = 0x4
 	FlagsLimit                 uint64 = 0x8
+	ElidedFlag                 uint64 = 0x40 // Only valid in a signing preimage.
 )
-
-// FrameTxSetDelegateSelector selects the set-delegate operation of the
-// protocol default code (EIP-7851): a SENDER frame at a codeless sender whose
-// data is the selector followed by the delegate address.
-var FrameTxSetDelegateSelector = []byte{0xca, 0x5e, 0xb5, 0xe1}
-
-// FrameTxSetDelegateDataLength is the data length of a set-delegate frame.
-const FrameTxSetDelegateDataLength = 4 + common.AddressLength
 
 // Frame is a single frame in a frame transaction.
 type Frame struct {
@@ -541,8 +505,7 @@ func isZeroBytes(b []byte) bool {
 }
 
 // splitProofData splits a PROOF frame's data into its claim and proof. Data
-// without a valid claim is statically invalid; the hashes of such a
-// transaction are still defined, so the whole data is taken as the claim.
+// without a valid claim is statically invalid and has no proof to elide.
 func splitProofData(data []byte) (claim, proof []byte) {
 	n, err := claimLength(data)
 	if err != nil {
@@ -645,32 +608,39 @@ func FrameTxIntrinsicGas(frames []Frame, sender common.Address) (uint64, error) 
 	return gas + z*params.TxDataZeroGas, nil
 }
 
-// frameTxContentBytes returns the summed length of the frames as encoded in
-// the transaction payload, Σ len(rlp(frame)). The frames are encoded into a
-// pooled buffer that is never materialized.
-func frameTxContentBytes(frames []Frame) uint64 {
-	var (
-		size uint64
-		w    = rlp.NewEncoderBuffer(nil)
-	)
-	for i := range frames {
-		w.Reset(nil)
-		// Encoding a frame cannot fail: every field is a plain RLP type.
-		rlp.Encode(&w, &frames[i])
-		size += uint64(w.Size())
-	}
-	w.Flush()
-	return size
-}
-
-// FrameTxFloorGas charges the base cost plus every encoded frame byte,
-// including RLP overhead. Per-frame and value transfer charges don't count.
+// FrameTxFloorGas prices the RLP wire size without encoding or copying data.
+// Only the proof bytes of an explicitly targeted protocol verifier are discounted.
 func FrameTxFloorGas(frames []Frame) (uint64, error) {
-	contentBytes := frameTxContentBytes(frames)
-	if (gomath.MaxUint64-params.FrameTxIntrinsicGas)/params.FrameTxFloorGasPerByte < contentBytes {
-		return 0, errors.New("gas uint64 overflow")
+	gas := params.FrameTxIntrinsicGas
+	for i := range frames {
+		f := &frames[i]
+		targetSize, valueSize := uint64(1), uint64(1)
+		if f.Target != nil {
+			targetSize += common.AddressLength
+		}
+		if f.Value != nil && f.Value.BitLen() > 7 {
+			valueSize += uint64(f.Value.ByteLen())
+		}
+		limits := rlp.ListSize(uint64(rlp.IntSize(f.GasLimits.Execution) + rlp.IntSize(f.GasLimits.State)))
+		size := rlp.ListSize(uint64(rlp.IntSize(f.Mode)+rlp.IntSize(f.Flags)) + targetSize + limits + valueSize + rlp.BytesSize(f.Data))
+		var proofs uint64
+		if f.Mode == ModeProof && f.Target != nil && (*f.Target == params.Secp256k1VerifierAddress || *f.Target == params.LeanSphincsVerifierAddress) {
+			n, err := claimLength(f.Data)
+			if err != nil {
+				return 0, err
+			}
+			proofs = uint64(len(f.Data) - n)
+		}
+		if size-proofs > (gomath.MaxUint64-gas)/params.FrameTxFloorGasPerByte {
+			return 0, errors.New("gas uint64 overflow")
+		}
+		gas += (size - proofs) * params.FrameTxFloorGasPerByte
+		if proofs > (gomath.MaxUint64-gas)/params.ProofFloorGasPerByte {
+			return 0, errors.New("gas uint64 overflow")
+		}
+		gas += proofs * params.ProofFloorGasPerByte
 	}
-	return params.FrameTxIntrinsicGas + contentBytes*params.FrameTxFloorGasPerByte, nil
+	return gas, nil
 }
 
 // FrameTxMaxGas sums both block gas reservations for inclusion.

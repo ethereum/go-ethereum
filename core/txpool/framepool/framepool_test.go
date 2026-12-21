@@ -743,6 +743,13 @@ func TestAdmissionCheapPoolRejections(t *testing.T) {
 	chain.setHook(func(common.Hash) { t.Fatal("cheap rejection opened a simulation state") })
 	events, _ := subscribeEvents(t, pool, 1)
 	addPoolTx(t, pool, initial, txpool.ErrAlreadyKnown)
+	// Same-length variants are validated duplicates only after an incumbent
+	// passed admission. Do not verify an alternate proof or punish its peer.
+	variant := forgeProof(initial)
+	if err := pool.ValidateTxBasics(variant); !errors.Is(err, txpool.ErrAlreadyKnown) {
+		t.Fatalf("validated duplicate: %v", err)
+	}
+	addPoolTx(t, pool, variant, txpool.ErrAlreadyKnown)
 	deadline := uint64(101)
 	for _, test := range []struct {
 		sender          int

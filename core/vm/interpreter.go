@@ -133,6 +133,20 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 	}
 	contract.Input = input
 
+	// Both interpreters dispatch SELFDESTRUCT through the table. Replace the
+	// entire operation (including stack bounds and metering), not its handler.
+	// Nested calls inherit the table, including the pure verifier table.
+	if evm.FrameContext != nil && evm.table != evm.frameTable {
+		base := evm.table
+		if evm.frameTable == nil {
+			frame := *base
+			frame[SELFDESTRUCT] = &frameSelfdestruct
+			evm.frameTable = &frame
+		}
+		evm.table = evm.frameTable
+		defer func() { evm.table = base }()
+	}
+
 	mem := NewMemory()         // bound memory
 	stack := evm.arena.stack() // local stack
 	scope := &ScopeContext{

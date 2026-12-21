@@ -225,15 +225,14 @@ func createTestTransaction(key *ecdsa.PrivateKey, nonce uint64) *types.Transacti
 // TestValidateFrameTransaction checks the stateless validation of frame
 // transactions. The pool rejects those carrying blob hashes, since it has no
 // way to hold their sidecars or account for their blob gas when building a
-// block, and those violating the static constraints. The total gas cap of
-// other transaction types does not apply to a frame transaction's max_gas.
+// block, and those violating the static constraints.
 func TestValidateFrameTransaction(t *testing.T) {
 	config := *params.MergedTestChainConfig
 	config.AmsterdamTime = new(uint64)
 	config.BogotaTime = new(uint64)
 	head := &types.Header{
 		Number:     big.NewInt(1),
-		GasLimit:   2 * params.MaxTxTotalGas,
+		GasLimit:   50_000,
 		Time:       1,
 		Difficulty: common.Big0,
 	}
@@ -251,7 +250,10 @@ func TestValidateFrameTransaction(t *testing.T) {
 	}{
 		{"valid", nil, nil},
 		{"explicit target", func(tx *types.FrameTx) { tx.Frames[1].Target = &common.Address{0xbb} }, nil},
-		{"state gas above the total gas cap", func(tx *types.FrameTx) { tx.Frames[1].GasLimits.State = params.MaxTxTotalGas + 1 }, nil},
+		{"independent reservations fit", func(tx *types.FrameTx) { tx.Frames[1].GasLimits.State = head.GasLimit }, nil},
+		{"state exceeds block", func(tx *types.FrameTx) { tx.Frames[1].GasLimits.State = head.GasLimit + 1 }, ErrGasLimit},
+		{"execution exceeds block", func(tx *types.FrameTx) { tx.Frames[1].GasLimits.Execution = head.GasLimit }, ErrGasLimit},
+		{"state gas above the total gas cap", func(tx *types.FrameTx) { tx.Frames[1].GasLimits.State = params.MaxTxTotalGas + 1 }, types.ErrFrameTxInvalidFormat},
 		{"blob hashes", func(tx *types.FrameTx) { tx.BlobVersionedHashes = []common.Hash{{0x01}} }, core.ErrTxTypeNotSupported},
 		{"zero frames", func(tx *types.FrameTx) { tx.Frames = nil }, types.ErrFrameTxInvalidFormat},
 		{"unknown mode", func(tx *types.FrameTx) { tx.Frames[0].Mode = types.ModeProof + 1 }, types.ErrFrameTxInvalidFormat},
