@@ -479,14 +479,8 @@ func (t *UDPv5) verifyResponseNode(c *callV5, r *enr.Record, distances []uint, s
 	if err != nil {
 		return nil, err
 	}
-	if err := netutil.CheckRelayAddr(c.addr.Addr(), node.IPAddr()); err != nil {
+	if err := t.checkNodeAddr(c.addr.Addr(), node); err != nil {
 		return nil, err
-	}
-	if t.netrestrict != nil && !t.netrestrict.ContainsAddr(node.IPAddr()) {
-		return nil, errors.New("not contained in netrestrict list")
-	}
-	if node.UDP() <= 1024 {
-		return nil, errLowPort
 	}
 	if distances != nil {
 		nd := enode.LogDist(c.id, node.ID())
@@ -499,6 +493,21 @@ func (t *UDPv5) verifyResponseNode(c *callV5, r *enr.Record, distances []uint, s
 	}
 	seen[node.ID()] = struct{}{}
 	return node, nil
+}
+
+// checkNodeAddr checks that the endpoint of a node record received from sender is
+// acceptable for use in the table.
+func (t *UDPv5) checkNodeAddr(sender netip.Addr, node *enode.Node) error {
+	if err := netutil.CheckRelayAddr(sender, node.IPAddr()); err != nil {
+		return err
+	}
+	if t.netrestrict != nil && !t.netrestrict.ContainsAddr(node.IPAddr()) {
+		return errors.New("not contained in netrestrict list")
+	}
+	if node.UDP() <= 1024 {
+		return errLowPort
+	}
+	return nil
 }
 
 // callToNode sends the given call and sets up a handler for response packets (of message
@@ -756,8 +765,12 @@ func (t *UDPv5) handlePacket(rawpacket []byte, fromAddr netip.AddrPort) error {
 	}
 	markInbound(packet.Name())
 	if fromNode != nil {
-		// Handshake succeeded, add to table.
-		t.tab.addInboundNode(fromNode)
+		// Handshake succeeded, add to table if the record's endpoint is acceptable.
+		if err := t.checkNodeAddr(fromAddr.Addr(), fromNode); err != nil {
+			t.log.Debug("Ignoring handshake record", "id", fromID, "addr", addr, "err", err)
+		} else {
+			t.tab.addInboundNode(fromNode)
+		}
 	}
 	if packet.Kind() != v5wire.WhoareyouPacket {
 		// WHOAREYOU logged separately to report errors.

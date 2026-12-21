@@ -493,6 +493,9 @@ func (pool *LegacyPool) ContentFrom(addr common.Address) ([]*types.Transaction, 
 //
 // The transactions can also be pre-filtered by the dynamic fee components to
 // reduce allocations and load on downstream subsystems.
+//
+// The returned lists and transactions are shared with the pool's cache and
+// must not be modified.
 func (pool *LegacyPool) Pending(filter txpool.PendingFilter) (map[common.Address][]*txpool.LazyTransaction, int) {
 	// If only blob transactions are requested, this pool is unsuitable as it
 	// contains none, don't even bother.
@@ -505,41 +508,9 @@ func (pool *LegacyPool) Pending(filter txpool.PendingFilter) (map[common.Address
 	var count int
 	pending := make(map[common.Address][]*txpool.LazyTransaction, len(pool.pending))
 	for addr, list := range pool.pending {
-		txs := list.Flatten()
-
-		// If the miner requests tip enforcement, cap the lists now
-		if filter.MinTip != nil || filter.GasLimitCap != 0 {
-			for i, tx := range txs {
-				if filter.MinTip != nil {
-					if tx.EffectiveGasTipIntCmp(filter.MinTip, filter.BaseFee) < 0 {
-						txs = txs[:i]
-						break
-					}
-				}
-				if filter.GasLimitCap != 0 {
-					if tx.Gas() > filter.GasLimitCap {
-						txs = txs[:i]
-						break
-					}
-				}
-			}
-		}
-		if len(txs) > 0 {
-			lazies := make([]*txpool.LazyTransaction, len(txs))
-			for i := 0; i < len(txs); i++ {
-				lazies[i] = &txpool.LazyTransaction{
-					Pool:      pool,
-					Hash:      txs[i].Hash(),
-					Tx:        txs[i],
-					Time:      txs[i].Time(),
-					GasFeeCap: uint256.MustFromBig(txs[i].GasFeeCap()),
-					GasTipCap: uint256.MustFromBig(txs[i].GasTipCap()),
-					Gas:       txs[i].Gas(),
-					BlobGas:   txs[i].BlobGas(),
-				}
-			}
-			pending[addr] = lazies
-			count += len(lazies)
+		if txs := list.txs.lazyPending(pool, filter); len(txs) > 0 {
+			pending[addr] = txs
+			count += len(txs)
 		}
 	}
 	return pending, count
@@ -1540,12 +1511,16 @@ func (pool *LegacyPool) demoteUnexecutables() {
 	for addr, list := range pool.pending {
 		nonce := pool.currentState.GetNonce(addr)
 
-		// Drop all transactions that are deemed too old (low nonce)
+		// Drop all transactions that are deemed too old (low nonce), and all of
+		// them if the sender can no longer send transactions
 		olds := list.Forward(nonce)
+		if !txpool.IsEOA(pool.currentState, addr) {
+			olds = append(olds, list.Cap(0)...)
+		}
 		for _, tx := range olds {
 			hash := tx.Hash()
 			pool.all.Remove(hash)
-			log.Trace("Removed old pending transaction", "hash", hash)
+			log.Trace("Removed unexecutable pending transaction", "hash", hash)
 		}
 		// Drop all transactions that are too costly (low balance or out of gas), and queue any invalids back for later
 		drops, invalids := list.Filter(pool.currentState.GetBalance(addr), gasLimit)

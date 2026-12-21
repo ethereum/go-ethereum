@@ -19,6 +19,7 @@ package bal
 import (
 	"bytes"
 	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -74,6 +75,43 @@ func (e *BlockAccessList) DecodeRLP(s *rlp.Stream) error {
 	}
 	*e = list
 	return nil
+}
+
+// MarshalJSON encodes a missing BAL as null and empty lists as arrays.
+func (e *BlockAccessList) MarshalJSON() ([]byte, error) {
+	if e == nil {
+		return []byte("null"), nil
+	}
+	if len(*e) == 0 {
+		return []byte("[]"), nil
+	}
+	list := slices.Clone(*e)
+	for i := range list {
+		a := &list[i]
+		if a.StorageChanges == nil {
+			a.StorageChanges = []encodingSlotChanges{}
+		}
+		if a.StorageReads == nil {
+			a.StorageReads = []*uint256.Int{}
+		}
+		if a.BalanceChanges == nil {
+			a.BalanceChanges = []encodingBalanceChange{}
+		}
+		if a.NonceChanges == nil {
+			a.NonceChanges = []encodingAccountNonce{}
+		}
+		if a.CodeChanges == nil {
+			a.CodeChanges = []encodingCodeChange{}
+		}
+		// Copy the storage entries before changing their nested slice headers.
+		a.StorageChanges = slices.Clone(a.StorageChanges)
+		for j := range a.StorageChanges {
+			if a.StorageChanges[j].SlotChanges == nil {
+				a.StorageChanges[j].SlotChanges = []encodingStorageWrite{}
+			}
+		}
+	}
+	return json.Marshal([]AccountAccess(list))
 }
 
 // Validate returns an error if the contents of the access list are not ordered

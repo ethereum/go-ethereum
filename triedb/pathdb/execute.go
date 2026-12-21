@@ -53,13 +53,14 @@ type accountRevert struct {
 	addrHash common.Hash
 	prev     *types.StateAccount // nil if the account is absent in prev-state
 
-	root  common.Hash       // storage root after the revert, set by the worker
+	root  common.Hash       // storage root after the revert
 	nodes *trienode.NodeSet // modified storage trie nodes, set by the worker
 }
 
-// apply reverts the state diffs for count transitions and returns the
-// modified trie nodes.
-func apply(db database.NodeDatabase, prevRoot common.Hash, postRoot common.Hash, rawStorageKey bool, accounts map[common.Address][]byte, storages map[common.Address]map[common.Hash][]byte, count uint64) (map[common.Hash]map[string]*trienode.Node, error) {
+// ApplyStateHistory reverses count state transitions from postRoot and checks
+// prevRoot. It returns modified trie nodes keyed by trie owner and path for the
+// caller to store.
+func ApplyStateHistory(db database.NodeDatabase, prevRoot common.Hash, postRoot common.Hash, rawStorageKey bool, accounts map[common.Address][]byte, storages map[common.Address]map[common.Hash][]byte, count uint64) (map[common.Hash]map[string]*trienode.Node, error) {
 	tr, err := trie.New(trie.TrieID(postRoot), db)
 	if err != nil {
 		return nil, err

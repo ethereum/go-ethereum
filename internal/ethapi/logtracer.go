@@ -85,7 +85,7 @@ func (t *tracer) onEnter(depth int, typ byte, from common.Address, to common.Add
 	}
 }
 
-func (t *tracer) onExit(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+func (t *tracer) onExit(depth int, output []byte, gasLeft tracing.Gas, _ tracing.FrameGasUsage, err error, reverted bool) {
 	if depth == 0 {
 		t.onEnd(reverted)
 		return

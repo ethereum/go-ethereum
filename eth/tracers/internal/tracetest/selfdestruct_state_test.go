@@ -551,10 +551,10 @@ func TestSelfdestructStateTracer(t *testing.T) {
 		},
 		{
 			name:           "post_6780_create_destroy_to_self",
-			description:    "Post-EIP-6780: Factory creates contract, contract selfdestructs to itself. Balance IS burnt and contract destroyed (EIP-6780 exception for same-tx creation).",
+			description:    "Post-EIP-6780: Factory creates contract, contract selfdestructs to itself. Balance IS burnt and contract destroyed (EIP-6780 exception for same-tx creation). Runs before Amsterdam, where EIP-8246 removes the burn.",
 			targetContract: factorySelfDestructBalanceCheck,
 			genesis: &core.Genesis{
-				Config: params.AllDevChainProtocolChanges,
+				Config: params.MergedTestChainConfig,
 				Alloc: types.GenesisAlloc{
 					caller: {Balance: big.NewInt(params.Ether)},
 					factorySelfDestructBalanceCheck: {

@@ -229,3 +229,19 @@ func TestDecodeTransactionsLowestError(t *testing.T) {
 		}
 	}
 }
+
+// TestExecutableDataToBlockNilWithdrawal checks that a null withdrawal entry,
+// which JSON decoding turns into a nil pointer, is rejected instead of being
+// passed to execution.
+func TestExecutableDataToBlockNilWithdrawal(t *testing.T) {
+	data := ExecutableData{
+		LogsBloom:   make([]byte, 256),
+		Withdrawals: types.Withdrawals{nil},
+	}
+	if _, err := ExecutableDataToBlock(data, nil, nil, nil); err == nil {
+		t.Fatal("ExecutableDataToBlock accepted a nil withdrawal")
+	}
+	if _, err := ExecutableDataToBlockNoHash(data, nil, nil, nil); err == nil {
+		t.Fatal("ExecutableDataToBlockNoHash accepted a nil withdrawal")
+	}
+}

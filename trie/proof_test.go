@@ -27,6 +27,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb/memorydb"
 )
@@ -158,6 +159,31 @@ func TestMissingKeyProof(t *testing.T) {
 		val, err := VerifyProof(trie.Hash(), []byte(key), proof)
 		if err != nil {
 			t.Fatalf("test %d: failed to verify proof: %v\nraw proof: %x", i, err, proof)
+		}
+		if val != nil {
+			t.Fatalf("test %d: verified value mismatch: have %x, want nil", i, val)
+		}
+	}
+}
+
+// Tests that the absence of a key can be proven in an empty trie, whose
+// proof holds no nodes.
+func TestEmptyTrieProof(t *testing.T) {
+	trie := NewEmpty(newTestDatabase(rawdb.NewMemoryDatabase(), rawdb.HashScheme))
+	if root := trie.Hash(); root != types.EmptyRootHash {
+		t.Fatalf("empty trie root mismatch: have %x, want %x", root, types.EmptyRootHash)
+	}
+	for i, key := range []string{"", "a", "k"} {
+		proof := memorydb.New()
+		if err := trie.Prove([]byte(key), proof); err != nil {
+			t.Fatalf("test %d: failed to prove: %v", i, err)
+		}
+		if proof.Len() != 0 {
+			t.Fatalf("test %d: proof should have no element, have %d", i, proof.Len())
+		}
+		val, err := VerifyProof(types.EmptyRootHash, []byte(key), proof)
+		if err != nil {
+			t.Fatalf("test %d: failed to verify proof: %v", i, err)
 		}
 		if val != nil {
 			t.Fatalf("test %d: verified value mismatch: have %x, want nil", i, val)

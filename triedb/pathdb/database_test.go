@@ -427,8 +427,13 @@ func (t *tester) generate(parent common.Hash, rawStorageKey bool) (common.Hash, 
 			}
 			dirties[addrHash] = struct{}{}
 
+			// Leave the storage of some accounts unchanged, as a balance
+			// or nonce change does.
 			acct, _ := types.FullAccount(account)
-			stRoot := t.mutateStorage(ctx, addr, acct.Root)
+			stRoot := acct.Root
+			if rand.Intn(2) == 0 {
+				stRoot = t.mutateStorage(ctx, addr, acct.Root)
+			}
 			newAccount := types.SlimAccountRLP(generateAccount(stRoot))
 
 			ctx.accounts[addrHash] = newAccount
@@ -1022,7 +1027,7 @@ func TestExecuteRollback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Failed to read history, err: %v", err)
 		}
-		nodes, err := apply(tester.db, h.meta.parent, h.meta.root, h.meta.version == stateHistoryV1, h.accounts, h.storages, 1)
+		nodes, err := ApplyStateHistory(tester.db, h.meta.parent, h.meta.root, h.meta.version == stateHistoryV1, h.accounts, h.storages, 1)
 		if err != nil {
 			t.Fatalf("Failed to apply history, err: %v", err)
 		}

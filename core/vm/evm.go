@@ -707,14 +707,14 @@ func (evm *EVM) Create2(caller common.Address, code []byte, gas GasBudget, endow
 	return evm.create(caller, code, gas, endowment, contractAddr, CREATE2)
 }
 
-// resolveCode returns the code associated with the provided account. After
-// Prague, it can also resolve code pointed to by a delegation designator.
+// resolveCode returns the code associated with the account. It follows
+// EIP-7702 delegations from Prague and EIP-7851 delegations from Bogota.
 func (evm *EVM) resolveCode(addr common.Address) []byte {
 	code := evm.StateDB.GetCode(addr)
 	if !evm.chainRules.IsPrague {
 		return code
 	}
-	if target, ok := types.ParseDelegation(code); ok {
+	if target, ok := types.ParseDelegationForFork(code, evm.chainRules.IsBogota); ok {
 		// Note we only follow one level of delegation.
 		return evm.StateDB.GetCode(target)
 	}
@@ -728,7 +728,7 @@ func (evm *EVM) resolveCode(addr common.Address) []byte {
 func (evm *EVM) resolveCodeHash(addr common.Address) common.Hash {
 	if evm.chainRules.IsPrague {
 		code := evm.StateDB.GetCode(addr)
-		if target, ok := types.ParseDelegation(code); ok {
+		if target, ok := types.ParseDelegationForFork(code, evm.chainRules.IsBogota); ok {
 			// Note we only follow one level of delegation.
 			return evm.StateDB.GetCodeHash(target)
 		}
@@ -759,10 +759,11 @@ func (evm *EVM) captureEnd(depth int, startGas GasBudget, leftOverGas GasBudget,
 	if !evm.chainRules.IsHomestead && errors.Is(err, ErrCodeStoreOutOfGas) {
 		reverted = false
 	}
-	exitGas := leftOverGas.AsTracing()
-	exitGas.UsedExecution = leftOverGas.UsedExecutionGas
-	exitGas.UsedState = leftOverGas.UsedStateGas
-	tracer.EmitExit(depth, ret, startGas.AsTracing(), exitGas, VMErrorFromErr(err), reverted)
+	usage := tracing.FrameGasUsage{
+		Execution: leftOverGas.UsedExecutionGas,
+		State:     leftOverGas.UsedStateGas,
+	}
+	tracer.EmitExit(depth, ret, startGas.AsTracing(), leftOverGas.AsTracing(), usage, VMErrorFromErr(err), reverted)
 }
 
 // GetVMContext provides context about the block being executed as well as state

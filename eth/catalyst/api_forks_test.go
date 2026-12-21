@@ -257,13 +257,16 @@ func TestForkchoiceAppliedOnBadAttributes(t *testing.T) {
 		beaconRoot bool
 		slot       bool
 		noTarget   bool // leave out the target gas limit even when the slot is set
+		nullEntry  bool // put a null entry in the withdrawals list
 		want       *engine.EngineAPIError
 	}{
 		{name: "v2 osaka", fcu: v2, want: engine.UnsupportedFork},
 		{name: "v3 amsterdam", fcu: fcuV3, amsterdam: true, beaconRoot: true, want: engine.UnsupportedFork},
 		{name: "v3 no beacon root", fcu: fcuV3, want: engine.InvalidPayloadAttributes},
+		{name: "v3 null withdrawal", fcu: fcuV3, beaconRoot: true, nullEntry: true, want: engine.InvalidPayloadAttributes},
 		{name: "v4 osaka", fcu: v4, beaconRoot: true, slot: true, want: engine.UnsupportedFork},
 		{name: "v4 no target gas limit", fcu: v4, amsterdam: true, beaconRoot: true, slot: true, noTarget: true, want: engine.InvalidPayloadAttributes},
+		{name: "v4 null withdrawal", fcu: v4, amsterdam: true, beaconRoot: true, slot: true, nullEntry: true, want: engine.InvalidPayloadAttributes},
 		{name: "witness v2 osaka", fcu: witnessV2, want: engine.UnsupportedFork},
 		{name: "witness v3 amsterdam", fcu: witnessV3, amsterdam: true, beaconRoot: true, want: engine.UnsupportedFork},
 		{name: "witness v4 osaka", fcu: witnessV4, beaconRoot: true, slot: true, want: engine.UnsupportedFork},
@@ -319,6 +322,9 @@ func TestForkchoiceAppliedOnBadAttributes(t *testing.T) {
 					attrs.TargetGasLimit = &witnessGasTarget
 				}
 			}
+			if tt.nullEntry {
+				attrs.Withdrawals = []*types.Withdrawal{nil}
+			}
 			_, err = tt.fcu(api, engine.ForkchoiceStateV1{HeadBlockHash: block}, attrs)
 			var apiErr *engine.EngineAPIError
 			if !errors.As(err, &apiErr) || apiErr.ErrorCode() != tt.want.ErrorCode() {
@@ -328,5 +334,29 @@ func TestForkchoiceAppliedOnBadAttributes(t *testing.T) {
 				t.Fatalf("head = %x, want %x", head, block)
 			}
 		})
+	}
+}
+
+// TestForkchoiceV2NullWithdrawal checks that forkchoiceUpdatedV2, which can
+// carry withdrawals at Shanghai, rejects a null entry like the later versions.
+func TestForkchoiceV2NullWithdrawal(t *testing.T) {
+	genesis, blocks := forkTestChain(t, 10)
+	shanghaiTime := blocks[len(blocks)-2].Time() + 5
+	cfg := genesis.Config
+	cfg.ShanghaiTime = &shanghaiTime
+	cfg.CancunTime, cfg.PragueTime, cfg.OsakaTime, cfg.AmsterdamTime = nil, nil, nil, nil
+
+	n, ethservice := startEthService(t, genesis, blocks[:9])
+	defer n.Close()
+	api := newConsensusAPIWithoutHeartbeat(ethservice)
+
+	attrs := &engine.PayloadAttributes{
+		Timestamp:   shanghaiTime + 1,
+		Withdrawals: []*types.Withdrawal{nil},
+	}
+	_, err := api.ForkchoiceUpdatedV2(context.Background(), engine.ForkchoiceStateV1{HeadBlockHash: blocks[8].Hash()}, attrs)
+	var apiErr *engine.EngineAPIError
+	if !errors.As(err, &apiErr) || apiErr.ErrorCode() != engine.InvalidPayloadAttributes.ErrorCode() {
+		t.Fatalf("have error %v, want %v", err, engine.InvalidPayloadAttributes)
 	}
 }

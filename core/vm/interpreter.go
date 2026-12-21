@@ -87,6 +87,24 @@ func (ctx *ScopeContext) ContractCode() []byte {
 	return ctx.Contract.Code
 }
 
+// opcodeContext wraps the execution scope with the refund snapshot for tracer hooks.
+type opcodeContext struct {
+	*ScopeContext
+	refund uint64
+}
+
+func newOpcodeContext(sc *ScopeContext) *opcodeContext {
+	return &opcodeContext{ScopeContext: sc}
+}
+
+func (ctx *opcodeContext) setRefund(refund uint64) {
+	ctx.refund = refund
+}
+
+func (ctx *opcodeContext) RefundBeforeOpcode() uint64 {
+	return ctx.refund
+}
+
 // Run loops and evaluates the contract's code with the given input data and returns
 // the return byte-slice and an error if one occurred.
 //
@@ -162,6 +180,9 @@ func (evm *EVM) execTraced(scope *ScopeContext) (ret []byte, err error) {
 		logged  bool      // deferred EVMLogger should ignore already logged steps
 		res     []byte    // result of the opcode execution function
 		debug   = evm.Config.Tracer != nil
+
+		// The opcode context being provided to tracer
+		traceContext = newOpcodeContext(scope)
 	)
 	if debug {
 		defer func() { // this deferred method handles exit-with-error
@@ -170,10 +191,10 @@ func (evm *EVM) execTraced(scope *ScopeContext) (ret []byte, err error) {
 				return
 			}
 			if !logged && evm.Config.Tracer.HasOpcodeHook() {
-				evm.Config.Tracer.EmitOpcode(pcCopy, byte(op), gasCopy.AsTracing(), tracing.OpCost{}, callContext, evm.returnData, evm.depth, VMErrorFromErr(err))
+				evm.Config.Tracer.EmitOpcode(pcCopy, byte(op), gasCopy.AsTracing(), tracing.OpCost{}, traceContext, evm.returnData, evm.depth, VMErrorFromErr(err))
 			}
 			if logged && evm.Config.Tracer.HasFaultHook() {
-				evm.Config.Tracer.EmitFault(pcCopy, byte(op), gasCopy.AsTracing(), tracing.OpCost{}, callContext, evm.depth, VMErrorFromErr(err))
+				evm.Config.Tracer.EmitFault(pcCopy, byte(op), gasCopy.AsTracing(), tracing.OpCost{}, traceContext, evm.depth, VMErrorFromErr(err))
 			}
 		}()
 	}
@@ -186,6 +207,9 @@ func (evm *EVM) execTraced(scope *ScopeContext) (ret []byte, err error) {
 		if debug {
 			// Capture pre-execution values for tracing.
 			logged, pcCopy, gasCopy = false, pc, contract.Gas
+			if evm.Config.Tracer.HasOpcodeHook() {
+				traceContext.setRefund(evm.StateDB.GetRefund())
+			}
 		}
 		// Get the operation from the jump table and validate the stack to ensure there are
 		// enough stack items available to perform the operation.
@@ -234,7 +258,7 @@ func (evm *EVM) execTraced(scope *ScopeContext) (ret []byte, err error) {
 				if op == CREATE || op == CREATE2 {
 					cost.State += int64(evm.pendingAccountCreation(op, callContext))
 				}
-				evm.Config.Tracer.EmitOpcode(pc, byte(op), gasCopy.AsTracing(), cost, callContext, evm.returnData, evm.depth, VMErrorFromErr(err))
+				evm.Config.Tracer.EmitOpcode(pc, byte(op), gasCopy.AsTracing(), cost, traceContext, evm.returnData, evm.depth, VMErrorFromErr(err))
 				logged = true
 			}
 		}

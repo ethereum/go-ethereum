@@ -215,7 +215,7 @@ func TestTracedFaultCost(t *testing.T) {
 						t.Errorf("fault event: cost %v, error %v; want empty cost and %v", cost, err, tc.wantErr)
 					}
 				},
-				OnExitV2: func(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+				OnExitV2: func(depth int, output []byte, gasLeft tracing.Gas, _ tracing.FrameGasUsage, err error, reverted bool) {
 					exits++
 					if depth != 0 || !reverted || !errors.Is(err, tc.wantErr) {
 						t.Errorf("exit: depth %d, reverted %v, error %v", depth, reverted, err)

@@ -862,7 +862,7 @@ func TestAuthAccountExistsRefill(t *testing.T) {
 // bytes (and no account leaf, since the authority exists): no state charge.
 func TestAuthSetOnDelegatedRefillBase(t *testing.T) {
 	auth, authority := signAuth(t, authKeyA, delegate8037, 0)
-	pre := types.AddressToDelegation(common.HexToAddress("0xabcd"))
+	pre := types.AddressToEIP7702Delegation(common.HexToAddress("0xabcd"))
 	sdb := mkState(senderAlloc(types.GenesisAlloc{authority: {Code: pre}}))
 	_, gp, err := applyMsg(t, sdb, setCodeTx(0, senderAddr, []types.SetCodeAuthorization{auth}))
 	if err != nil {

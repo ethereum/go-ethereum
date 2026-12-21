@@ -378,7 +378,7 @@ func (l *StructLogger) OnOpcode(pc uint64, opcode byte, gas tracing.Gas, cost tr
 		StateGasCost:      cost.State,
 		MemorySize:        len(memory),
 		Depth:             depth,
-		RefundCounter:     l.env.StateDB.GetRefund(),
+		RefundCounter:     scope.RefundBeforeOpcode(),
 		Err:               err,
 	}
 	if l.cfg.EnableMemory {
@@ -509,7 +509,7 @@ func (l *StructLogger) OnEnter(int, byte, common.Address, common.Address, []byte
 }
 
 // OnExit is called a call frame finishes processing.
-func (l *StructLogger) OnExit(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+func (l *StructLogger) OnExit(depth int, output []byte, gasLeft tracing.Gas, _ tracing.FrameGasUsage, err error, reverted bool) {
 	l.finishOpcode()
 
 	if depth != 0 {
@@ -716,7 +716,7 @@ func (t *mdLogger) OnEnter(depth int, typ byte, from common.Address, to common.A
 	}
 }
 
-func (t *mdLogger) OnExit(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+func (t *mdLogger) OnExit(depth int, output []byte, gasLeft tracing.Gas, _ tracing.FrameGasUsage, err error, reverted bool) {
 	if t.skip {
 		return
 	}

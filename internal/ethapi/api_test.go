@@ -735,7 +735,7 @@ func TestEstimateGas(t *testing.T) {
 			Alloc: types.GenesisAlloc{
 				accounts[0].addr: {Balance: big.NewInt(params.Ether)},
 				accounts[1].addr: {Balance: big.NewInt(params.Ether)},
-				accounts[2].addr: {Balance: big.NewInt(params.Ether), Code: append(types.DelegationPrefix, accounts[3].addr.Bytes()...)},
+				accounts[2].addr: {Balance: big.NewInt(params.Ether), Code: append(types.EIP7702DelegationPrefix, accounts[3].addr.Bytes()...)},
 			},
 		}
 		genBlocks      = 10
@@ -2997,6 +2997,19 @@ func TestSimulateV1WithdrawalsByFork(t *testing.T) {
 		// MergedTestChainConfig has every fork active from genesis.
 		run(t, params.MergedTestChainConfig, nil, true)
 	})
+}
+
+// TestSimulateV1NullWithdrawal checks that a null withdrawal entry in a block
+// override is rejected while decoding the request. JSON decodes null entries as
+// nil pointers, which execution would dereference.
+func TestSimulateV1NullWithdrawal(t *testing.T) {
+	t.Parallel()
+
+	var block simBlock
+	raw := []byte(`{"blockOverrides":{"withdrawals":[null]},"calls":[]}`)
+	if err := json.Unmarshal(raw, &block); err == nil {
+		t.Fatal("expected a decoding error for a null withdrawal entry")
+	}
 }
 
 func TestSimulateV1DifficultyOverride(t *testing.T) {
@@ -5348,7 +5361,7 @@ func TestCreateAccessListAuthorizationGas(t *testing.T) {
 		for _, acc := range accounts[1:] {
 			alloc[acc.addr] = types.Account{
 				Balance: big.NewInt(params.Ether),
-				Code:    types.AddressToDelegation(common.Address{0xbb}),
+				Code:    types.AddressToEIP7702Delegation(common.Address{0xbb}),
 			}
 		}
 		config := *params.MergedTestChainConfig

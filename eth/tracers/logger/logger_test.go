@@ -69,6 +69,74 @@ func TestStoreCapture(t *testing.T) {
 	}
 }
 
+func TestStructLoggerRefundBeforeOpcode(t *testing.T) {
+	const clearRefund = params.SstoreClearsScheduleRefundEIP3529
+	const restoreRefund = params.SstoreResetGasEIP2200 - params.ColdSloadCostEIP2929 - params.WarmStorageReadCostEIP2929
+
+	for _, tt := range []struct {
+		name  string
+		code  []byte
+		gas   uint64
+		err   error
+		wants []uint64
+	}{
+		{
+			name: "clear and restore",
+			code: []byte{
+				byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.SSTORE),
+				byte(vm.PUSH1), 1, byte(vm.PUSH1), 0, byte(vm.SSTORE),
+				byte(vm.STOP),
+			},
+			gas:   100_000,
+			wants: []uint64{0, 0, 0, clearRefund, clearRefund, clearRefund, restoreRefund},
+		},
+		{
+			name: "out of gas on second clear",
+			code: []byte{
+				byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.SSTORE),
+				byte(vm.PUSH1), 0, byte(vm.PUSH1), 1, byte(vm.SSTORE),
+			},
+			// The second clear passes the gas sentry and tentatively credits a
+			// refund, but cannot pay for the write to the second cold slot.
+			gas:   8_000,
+			err:   vm.ErrOutOfGas,
+			wants: []uint64{0, 0, 0, clearRefund, clearRefund, clearRefund},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			addr := common.HexToAddress("0xc0de")
+			statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+			if err != nil {
+				t.Fatal(err)
+			}
+			statedb.SetCode(addr, tt.code, tracing.CodeChangeUnspecified)
+			statedb.SetState(addr, common.Hash{}, common.Hash{31: 1})
+			statedb.SetState(addr, common.Hash{31: 1}, common.Hash{31: 1})
+			statedb.Finalise(params.Rules{})
+
+			logger := NewStructLogger(nil)
+			_, _, err = runtime.Call(addr, nil, &runtime.Config{
+				State:     statedb,
+				GasLimit:  tt.gas,
+				EVMConfig: vm.Config{Tracer: logger.Hooks()},
+			})
+			if !errors.Is(err, tt.err) {
+				t.Fatalf("execution error %v, want %v", err, tt.err)
+			}
+			logs := faultTestStructLogs(t, logger)
+			if len(logs) != len(tt.wants) {
+				t.Fatalf("got %d steps, want %d", len(logs), len(tt.wants))
+			}
+			for i, want := range tt.wants {
+				step := faultTestLog(t, logs[i])
+				if step.RefundCounter != want {
+					t.Errorf("step %d (%s): refund %d, want %d", i, step.Op, step.RefundCounter, want)
+				}
+			}
+		})
+	}
+}
+
 // Tests that blank fields don't appear in logs when JSON marshalled, to reduce
 // logs bloat and confusion. See https://github.com/ethereum/go-ethereum/issues/24487
 func TestStructLogMarshalingOmitEmpty(t *testing.T) {
