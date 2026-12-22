@@ -33,9 +33,8 @@ import (
 )
 
 const (
-	// The batch size for reading state histories
-	historyReadBatch  = 1000
-	historyIndexBatch = 8 * 1024 * 1024 // The number of state history indexes for constructing or deleting as batch
+	historyReadBatch  = 128     // Maximum number of histories read at once by each indexer.
+	historyIndexBatch = 1 << 20 // Flush threshold for pending index records, checked after each history.
 
 	stateHistoryIndexV0         = uint8(0)               // initial version of state index structure
 	stateHistoryIndexVersion    = stateHistoryIndexV0    // the current state index version
@@ -127,7 +126,7 @@ type batchIndexer struct {
 	ext     map[stateIdent][][]uint16 // List of extension for each state element
 	pending int                       // Number of entries processed in the current batch.
 	delete  bool                      // Operation mode: true for unindex, false for index.
-	lastID  uint64                    // ID of the most recently processed history.
+	lastID  uint64                    // ID of the last history in the batch, zero if no history was processed.
 	typ     historyType               // Type of history being processed (e.g., state or trienode).
 	db      ethdb.KeyValueStore       // Key-value database used to store or delete index data.
 }
@@ -157,10 +156,10 @@ func (b *batchIndexer) process(h history, id uint64) error {
 	return b.finish(false)
 }
 
-// finish writes the accumulated state indexes into the disk if either the
-// memory limitation is reached or it's requested forcibly.
+// finish writes the accumulated indexes and their progress when the batch
+// reaches the flush threshold or a flush is forced.
 func (b *batchIndexer) finish(force bool) error {
-	if b.pending == 0 {
+	if b.lastID == 0 {
 		return nil
 	}
 	if !force && b.pending < historyIndexBatch {
@@ -248,6 +247,7 @@ func (b *batchIndexer) finish(force bool) error {
 	log.Debug("Committed batch indexer", "type", b.typ, "entries", len(b.index), "records", b.pending, "size", common.StorageSize(batchSize), "elapsed", common.PrettyDuration(time.Since(start)))
 
 	b.pending = 0
+	b.lastID = 0
 	clear(b.index)
 	clear(b.ext)
 	return nil
