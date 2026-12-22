@@ -179,7 +179,7 @@ func (b *batchIndexer) finish(force bool) error {
 			defer batchMu.Unlock()
 
 			fn(batch)
-			if batch.ValueSize() >= ethdb.IdealBatchSize {
+			if !b.delete && batch.ValueSize() >= ethdb.IdealBatchSize {
 				batchSize += batch.ValueSize()
 				if err := batch.Write(); err != nil {
 					return err
