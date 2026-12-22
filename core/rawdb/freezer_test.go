@@ -333,6 +333,25 @@ func TestFreezerConcurrentReadonly(t *testing.T) {
 	}
 }
 
+// A freshly created freezer may have no items when geth db inspect opens it read-only.
+func TestInspectEmptyFreezer(t *testing.T) {
+	t.Parallel()
+
+	f, dir := newFreezerForTesting(t, chainFreezerTableConfigs)
+	require.NoError(t, f.Close())
+
+	f, err := NewFreezer(dir, "", true, 2049, chainFreezerTableConfigs)
+	require.NoError(t, err)
+	defer f.Close()
+
+	info, err := inspect(ChainFreezerName, chainFreezerTableConfigs, f)
+	require.NoError(t, err)
+	require.Len(t, info.tables, len(chainFreezerTableConfigs))
+	for _, table := range info.tables {
+		require.Zero(t, table.count, table.name)
+	}
+}
+
 func newFreezerForTesting(t *testing.T, tables map[string]freezerTableConfig) (*Freezer, string) {
 	t.Helper()
 
