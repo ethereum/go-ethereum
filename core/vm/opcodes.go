@@ -259,6 +259,7 @@ const (
 	REVERT        OpCode = 0xfd
 	INVALID       OpCode = 0xfe
 	SELFDESTRUCT  OpCode = 0xff
+	SENDALL              = SELFDESTRUCT // EIP-4758
 )
 
 var opCodeToString = [256]string{
@@ -643,6 +644,7 @@ var stringToOp = map[string]OpCode{
 	"REVERT":          REVERT,
 	"INVALID":         INVALID,
 	"SELFDESTRUCT":    SELFDESTRUCT,
+	"SENDALL":         SENDALL,
 }
 
 // StringToOp finds the opcode whose name is stored in `str`.

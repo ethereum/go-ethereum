@@ -974,6 +974,32 @@ func opSelfdestruct6780(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, erro
 	return nil, errStopToken
 }
 
+func opSendAll(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+	if evm.readOnly {
+		return nil, ErrWriteProtection
+	}
+	var (
+		from        = scope.Contract.Address()
+		top         = scope.Stack.pop1()
+		beneficiary = common.Address(top.Bytes20())
+	)
+	if from == beneficiary {
+		return nil, errStopToken
+	}
+	balance := evm.StateDB.GetBalance(from)
+	evm.StateDB.SubBalance(from, balance, tracing.BalanceDecreaseSelfdestruct)
+	evm.StateDB.AddBalance(beneficiary, balance, tracing.BalanceIncreaseSelfdestruct)
+	if evm.chainRules.IsAmsterdam && !balance.IsZero() {
+		evm.StateDB.AddLog(types.EthTransferLog(from, beneficiary, balance))
+	}
+
+	if tracer := evm.Config.Tracer; tracer != nil {
+		tracer.EmitEnter(evm.depth, byte(SENDALL), from, beneficiary, []byte{}, tracing.Gas{}, balance.ToBig())
+		tracer.EmitExit(evm.depth, []byte{}, tracing.Gas{}, tracing.Gas{}, tracing.FrameGasUsage{}, nil, false)
+	}
+	return nil, errStopToken
+}
+
 // DecodeSingle decodes the immediate operand of a backward-compatible DUPN or SWAPN instruction (EIP-8024)
 // into its stack depth. Immediates in the forbidden range [91, 127] have no depth.
 // https://eips.ethereum.org/EIPS/eip-8024
