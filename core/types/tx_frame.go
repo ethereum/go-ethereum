@@ -298,7 +298,8 @@ func (tx *FrameTx) data() []byte           { return nil }
 func (tx *FrameTx) accessList() AccessList { return nil }
 
 // gasFeeCap spreads max_fee over max_gas for per-gas comparisons.
-// The budget itself, not this price, caps the fee.
+// The budget itself, not this price, caps the fee. With blobs it is only an
+// upper bound: max_fee pays for them too, at a price that depends on the block.
 func (tx *FrameTx) gasFeeCap() *big.Int {
 	if tx.Fees.MaxFee == nil {
 		return new(big.Int)
@@ -327,6 +328,9 @@ func (tx *FrameTx) gas() uint64 {
 	return total
 }
 
+// effectiveGasPrice can't deduct the blob fees from the budget, as it doesn't
+// know their price. Transaction.EffectiveGasPrice does, and uses this only for
+// a budget that doesn't cover the block's base fees.
 func (tx *FrameTx) effectiveGasPrice(dst *big.Int, baseFee *big.Int) *big.Int {
 	if baseFee == nil {
 		return dst.Set(tx.gasFeeCap())
@@ -424,7 +428,7 @@ func (f Frame) MarshalJSON() ([]byte, error) {
 		Target:        f.Target,
 		GasLimit:      math.HexOrDecimal64(f.GasLimits.Execution),
 		StateGasLimit: math.HexOrDecimal64(f.GasLimits.State),
-		Value:         (*math.HexOrDecimal256)(f.Value.ToBig()),
+		Value:         (*math.HexOrDecimal256)(copyFrameInt(f.Value).ToBig()),
 		Data:          f.Data,
 	}
 	return json.Marshal(&enc)

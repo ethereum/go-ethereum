@@ -327,7 +327,7 @@ func (r *Receipt) setFromFrameRLP(data frameTxReceiptRLP) error {
 	payer := data.Payer
 	r.Payer = &payer
 	r.FrameReceipts = make([]FrameReceipt, len(data.FrameReceipts))
-	r.Logs = nil
+	r.Logs = []*Log{} // The JSON encoding requires the field, even without logs.
 	for i, fr := range data.FrameReceipts {
 		r.FrameReceipts[i] = FrameReceipt{
 			Status:       fr.Status,
