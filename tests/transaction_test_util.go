@@ -151,6 +151,8 @@ func (tt *TransactionTest) Run() error {
 		{"Osaka", true},
 		{"Amsterdam", true},
 		{"Bogota", true},
+		{"BogotaBPOIncrease", true},
+		{"BogotaBPODecrease", true},
 	} {
 		expected := tt.Result[testcase.name]
 		if expected == nil {

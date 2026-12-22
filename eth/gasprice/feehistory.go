@@ -131,7 +131,16 @@ func (oracle *Oracle) processBlock(bf *blockFees, percentiles []float64) {
 
 	sorter := make([]txGasAndReward, len(bf.block.Transactions()))
 	for i, tx := range bf.block.Transactions() {
-		reward, _ := tx.EffectiveGasTip(bf.block.BaseFee())
+		var reward *big.Int
+		if paid, ok := tx.FrameTxPriorityFeePaid(bf.receipts[i].GasUsed, bf.block.BaseFee(), bf.results.blobBaseFee); ok {
+			if bf.receipts[i].GasUsed > 0 {
+				reward = new(big.Int).Div(paid, new(big.Int).SetUint64(bf.receipts[i].GasUsed))
+			} else {
+				reward = new(big.Int)
+			}
+		} else {
+			reward, _ = tx.EffectiveGasTip(bf.block.BaseFee())
+		}
 		sorter[i] = txGasAndReward{gasUsed: bf.receipts[i].GasUsed, reward: reward}
 	}
 	slices.SortStableFunc(sorter, func(a, b txGasAndReward) int {

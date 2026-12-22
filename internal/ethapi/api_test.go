@@ -3572,6 +3572,18 @@ func uint256ToBytes(v *uint256.Int) *hexutil.Bytes {
 	return &r
 }
 
+// debug_getBadBlocks can marshal a header with excessBlobGas before Cancun.
+func TestBlockMarshalPreCancunExcessBlobGas(t *testing.T) {
+	tx := types.NewTx(&types.LegacyTx{GasPrice: big.NewInt(7), Gas: params.TxGas})
+	header := &types.Header{Number: big.NewInt(1), Difficulty: big.NewInt(1), ExcessBlobGas: new(uint64)}
+	block := types.NewBlockWithHeader(header).WithBody(types.Body{Transactions: []*types.Transaction{tx}})
+	fields := RPCMarshalBlock(block, true, true, params.MainnetChainConfig)
+	got := fields["transactions"].([]interface{})[0].(*RPCTransaction)
+	if got.Hash != tx.Hash() || got.BlockHash == nil || *got.BlockHash != block.Hash() || got.GasPrice.ToInt().Cmp(tx.GasPrice()) != 0 {
+		t.Fatalf("bad block lost transaction details: %+v", got)
+	}
+}
+
 func TestRPCMarshalBlock(t *testing.T) {
 	t.Parallel()
 	var (
@@ -4310,6 +4322,38 @@ func TestRPCGetPendingReceiptsDoesNotMutate(t *testing.T) {
 	after, err := json.Marshal(backend.pendingReceipts)
 	require.NoError(t, err)
 	require.Equal(t, before, after, "RPC derivation mutated the miner's receipts")
+}
+
+// The frames of a pending transaction share its logs, so their derived fields
+// must be set too, without annotating the miner's.
+func TestRPCGetPendingFrameReceipts(t *testing.T) {
+	t.Parallel()
+	backend, _ := setupReceiptBackend(t, 1)
+	var (
+		sender = common.Address{0xaa}
+		frame  = types.Frame{Mode: types.ModeSender, Value: new(uint256.Int)}
+		tx     = types.NewTx(&types.FrameTx{ChainID: uint256.NewInt(1), Sender: sender, Frames: []types.Frame{frame, frame, frame}})
+		logs   = []*types.Log{{Address: common.Address{1}}, {Address: common.Address{2}}, {Address: common.Address{3}}}
+	)
+	backend.pending = types.NewBlockWithHeader(&types.Header{Number: big.NewInt(2), Difficulty: new(big.Int), BaseFee: big.NewInt(1)}).WithBody(types.Body{Transactions: types.Transactions{tx}})
+	backend.pendingReceipts = types.Receipts{{
+		Type: types.FrameTxType, Payer: &sender, Logs: logs,
+		FrameReceipts: []types.FrameReceipt{{Logs: logs[:2]}, {}, {Logs: logs[2:]}},
+	}}
+	result, err := NewBlockChainAPI(backend).GetBlockReceipts(t.Context(), rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber))
+	require.NoError(t, err)
+
+	var have []*types.Log
+	for _, fr := range result[0]["frameReceipts"].([]rpcFrameReceipt) {
+		have = append(have, fr.Logs...)
+	}
+	require.Len(t, have, len(logs))
+	require.Equal(t, result[0]["logs"], have)
+	for i, log := range have {
+		require.Equal(t, tx.Hash(), log.TxHash)
+		require.Equal(t, uint(i), log.Index)
+		require.Equal(t, &types.Log{Address: log.Address}, logs[i], "RPC derivation mutated the miner's log")
+	}
 }
 
 func testRPCResponseWithFile(t *testing.T, testid int, result interface{}, rpc string, file string) {

@@ -39,15 +39,21 @@ const (
 	FrameTxClaimFieldMin          = 32    // Minimum length of the key and of the msg in a PROOF frame's claim (EIP-8141).
 	FrameTxClaimFieldMax          = 64    // Maximum length of the key and of the msg in a PROOF frame's claim (EIP-8141).
 
+	ProofFloorGasPerByte uint64 = 48 // Floor cost per proof byte for a protocol verifier.
+
+	FrameTxSetDelegateSelector   byte = 0x00
+	FrameTxSetDelegateDataLength      = 1 + common.AddressLength
+	FrameTxSetKeySelector        byte = 0x01
+
 	// Gas the protocol verifiers of EIP-8141 charge a PROOF frame on every
 	// input, after the frame's entry access charge.
 	Secp256k1VerifierGas   uint64 = 3000
-	LeanSphincsVerifierGas uint64 = 21200
+	LeanSphincsVerifierGas uint64 = 23500
 
-	// Sizes of the leanSPHINCS public key, PK.seed || PK.root, and signature
-	// that a LEANSPHINCS_VERIFIER proof carries, pk || signature (EIP-8141).
-	LeanSphincsPublicKeyLength = 36
-	LeanSphincsSignatureLength = 5646
+	// Sizes of the leanSPHINCS public key, PK.seed || PK.root, claimed by a
+	// LEANSPHINCS_VERIFIER proof frame, and of the signature proving it (EIP-8141).
+	LeanSphincsPublicKeyLength = 40
+	LeanSphincsSignatureLength = 6772
 
 	MaximumExtraDataSize  uint64 = 32    // Maximum size extra data may be after Genesis.
 	CallValueTransferGas  uint64 = 9000  // Paid for CALL when the value transfer is non-zero.
@@ -274,6 +280,11 @@ var (
 	// one directly can invoke the verifier; every message call to it halts.
 	Secp256k1VerifierAddress   = common.HexToAddress("0x81a1")
 	LeanSphincsVerifierAddress = common.HexToAddress("0x81a3")
+
+	// An ECDSA-disabled delegation to DefaultAccountAddress runs the native
+	// frame default code with the account's key stored at DefaultAccountKeySlot.
+	DefaultAccountAddress = common.HexToAddress("0x8141")
+	DefaultAccountKeySlot = common.HexToHash("0x4cf110af0614b7abfdf5bfd60516d2af6541bc1d8bea938b4179b8d8c495c500")
 
 	// FrameTxExpiryVerifier is the expiry verifier contract address
 	// (EIP-8141). The verifier is an ordinary contract deployed by a keyless

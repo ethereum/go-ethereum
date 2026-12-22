@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"math"
 	"math/big"
 	"os"
 	"runtime"
@@ -80,12 +81,14 @@ func TestFrameTxNonceKeysDecode(t *testing.T) {
 }
 
 // TestFrameTxFloorGas checks the calldata floor against frames encoded
-// independently: the base cost and every byte of every frame as encoded in
-// the payload, at the floor cost per byte, with no per-frame or value cost.
+// independently: the base cost and every encoded frame byte, discounting
+// only the proof bytes of explicitly targeted protocol verifiers.
 func TestFrameTxFloorGas(t *testing.T) {
 	target := common.BytesToAddress([]byte("target"))
 	frames := []Frame{
 		{Mode: ModeProof, Value: new(uint256.Int), GasLimits: Limits{Execution: 5000}, Data: append(Secp256k1Claim(target, common.Hash{}), make([]byte, 100)...)},
+		{Mode: ModeProof, Target: &params.Secp256k1VerifierAddress, Value: new(uint256.Int), Data: append(Secp256k1Claim(target, common.Hash{}), make([]byte, 65)...)},
+		{Mode: ModeProof, Target: &params.LeanSphincsVerifierAddress, Value: new(uint256.Int), Data: append(Secp256k1Claim(target, common.Hash{}), make([]byte, 6772)...)},
 		{Mode: ModeVerify, Flags: 1, Value: new(uint256.Int), GasLimits: Limits{Execution: 21000, State: 1000}},
 		{Mode: ModeSender, Target: &target, Value: new(uint256.Int).Lsh(uint256.NewInt(1), 70), GasLimits: Limits{Execution: 1 << 32}, Data: []byte{0xff, 0, 0xff}},
 		{Mode: ModeDefault, Target: &target, Value: new(uint256.Int), Data: []byte{0x01}},
@@ -98,7 +101,8 @@ func TestFrameTxFloorGas(t *testing.T) {
 		}
 		contentBytes += uint64(len(enc))
 	}
-	want := params.FrameTxIntrinsicGas + params.FrameTxFloorGasPerByte*contentBytes
+	const proofBytes = 65 + 6772
+	want := params.FrameTxIntrinsicGas + params.FrameTxFloorGasPerByte*(contentBytes-proofBytes) + params.ProofFloorGasPerByte*proofBytes
 	have, err := FrameTxFloorGas(frames)
 	if err != nil {
 		t.Fatal(err)
@@ -106,10 +110,48 @@ func TestFrameTxFloorGas(t *testing.T) {
 	if have != want {
 		t.Fatalf("floor %d, want %d (%d content bytes)", have, want, contentBytes)
 	}
-	// Computing the floor materializes no encoding: the one allocation is
-	// the handle of the pooled encoder buffer.
-	if allocs := testing.AllocsPerRun(100, func() { FrameTxFloorGas(frames) }); allocs > 1 {
-		t.Fatalf("floor computation allocates %v times, want at most 1", allocs)
+	if allocs := testing.AllocsPerRun(100, func() { FrameTxFloorGas(frames) }); allocs != 0 {
+		t.Fatalf("floor computation allocates %v times, want zero", allocs)
+	}
+}
+
+func TestFrameTxStaticBounds(t *testing.T) {
+	tx := testFrameTx(nil)
+	tx.ChainID.SetAllOne() // The 128-bit fee bounds do not apply to chain ID.
+	for _, fee := range []*uint256.Int{tx.Fees.MaxFee, tx.Fees.MaxPriorityFeePerGas} {
+		fee.Lsh(uint256.NewInt(1), 128)
+		if err := tx.ValidateStatic(); err == nil {
+			t.Fatal("accepted a fee of 2**128")
+		}
+		fee.SubUint64(fee, 1)
+		if err := tx.ValidateStatic(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Let the calldata floor, rather than intrinsic + declared execution,
+	// determine how much room remains for state gas.
+	f := &tx.Frames[0]
+	f.GasLimits = Limits{State: params.MaxTxTotalGas}
+	f.Data = make([]byte, 1_000)
+	floor, err := FrameTxFloorGas(tx.Frames)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.GasLimits.State -= floor
+	if gas, err := FrameTxMaxGas(tx.Frames, tx.Sender); err != nil || gas != params.MaxTxTotalGas {
+		t.Fatalf("max gas %d (%v), want %d", gas, err, params.MaxTxTotalGas)
+	}
+	if err := tx.ValidateStatic(); err != nil {
+		t.Fatal(err)
+	}
+	f.GasLimits.State++
+	if err := tx.ValidateStatic(); err == nil {
+		t.Fatal("total gas cap did not include the binding floor")
+	}
+	// Adding the intrinsic gas to this budget overflows 64 bits.
+	f.GasLimits = Limits{Execution: math.MaxUint64}
+	if err := tx.ValidateStatic(); err == nil || !strings.Contains(err.Error(), "transaction gas limit too high") {
+		t.Fatalf("overflowing gas limit: %v", err)
 	}
 }
 
@@ -165,18 +207,21 @@ func TestFrameTxEffectiveGasPrice(t *testing.T) {
 
 // TestFrameTxHashVectors checks the signature and transaction hashes against
 // assets/eip-8141/transaction-hash-vectors.json of ethereum/EIPs at commit
-// c97a3d15c9bc08cfc01d02b2005c2e9b1f278895.
+// 9d3f9505, including the already-elided projection (not a valid transaction).
 func TestFrameTxHashVectors(t *testing.T) {
 	data, err := os.ReadFile("testdata/frame-tx-hash-vectors.json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var vectors []struct {
-		Name           string        `json:"name"`
-		RawTransaction hexutil.Bytes `json:"rawTransaction"`
-		SigHash        common.Hash   `json:"sigHash"`
-		WideSigHash    hexutil.Bytes `json:"wideSigHash"`
-		TxHash         common.Hash   `json:"txHash"`
+		Name             string          `json:"name"`
+		RawTransaction   hexutil.Bytes   `json:"rawTransaction"`
+		SigHash          common.Hash     `json:"sigHash"`
+		WideSigHash      hexutil.Bytes   `json:"wideSigHash"`
+		TxHash           common.Hash     `json:"txHash"`
+		PayloadHash      *common.Hash    `json:"payloadHash"`
+		ValidTransaction *bool           `json:"validTransaction"`
+		ResolvedClaims   []hexutil.Bytes `json:"resolvedClaims"`
 	}
 	if err := json.Unmarshal(data, &vectors); err != nil {
 		t.Fatal(err)
@@ -185,6 +230,22 @@ func TestFrameTxHashVectors(t *testing.T) {
 		var tx Transaction
 		if err := tx.UnmarshalBinary(v.RawTransaction); err != nil {
 			t.Fatalf("%s: %v", v.Name, err)
+		}
+		valid := v.ValidTransaction == nil || *v.ValidTransaction
+		if err := tx.FrameTxValidateStatic(); (err == nil) != valid {
+			t.Errorf("%s: static validation %v, want valid %v", v.Name, err, valid)
+		}
+		if v.PayloadHash != nil && tx.PayloadHash() != *v.PayloadHash {
+			t.Errorf("%s: payload hash %x, want %x", v.Name, tx.PayloadHash(), *v.PayloadHash)
+		}
+		if v.WideSigHash == nil {
+			continue // This invalid payload defines no signing preimage.
+		}
+		for i, want := range v.ResolvedClaims {
+			got, err := ResolveClaim(tx.Frames()[i].Data, tx.FrameSigHash40())
+			if err != nil || !bytes.Equal(got, want) {
+				t.Errorf("%s: resolved claim %d = %x (%v), want %x", v.Name, i, got, err, want)
+			}
 		}
 		if got := tx.FrameSigHash40(); !bytes.Equal(got[:], v.WideSigHash) {
 			t.Errorf("%s: 40-byte sig hash %x, want %x", v.Name, got, v.WideSigHash)
@@ -248,5 +309,37 @@ func TestFrameTxProofClaims(t *testing.T) {
 		if err != nil || !bytes.Equal(got, test.want) {
 			t.Errorf("%s: resolved %x (%v), want %x", test.name, got, err, test.want)
 		}
+	}
+}
+
+// TestFrameTxSetDecodedClearsHashCache checks that decoding a second frame
+// transaction into a reused Transaction clears cached Hash/FrameSigHash40/PayloadHash.
+func TestFrameTxSetDecodedClearsHashCache(t *testing.T) {
+	txA := NewTx(testFrameTx(nil))
+	ftxB := testFrameTx(nil)
+	ftxB.Nonce = 99
+	txB := NewTx(ftxB)
+
+	rawA, err := txA.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawB, err := txB.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var reused Transaction
+	if err := reused.UnmarshalBinary(rawA); err != nil {
+		t.Fatal(err)
+	}
+	if reused.Hash() != txA.Hash() || reused.PayloadHash() != txA.PayloadHash() || reused.FrameSigHash40() != txA.FrameSigHash40() {
+		t.Fatal("initial decode hashes mismatch")
+	}
+	if err := reused.UnmarshalBinary(rawB); err != nil {
+		t.Fatal(err)
+	}
+	if reused.Hash() != txB.Hash() || reused.PayloadHash() != txB.PayloadHash() || reused.FrameSigHash40() != txB.FrameSigHash40() {
+		t.Fatalf("reused Transaction retained stale hash cache: got %x want %x", reused.Hash(), txB.Hash())
 	}
 }

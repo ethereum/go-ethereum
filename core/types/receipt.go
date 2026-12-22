@@ -611,21 +611,70 @@ type slimReceiptRLP struct {
 	Logs              []*Log
 }
 
+type slimFrameReceiptRLP struct {
+	Type              uint8
+	CumulativeGasUsed uint64
+	Payer             common.Address
+	FrameReceipts     []frameReceiptRLP
+}
+
 // EncodeRLP implements rlp.Encoder, encoding the receipt as
-// [tx-type, post-state-or-status, cumulative-gas, logs].
+// [tx-type, post-state-or-status, cumulative-gas, logs], or for EIP-8141 frame
+// transactions as [tx-type, cumulative-gas, payer, frame-receipts].
 func (r *SlimReceipt) EncodeRLP(w io.Writer) error {
+	if r.Type == FrameTxType {
+		fr := (*Receipt)(r).frameRLP()
+		return rlp.Encode(w, &slimFrameReceiptRLP{
+			Type:              FrameTxType,
+			CumulativeGasUsed: fr.CumulativeGasUsed,
+			Payer:             fr.Payer,
+			FrameReceipts:     fr.FrameReceipts,
+		})
+	}
 	data := &slimReceiptRLP{r.Type, (*Receipt)(r).statusEncoding(), r.CumulativeGasUsed, r.Logs}
 	return rlp.Encode(w, data)
 }
 
 // DecodeRLP implements rlp.Decoder.
 func (r *SlimReceipt) DecodeRLP(s *rlp.Stream) error {
-	var data slimReceiptRLP
-	if err := s.Decode(&data); err != nil {
+	if _, err := s.List(); err != nil {
 		return err
 	}
-	r.Type = data.Type
-	r.CumulativeGasUsed = data.CumulativeGasUsed
-	r.Logs = data.Logs
-	return (*Receipt)(r).setStatus(data.StatusEncoding)
+	txType, err := s.Uint8()
+	if err != nil {
+		return err
+	}
+	r.Type = txType
+	if txType == FrameTxType {
+		var data frameTxReceiptRLP
+		if err := s.Decode(&data.CumulativeGasUsed); err != nil {
+			return err
+		}
+		if err := s.Decode(&data.Payer); err != nil {
+			return err
+		}
+		if err := s.Decode(&data.FrameReceipts); err != nil {
+			return err
+		}
+		if err := s.ListEnd(); err != nil {
+			return err
+		}
+		return (*Receipt)(r).setFromFrameRLP(data)
+	}
+	var status []byte
+	if err := s.Decode(&status); err != nil {
+		return err
+	}
+	if r.CumulativeGasUsed, err = s.Uint64(); err != nil {
+		return err
+	}
+	var logs []*Log
+	if err := s.Decode(&logs); err != nil {
+		return err
+	}
+	if err := s.ListEnd(); err != nil {
+		return err
+	}
+	r.Logs = logs
+	return (*Receipt)(r).setStatus(status)
 }

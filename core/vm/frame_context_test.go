@@ -18,6 +18,7 @@ package vm
 
 import (
 	"bytes"
+	"math"
 	"math/big"
 	"testing"
 
@@ -121,6 +122,38 @@ func TestFrameContextCallAllocs(t *testing.T) {
 	}
 	if none, many := measure(0), measure(4096); many > none {
 		t.Fatalf("a call allocates %v times with 4096 charge owners, %v with none", many, none)
+	}
+}
+
+func TestFrameApproveStaticAndNonce(t *testing.T) {
+	addr := common.Address{1}
+	for _, mode := range []uint64{types.ModeVerify, types.ModeSender, types.ModeDefault} {
+		sdb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		cfg := amsterdam8037Config()
+		cfg.BogotaTime = new(uint64)
+		evm := NewEVM(amsterdam8037EVM(sdb).Context, sdb, cfg, Config{})
+		evm.FrameContext = &FrameContext{Sender: addr, Frames: []types.Frame{{Mode: mode, Flags: 3}}, MaxCost: new(uint256.Int)}
+		sdb.SetCode(addr, []byte{byte(PUSH1), 3, byte(PUSH0), byte(PUSH0), byte(APPROVE)}, tracing.CodeChangeUnspecified)
+		_, _, err := evm.StaticCall(addr, addr, nil, NewFrameGasBudget(5000, 0))
+		if mode == types.ModeVerify {
+			if err != nil || sdb.GetNonce(addr) != 1 || evm.FrameContext.Payer == nil {
+				t.Fatalf("static VERIFY: %v", err)
+			}
+		} else if err != ErrWriteProtection || sdb.GetNonce(addr) != 0 || evm.FrameContext.SenderApproved {
+			t.Fatalf("static mode %d: %v", mode, err)
+		}
+	}
+	for _, scope := range []uint64{types.ApprovePayment, types.ApproveExecutionAndPayment} {
+		sdb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		evm := amsterdam8037EVM(sdb)
+		approved := scope == types.ApprovePayment
+		evm.FrameContext = &FrameContext{Sender: addr, Frames: []types.Frame{{Flags: scope}}, SenderApproved: approved, MaxCost: uint256.NewInt(1)}
+		sdb.SetNonce(addr, math.MaxUint64, tracing.NonceChangeUnspecified)
+		sdb.AddBalance(addr, uint256.NewInt(3), tracing.BalanceChangeUnspecified)
+		budget := NewFrameGasBudget(5000, 0)
+		if err := evm.FrameApprove(&budget, scope); err != ErrNonceUintOverflow || evm.FrameContext.SenderApproved != approved || evm.FrameContext.Payer != nil || sdb.GetNonce(addr) != math.MaxUint64 || sdb.GetBalance(addr).Uint64() != 3 {
+			t.Fatalf("max nonce scope %d: %v, approval effects must be atomic", scope, err)
+		}
 	}
 }
 

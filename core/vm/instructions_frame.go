@@ -94,10 +94,20 @@ func (fc *FrameContext) HasClaim(verifier common.Address, claim []byte) bool {
 	return ok
 }
 
-// ProvesSecp256k1Signature reports whether addr signed the transaction's
-// signature hash, as required by the default code.
-func (fc *FrameContext) ProvesSecp256k1Signature(addr common.Address) bool {
-	return fc.HasClaim(params.Secp256k1VerifierAddress, types.Secp256k1Claim(addr, common.Hash(fc.SigHash[:common.HashLength])))
+// ProvesKey reports whether verifier attests to key and the transaction's
+// 32- or 40-byte signature hash. Claims have already undergone substitution.
+func (fc *FrameContext) ProvesKey(verifier common.Address, key []byte) bool {
+	var claim [2 + params.FrameTxClaimFieldMax + 40]byte
+	claim[0] = byte(len(key))
+	start := 2 + copy(claim[2:], key)
+	copy(claim[start:], fc.SigHash[:])
+	for _, m := range [...]byte{32, 40} {
+		claim[1] = m
+		if fc.HasClaim(verifier, claim[:start+int(m)]) {
+			return true
+		}
+	}
+	return false
 }
 
 // FrameContextSnapshot captures approvals, the journal length and the receipt count.
@@ -172,7 +182,8 @@ func (fc *FrameContext) CreditStateRefund(key FrameChargeKey, amount uint64) uin
 // FrameApprove validates and performs an APPROVE of the given scope for the
 // currently executing frame. Payment approval consumes the sender nonce and
 // escrows the maximum cost. State growth is charged to budget.
-func FrameApprove(statedb StateDB, fc *FrameContext, budget *GasBudget, scope uint64) error {
+func (evm *EVM) FrameApprove(budget *GasBudget, scope uint64) error {
+	fc, statedb := evm.FrameContext, evm.StateDB
 	frame := &fc.Frames[fc.CurrentFrame]
 	target := frame.ResolvedTarget(fc.Sender)
 	allowed := frame.Flags & types.ApproveScopeMask
@@ -195,7 +206,7 @@ func FrameApprove(statedb StateDB, fc *FrameContext, budget *GasBudget, scope ui
 			return ErrNonceUintOverflow
 		}
 		if statedb.Empty(fc.Sender) {
-			if _, ok := budget.Charge(GasCosts{StateGas: params.AccountCreationSize * params.CostPerStateByte}); !ok {
+			if _, ok := budget.Charge(GasCosts{StateGas: params.AccountCreationSize * evm.Context.CostPerStateByte}); !ok {
 				return ErrOutOfGas
 			}
 		}
@@ -215,6 +226,9 @@ func opApprove(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	if fc == nil {
 		return nil, errNoFrameContext
 	}
+	if evm.readOnly && fc.Frames[fc.CurrentFrame].Mode != types.ModeVerify {
+		return nil, ErrWriteProtection
+	}
 	offset, length, scopeArg := scope.Stack.pop3()
 
 	if scope.Contract.Address() != fc.CurrentTarget() {
@@ -224,7 +238,7 @@ func opApprove(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	if overflow {
 		return nil, ErrExecutionReverted
 	}
-	if err := FrameApprove(evm.StateDB, fc, &scope.Contract.Gas, scopeVal); err != nil {
+	if err := evm.FrameApprove(&scope.Contract.Gas, scopeVal); err != nil {
 		return nil, err
 	}
 	ret := scope.Memory.GetCopy(offset.Uint64(), length.Uint64())

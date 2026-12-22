@@ -62,9 +62,10 @@ type Transaction struct {
 	time  time.Time // Time first seen locally (spam avoidance)
 
 	// caches
-	hash atomic.Pointer[common.Hash]
-	size atomic.Uint64
-	from atomic.Pointer[sigCache]
+	hash         atomic.Pointer[common.Hash] // Hash of the full payload, including frame proofs.
+	frameSigHash atomic.Pointer[[40]byte]
+	size         atomic.Uint64
+	from         atomic.Pointer[sigCache]
 }
 
 // NewTx creates a new transaction.
@@ -255,6 +256,9 @@ func validateDecoded(inner TxData) error {
 func (tx *Transaction) setDecoded(inner TxData, size uint64) {
 	tx.inner = inner
 	tx.time = time.Now()
+	tx.hash.Store(nil)
+	tx.frameSigHash.Store(nil)
+	tx.from.Store(nil)
 	if size > 0 {
 		tx.size.Store(size)
 	}
@@ -639,7 +643,12 @@ func (tx *Transaction) FrameSigHash40() [40]byte {
 	if !ok {
 		return [40]byte{}
 	}
-	return frametx.sigHash40(nil)
+	if hash := tx.frameSigHash.Load(); hash != nil {
+		return *hash
+	}
+	h := frametx.sigHash40(nil)
+	tx.frameSigHash.Store(&h)
+	return h
 }
 
 // SetCodeAuthorities returns a list of unique authorities from the
@@ -680,6 +689,16 @@ func (tx *Transaction) Time() time.Time {
 
 // Hash returns the transaction hash.
 func (tx *Transaction) Hash() common.Hash {
+	if tx.Type() == FrameTxType {
+		h := tx.FrameSigHash40()
+		return common.Hash(h[:common.HashLength])
+	}
+	return tx.PayloadHash()
+}
+
+// PayloadHash identifies the exact transaction payload for gossip. Unlike Hash
+// it commits to frame proofs; neither hash includes a pooled blob wrapper.
+func (tx *Transaction) PayloadHash() common.Hash {
 	if hash := tx.hash.Load(); hash != nil {
 		return *hash
 	}
@@ -687,11 +706,6 @@ func (tx *Transaction) Hash() common.Hash {
 	var h common.Hash
 	if tx.Type() == LegacyTxType {
 		h = rlpHash(tx.inner)
-	} else if frametx, ok := tx.inner.(*FrameTx); ok {
-		// The identifying hash of a frame transaction binds its canonical
-		// signature hash to the digests of its proofs (EIP-8141); the
-		// transaction trie still stores the typed encoding.
-		h = frametx.hash()
 	} else {
 		h = prefixedRlpHash(tx.Type(), tx.inner)
 	}
