@@ -2837,3 +2837,95 @@ func TestTransactionFetcherThrottleAfterDelivery(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 }
+
+// frameVariants returns two frame transactions that differ only in their proof,
+// so they share the transaction hash but not the payload hash.
+func frameVariants() [2]*types.Transaction {
+	var txs [2]*types.Transaction
+	for i := range txs {
+		proof := make([]byte, 65)
+		proof[0] = byte(i)
+		txs[i] = types.NewTx(&types.FrameTx{
+			ChainID: uint256.NewInt(1),
+			Frames: []types.Frame{{
+				Mode: types.ModeProof, Target: &params.Secp256k1VerifierAddress, Value: new(uint256.Int),
+				Data: append(types.Secp256k1Claim(common.Address{1}, common.Hash{}), proof...),
+			}},
+			Fees: types.Fees{MaxFee: new(uint256.Int), MaxPriorityFeePerGas: new(uint256.Int)},
+		})
+	}
+	return txs
+}
+
+// TestTransactionFetcherFrameVariants checks that requests, deliveries,
+// rejections and latencies of frame transactions are tracked by payload hash:
+// a variant with another proof neither satisfies a request nor is refused
+// along with the first.
+func TestTransactionFetcherFrameVariants(t *testing.T) {
+	var (
+		rec      = &resultRecorder{}
+		variants = frameVariants()
+		wanted   = variants[0].PayloadHash()
+		other    = variants[1].PayloadHash()
+		size     = uint32(variants[0].Size())
+		accepted []common.Hash
+		addErr   error
+	)
+	if variants[0].Hash() != variants[1].Hash() || wanted == other {
+		t.Fatal("variants must differ only in their payload hash")
+	}
+	testTransactionFetcherParallel(t, txFetcherTest{
+		init: func() *TxFetcher {
+			return NewTxFetcher(
+				nil,
+				func(common.Hash, byte) error { return nil },
+				func(txs []*types.Transaction) []error {
+					errs := make([]error, len(txs))
+					for i := range errs {
+						errs[i] = addErr
+					}
+					return errs
+				},
+				func(string, []common.Hash) error { return nil },
+				nil,
+				func(_ string, hashes []common.Hash) { accepted = append(accepted, hashes...) },
+				rec.record,
+				newTestBlobBuffer(),
+			)
+		},
+		steps: []interface{}{
+			doTxNotify{peer: "A", hashes: []common.Hash{wanted}, types: []byte{types.FrameTxType}, sizes: []uint32{size}},
+			doTxNotify{peer: "B", hashes: []common.Hash{wanted}, types: []byte{types.FrameTxType}, sizes: []uint32{size}},
+			doWait{time: txArriveTimeout, step: true},
+			isScheduled{
+				tracking: map[string][]announce{"A": {{wanted, types.FrameTxType, size}}, "B": {{wanted, types.FrameTxType, size}}},
+				fetching: map[string][]common.Hash{"A": {wanted}},
+			},
+			doWait{time: 100 * time.Millisecond, step: false},
+			// The other variant is underpriced and not what A was asked for,
+			// so the request moves on to B.
+			doFunc(func() { addErr = txpool.ErrUnderpriced }),
+			doTxEnqueue{peer: "A", txs: variants[1:], direct: true},
+			isScheduled{
+				tracking: map[string][]announce{"B": {{wanted, types.FrameTxType, size}}},
+				fetching: map[string][]common.Hash{"B": {wanted}},
+			},
+			isUnderpriced(1),
+			doWait{time: 100 * time.Millisecond, step: false},
+			doFunc(func() { addErr = nil }),
+			doTxEnqueue{peer: "B", txs: variants[:1], direct: true},
+			isScheduled{},
+			doFunc(func() {
+				if !slices.Equal(accepted, []common.Hash{wanted}) {
+					t.Errorf("reported %x as accepted, want payload hash %x", accepted, wanted)
+				}
+				if samples := rec.snapshot(); !slices.Equal(samples, []resultSample{{"B", 100 * time.Millisecond, false}}) {
+					t.Errorf("got latency samples %v, want one of peer B", samples)
+				}
+			}),
+			// Only the rejected variant is remembered as underpriced.
+			doTxNotify{peer: "C", hashes: []common.Hash{wanted}, types: []byte{types.FrameTxType}, sizes: []uint32{size}},
+			isWaiting(map[string][]announce{"C": {{wanted, types.FrameTxType, size}}}),
+		},
+	})
+}
