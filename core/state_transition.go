@@ -432,6 +432,22 @@ func ApplyMessage(evm *vm.EVM, msg *Message, gp *GasPool) (*ExecutionResult, err
 	return newStateTransition(evm, msg, gp).execute()
 }
 
+// ApplyFramePrefix simulates a self-paying validation prefix through end
+// (inclusive). The caller must have classified the prefix and verified all
+// protocol proofs. The full message remains visible to introspection, but no
+// body operation or settlement runs. Simulation escrows the entire fee budget
+// even below the current base fee. Discard the supplied state on every exit.
+func ApplyFramePrefix(evm *vm.EVM, msg *Message, end int) error {
+	if end < 0 || end >= len(msg.Frames) {
+		return fmt.Errorf("%w: invalid validation prefix end", ErrFrameTxInvalidExecution)
+	}
+	evm.SetTxContext(NewEVMTxContext(msg))
+	st := newStateTransition(evm, msg, NewGasPool(msg.GasLimit))
+	st.prefixLen = end + 1
+	_, err := st.execute()
+	return err
+}
+
 // stateTransition represents a state transition.
 //
 // == The State Transitioning Model
@@ -460,6 +476,7 @@ type stateTransition struct {
 	gasRemaining vm.GasBudget
 	state        vm.StateDB
 	evm          *vm.EVM
+	prefixLen    int // Nonzero only when simulating a frame validation prefix.
 
 	// frameMaxCost is the escrow a frame transaction's payer pays on
 	// payment approval, derived from its fee budget in preCheck.
@@ -885,7 +902,7 @@ func (st *stateTransition) executeFrameTx(rules params.Rules) (*ExecutionResult,
 	defer func() {
 		st.evm.Origin, st.evm.FrameContext = prevOrigin, prevContext
 	}()
-	if err := st.applyFrames(precompiles); err != nil {
+	if err := st.applyFrames(precompiles); err != nil || st.prefixLen != 0 {
 		return nil, err
 	}
 	return st.settleFrameGas(intrinsicGas, floorDataGas)
@@ -1465,7 +1482,8 @@ func (st *stateTransition) blobGasUsed() uint64 {
 }
 
 // checkFrameFeeBudget sets the escrow for APPROVE and the price reported by
-// GASPRICE.
+// GASPRICE. Prefix simulation doesn't know the including block's base fees,
+// so it reserves the entire budget.
 func (st *stateTransition) checkFrameFeeBudget() error {
 	msg := st.msg
 	maxFee := msg.FrameMaxFee
@@ -1484,7 +1502,13 @@ func (st *stateTransition) checkFrameFeeBudget() error {
 		baseFee = new(uint256.Int)
 	}
 	maxCost, gasPrice, ok := types.FrameTxFeeBudget(maxFee, msg.GasTipCap, msg.GasLimit, st.blobGasUsed(), baseFee, blobBaseFee)
-	if !ok {
+	switch {
+	case st.prefixLen != 0:
+		maxCost = maxFee
+		if !ok {
+			gasPrice = baseFee
+		}
+	case !ok:
 		// The error text matches ErrFeeCapTooLow, the failure EIP-8141
 		// fixtures classify an insufficient budget as.
 		return fmt.Errorf("%w: address %v, maxFee: %s, baseFee: %s, blobBaseFee: %v", ErrFeeCapTooLow,
@@ -1524,10 +1548,16 @@ func (st *stateTransition) applyFrames(precompiles []common.Address) error {
 	}
 	st.evm.TxContext.FrameContext = frameCtx
 
+	frames := msg.Frames
 	// Adjacent offsets delimit each frame's logs in the transaction's final
-	// log list.
-	logOffsets := make([]int, len(msg.Frames)+1)
-	logOffsets[0] = len(st.state.GetLogs(msg.TxHash))
+	// log list. A prefix contains only proofs and static verifications.
+	var logOffsets []int
+	if st.prefixLen != 0 {
+		frames = frames[:st.prefixLen]
+	} else {
+		logOffsets = make([]int, len(frames)+1)
+		logOffsets[0] = len(st.state.GetLogs(msg.TxHash))
+	}
 
 	var (
 		skipBatch     bool
@@ -1535,12 +1565,18 @@ func (st *stateTransition) applyFrames(precompiles []common.Address) error {
 		batchSnapshot int
 		batchCtx      vm.FrameContextSnapshot
 	)
-	for i := range msg.Frames {
-		frame := &msg.Frames[i]
+	for i := range frames {
+		frame := &frames[i]
 		frameCtx.CurrentFrame = i
 		hasBatchFlag := frame.Flags&types.AtomicBatchFlag != 0
 
-		logOffsets[i+1] = logOffsets[i] // Skipped frames and proofs emit no logs.
+		if st.prefixLen != 0 {
+			if frame.Mode != types.ModeProof && frame.Mode != types.ModeVerify {
+				return fmt.Errorf("%w: non-validation frame in prefix", ErrFrameTxInvalidExecution)
+			}
+		} else {
+			logOffsets[i+1] = logOffsets[i] // Skipped frames and proofs emit no logs.
+		}
 		if skipBatch {
 			// A frame of a failed batch never executes and uses no gas.
 			frameCtx.Receipts = append(frameCtx.Receipts, types.FrameReceipt{Status: frameStatusSkipped})
@@ -1592,7 +1628,9 @@ func (st *stateTransition) applyFrames(precompiles []common.Address) error {
 			st.state.ApplyPendingDelegations()
 		}
 		frameCtx.Receipts = append(frameCtx.Receipts, receipt)
-		logOffsets[i+1] = len(st.state.GetLogs(msg.TxHash))
+		if st.prefixLen == 0 {
+			logOffsets[i+1] = len(st.state.GetLogs(msg.TxHash))
+		}
 
 		if receipt.Status == frameStatusFailed && batchStart >= 0 {
 			// Unroll the batch: restore the state and the frame context,
@@ -1615,6 +1653,12 @@ func (st *stateTransition) applyFrames(precompiles []common.Address) error {
 
 	if frameCtx.Payer == nil {
 		return fmt.Errorf("%w: no frame approved gas payment", ErrFrameTxInvalidExecution)
+	}
+	if st.prefixLen != 0 {
+		if *frameCtx.Payer != msg.From {
+			return fmt.Errorf("%w: sender did not approve payment", ErrFrameTxInvalidExecution)
+		}
+		return nil
 	}
 
 	// Materialize the per-frame logs from the final log journal.
@@ -1857,14 +1901,15 @@ func (st *stateTransition) writeDefaultDelegation(target, delegate common.Addres
 	return nil
 }
 
-// verifyClaim evaluates a proof frame.
+// verifyClaim evaluates a proof frame. Prefix simulation has already
+// verified protocol claims, but must still check the budget.
 func (st *stateTransition) verifyClaim(frameCtx *vm.FrameContext, frame *types.Frame, precompiles []common.Address) bool {
 	verifier := frame.ResolvedTarget(frameCtx.Sender)
 	if protocol, ok := vm.LookupProtocolVerifier(st.evm.GetRules(), verifier); ok {
 		if frame.GasLimits.Execution < params.WarmAccountAccessAmsterdam+protocol.Gas {
 			return false
 		}
-		return protocol.Verify(frame.VerifierInput(frameCtx.SigHash))
+		return st.prefixLen != 0 || protocol.Verify(frame.VerifierInput(frameCtx.SigHash))
 	}
 	// Only precompiles and protocol verifiers start warm. Charge a contract
 	// verifier cold and discard all its effects, including warming.

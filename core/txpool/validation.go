@@ -84,14 +84,41 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 	if !rules.IsPrague && tx.Type() == types.SetCodeTxType {
 		return fmt.Errorf("%w: type %d rejected, pool not yet in Prague", core.ErrTxTypeNotSupported, tx.Type())
 	}
+	if !rules.IsBogota && tx.Type() == types.FrameTxType {
+		return fmt.Errorf("%w: type %d rejected, pool not yet in Bogota", core.ErrTxTypeNotSupported, tx.Type())
+	}
+	if tx.Type() == types.FrameTxType {
+		// Frame transactions may reference blobs, but the pool can't carry their
+		// sidecars and the miner doesn't count their blob gas. Admitting one would
+		// get it into a payload that fails validation.
+		if len(tx.BlobHashes()) > 0 {
+			return fmt.Errorf("%w: frame transaction with %d blob hashes", core.ErrTxTypeNotSupported, len(tx.BlobHashes()))
+		}
+		// Reject malformed frames before sender recovery or intrinsic gas calculation.
+		if err := tx.FrameTxValidateStatic(); err != nil {
+			return err
+		}
+		// The transaction's total reservation can exceed the block limit
+		// when its execution and state reservations each fit independently.
+		execution, state, err := types.FrameTxGasReservation(tx.Frames(), *tx.FrameSender())
+		if err != nil {
+			return err
+		}
+		if max(execution, state) > head.GasLimit {
+			return ErrGasLimit
+		}
+	}
 	// Check whether the init code size has been exceeded
 	if tx.To() == nil {
 		if err := vm.CheckMaxInitCodeSize(&rules, uint64(len(tx.Data()))); err != nil {
 			return err
 		}
 	}
-	if err := core.CheckGasLimitCap(tx.Gas(), rules); err != nil {
-		return err
+	if tx.Type() != types.FrameTxType {
+		// Both frame gas caps are covered by static validation above.
+		if err := core.CheckGasLimitCap(tx.Gas(), rules); err != nil {
+			return err
+		}
 	}
 	// Transactions can't be negative. This may never happen using RLP decoded
 	// transactions but may occur for transactions created using the RPC.
@@ -99,7 +126,7 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 		return ErrNegativeValue
 	}
 	// Ensure the transaction doesn't exceed the current block limit gas
-	if head.GasLimit < tx.Gas() {
+	if tx.Type() != types.FrameTxType && head.GasLimit < tx.Gas() {
 		return ErrGasLimit
 	}
 	// Sanity check for extremely large numbers (supported by RLP or RPC)
@@ -109,8 +136,10 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 	if tx.GasTipCap().BitLen() > 256 {
 		return core.ErrTipVeryHigh
 	}
-	// Ensure gasFeeCap is greater than or equal to gasTipCap
-	if tx.GasFeeCapIntCmp(tx.GasTipCap()) < 0 {
+	// Ensure gasFeeCap is greater than or equal to gasTipCap. A frame
+	// transaction caps its total fee instead: its tip may exceed the
+	// per-gas view of that budget.
+	if tx.Type() != types.FrameTxType && tx.GasFeeCapIntCmp(tx.GasTipCap()) < 0 {
 		return core.ErrTipAboveFeeCap
 	}
 	// Make sure the transaction is signed properly
@@ -129,8 +158,11 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 	}
 	// Ensure the transaction has more gas than the bare minimum needed to cover
 	// the transaction metadata.
-	if _, _, err := core.CheckIntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations(), from, tx.To(), value, tx.Gas(), rules, false); err != nil {
-		return err
+	// Frame validation already included the intrinsic cost and calldata floor.
+	if tx.Type() != types.FrameTxType {
+		if _, _, err := core.CheckIntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations(), from, tx.To(), value, tx.Gas(), rules, false); err != nil {
+			return err
+		}
 	}
 	// Ensure the gasprice is high enough to cover the requirement of the calling pool
 	if tx.GasTipCapIntCmp(opts.MinTip) < 0 {

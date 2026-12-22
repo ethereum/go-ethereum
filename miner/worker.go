@@ -518,8 +518,13 @@ func (miner *Miner) commitTransactions(ctx context.Context, env *environment, pl
 			break
 		}
 		// If we don't have enough space for the next transaction, skip the account.
-		if env.gasPool.Available(isAmsterdam) < ltx.Gas {
-			log.Trace("Not enough gas left for transaction", "hash", ltx.Hash, "have", env.gasPool, "needed", ltx.Gas)
+		// Frame transactions reserve execution and state dimensions independently.
+		fits := env.gasPool.Available(isAmsterdam) >= ltx.Gas
+		if ltx.StateGas > 0 && isAmsterdam {
+			fits = env.gasPool.CheckGasAmsterdam(ltx.Gas, ltx.StateGas) == nil
+		}
+		if !fits {
+			log.Trace("Not enough gas left for transaction", "hash", ltx.Hash, "have", env.gasPool, "needed", ltx.Gas, "stateNeeded", ltx.StateGas)
 			txs.Pop()
 			continue
 		}

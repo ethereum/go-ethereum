@@ -285,10 +285,39 @@ func (p *TxPool) Has(hash common.Hash) bool {
 	return false
 }
 
+// HasPayload reports whether any subpool holds a transaction matching the
+// given exact wire payload hash (differing from Has for EIP-8141 frame txs).
+func (p *TxPool) HasPayload(hash common.Hash) bool {
+	for _, subpool := range p.subpools {
+		if pl, ok := subpool.(PayloadLookup); ok {
+			if pl.HasPayload(hash) {
+				return true
+			}
+		} else if subpool.Has(hash) {
+			return true
+		}
+	}
+	return false
+}
+
 // Get returns a transaction if it is contained in the pool, or nil otherwise.
 func (p *TxPool) Get(hash common.Hash) *types.Transaction {
 	for _, subpool := range p.subpools {
 		if tx := subpool.Get(hash); tx != nil {
+			return tx
+		}
+	}
+	return nil
+}
+
+// GetPayload retrieves a transaction by its exact wire payload hash.
+func (p *TxPool) GetPayload(hash common.Hash) *types.Transaction {
+	for _, subpool := range p.subpools {
+		if pl, ok := subpool.(PayloadLookup); ok {
+			if tx := pl.GetPayload(hash); tx != nil {
+				return tx
+			}
+		} else if tx := subpool.Get(hash); tx != nil {
 			return tx
 		}
 	}
