@@ -716,6 +716,34 @@ func TestFrameReceiptUnmarshalJSON(t *testing.T) {
 	}
 }
 
+// TestFrameReceiptWithoutLogsJSON checks that a decoded frame transaction
+// receipt without any logs survives a JSON round trip.
+func TestFrameReceiptWithoutLogsJSON(t *testing.T) {
+	receipt := &Receipt{
+		Type:              FrameTxType,
+		CumulativeGasUsed: 21000,
+		Payer:             &common.Address{0x1},
+		FrameReceipts:     []FrameReceipt{{Status: ReceiptStatusSuccessful, GasUsed: 21000}},
+	}
+	encoded, err := receipt.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded, have Receipt
+	if err := decoded.UnmarshalBinary(encoded); err != nil {
+		t.Fatal(err)
+	}
+	if encoded, err = json.Marshal(&decoded); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(encoded, &have); err != nil {
+		t.Fatalf("%s: %v", encoded, err)
+	}
+	if !reflect.DeepEqual(have.FrameReceipts, decoded.FrameReceipts) {
+		t.Errorf("want %+v, have %+v", decoded.FrameReceipts, have.FrameReceipts)
+	}
+}
+
 // TestFrameTxUnmarshalRPCNames checks that a frame transaction decodes from
 // the JSON-RPC field names as well as the transaction's own.
 func TestFrameTxUnmarshalRPCNames(t *testing.T) {

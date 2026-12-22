@@ -155,6 +155,22 @@ func TestFrameTxStaticBounds(t *testing.T) {
 	}
 }
 
+// TestFrameMarshalJSONNilValue checks that a missing value encodes as zero in
+// JSON, as it does in RLP.
+func TestFrameMarshalJSONNilValue(t *testing.T) {
+	want, err := json.Marshal(Frame{Value: new(uint256.Int)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	have, err := json.Marshal(Frame{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(have, want) {
+		t.Errorf("want %s, have %s", want, have)
+	}
+}
+
 // TestFrameTxEffectiveGasPrice checks that the effective gas price of a frame
 // transaction and its derived receipt is the EIP-8141 GASPRICE, which deducts
 // the blob fees from the max_fee budget before spreading the tip over max_gas.
