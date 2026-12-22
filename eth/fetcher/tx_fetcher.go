@@ -22,6 +22,7 @@ import (
 	"math"
 	mrand "math/rand"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -81,6 +82,40 @@ const (
 	// re-fetching them soon after they are mined.
 	// Approx 1MB for 30 minutes of transactions at 18 tps
 	txOnChainCacheLimit = 32768
+
+	// frameRejectThrottle is the debt a peer incurs per transaction rejected
+	// only after executing its validation code (txpool.ErrValidationExecuted).
+	// Within the frame policy's 100k gas cap, a worst-case rejection (BLS12-381
+	// MSM precompile, cold DELEGATECALLs into large contracts) costs ~3.4-3.9ms
+	// of CPU. Debt decays with wall time, so ten times that bounds a peer to
+	// roughly 9% of one core.
+	frameRejectThrottle = 40 * time.Millisecond
+
+	// maxFrameThrottleChunk bounds the debt one Enqueue call pays by sleeping,
+	// after its delivery has been handed back to the fetcher loop. It stays
+	// below txFetchTimeout and well below p2p timeouts; the rest carries over.
+	maxFrameThrottleChunk = 2 * time.Second
+
+	// frameDebtCeiling is the outstanding debt above which a peer's frame
+	// transactions are withheld from the pool, leaving them undelivered for
+	// other announcers. It admits one full response of rejections, and bounds
+	// the validation work of oversized deliveries. Peers are never dropped.
+	frameDebtCeiling = 10 * time.Second
+
+	// maxFrameDebtors bounds the peers whose validation debt is remembered.
+	// Debt is keyed by node ID and outlives disconnects until fully decayed,
+	// so reconnecting does not discard it; least recently charged peers are
+	// forgotten first.
+	maxFrameDebtors = 4096
+
+	// frameNodeRejectThrottle is the debt the node as a whole incurs per
+	// executed rejection, whichever peer delivered it. The per-peer debt
+	// bounds each peer to a share of a core, but not their sum: with enough
+	// peers, every one below its own ceiling, the shares add up to several
+	// cores. The node-wide debt is charged, decays and is slept off like a
+	// peer's, and is held to the same ceiling, so all peers together are
+	// bounded to roughly one executed rejection per 5ms: under one core.
+	frameNodeRejectThrottle = frameRejectThrottle / 8
 )
 
 var (
@@ -222,6 +257,11 @@ type TxFetcher struct {
 	clock    mclock.Clock     // Monotonic clock or simulated clock for tests
 	realTime func() time.Time // Real system time or simulated time for tests
 	rand     *mrand.Rand      // Randomizer to use in tests instead of map range loops (soft-random)
+
+	sleep    func(time.Duration)                  // Delivery throttle, replaced in tests to avoid real sleeping
+	debtLock sync.Mutex                           // Protects debts and nodeDebt, used outside the fetcher loop
+	debts    lru.BasicLRU[string, mclock.AbsTime] // Per-peer deadline, kept across disconnects
+	nodeDebt mclock.AbsTime                       // Node-wide deadline
 }
 
 // NewTxFetcher creates a transaction fetcher to retrieve transaction
@@ -264,6 +304,8 @@ func NewTxFetcherForTests(
 		clock:           clock,
 		realTime:        realTime,
 		rand:            rand,
+		sleep:           time.Sleep,
+		debts:           lru.NewBasicLRU[string, mclock.AbsTime](maxFrameDebtors),
 	}
 }
 
@@ -357,6 +399,31 @@ type deliveryMetrics struct {
 	noCapacityMeter  *metrics.Meter
 }
 
+// addBatch ends each pool call at the next frame transaction. A failed
+// protocol proof must not buy the peer another batch of proof verifications.
+// Keep the single-call fast path for deliveries without frame transactions.
+func (f *TxFetcher) addBatch(peer string, poolTxs, blobTxs []*types.Transaction) []error {
+	var errs []error
+	for i, tx := range poolTxs {
+		if tx.Type() != types.FrameTxType {
+			continue
+		}
+		if errs == nil {
+			errs = make([]error, 0, len(poolTxs)+len(blobTxs))
+		}
+		errs = append(errs, f.addTxs(poolTxs[len(errs):i+1])...)
+		if errors.Is(errs[i], txpool.ErrInvalidFrameTx) {
+			return errs
+		}
+	}
+	if errs == nil {
+		errs = f.addTxs(poolTxs)
+	} else if len(errs) < len(poolTxs) {
+		errs = append(errs, f.addTxs(poolTxs[len(errs):])...)
+	}
+	return append(errs, f.buffer.AddTx(blobTxs, peer)...)
+}
+
 // Enqueue imports a batch of received transaction into the transaction pool
 // and the fetcher. This method may be called by both transaction broadcasts and
 // direct request replies. The differentiation is important so the fetcher can
@@ -393,6 +460,7 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 		added        = make([]common.Hash, 0, len(txs))
 		metas        = make([]txDeliveryMeta, 0, len(txs))
 		poolAccepted map[common.Hash]struct{} // Only kept for direct replies
+		withheld     int                      // Frame transactions not passed to the pool
 	)
 	if direct {
 		poolAccepted = make(map[common.Hash]struct{})
@@ -404,6 +472,20 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 			end = len(txs)
 		}
 		batch := txs[i:end]
+		// A peer deep in validation debt, or any peer while the node as a
+		// whole is, gets no further validation work, and its frame
+		// transactions stay undelivered, so others may supply them.
+		if f.chargeFrameDebt(peer, 0) > frameDebtCeiling {
+			kept := make([]*types.Transaction, 0, len(batch))
+			for _, tx := range batch {
+				if tx.Type() == types.FrameTxType {
+					withheld++
+				} else {
+					kept = append(kept, tx)
+				}
+			}
+			batch = kept
+		}
 		var (
 			poolTxs []*types.Transaction
 			blobTxs []*types.Transaction
@@ -419,10 +501,10 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 		} else {
 			poolTxs = batch
 		}
-		batch = append(poolTxs, blobTxs...)
-
-		// Add regular tx to pool, blob tx to buffer.
-		errs := append(f.addTxs(poolTxs), f.buffer.AddTx(blobTxs, peer)...)
+		// A bad frame payload stops admission even within this batch. Leave
+		// the unprocessed suffix available for retrieval from other peers.
+		errs := f.addBatch(peer, poolTxs, blobTxs)
+		batch = append(poolTxs, blobTxs...)[:len(errs)]
 
 		hashes := make([]common.Hash, len(batch))
 		for j := range batch {
@@ -431,20 +513,20 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 		var accepted []common.Hash
 		for j, err := range errs {
 			if err == nil {
-				accepted = append(accepted, batch[j].Hash())
+				accepted = append(accepted, hashes[j])
 				// An eth/72 blob tx has only entered the blob buffer here, the
 				// pool may still refuse it, so it doesn't count for latency.
 				if direct && j < len(poolTxs) {
 					poolAccepted[hashes[j]] = struct{}{}
 				}
 			}
-			if errors.Is(err, txpool.ErrKZGVerificationError) || errors.Is(err, txpool.ErrSidecarFormatError) {
-				// KZG verification failed, terminate transaction processing immediately.
-				// Since KZG verification is computationally expensive, this acts as a
-				// defensive measure against potential DoS attacks.
+			if errors.Is(err, txpool.ErrInvalidFrameTx) || errors.Is(err, txpool.ErrKZGVerificationError) || errors.Is(err, txpool.ErrSidecarFormatError) {
+				// Frame proof or KZG verification failed, terminate transaction processing
+				// immediately. Since such verification is computationally expensive, this
+				// acts as a defensive measure against potential DoS attacks.
 				violation = err
 			}
-			added = append(added, batch[j].Hash())
+			added = append(added, hashes[j])
 			size := uint32(batch[j].Size())
 			meta := txDeliveryMeta{
 				kind:            batch[j].Type(),
@@ -466,7 +548,7 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 				break
 			}
 		}
-		otherreject, nocapacity := f.handleAddErrors(hashes, errs, metrics)
+		otherreject, nocapacity, executed := f.handleAddErrors(hashes, errs, metrics)
 
 		// Notify the tracker which txs from this peer were accepted.
 		if f.onAccepted != nil && len(accepted) > 0 {
@@ -481,7 +563,13 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 			} else {
 				log.Debug("Peer delivering stale or invalid transactions", "rejected", otherreject)
 			}
-			time.Sleep(200 * time.Millisecond)
+			f.sleep(200 * time.Millisecond)
+		}
+		// Rejections after executing validation code are far costlier than
+		// other invalid transactions, so charge the peer proportionally.
+		if executed > 0 {
+			log.Debug("Peer delivering transactions failing validation", "rejected", executed)
+			f.chargeFrameDebt(peer, executed)
 		}
 		// If we encountered a protocol violation, disconnect this peer.
 		if violation != nil {
@@ -490,18 +578,54 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 	}
 	select {
 	case f.cleanup <- &txDelivery{origin: peer, hashes: added, metas: metas, direct: direct, accepted: poolAccepted, arrival: arrival, violation: violation}:
-		return nil
 	case <-f.quit:
 		return errTerminated
 	}
+	if withheld > 0 {
+		log.Debug("Withholding frame transactions from indebted peer", "peer", peer, "withheld", withheld)
+		txFrameWithheldMeter.Mark(int64(withheld))
+	}
+	// Pay validation debt only after the delivery is accounted for, so the stall
+	// never delays request bookkeeping. Mempool rules may legitimately differ
+	// between clients, so peers are throttled, not dropped, for failing them.
+	if delay := min(f.chargeFrameDebt(peer, 0), maxFrameThrottleChunk); delay > 0 {
+		f.sleep(delay)
+	}
+	return nil
 }
 
-func (f *TxFetcher) handleAddErrors(txs []common.Hash, errs []error, metrics deliveryMetrics) (otherreject, nocapacity int64) {
+// chargeFrameDebt extends both deadlines for executed rejections and returns
+// the longer remaining delay. Sleeping pays debt like any other elapsed time.
+func (f *TxFetcher) chargeFrameDebt(peer string, executed int64) time.Duration {
+	f.debtLock.Lock()
+	defer f.debtLock.Unlock()
+
+	now := f.clock.Now()
+	if _, oldest, ok := f.debts.GetOldest(); ok && oldest <= now {
+		f.debts.RemoveOldest()
+	}
+	deadline, ok := f.debts.Peek(peer)
+	if executed > 0 {
+		deadline = max(now, deadline).Add(time.Duration(executed) * frameRejectThrottle)
+		f.debts.Add(peer, deadline)
+		f.nodeDebt = max(now, f.nodeDebt).Add(time.Duration(executed) * frameNodeRejectThrottle)
+	} else if ok && deadline <= now {
+		f.debts.Remove(peer)
+	}
+	return max(now, deadline, f.nodeDebt).Sub(now)
+}
+
+// handleAddErrors tracks pool rejections. Rejections reached after executing
+// validation code are additionally counted in executed.
+func (f *TxFetcher) handleAddErrors(txs []common.Hash, errs []error, metrics deliveryMetrics) (otherreject, nocapacity, executed int64) {
 	var (
 		duplicate   int64
 		underpriced int64
 	)
 	for i, err := range errs {
+		if errors.Is(err, txpool.ErrValidationExecuted) {
+			executed++
+		}
 		// Track a few interesting failure types
 		switch {
 		case err == nil: // Noop, but need to handle to not count these
@@ -530,11 +654,12 @@ func (f *TxFetcher) handleAddErrors(txs []common.Hash, errs []error, metrics del
 	metrics.underpricedMeter.Mark(underpriced)
 	metrics.otherRejectMeter.Mark(otherreject)
 	metrics.noCapacityMeter.Mark(nocapacity)
-	return otherreject, nocapacity
+	return otherreject, nocapacity, executed
 }
 
 // Drop should be called when a peer disconnects. It cleans up all the internal
-// data structures of the given node.
+// data structures of the given node, except its validation debt, which must
+// survive a reconnect.
 func (f *TxFetcher) Drop(peer string) error {
 	select {
 	case f.drop <- &txDrop{peer: peer}:
@@ -896,6 +1021,12 @@ func (f *TxFetcher) loop() {
 					delete(f.fetching, hash)
 				}
 			}
+			// Even if a request timed out, a provably invalid payload is a
+			// protocol violation.
+			if delivery.violation != nil {
+				log.Warn("Disconnect peer for protocol violation", "peer", delivery.origin, "error", delivery.violation)
+				f.dropPeer(delivery.origin)
+			}
 			// In case of a direct delivery, also reschedule anything missing
 			// from the original query
 			if delivery.direct {
@@ -968,11 +1099,6 @@ func (f *TxFetcher) loop() {
 				}
 				// Something was delivered, try to reschedule requests
 				f.scheduleFetches(timeoutTimer, timeoutTrigger, nil) // Partial delivery may enable others to deliver too
-			}
-			// If we encountered a protocol violation, disconnect the peer
-			if delivery.violation != nil {
-				log.Warn("Disconnect peer for protocol violation", "peer", delivery.origin, "error", delivery.violation)
-				f.dropPeer(delivery.origin)
 			}
 
 		case drop := <-f.drop:
