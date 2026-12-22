@@ -1306,7 +1306,7 @@ func TestReactivationCrash(t *testing.T) {
 		t.Error("Index entries of the purged state histories survived the crash")
 	}
 	// The history repair at startup must accept the persisted state id.
-	states, _, err := repairHistory(disk, false, rawdb.ReadPersistentStateID(disk), false)
+	states, _, err := repairHistory(disk, rawdb.ReadPersistentStateID(disk), Defaults, tester.db.trie)
 	if err != nil {
 		t.Fatalf("Database can't be opened after the crash: %v", err)
 	}

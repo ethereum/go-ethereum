@@ -27,7 +27,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
-	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/rlp"
@@ -171,7 +170,7 @@ func (db *Database) loadLayers() layer {
 		err  error
 	)
 	blob := rawdb.ReadAccountTrieNode(db.diskdb, nil)
-	root, err = db.hasher(blob)
+	root, err = db.trie.hashRoot(blob)
 	if err != nil {
 		log.Crit("Failed to compute node hash", "err", err)
 	}
@@ -183,7 +182,7 @@ func (db *Database) loadLayers() layer {
 	// journal is not matched(or missing) with the persistent state, discard
 	// it. Display log for discarding journal, but try to avoid showing
 	// useless information when the db is created from scratch.
-	if !(root == types.EmptyRootHash && errors.Is(err, errMissJournal)) {
+	if !(root == db.trie.emptyRoot && errors.Is(err, errMissJournal)) {
 		log.Info("Failed to load journal, discard it", "err", err)
 	}
 	// Return single layer with persistent state.
@@ -401,7 +400,7 @@ func (db *Database) Journal(root common.Hash) error {
 	}
 	// Secondly write out the state root in disk, ensure all layers
 	// on top are continuous with disk.
-	diskRoot, err := db.hasher(rawdb.ReadAccountTrieNode(db.diskdb, nil))
+	diskRoot, err := db.trie.hashRoot(rawdb.ReadAccountTrieNode(db.diskdb, nil))
 	if err != nil {
 		return err
 	}

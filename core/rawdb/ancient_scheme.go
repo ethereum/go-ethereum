@@ -17,8 +17,11 @@
 package rawdb
 
 import (
+	"fmt"
+	"io/fs"
 	"path/filepath"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethdb"
 )
 
@@ -122,16 +125,20 @@ var trienodeFreezerTableConfigs = map[string]freezerTableConfig{
 
 // The list of identifiers of ancient stores.
 var (
-	ChainFreezerName          = "chain"    // the folder name of chain segment ancient store.
-	MerkleStateFreezerName    = "state"    // the folder name of state history ancient store.
-	MerkleTrienodeFreezerName = "trienode" // the folder name of trienode history ancient store.
+	ChainFreezerName          = "chain"        // the folder name of chain segment ancient store.
+	MerkleStateFreezerName    = "state"        // the folder name of MPT state history ancient store.
+	PBTStateFreezerName       = "state_pbt"    // the folder name of PBT state history ancient store.
+	MerkleTrienodeFreezerName = "trienode"     // the folder name of MPT trienode history ancient store.
+	PBTTrienodeFreezerName    = "trienode_pbt" // the folder name of PBT trienode history ancient store.
 )
 
 // freezers the collections of all builtin freezers.
 var freezers = []string{
 	ChainFreezerName,
 	MerkleStateFreezerName,
+	PBTStateFreezerName,
 	MerkleTrienodeFreezerName,
+	PBTTrienodeFreezerName,
 }
 
 // NewStateFreezer initializes the ancient store for state history.
@@ -141,11 +148,12 @@ var freezers = []string{
 //   - if non-empty directory is given, initializes the regular file-based
 //     state freezer.
 func NewStateFreezer(ancientDir string, readOnly bool) (ethdb.ResettableAncientStore, error) {
-	if ancientDir == "" {
-		return NewMemoryFreezer(readOnly, stateFreezerTableConfigs), nil
-	}
-	name := filepath.Join(ancientDir, MerkleStateFreezerName)
-	return newResettableFreezer(name, "eth/db/state", readOnly, stateHistoryTableSize, stateFreezerTableConfigs)
+	return newHistoryFreezer(ancientDir, MerkleStateFreezerName, readOnly)
+}
+
+// NewPBTStateFreezer opens the state history of a partitioned binary trie.
+func NewPBTStateFreezer(ancientDir string, readOnly bool) (ethdb.ResettableAncientStore, error) {
+	return newHistoryFreezer(ancientDir, PBTStateFreezerName, readOnly)
 }
 
 // NewTrienodeFreezer initializes the ancient store for trienode history.
@@ -155,9 +163,33 @@ func NewStateFreezer(ancientDir string, readOnly bool) (ethdb.ResettableAncientS
 //   - if non-empty directory is given, initializes the regular file-based
 //     trienode freezer.
 func NewTrienodeFreezer(ancientDir string, readOnly bool) (ethdb.ResettableAncientStore, error) {
-	if ancientDir == "" {
-		return NewMemoryFreezer(readOnly, trienodeFreezerTableConfigs), nil
+	return newHistoryFreezer(ancientDir, MerkleTrienodeFreezerName, readOnly)
+}
+
+func newHistoryFreezer(ancientDir, name string, readOnly bool) (ethdb.ResettableAncientStore, error) {
+	var (
+		tables    map[string]freezerTableConfig
+		namespace string
+	)
+	switch name {
+	case MerkleStateFreezerName:
+		tables, namespace = stateFreezerTableConfigs, "eth/db/state/mpt/"
+	case PBTStateFreezerName:
+		tables, namespace = stateFreezerTableConfigs, "eth/db/state/pbt/"
+	case MerkleTrienodeFreezerName:
+		tables, namespace = trienodeFreezerTableConfigs, "eth/db/trienode/mpt/"
+	case PBTTrienodeFreezerName:
+		tables, namespace = trienodeFreezerTableConfigs, "eth/db/trienode/pbt/"
+	default:
+		return nil, fmt.Errorf("unknown history freezer %q", name)
 	}
-	name := filepath.Join(ancientDir, MerkleTrienodeFreezerName)
-	return newResettableFreezer(name, "eth/db/trienode", readOnly, stateHistoryTableSize, trienodeFreezerTableConfigs)
+	if ancientDir == "" {
+		return NewMemoryFreezer(readOnly, tables), nil
+	}
+	// Avoid creating a lock file for a missing freezer during inspection.
+	dir := filepath.Join(ancientDir, name)
+	if readOnly && !common.FileExist(dir) {
+		return nil, fs.ErrNotExist
+	}
+	return newResettableFreezer(dir, namespace, readOnly, stateHistoryTableSize, tables)
 }

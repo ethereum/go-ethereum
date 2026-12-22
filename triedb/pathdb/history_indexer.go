@@ -367,9 +367,9 @@ type indexIniter struct {
 	wg sync.WaitGroup
 }
 
-func newIndexIniter(disk ethdb.Database, freezer ethdb.AncientStore, typ historyType, lastID uint64, noWait bool) *indexIniter {
+func newIndexIniter(disk ethdb.Database, chainReader ethdb.Reader, freezer ethdb.AncientStore, typ historyType, lastID uint64, noWait bool) *indexIniter {
 	initer := &indexIniter{
-		state:     newIniterState(disk, noWait),
+		state:     newIniterState(chainReader, noWait),
 		disk:      disk,
 		freezer:   freezer,
 		interrupt: make(chan *interruptSignal),
@@ -773,12 +773,12 @@ func checkVersion(disk ethdb.KeyValueStore, typ historyType) {
 	log.Info("Cleaned up obsolete history index", "type", typ, "version", version, "want", fmt.Sprintf("%d", ver))
 }
 
-// newHistoryIndexer constructs the history indexer and launches the background
-// initer to complete the indexing of any remaining state histories.
-func newHistoryIndexer(disk ethdb.Database, freezer ethdb.AncientStore, lastHistoryID uint64, typ historyType, noWait bool) *historyIndexer {
+// newHistoryIndexer indexes histories in disk's namespace and tracks chain
+// sync progress through the unprefixed chainReader.
+func newHistoryIndexer(disk ethdb.Database, chainReader ethdb.Reader, freezer ethdb.AncientStore, lastHistoryID uint64, typ historyType, noWait bool) *historyIndexer {
 	checkVersion(disk, typ)
 	return &historyIndexer{
-		initer:  newIndexIniter(disk, freezer, typ, lastHistoryID, noWait),
+		initer:  newIndexIniter(disk, chainReader, freezer, typ, lastHistoryID, noWait),
 		pruner:  newIndexPruner(disk, typ),
 		typ:     typ,
 		disk:    disk,

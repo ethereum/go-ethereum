@@ -40,7 +40,7 @@ func (db *Database) VerifyState(root common.Hash) error {
 	got, err := internal.GenerateTrieRoot(nil, "", acctIt, common.Hash{}, stackTrieHasher, func(_ ethdb.KeyValueWriter, accountHash, codeHash common.Hash, stat *internal.GenerateStats) (common.Hash, error) {
 		// Migrate the code first, commit the contract code into the tmp db.
 		if codeHash != types.EmptyCodeHash {
-			code := rawdb.ReadCode(db.diskdb, codeHash)
+			code := rawdb.ReadCode(db.chaindb, codeHash)
 			if len(code) == 0 {
 				return common.Hash{}, errors.New("failed to read contract code")
 			}
