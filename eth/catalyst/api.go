@@ -147,6 +147,7 @@ type ConsensusAPI struct {
 
 	forkchoiceLock sync.Mutex // Lock for the forkChoiceUpdated method
 	newPayloadLock sync.Mutex // Lock for the NewPayload method
+	custodyLock    sync.Mutex // Orders custody updates to the fetcher and cache.
 }
 
 // NewConsensusAPI creates a new consensus api for the given backend.
@@ -223,10 +224,20 @@ func (api *ConsensusAPI) ForkchoiceUpdatedV3(ctx context.Context, update engine.
 // ForkchoiceUpdatedV4 is equivalent to V3 with the addition of slot number
 // in the payload attributes. It supports only PayloadAttributesV4.
 func (api *ConsensusAPI) ForkchoiceUpdatedV4(ctx context.Context, update engine.ForkchoiceStateV1, params *engine.PayloadAttributes, custodyColumns *types.CustodyBitmap) (engine.ForkChoiceResponse, error) {
-	if custodyColumns != nil {
-		api.eth.BlobFetcher().UpdateCustody(*custodyColumns)
-	}
+	api.updateBlobCustody(custodyColumns)
 	return api.forkchoiceUpdated(ctx, update, params, api.verifyAttributesV4, engine.PayloadV4, false)
+}
+
+// updateBlobCustody applies the FCU custody set. Nil leaves the last set in place.
+func (api *ConsensusAPI) updateBlobCustody(custodyColumns *types.CustodyBitmap) {
+	if custodyColumns == nil {
+		return
+	}
+	api.custodyLock.Lock()
+	defer api.custodyLock.Unlock()
+
+	api.eth.BlobFetcher().UpdateCustody(*custodyColumns)
+	api.eth.BlobCache().SetCustody(*custodyColumns)
 }
 
 // verifyAttributesV2 checks the payload attributes given to forkchoiceUpdatedV2.

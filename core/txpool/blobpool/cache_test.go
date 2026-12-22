@@ -346,7 +346,12 @@ func (s *blobReadStore) addCells(t *testing.T, pool *BlobPool, indices []uint64)
 func TestCacheGetCellsPartialCustody(t *testing.T) {
 	store := new(blobReadStore)
 	pool := &BlobPool{lookup: newLookup(), store: store}
-	cache := &Cache{blobpool: pool, entries: make(map[common.Hash]*cachedBlob), needCell: true}
+	cache := &Cache{
+		blobpool: pool,
+		entries:  make(map[common.Hash]*cachedBlob),
+		needCell: true,
+		custody:  types.CustodyBitmapAll,
+	}
 	defer cache.cancelUpdate()
 
 	hash := common.Hash(testBlobVHashes[1])

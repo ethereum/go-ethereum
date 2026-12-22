@@ -75,9 +75,9 @@ type Cache struct {
 	mu      sync.Mutex
 	entries map[common.Hash]*cachedBlob
 
-	// needCell is owned by the loop goroutine; it is only read and written
-	// there, so it needs no synchronization.
+	// The loop goroutine owns the cache mode and prewarm mask.
 	needCell bool
+	custody  types.CustodyBitmap
 
 	// channels into loop
 	quit        chan struct{}
@@ -85,6 +85,7 @@ type Cache struct {
 	topkTimer   mclock.Timer
 	hasBlobsCh  chan map[common.Hash]struct{} // versioned hashes to pin
 	cellModeCh  chan bool                     // signals the loop to switch cell mode on/off
+	custodyCh   chan types.CustodyBitmap
 
 	step func() // test hook fired after each loop iteration
 
@@ -104,12 +105,14 @@ func newCache(p *BlobPool, clock mclock.Clock, step func()) *Cache {
 	c := &Cache{
 		entries:     make(map[common.Hash]*cachedBlob),
 		blobpool:    p,
+		custody:     types.CustodyBitmapAll, // Until the CL supplies a custody mask.
 		hasBlobsCh:  make(chan map[common.Hash]struct{}, 1),
 		clock:       clock,
 		step:        step,
 		quit:        make(chan struct{}),
 		topkRequest: make(chan struct{}, 1),
 		cellModeCh:  make(chan bool, 1),
+		custodyCh:   make(chan types.CustodyBitmap, 1),
 	}
 
 	c.wg.Add(1)
@@ -278,20 +281,31 @@ func (c *Cache) SetCellMode(on bool) {
 	}
 }
 
+// SetCustody updates the columns prewarmed by the cache in cell mode.
+func (c *Cache) SetCustody(mask types.CustodyBitmap) {
+	select {
+	case c.custodyCh <- mask:
+	case <-c.quit:
+	}
+}
+
 func (c *Cache) loop() {
 	defer c.wg.Done()
+
+	// want holds the versioned hashes selected by topK or pinned by HasBlobs.
+	var want map[common.Hash]struct{}
 
 	c.triggerTopK()
 	for {
 		select {
-		case want := <-c.hasBlobsCh:
+		case want = <-c.hasBlobsCh:
 			// HasBlobs request was received.
 			// Update the cache once with the requested blobs, then reschedule topK.
 			c.update(want)
 			c.triggerTopKAfter(hasBlobsTimeout)
 
 		case <-c.topkRequest:
-			want := c.selectTopTxs()
+			want = c.selectTopTxs()
 			c.update(want)
 			c.triggerTopKAfter(topKTimeout)
 
@@ -301,6 +315,14 @@ func (c *Cache) loop() {
 			if c.needCell != on {
 				c.needCell = on
 				c.triggerTopK()
+			}
+
+		case mask := <-c.custodyCh:
+			if c.custody != mask {
+				c.custody = mask
+				if c.needCell {
+					c.update(want)
+				}
 			}
 
 		case <-c.quit:
@@ -330,7 +352,11 @@ func (c *Cache) cancelUpdate() {
 // are no longer wanted and loads the missing ones from the blobpool in the
 // background.
 func (c *Cache) update(wantSet map[common.Hash]struct{}) {
-	cellMode := c.needCell
+	// Snapshot the loop's settings for the background load.
+	var (
+		cellMode = c.needCell
+		custody  = c.custody
+	)
 
 	// Cancel the current updates.
 	c.cancelUpdate()
@@ -352,7 +378,7 @@ func (c *Cache) update(wantSet map[common.Hash]struct{}) {
 		defer c.inflight.Done()
 
 		if cellMode {
-			c.loadCells(ctx, wantSet)
+			c.loadCells(ctx, wantSet, custody)
 			return
 		}
 		for vh := range wantSet {
@@ -372,8 +398,8 @@ func (c *Cache) update(wantSet map[common.Hash]struct{}) {
 	}()
 }
 
-// loadCells refreshes sparse entries as new columns become available.
-func (c *Cache) loadCells(ctx context.Context, want map[common.Hash]struct{}) {
+// loadCells refreshes sparse entries for the current custody set.
+func (c *Cache) loadCells(ctx context.Context, want map[common.Hash]struct{}, custody types.CustodyBitmap) {
 	batch := make(cellBatch, len(want))
 	for hash := range want {
 		batch[hash] = nil
@@ -384,7 +410,10 @@ func (c *Cache) loadCells(ctx context.Context, want map[common.Hash]struct{}) {
 		if ctx.Err() != nil {
 			return
 		}
-		c.blobpool.fillCells(ctx, batch, hash, types.CustodyBitmapAll)
+		if cells := batch[hash]; cells != nil && cells.custody.Difference(custody) != (types.CustodyBitmap{}) {
+			batch[hash] = cells.copy(custody)
+		}
+		c.blobpool.fillCells(ctx, batch, hash, custody)
 
 		cells := batch[hash]
 		if cells == nil {

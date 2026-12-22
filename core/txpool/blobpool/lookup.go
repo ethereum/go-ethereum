@@ -81,9 +81,11 @@ func (l *lookup) blobSource(vhash common.Hash) (common.Hash, bool) {
 	return common.Hash{}, false
 }
 
-// cellSources selects transactions covering the requested columns. Prefer a
-// single copy if possible, otherwise include only copies adding new columns.
-// The second result reports whether the hash is known, even for an empty mask.
+// cellSources selects transactions supplying the available columns in mask.
+// It prefers a single transaction covering the entire mask. Otherwise, each
+// selected transaction adds at least one column, and some columns may remain
+// unavailable. The boolean reports whether the blob hash is known, even when
+// the source list is empty.
 func (l *lookup) cellSources(hash common.Hash, mask types.CustodyBitmap) ([]common.Hash, bool) {
 	txs := l.blobIndex[hash]
 	if mask == (types.CustodyBitmap{}) {
