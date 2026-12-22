@@ -125,46 +125,41 @@ func TestFrameContextCallAllocs(t *testing.T) {
 	}
 }
 
-func TestFrameSelfdestruct(t *testing.T) {
-	caller, parent, child := common.Address{1}, common.Address{2}, common.Address{3}
-	for _, table := range []bool{false, true} {
-		sdb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
-		evm := amsterdam8037EVM(sdb)
-		evm.forceTableLoop = table
-		evm.FrameContext = &FrameContext{Frames: []types.Frame{{Mode: types.ModeSender}}}
-		sdb.SetCode(child, []byte{byte(SELFDESTRUCT)}, tracing.CodeChangeUnspecified)
-		// No beneficiary on the stack and no gas to pay even the static charge.
-		for _, gas := range []uint64{0, 5000} {
-			ret, left, err := evm.Call(caller, child, nil, NewFrameGasBudget(gas, 0), new(uint256.Int))
-			if err != ErrExecutionReverted || len(ret) != 0 || left.ExecutionGas != gas {
-				t.Fatalf("table=%t, gas=%d: got %x, %v, %v", table, gas, ret, left, err)
+// TestSendall checks that SELFDESTRUCT follows EIP-4758 in ordinary and frame
+// transactions alike: it sends the balance and halts, and never deletes the
+// account, not even one created in the same transaction.
+func TestSendall(t *testing.T) {
+	caller, contract, beneficiary := common.Address{1}, common.Address{2}, common.Address{3}
+	code := append(append([]byte{byte(PUSH20)}, beneficiary[:]...), byte(SELFDESTRUCT), byte(INVALID))
+	gas := NewFrameGasBudget(50_000, params.AccountCreationSize*params.CostPerStateByte)
+	for _, frame := range []bool{false, true} {
+		for _, table := range []bool{false, true} {
+			sdb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+			cfg := amsterdam8037Config()
+			cfg.BogotaTime = new(uint64)
+			evm := NewEVM(amsterdam8037EVM(sdb).Context, sdb, cfg, Config{})
+			evm.forceTableLoop = table
+			if frame {
+				evm.FrameContext = &FrameContext{Frames: []types.Frame{{Mode: types.ModeSender}}}
 			}
-		}
+			sdb.CreateAccount(contract)
+			sdb.CreateContract(contract)
+			sdb.SetCode(contract, code, tracing.CodeChangeUnspecified)
+			sdb.SetBalance(contract, uint256.NewInt(7), tracing.BalanceChangeUnspecified)
 
-		// The child reverts (CALL pushes zero) and refunds its entire
-		// allowance, so the caller spends exactly as much as for a STOP.
-		code := []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH20)}
-		code = append(code, child[:]...)
-		code = append(code, byte(PUSH2), 0x10, 0, byte(CALL), byte(PUSH0), byte(MSTORE), byte(PUSH1), 32, byte(PUSH0), byte(RETURN))
-		sdb.SetCode(parent, code, tracing.CodeChangeUnspecified)
-		sdb.AddAddressToAccessList(child)
-		var wantLeft uint64
-		for i, op := range []OpCode{STOP, SELFDESTRUCT} {
-			sdb.SetCode(child, []byte{byte(op)}, tracing.CodeChangeUnspecified)
-			ret, left, err := evm.Call(caller, parent, nil, NewFrameGasBudget(50_000, 0), new(uint256.Int))
-			if err != nil || len(ret) != 32 || new(uint256.Int).SetBytes(ret).Uint64() != uint64(1-i) {
-				t.Fatalf("table=%t nested %v: got %x, %v", table, op, ret, err)
+			if _, left, err := evm.StaticCall(caller, contract, nil, gas); err == nil || left.ExecutionGas != 0 || sdb.GetBalance(contract).Uint64() != 7 {
+				t.Fatalf("frame=%t table=%t: static call returned %v with %d gas left, want a halt", frame, table, err, left.ExecutionGas)
 			}
-			if i == 0 {
-				wantLeft = left.ExecutionGas
-			} else if left.ExecutionGas != wantLeft {
-				t.Fatalf("nested SELFDESTRUCT left %d gas, STOP left %d", left.ExecutionGas, wantLeft)
+			if _, _, err := evm.Call(caller, contract, nil, gas, new(uint256.Int)); err != nil {
+				t.Fatalf("frame=%t table=%t: %v", frame, table, err)
 			}
-		}
-		// Reusing the EVM outside a frame transaction restores ordinary stack checks.
-		evm.FrameContext = nil
-		if _, _, err := evm.Call(caller, child, nil, NewGasBudget(5000, 0), new(uint256.Int)); err == ErrExecutionReverted || err == nil {
-			t.Fatalf("ordinary SELFDESTRUCT with empty stack: %v", err)
+			sdb.Finalise(evm.chainRules)
+			if from, to := sdb.GetBalance(contract), sdb.GetBalance(beneficiary); !from.IsZero() || to.Uint64() != 7 {
+				t.Errorf("frame=%t table=%t: balances %v and %v, want 0 and 7", frame, table, from, to)
+			}
+			if !bytes.Equal(sdb.GetCode(contract), code) {
+				t.Errorf("frame=%t table=%t: the account was deleted", frame, table)
+			}
 		}
 	}
 }

@@ -31,13 +31,13 @@ const (
 	MaxTxGas      uint64 = 1 << 24   // Maximum transaction gas limit after eip-7825 (16,777,216).
 	MaxTxTotalGas uint64 = 1<<32 - 1 // Maximum total transaction gas limit after eip-8037 (4,294,967,295).
 
-	FrameTxIntrinsicGas    uint64 = 9000 // Base intrinsic cost of an EIP-8141 frame transaction (EIP-2780 TX_BASE_COST less one ECDSA recovery).
-	FrameTxPerFrameGas     uint64 = 475  // Fixed cost per frame in an EIP-8141 frame transaction.
-	FrameTxFloorGasPerByte uint64 = 64   // Calldata floor cost per encoded frame byte of an EIP-8141 frame transaction (FLOOR_GAS_PER_BYTE).
-	FrameTxMaxFrames              = 64   // Maximum number of frames in an EIP-8141 frame transaction.
-	FrameTxExpiryDataLen          = 8    // Required calldata length of an expiry verifier frame (EIP-8141).
-	FrameTxClaimFieldMin          = 32   // Minimum length of the key and of the msg in a PROOF frame's claim (EIP-8141).
-	FrameTxClaimFieldMax          = 64   // Maximum length of the key and of the msg in a PROOF frame's claim (EIP-8141).
+	FrameTxIntrinsicGas    uint64 = 12000 // Base intrinsic cost of an EIP-8141 frame transaction (EIP-2780 TX_BASE_COST).
+	FrameTxPerFrameGas     uint64 = 475   // Fixed cost per frame in an EIP-8141 frame transaction.
+	FrameTxFloorGasPerByte uint64 = 64    // Calldata floor cost per encoded frame byte of an EIP-8141 frame transaction (FLOOR_GAS_PER_BYTE).
+	FrameTxMaxFrames              = 64    // Maximum number of frames in an EIP-8141 frame transaction.
+	FrameTxExpiryDataLen          = 8     // Required calldata length of an expiry verifier frame (EIP-8141).
+	FrameTxClaimFieldMin          = 32    // Minimum length of the key and of the msg in a PROOF frame's claim (EIP-8141).
+	FrameTxClaimFieldMax          = 64    // Maximum length of the key and of the msg in a PROOF frame's claim (EIP-8141).
 
 	ProofFloorGasPerByte uint64 = 48 // Floor cost per proof byte for a protocol verifier.
 

@@ -108,9 +108,6 @@ type EVM struct {
 	// table holds the opcode specific handlers
 	table *JumpTable
 
-	// frameTable overrides SELFDESTRUCT for all calls of a frame transaction.
-	frameTable *JumpTable
-
 	// pureTable holds the handlers of the pure context of a PROOF frame's
 	// verifier (EIP-8141), derived from table on first use.
 	pureTable *JumpTable

@@ -136,10 +136,11 @@ func (tx *FrameTx) ValidateStatic() error {
 				return fmt.Errorf("%w: %v", ErrFrameTxInvalidFormat, err)
 			}
 		}
-		// The two budgets together must fit the encoding limit.
-		remaining := gomath.MaxUint64 - totalFrameGas
+		// The frame budgets alone must fit the total gas cap of EIP-8037, which
+		// also keeps the sums below from overflowing.
+		remaining := params.MaxTxTotalGas - totalFrameGas
 		if frame.GasLimits.Execution > remaining || frame.GasLimits.State > remaining-frame.GasLimits.Execution {
-			return fmt.Errorf("%w: total frame gas too high", ErrFrameTxInvalidFormat)
+			return fmt.Errorf("%w: transaction gas limit too high (cap: %d)", ErrFrameTxInvalidFormat, params.MaxTxTotalGas)
 		}
 		totalFrameGas += frame.GasLimits.Execution + frame.GasLimits.State
 

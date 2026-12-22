@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"math"
 	"math/big"
 	"os"
 	"runtime"
@@ -146,6 +147,11 @@ func TestFrameTxStaticBounds(t *testing.T) {
 	f.GasLimits.State++
 	if err := tx.ValidateStatic(); err == nil {
 		t.Fatal("total gas cap did not include the binding floor")
+	}
+	// Adding the intrinsic gas to this budget overflows 64 bits.
+	f.GasLimits = Limits{Execution: math.MaxUint64}
+	if err := tx.ValidateStatic(); err == nil || !strings.Contains(err.Error(), "transaction gas limit too high") {
+		t.Fatalf("overflowing gas limit: %v", err)
 	}
 }
 

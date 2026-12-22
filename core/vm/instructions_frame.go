@@ -110,13 +110,6 @@ func (fc *FrameContext) ProvesKey(verifier common.Address, key []byte) bool {
 	return false
 }
 
-// SELFDESTRUCT in a frame transaction reverts before any stack access or gas
-// charge, even in a static or pure context.
-var frameSelfdestruct = operation{
-	execute:  func(*uint64, *EVM, *ScopeContext) ([]byte, error) { return nil, ErrExecutionReverted },
-	maxStack: maxStack(0, 0),
-}
-
 // FrameContextSnapshot captures approvals, the journal length and the receipt count.
 type FrameContextSnapshot struct {
 	approved bool

@@ -974,6 +974,32 @@ func opSelfdestruct6780(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, erro
 	return nil, errStopToken
 }
 
+// opSendall implements EIP-4758 SENDALL, which replaces SELFDESTRUCT: it moves
+// the whole balance to the beneficiary and halts, but never deletes the account.
+func opSendall(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+	if evm.readOnly {
+		return nil, ErrWriteProtection
+	}
+	var (
+		this        = scope.Contract.Address()
+		balance     = evm.StateDB.GetBalance(this)
+		top         = scope.Stack.pop1()
+		beneficiary = common.Address(top.Bytes20())
+	)
+	if this != beneficiary {
+		evm.StateDB.SubBalance(this, balance, tracing.BalanceDecreaseSelfdestruct)
+		evm.StateDB.AddBalance(beneficiary, balance, tracing.BalanceIncreaseSelfdestruct)
+		if !balance.IsZero() {
+			evm.StateDB.AddLog(types.EthTransferLog(this, beneficiary, balance))
+		}
+	}
+	if tracer := evm.Config.Tracer; tracer != nil {
+		tracer.EmitEnter(evm.depth, byte(SELFDESTRUCT), this, beneficiary, []byte{}, tracing.Gas{}, balance.ToBig())
+		tracer.EmitExit(evm.depth, []byte{}, tracing.Gas{}, tracing.Gas{}, tracing.FrameGasUsage{}, nil, false)
+	}
+	return nil, errStopToken
+}
+
 // DecodeSingle decodes the immediate operand of a backward-compatible DUPN or SWAPN instruction (EIP-8024)
 // into its stack depth. Immediates in the forbidden range [91, 127] have no depth.
 // https://eips.ethereum.org/EIPS/eip-8024

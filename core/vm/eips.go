@@ -38,6 +38,7 @@ var activators = map[int]func(*JumpTable){
 	1884: enable1884,
 	1344: enable1344,
 	1153: enable1153,
+	4758: enable4758,
 	7702: enable7702,
 	7939: enable7939,
 	8024: enable8024,
@@ -410,6 +411,18 @@ func enable8037And8038(jt *JumpTable) {
 
 	// SELFDESTRUCT
 	jt[SELFDESTRUCT].dynamicGas = gasSelfdestruct8037And8038
+}
+
+// enable4758 applies EIP-4758: SENDALL replaces SELFDESTRUCT, keeping its
+// EIP-8037/8038 pricing.
+func enable4758(jt *JumpTable) {
+	jt[SELFDESTRUCT] = &operation{
+		execute:     opSendall,
+		constantGas: params.SelfdestructGasEIP150,
+		dynamicGas:  gasSelfdestruct8037And8038,
+		minStack:    minStack(1, 0),
+		maxStack:    maxStack(1, 0),
+	}
 }
 
 // checkSelfDelegate returns the current account's stored code if it may
