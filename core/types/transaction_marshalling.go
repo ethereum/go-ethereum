@@ -24,6 +24,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/uint256"
 )
 
@@ -180,9 +181,15 @@ func (tx *Transaction) MarshalJSON() ([]byte, error) {
 		enc.Nonce = (*hexutil.Uint64)(&itx.Nonce)
 		sender := itx.Sender
 		enc.Sender = &sender
-		enc.NonceKeys = make([]hexutil.U256, len(itx.NonceKeys))
-		for i, key := range itx.NonceKeys {
-			enc.NonceKeys[i] = hexutil.U256(*key)
+		if len(itx.NonceKeys) > 0 {
+			var keys []uint256.Int
+			if err := rlp.DecodeBytes(itx.NonceKeys, &keys); err != nil {
+				return nil, err
+			}
+			enc.NonceKeys = make([]hexutil.U256, len(keys))
+			for i, key := range keys {
+				enc.NonceKeys[i] = hexutil.U256(key)
+			}
 		}
 		enc.Frames = itx.Frames
 		enc.MaxFee = (*hexutil.Big)(itx.Fees.MaxFee.ToBig())
@@ -551,9 +558,14 @@ func (tx *Transaction) UnmarshalJSON(input []byte) error {
 			return errors.New("missing required field 'frames' in transaction")
 		}
 		itx.Frames = dec.Frames
-		itx.NonceKeys = make([]*uint256.Int, len(dec.NonceKeys))
-		for i := range dec.NonceKeys {
-			itx.NonceKeys[i] = (*uint256.Int)(&dec.NonceKeys[i])
+		if len(dec.NonceKeys) > 0 {
+			keys := make([]uint256.Int, len(dec.NonceKeys))
+			for i, key := range dec.NonceKeys {
+				keys[i] = uint256.Int(key)
+			}
+			if itx.NonceKeys, err = rlp.EncodeToBytes(keys); err != nil {
+				return err
+			}
 		}
 		if dec.MaxFee == nil {
 			return errors.New("missing required field 'maxFee' for txdata")

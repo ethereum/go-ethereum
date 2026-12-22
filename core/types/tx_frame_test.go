@@ -44,39 +44,94 @@ func testFrameTx(nonceKeys FrameNonceKeys) *FrameTx {
 }
 
 // TestFrameTxNonceKeysDecode checks that a frame transaction with nonce keys is
-// rejected while decoding, before the list is decoded: a 10 MiB payload that
-// is nothing but nonce keys must not allocate in proportion to it.
+// rejected by static validation and not while decoding: a body carrying it must
+// decode, and encode to the same bytes, for a syncing node to find the block
+// invalid.
 func TestFrameTxNonceKeysDecode(t *testing.T) {
-	// 33 bytes per key, 320k keys: a payload past 10 MiB.
-	keys := make(FrameNonceKeys, 320_000)
-	for i := range keys {
-		keys[i] = new(uint256.Int).Lsh(uint256.NewInt(1), 255)
+	for name, keys := range map[string]any{
+		"zero key":     []uint64{0},
+		"two keys":     []uint64{1, 2},
+		"overwide key": []*big.Int{new(big.Int).Lsh(big.NewInt(1), 256)},
+	} {
+		enc, err := rlp.EncodeToBytes(keys)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx := NewTx(testFrameTx(enc))
+		body, err := rlp.EncodeToBytes(&Body{Transactions: []*Transaction{tx}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var dec Body
+		if err := rlp.DecodeBytes(body, &dec); err != nil {
+			t.Fatalf("%s: body doesn't decode: %v", name, err)
+		}
+		if have, err := rlp.EncodeToBytes(&dec); err != nil || !bytes.Equal(have, body) {
+			t.Fatalf("%s: body encodes to %x (err %v), want %x", name, have, err, body)
+		}
+		err = dec.Transactions[0].FrameTxValidateStatic()
+		if !errors.Is(err, ErrFrameTxInvalidFormat) || !strings.Contains(err.Error(), "nonce keys must be empty") {
+			t.Fatalf("%s: static validation returned %v", name, err)
+		}
+	}
+	// The empty list is valid, and a value that is not a list doesn't decode.
+	payload, _ := NewTx(testFrameTx(nil)).MarshalBinary()
+	tx := new(Transaction)
+	if err := tx.UnmarshalBinary(payload); err != nil {
+		t.Fatalf("empty nonce keys: %v", err)
+	}
+	if err := tx.FrameTxValidateStatic(); err != nil {
+		t.Fatalf("empty nonce keys: %v", err)
+	}
+	if err := rlp.DecodeBytes([]byte{0x01}, new(FrameNonceKeys)); err == nil {
+		t.Fatal("non-list nonce keys decoded")
+	}
+}
+
+// TestFrameTxNonceKeysAlloc checks that decoding a payload of nothing but nonce
+// keys costs no more than a copy of it, however many keys it holds.
+func TestFrameTxNonceKeysAlloc(t *testing.T) {
+	keys, err := rlp.EncodeToBytes([]any{rlp.RawValue(bytes.Repeat([]byte{0x01}, 10<<20))}) // 1 byte per key
+	if err != nil {
+		t.Fatal(err)
 	}
 	payload, err := NewTx(testFrameTx(keys)).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(payload) < 10<<20 {
-		t.Fatalf("payload is %d bytes, want over 10 MiB", len(payload))
-	}
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	err = new(Transaction).UnmarshalBinary(payload)
 	runtime.ReadMemStats(&after)
-	if !errors.Is(err, ErrFrameTxInvalidFormat) || !strings.Contains(err.Error(), errNonceKeysNotEmpty.Error()) {
-		t.Fatalf("error %v, want %v: %v", err, ErrFrameTxInvalidFormat, errNonceKeysNotEmpty)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 64<<10 {
-		t.Fatalf("decoding allocated %d bytes, want well under the %d byte payload", allocated, len(payload))
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > uint64(len(payload))+64<<10 {
+		t.Fatalf("decoding allocated %d bytes for a %d byte payload", allocated, len(payload))
 	}
-	// The empty list still decodes.
-	payload, _ = NewTx(testFrameTx(nil)).MarshalBinary()
-	if err := new(Transaction).UnmarshalBinary(payload); err != nil {
-		t.Fatalf("empty nonce keys: %v", err)
+}
+
+// TestFrameTxNonceKeysJSON checks that nonce keys survive the JSON encoding of a
+// transaction, which holds them as numbers.
+func TestFrameTxNonceKeysJSON(t *testing.T) {
+	keys, err := rlp.EncodeToBytes([]uint64{0, 1, 0x1234})
+	if err != nil {
+		t.Fatal(err)
 	}
-	// A list that is not a list is a format error of its own.
-	if err := rlp.DecodeBytes([]byte{0x01}, new(FrameNonceKeys)); err == nil {
-		t.Fatal("non-list nonce keys decoded")
+	tx := NewTx(testFrameTx(keys))
+	enc, err := tx.MarshalJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `"nonceKeys":["0x0","0x1","0x1234"]`; !strings.Contains(string(enc), want) {
+		t.Fatalf("%s doesn't contain %s", enc, want)
+	}
+	var dec Transaction
+	if err := dec.UnmarshalJSON(enc); err != nil {
+		t.Fatal(err)
+	}
+	if dec.Hash() != tx.Hash() {
+		t.Fatalf("transaction hash %x after a JSON round trip, want %x", dec.Hash(), tx.Hash())
 	}
 }
 

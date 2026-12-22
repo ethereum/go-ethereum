@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	gomath "math"
 	"math/big"
 	"slices"
@@ -49,26 +50,43 @@ type FrameTx struct {
 	BlobVersionedHashes []common.Hash
 }
 
-// FrameNonceKeys is the reserved nonce key list of a frame transaction.
-type FrameNonceKeys []*uint256.Int
+// FrameNonceKeys is the RLP encoding of the reserved nonce key list of a frame
+// transaction, or nil if the list is empty.
+//
+// A list with keys is rejected by ValidateStatic, not while decoding: a synced
+// block whose body doesn't decode is never found invalid, the peer serving it is
+// dropped instead. Keeping the keys encoded bounds their memory by their size on
+// the wire.
+type FrameNonceKeys []byte
 
-// DecodeRLP rejects a non-empty list before decoding any keys to avoid
-// an unbounded allocation.
-func (keys *FrameNonceKeys) DecodeRLP(s *rlp.Stream) error {
-	if _, err := s.List(); err != nil {
-		return err
+// EncodeRLP implements rlp.Encoder.
+func (keys FrameNonceKeys) EncodeRLP(w io.Writer) error {
+	if len(keys) == 0 {
+		keys = rlp.EmptyList
 	}
-	if _, _, err := s.Kind(); err != rlp.EOL {
-		if err != nil {
-			return err
-		}
-		return errNonceKeysNotEmpty
-	}
-	*keys = nil
-	return s.ListEnd()
+	_, err := w.Write(keys)
+	return err
 }
 
-var errNonceKeysNotEmpty = errors.New("nonce keys must be empty")
+// DecodeRLP implements rlp.Decoder.
+func (keys *FrameNonceKeys) DecodeRLP(s *rlp.Stream) error {
+	kind, size, err := s.Kind()
+	if err != nil {
+		return err
+	}
+	if kind != rlp.List {
+		return rlp.ErrExpectedList
+	}
+	if size == 0 {
+		*keys = nil
+		if _, err := s.List(); err != nil {
+			return err
+		}
+		return s.ListEnd()
+	}
+	*keys, err = s.Raw()
+	return err
+}
 
 // FrameTxValidateStatic runs the EIP-8141 static-constraint checks if tx is
 // a frame transaction, and reports nil for every other transaction type.
@@ -98,7 +116,7 @@ func (tx *FrameTx) ValidateStatic() error {
 		}
 	}
 	if len(tx.NonceKeys) != 0 {
-		return fmt.Errorf("%w: %v", ErrFrameTxInvalidFormat, errNonceKeysNotEmpty)
+		return fmt.Errorf("%w: nonce keys must be empty", ErrFrameTxInvalidFormat)
 	}
 	if len(tx.Frames) == 0 || len(tx.Frames) > params.FrameTxMaxFrames {
 		return fmt.Errorf("%w: frame count must be greater than 0 and at most %d", ErrFrameTxInvalidFormat, params.FrameTxMaxFrames)
@@ -274,12 +292,7 @@ func (tx *FrameTx) copy() TxData {
 		frame.Value = copyFrameInt(frame.Value)
 		cpy.Frames[i] = frame
 	}
-	cpy.NonceKeys = make(FrameNonceKeys, len(tx.NonceKeys))
-	for i, key := range tx.NonceKeys {
-		if key != nil {
-			cpy.NonceKeys[i] = key.Clone()
-		}
-	}
+	cpy.NonceKeys = common.CopyBytes(tx.NonceKeys)
 	cpy.BlobVersionedHashes = append([]common.Hash{}, tx.BlobVersionedHashes...)
 	return &cpy
 }

@@ -540,11 +540,12 @@ func (tx *stTransaction) toMessage(ps stPostState, baseFee *big.Int, signer type
 				Data:      frame.Data,
 			}
 		}
-		ftx.NonceKeys = make([]*uint256.Int, len(tx.NonceKeys))
-		for i, key := range tx.NonceKeys {
-			if ftx.NonceKeys[i], overflow = stUint256(key); overflow {
-				return nil, fmt.Errorf("nonce key %d: fee field exceeds 256 bits", i)
+		if len(tx.NonceKeys) > 0 {
+			keys, err := rlp.EncodeToBytes(tx.NonceKeys)
+			if err != nil {
+				return nil, fmt.Errorf("invalid nonce keys: %v", err)
 			}
+			ftx.NonceKeys = keys
 		}
 		return core.TransactionToMessage(types.NewTx(ftx), signer, baseFee)
 	}
