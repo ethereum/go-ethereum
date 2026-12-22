@@ -93,7 +93,7 @@ type TransactionsByPriceAndNonce struct {
 	baseFee *uint256.Int                                 // Current base fee
 }
 
-// newTransactionsByPriceAndNonce creates a transaction set that can retrieve
+// NewTransactionsByPriceAndNonce creates a transaction set that can retrieve
 // price sorted transactions in a nonce-honouring way.
 //
 // Note, the input map is reowned so the caller should not interact any more with

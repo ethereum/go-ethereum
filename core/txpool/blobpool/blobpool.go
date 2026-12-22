@@ -1375,23 +1375,35 @@ func (p *BlobPool) vhashesByTx() map[common.Hash][]common.Hash {
 	return out
 }
 
-// getByVhash reads and decodes the blob transaction which has the given
-// versioned hash. Returns nil if unavailable.
+// getByVhash retrieves a transaction that can supply the full blob.
 func (p *BlobPool) getByVhash(vhash common.Hash) *BlobTxForPool {
 	p.lock.RLock()
-	txID, exists := p.lookup.storeidOfBlob(vhash)
+	hash, exists := p.lookup.blobSource(vhash)
 	p.lock.RUnlock()
 	if !exists {
 		return nil
 	}
-	data, err := p.store.Get(txID)
-	if err != nil {
-		log.Error("Tracked blob transaction missing from store", "id", txID, "err", err)
+	// The transaction could have been removed and re-added with less custody.
+	tx := p.readBlobTx(hash)
+	if tx == nil {
+		return nil
+	}
+	if tx.CellSidecar.Custody.OneCount() < kzg4844.DataPerBlob {
+		return nil
+	}
+	return tx
+}
+
+// readBlobTx resolves the transaction hash at read time, since the store
+// can reuse slots after a transaction leaves the pool.
+func (p *BlobPool) readBlobTx(hash common.Hash) *BlobTxForPool {
+	data := p.getRLP(hash)
+	if len(data) == 0 {
 		return nil
 	}
 	var ptx BlobTxForPool
 	if err := rlp.DecodeBytes(data, &ptx); err != nil {
-		log.Error("Blobs corrupted for tracked transaction", "id", txID, "err", err)
+		log.Error("Blobs corrupted for tracked transaction", "hash", hash, "err", err)
 		return nil
 	}
 	return &ptx
@@ -1945,28 +1957,13 @@ func (p *BlobPool) getBlobs(vhashes []common.Hash, version byte) (_ []*kzg4844.B
 			continue
 		}
 
-		// Retrieve the corresponding blob tx with the vhash.
-		p.lock.RLock()
-		txID, exists := p.lookup.storeidOfBlob(vhash)
-		p.lock.RUnlock()
-		if !exists {
-			continue
-		}
-		data, err := p.store.Get(txID)
-		if err != nil {
-			log.Error("Tracked blob transaction missing from store", "id", txID, "err", err)
-			continue
-		}
-
-		// Decode the blob transaction
-		var ptx BlobTxForPool
-		if err := rlp.DecodeBytes(data, &ptx); err != nil {
-			log.Error("Blobs corrupted for traced transaction", "id", txID, "err", err)
+		ptx := p.getByVhash(vhash)
+		if ptx == nil {
 			continue
 		}
 		sidecar, err := ptx.sidecar()
 		if err != nil {
-			log.Error("Failed to recover sidecar in blobpool", "id", txID, "err", err)
+			log.Error("Failed to recover sidecar in blobpool", "hash", ptx.Tx.Hash(), "err", err)
 			continue
 		}
 		// Traverse the blobs in the transaction
@@ -1990,7 +1987,7 @@ func (p *BlobPool) getBlobs(vhashes []common.Hash, version byte) (_ []*kzg4844.B
 			case types.BlobSidecarVersion1:
 				cellProofs, err := sidecar.CellProofsAt(i)
 				if err != nil {
-					log.Error("Failed to get cell proofs", "id", txID, "err", err)
+					log.Error("Failed to get cell proofs", "hash", ptx.Tx.Hash(), "err", err)
 					continue
 				}
 				pf = cellProofs
@@ -2014,90 +2011,6 @@ func (p *BlobPool) GetBlobHashes(txHash common.Hash) []common.Hash {
 		return nil
 	}
 	return vhashes
-}
-
-// GetBlobCells returns cells for the given versioned blob hashes. Nil entries
-// mean that the cell was not available.
-func (p *BlobPool) GetBlobCells(vhashes []common.Hash, mask types.CustodyBitmap) ([][]*kzg4844.Cell, [][]*kzg4844.Proof, error) {
-	var (
-		cells  = make([][]*kzg4844.Cell, len(vhashes))
-		proofs = make([][]*kzg4844.Proof, len(vhashes))
-		vindex = make(map[common.Hash][]int) // Indices of versioned hashes in the request
-		filled = make(map[common.Hash]struct{})
-	)
-	for i, h := range vhashes {
-		vindex[h] = append(vindex[h], i)
-	}
-	requestedIndices := mask.Indices()
-
-	for _, vhash := range vhashes {
-		if _, ok := filled[vhash]; ok {
-			continue
-		}
-		p.lock.RLock()
-		txID, exists := p.lookup.storeidOfBlob(vhash)
-		p.lock.RUnlock()
-		if !exists {
-			continue
-		}
-		data, err := p.store.Get(txID)
-		if err != nil {
-			continue
-		}
-		var ptx BlobTxForPool
-		if err := rlp.DecodeBytes(data, &ptx); err != nil {
-			continue
-		}
-		tx := ptx.Tx
-		cellsPerBlob := ptx.CellSidecar.Custody.OneCount()
-		storedIndices := ptx.CellSidecar.Custody.Indices()
-
-		for blobIdx, hash := range tx.BlobHashes() {
-			indices, ok := vindex[hash]
-			if !ok {
-				continue
-			}
-			filled[hash] = struct{}{}
-
-			blobCells := make([]*kzg4844.Cell, len(requestedIndices))
-			blobProofs := make([]*kzg4844.Proof, len(requestedIndices))
-
-			for i, cellIdx := range requestedIndices {
-				pos := -1
-				for k, storedIdx := range storedIndices {
-					if storedIdx == cellIdx {
-						pos = k
-						break
-					}
-				}
-				if pos >= 0 {
-					cell := ptx.CellSidecar.Cells[blobIdx*cellsPerBlob+pos]
-					blobCells[i] = &cell
-					proofIdx := blobIdx*kzg4844.CellProofsPerBlob + int(cellIdx)
-					if proofIdx < len(ptx.CellSidecar.Proofs) {
-						proof := ptx.CellSidecar.Proofs[proofIdx]
-						blobProofs[i] = &proof
-					}
-				}
-			}
-			for _, idx := range indices {
-				cells[idx] = blobCells
-				proofs[idx] = blobProofs
-			}
-		}
-	}
-	return cells, proofs, nil
-}
-
-// availableBlobs returns whether the blobs are available in the subpool.
-func (p *BlobPool) availableBlobs(vhashes []common.Hash) []bool {
-	available := make([]bool, len(vhashes))
-	p.lock.RLock()
-	for i, vhash := range vhashes {
-		_, available[i] = p.lookup.storeidOfBlob(vhash)
-	}
-	p.lock.RUnlock()
-	return available
 }
 
 // Add inserts a set of blob transactions into the pool if they pass validation (both
@@ -2764,16 +2677,9 @@ func (p *BlobPool) Clear() {
 	// manually iterating and deleting every entry is super sub-optimal
 	// However, Clear is not currently used in production so
 	// performance is not critical at the moment.
-	for hash := range p.lookup.txIndex {
-		id, _ := p.lookup.storeidOfTx(hash)
-		if err := p.store.Delete(id); err != nil {
+	for _, meta := range p.lookup.txIndex {
+		if err := p.store.Delete(meta.id); err != nil {
 			log.Warn("failed to delete blob tx from backing store", "err", err)
-		}
-	}
-	for hash := range p.lookup.blobIndex {
-		id, _ := p.lookup.storeidOfBlob(hash)
-		if err := p.store.Delete(id); err != nil {
-			log.Warn("failed to delete blob from backing store", "err", err)
 		}
 	}
 
