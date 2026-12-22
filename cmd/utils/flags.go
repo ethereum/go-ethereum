@@ -26,6 +26,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	godebug "runtime/debug"
@@ -2452,7 +2453,7 @@ func MakeChainDatabase(ctx *cli.Context, stack *node.Node, readonly bool) ethdb.
 	)
 	switch {
 	case ctx.IsSet(RemoteDBFlag.Name):
-		log.Info("Using remote db", "url", ctx.String(RemoteDBFlag.Name), "headers", len(ctx.StringSlice(HttpHeaderFlag.Name)))
+		log.Info("Using remote db", "url", redactURL(ctx.String(RemoteDBFlag.Name)), "headers", len(ctx.StringSlice(HttpHeaderFlag.Name)))
 		client, err := DialRPCWithHeaders(ctx.String(RemoteDBFlag.Name), ctx.StringSlice(HttpHeaderFlag.Name))
 		if err != nil {
 			break
@@ -2495,6 +2496,15 @@ func IsNetworkPreset(ctx *cli.Context) bool {
 		}
 	}
 	return false
+}
+
+// redactURL replaces the password in a URL, if any, so that it can be logged.
+func redactURL(rawurl string) string {
+	u, err := url.Parse(rawurl)
+	if err != nil {
+		return rawurl
+	}
+	return u.Redacted()
 }
 
 func DialRPCWithHeaders(endpoint string, headers []string) (*rpc.Client, error) {
