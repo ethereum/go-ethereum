@@ -22,6 +22,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core/speculative"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/metrics"
@@ -43,6 +44,11 @@ type keptSet struct {
 	header   *types.Header  // the build's header, guessed ahead of the payload's
 	coinbase common.Address // the build's fee recipient
 	results  map[common.Hash]keptResult
+
+	// The build's state database and its cached reader of the parent state,
+	// for the builds applying the set (openState); nil if it kept none.
+	db     state.Database
+	reader state.Reader
 }
 
 // keptResult is an execution of a transaction, and the header values it read.
@@ -60,6 +66,15 @@ type keptStats struct {
 
 func newKeptSet(header *types.Header, coinbase common.Address) *keptSet {
 	return &keptSet{header: types.CopyHeader(header), coinbase: coinbase, results: make(map[common.Hash]keptResult)}
+}
+
+// openState opens the state of parent, the set's parent, reading through the
+// set's cache, or returns nil if there is none. The caller checks usable first.
+func (k *keptSet) openState(parent *types.Header) (*state.StateDB, error) {
+	if k == nil || k.reader == nil {
+		return nil, nil
+	}
+	return state.NewWithReader(parent.Root, k.db, k.reader)
 }
 
 // add keeps the execution of the transaction with the given hash.

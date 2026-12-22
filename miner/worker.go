@@ -148,6 +148,7 @@ type generateParams struct {
 	targetGasLimit *uint64           // The target gas limit requested by the CL (amsterdam field).
 	noTxs          bool              // Flag whether an empty block without any transaction is expected
 	keep           bool              // Keep the executions of the included transactions for the builds on the same parent
+	pending        bool              // The pending block, whose state RPC calls read
 
 	forceOverrides    bool // Flag whether we should overwrite extraData and transactions
 	overrideExtraData []byte
@@ -358,20 +359,37 @@ func (miner *Miner) prepareWork(ctx context.Context, genParams *generateParams, 
 		}
 		header.SlotNumber = genParams.slotNum
 	}
+	// A witness build executes every transaction: the witness holds what they
+	// read.
+	var kept *keptSet
+	if k := miner.kept.Load(); k != nil && !genParams.keep && !witness && k.usable(miner.chainConfig, header, genParams.coinbase) {
+		kept = k
+	}
+	// A build applying kept executions reads the parent state through the
+	// build ahead's cache, except the pending block and testing payloads: RPC
+	// calls on the pending state, and the transactions a testing payload is
+	// given, would fill it.
+	cache := kept
+	if genParams.pending || genParams.forceOverrides {
+		cache = nil
+	}
 	// Could potentially happen if starting to mine in an odd state.
 	// Note genParams.coinbase can be different with header.Coinbase
 	// since clique algorithm can modify the coinbase field in header.
-	env, err := miner.makeEnv(parent, header, genParams.coinbase, witness, genParams.keep)
+	env, err := miner.makeEnv(parent, header, genParams.coinbase, witness, genParams.keep, cache)
 	if err != nil {
 		log.Error("Failed to create sealing context", "err", err)
 		return nil, err
 	}
-	// A witness build executes every transaction: the witness holds what they
-	// read.
+	env.kept = kept
 	if genParams.keep {
 		env.keep = newKeptSet(header, genParams.coinbase)
-	} else if kept := miner.kept.Load(); kept != nil && !witness && kept.usable(miner.chainConfig, header, genParams.coinbase) {
-		env.kept = kept
+		// A flattened snapshot diff layer can share storage maps with its
+		// parent, and a reader kept until later flattenings could see their
+		// changes: keep no cache with snapshots.
+		if env.parallel != nil && miner.chain.Snapshots() == nil {
+			env.keep.db, env.keep.reader = env.state.Database(), env.parallel.reader
+		}
 	}
 	// Run pre-execution system calls
 	env.bal.Merge(core.PreExecution(ctx, header.ParentBeaconRoot, parent, miner.chainConfig, env.evm, header.Number, header.Time))
@@ -380,11 +398,17 @@ func (miner *Miner) prepareWork(ctx context.Context, genParams *generateParams, 
 
 // makeEnv creates a new environment for the sealing block. A build that keeps
 // its executions fills in parallel, with prebuildWorkers at least.
-func (miner *Miner) makeEnv(parent *types.Header, header *types.Header, coinbase common.Address, witness bool, keep bool) (*environment, error) {
+func (miner *Miner) makeEnv(parent *types.Header, header *types.Header, coinbase common.Address, witness bool, keep bool, cache *keptSet) (*environment, error) {
 	// Retrieve the parent state to execute on top.
-	state, err := miner.chain.StateAtForkBoundary(parent, header)
+	state, err := cache.openState(parent)
 	if err != nil {
 		return nil, err
+	}
+	cached := state != nil
+	if !cached {
+		if state, err = miner.chain.StateAtForkBoundary(parent, header); err != nil {
+			return nil, err
+		}
 	}
 	// One worker adds only the checks to a sequential fill. Witness builds
 	// collect what the block state reads, and receipts before Byzantium hold
@@ -395,7 +419,7 @@ func (miner *Miner) makeEnv(parent *types.Header, header *types.Header, coinbase
 	}
 	var fill *parallelFill
 	if workers >= 2 && !witness && miner.chainConfig.IsByzantium(header.Number) {
-		if state, fill, err = newParallelFill(state, parent, workers); err != nil {
+		if state, fill, err = newParallelFill(state, parent, workers, cached); err != nil {
 			return nil, err
 		}
 	}

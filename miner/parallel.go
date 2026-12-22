@@ -54,12 +54,16 @@ type parallelFill struct {
 
 // newParallelFill prepares a build on sdb, the parent state, to fill its block
 // with the given number of workers. It returns the state the build fills,
-// which reads the parent state through the cache the workers read it through.
-// A build that can't be filled in parallel gets sdb back, and no fill.
-func newParallelFill(sdb *state.StateDB, parent *types.Header, workers int) (*state.StateDB, *parallelFill, error) {
+// which reads the parent state through the cache the workers read it through:
+// sdb's own if cached. A build that can't be filled in parallel gets sdb back,
+// and no fill.
+func newParallelFill(sdb *state.StateDB, parent *types.Header, workers int, cached bool) (*state.StateDB, *parallelFill, error) {
 	// The partitioned tree's gas depends on accesses before the transaction.
 	if sdb.Database().Type().Is(state.TypePBT) {
 		return sdb, nil, nil
+	}
+	if cached {
+		return sdb, &parallelFill{workers: workers, parent: parent, reader: sdb.Reader()}, nil
 	}
 	reader, _ := state.NewBlockExecutionReader(sdb.Reader(), nil, 0) // no prefetch to stop
 	block, err := state.NewWithReader(parent.Root, sdb.Database(), reader)

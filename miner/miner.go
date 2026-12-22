@@ -216,6 +216,7 @@ func (miner *Miner) getPending() *newPayloadResult {
 			beaconRoot:  nil,
 			slotNum:     slotNum,
 			noTxs:       false,
+			pending:     true,
 		}, false) // we will never make a witness for a pending block
 	if ret.err != nil {
 		return nil

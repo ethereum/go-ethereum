@@ -398,9 +398,15 @@ func (w *parallelWorkload) genesis(gasLimit uint64) *core.Genesis {
 // newParallelTestMiner returns a miner on the workload's genesis, with its
 // transactions in the pool.
 func newParallelTestMiner(t *testing.T, w *parallelWorkload, gasLimit uint64) *Miner {
+	return newParallelTestMinerConfig(t, w, gasLimit, &core.BlockChainConfig{ArchiveMode: true})
+}
+
+// newParallelTestMinerConfig is newParallelTestMiner on a chain with the given
+// configuration.
+func newParallelTestMinerConfig(t *testing.T, w *parallelWorkload, gasLimit uint64, cfg *core.BlockChainConfig) *Miner {
 	engine := beacon.New(ethash.NewFaker())
 	gspec := w.genesis(gasLimit)
-	chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), gspec, engine, &core.BlockChainConfig{ArchiveMode: true})
+	chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), gspec, engine, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

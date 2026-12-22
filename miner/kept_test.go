@@ -31,6 +31,7 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/speculative"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/stateless"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/types/bal"
@@ -646,6 +647,118 @@ func accessIndices(list *bal.ConstructionBlockAccessList) map[uint32]bool {
 		}
 	}
 	return indices
+}
+
+// TestKeptStateCache checks which builds share the build ahead's cached reader
+// of the parent state, and that a node with snapshots keeps none.
+func TestKeptStateCache(t *testing.T) {
+	w := newParallelWorkload(forkConfig("osaka"), 1)
+	tx := w.add(0, &w.addrs[1], big.NewInt(1), params.TxGas, nil)
+	miner := newParallelTestMiner(t, w, 30_000_000)
+	head := miner.chain.CurrentBlock()
+	coinbase := common.Address{0xcb}
+	miner.lastPayload.Store(&nextPayload{gap: 12, feeRecipient: coinbase})
+	if built := miner.prebuild(head); built.err != nil {
+		t.Fatal(built.err)
+	}
+	kept := prebuilt(miner, head.Hash())
+	if kept == nil {
+		t.Fatal("no executions kept")
+	}
+	if _, ok := kept.results[tx.Hash()]; !ok {
+		t.Fatal("the transaction's execution wasn't kept")
+	}
+	if kept.reader == nil {
+		t.Fatal("the build ahead kept no cache")
+	}
+	stats := func() state.StateReaderStats { return kept.reader.(state.ReaderStater).GetStats().StateStats }
+	for _, tc := range []struct {
+		name     string
+		coinbase common.Address
+		witness  bool
+		keep     bool
+		cached   bool // applies the kept executions, reading through their cache
+	}{
+		{"payload", coinbase, false, false, true},
+		{"another fee recipient", common.Address{0xcc}, false, false, false},
+		{"witness", coinbase, true, false, false},
+		{"build ahead", coinbase, false, true, false},
+	} {
+		for _, workers := range []int{0, 4} {
+			miner.config.ParallelWorkers = workers
+			gp := miner.parallelTestParams(tc.coinbase)
+			gp.keep = tc.keep
+			env, err := miner.prepareWork(context.Background(), gp, tc.witness)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if applies := env.kept == kept; applies != tc.cached {
+				t.Errorf("%s, %d workers: build applies the kept executions: %v", tc.name, workers, applies)
+			}
+			// Measure this lookup alone, after the system calls.
+			before := stats()
+			env.state.GetBalance(w.addrs[0])
+			after := stats()
+			if hit := after.AccountCacheHit > before.AccountCacheHit; hit != tc.cached {
+				t.Errorf("%s, %d workers: the sender came from the build ahead's cache: %v", tc.name, workers, hit)
+			}
+			if after.AccountCacheMiss != before.AccountCacheMiss {
+				t.Errorf("%s, %d workers: reading the sender missed the build ahead's cache", tc.name, workers)
+			}
+			if tc.cached && workers > 0 && (env.parallel == nil || env.parallel.reader != kept.reader) {
+				t.Errorf("%s, %d workers: the workers don't read through the build ahead's cache", tc.name, workers)
+			}
+			env.discard()
+		}
+	}
+	// The pending block applies them too, but neither its build nor reads of
+	// its state go through their cache.
+	miner.config.ParallelWorkers = 0
+	miner.config.PendingFeeRecipient = coinbase
+	before, applied := stats(), keptAppliedMeter.Snapshot().Count()
+	block, _, pending := miner.Pending()
+	if block == nil || len(block.Transactions()) != 1 {
+		t.Fatal("pending block without the transaction")
+	}
+	if n := keptAppliedMeter.Snapshot().Count() - applied; n != 1 {
+		t.Errorf("the pending block applied %d kept executions, want 1", n)
+	}
+	pending.GetBalance(w.addrs[2]) // an account no build read
+	if err := pending.Error(); err != nil {
+		t.Fatal(err)
+	}
+	if after := stats(); after != before {
+		t.Errorf("the pending block read through the build ahead's cache: %+v, before %+v", after, before)
+	}
+	// Nor does a testing payload, whose transactions the build ahead didn't see.
+	gp := miner.parallelTestParams(coinbase)
+	args := &BuildPayloadArgs{Parent: head.Hash(), Timestamp: gp.timestamp, FeeRecipient: coinbase, Random: gp.random, Withdrawals: gp.withdrawals, BeaconRoot: gp.beaconRoot, SlotNum: gp.slotNum}
+	other := w.add(3, &w.addrs[2], big.NewInt(1), params.TxGas, nil)
+	before = stats()
+	if _, _, err := miner.BuildTestingPayload(args, []*types.Transaction{other}, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if after := stats(); after != before {
+		t.Errorf("the testing payload read through the build ahead's cache: %+v, before %+v", after, before)
+	}
+
+	// With snapshots, the build ahead keeps its executions but no cache.
+	w = newParallelWorkload(forkConfig("osaka"), 1)
+	w.add(0, &w.addrs[1], big.NewInt(1), params.TxGas, nil)
+	miner = newParallelTestMinerConfig(t, w, 30_000_000, core.DefaultConfig().WithArchive(true))
+	if miner.chain.Snapshots() == nil {
+		t.Fatal("no snapshots")
+	}
+	head = miner.chain.CurrentBlock()
+	miner.lastPayload.Store(&nextPayload{gap: 12, feeRecipient: coinbase})
+	if built := miner.prebuild(head); built.err != nil {
+		t.Fatal(built.err)
+	}
+	if kept := prebuilt(miner, head.Hash()); kept == nil || len(kept.results) == 0 {
+		t.Fatal("no executions kept with snapshots")
+	} else if kept.reader != nil {
+		t.Error("the build ahead kept a cache with snapshots")
+	}
 }
 
 // TestKeptGet checks that a build refuses a kept execution that read a header
