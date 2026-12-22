@@ -26,10 +26,10 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 )
 
-// The test vectors come from ethereum/lean-sphincs at commit 164608f:
+// The test vectors come from ethereum/lean-sphincs at commit 27c690a:
 // python_vectors.json are the test_python_* cases of evm/test/LeanSphincs.t.sol,
 // and python_known_answer.json is evm/sphincs.py's key of the zero seed with
-// the standard profile signing the message 0x00..0x23.
+// the standard profile signing the message 0x00..0x27.
 
 type vector struct {
 	Name  string `json:"name"`
@@ -138,7 +138,7 @@ func (c *countingState) Read(p []byte) (int, error) {
 	return c.KeccakState.Read(p)
 }
 
-// TestVerifyCost checks the reference's 829 permutations per verification
+// TestVerifyCost checks the reference's 920 permutations per verification
 // (scripts/scheme.py), and that verification barely allocates.
 func TestVerifyCost(t *testing.T) {
 	_, pub, msg, sig := knownAnswer(t)
@@ -148,8 +148,8 @@ func TestVerifyCost(t *testing.T) {
 	if !verify(h, pub, msg, sig) {
 		t.Fatal("known answer does not verify")
 	}
-	if counter.perms != 829 {
-		t.Errorf("verify used %d permutations, want 829", counter.perms)
+	if counter.perms != 920 {
+		t.Errorf("verify used %d permutations, want 920", counter.perms)
 	}
 	if allocs := testing.AllocsPerRun(10, func() { Verify(pub, msg, sig) }); allocs > 2 {
 		t.Errorf("Verify allocates %v times, want at most 2", allocs)

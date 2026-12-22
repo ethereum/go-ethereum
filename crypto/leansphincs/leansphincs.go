@@ -17,13 +17,13 @@
 // Package leansphincs implements leanSPHINCS, the stateless hash-based
 // post-quantum signature scheme proposed for Ethereum transactions.
 //
-// leanSPHINCS is SLH-DSA (FIPS 205) over Keccak-256 truncated to 18 bytes,
-// with a WOTS+C one-time signature, a FORS few-time signature of 16 trees of
-// height 10, and a three-layer hypertree of heights 5, 5 and 18. A key keeps
+// leanSPHINCS is SLH-DSA (FIPS 205) over Keccak-256 truncated to 20 bytes,
+// with a WOTS+C one-time signature, a FORS few-time signature of 17 trees of
+// height 10, and a three-layer hypertree of heights 5, 5 and 20. A key keeps
 // only the first 2^b leaves of its top tree, the rest being replaced by
 // pseudorandom surrogates, and grinds the randomizer of each signature into
-// them. The package does not count signatures: a key must stay within the
-// limit of its profile.
+// them. The package does not count signing requests: a key must stay within
+// the limit of its profile.
 //
 // The reference is the Lean specification in ethereum/lean-sphincs, module
 // Scheme/Spec.lean, which evm/sphincs.py there follows.
@@ -31,15 +31,16 @@ package leansphincs
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 )
 
 // Sizes of the scheme's byte strings.
 const (
 	SeedSize      = 32    // secret seed; everything else derives from it
-	MessageSize   = 36    // a message
+	MessageSize   = 40    // a message
 	PublicKeySize = 2 * n // P || root
-	SignatureSize = n + forsSigSize + 3*(wotsSigSize) + (5+5+18)*n
+	SignatureSize = n + forsSigSize + 3*(wotsSigSize) + (5+5+20)*n
 )
 
 // Profile is the height b of the subtree of the top tree a key keeps. It sets
@@ -47,12 +48,13 @@ const (
 type Profile int
 
 const (
-	// Standard keys keep 2^10 top leaves and may sign 340,000 messages.
+	// Standard keys keep 2^10 top leaves and may make 130,687 signing
+	// requests, including repeats and requests that return no signature.
 	Standard Profile = 10
 
-	// Automated keys keep all 2^18 top leaves and may sign 32,610,000
-	// messages; key generation takes about 145 million permutations.
-	Automated Profile = 18
+	// Automated keys keep all 2^20 top leaves and may make 33,981,680 signing
+	// requests; key generation takes about 644 million permutations.
+	Automated Profile = 20
 )
 
 const (
@@ -61,11 +63,11 @@ const (
 	maxTries = 1<<32 - 1 // each search of the signer stops after 2^32 attempts
 
 	tag     = "leanSPHINCS"
-	context = "leanSPHINCS:n18:h5.5.18:k16a10w16v36T340"
+	context = "leanSPHINCS:160-v1"
 )
 
 // layerHeights are the heights of the hypertree layers, bottom first.
-var layerHeights = [layers]uint32{5, 5, 18}
+var layerHeights = [layers]uint32{5, 5, 20}
 
 // frame is FIPS 205's framing of a message under the context:
 // 0x00 || len(context) || context.
@@ -73,23 +75,23 @@ var frame = append([]byte{0, byte(len(context))}, context...)
 
 var (
 	errSeedSize    = errors.New("leansphincs: seed must be 32 bytes")
-	errMessageSize = errors.New("leansphincs: message must be 36 bytes")
+	errMessageSize = errors.New("leansphincs: message must be 40 bytes")
 	errProfile     = errors.New("leansphincs: unknown profile")
 	errGrind       = errors.New("leansphincs: search exhausted")
 )
 
-// position splits a 28-bit hypertree slotIdx into the (tree, leaf) coordinates
+// position splits a 30-bit hypertree slotIdx into the (tree, leaf) coordinates
 // at the given layer (0 = bottom, 1 = middle, 2 = top):
 //
-//	28-bit hypertree slotIdx (MSB to LSB):
+//	30-bit hypertree slotIdx (MSB to LSB):
 //	+--------------------+-------------------+-------------------+
-//	| layer 2 leaf (18b) | layer 1 leaf (5b) | layer 0 leaf (5b) |
+//	| layer 2 leaf (20b) | layer 1 leaf (5b) | layer 0 leaf (5b) |
 //	+--------------------+-------------------+-------------------+
-//	  bits [27..10]        bits [9..5]         bits [4..0]
+//	  bits [29..10]        bits [9..5]         bits [4..0]
 //
-//	- layer 0: tree = bits [27..5] (0..2^23-1), leaf = bits [4..0]  (0..31)
-//	- layer 1: tree = bits [27..10](0..2^18-1), leaf = bits [9..5]  (0..31)
-//	- layer 2: tree = 0,                        leaf = bits [27..10](0..2^18-1)
+//	- layer 0: tree = bits [29..5] (0..2^25-1), leaf = bits [4..0]  (0..31)
+//	- layer 1: tree = bits [29..10](0..2^20-1), leaf = bits [9..5]  (0..31)
+//	- layer 2: tree = 0,                        leaf = bits [29..10](0..2^20-1)
 func position(slotIdx uint32, layer int) (tree uint64, leaf uint32) {
 	shifted := slotIdx
 	for lowerLayer := range layer {
@@ -104,8 +106,8 @@ func position(slotIdx uint32, layer int) (tree uint64, leaf uint32) {
 // slicing the 32-byte hash output into the target coordinates for a signature:
 //
 //	+------------------------+-------------------------+-------------------------+------------+
-//	|   hashOut[0..19] (20B) |   hashOut[20..22] (3B)  |     hashOut[23] (1B)    | [24..31]   |
-//	| 16 x 10-bit FORS leaves| low 23b = bottomTreeIdx | low 5b = bottomLeafIdx  | (unused)   |
+//	|   hashOut[0..21] (22B) |   hashOut[22..25] (4B)  |     hashOut[26] (1B)    | [27..31]   |
+//	| 17 x 10-bit FORS leaves| low 25b = bottomTreeIdx | low 5b = bottomLeafIdx  | (unused)   |
 //	+------------------------+-------------------------+-------------------------+------------+
 func (h *hasher) digest(randomizer, pubKey, msg []byte) (slotIdx uint32, forsLeafIndices [forsTrees]uint32) {
 	h.kh.Reset()
@@ -117,7 +119,7 @@ func (h *hasher) digest(randomizer, pubKey, msg []byte) (slotIdx uint32, forsLea
 
 	hashOut := &h.out
 
-	// 1. Unpack 16 contiguous 10-bit integers (MSB-first) from hashOut[0..19] (160 bits).
+	// 1. Unpack 17 contiguous 10-bit integers (MSB-first) from hashOut[0..21] (170 of 176 bits).
 	//    Because 10 bits is not byte-aligned, each index can straddle byte boundaries.
 	//    We load a 3-byte (24-bit) big-endian sliding window starting at byteOffset:
 	//
@@ -138,11 +140,11 @@ func (h *hasher) digest(randomizer, pubKey, msg []byte) (slotIdx uint32, forsLea
 		forsLeafIndices[forsTreeIdx] = (window >> rightShift) & forsLeafMask
 	}
 
-	// 2. Per FIPS 205 §10.1, extract the bottom-layer tree index (5+18 = 23 bits)
+	// 2. Per FIPS 205 §10.1, extract the bottom-layer tree index (5+20 = 25 bits)
 	//    and bottom-layer leaf index (5 bits) from separate ceil-byte chunks
-	//    (3 bytes mod 2^23, and 1 byte mod 2^5), then pack them into one 28-bit slotIdx.
-	bottomTreeIdx := (uint32(hashOut[20])<<16 | uint32(hashOut[21])<<8 | uint32(hashOut[22])) & (1<<23 - 1)
-	bottomLeafIdx := uint32(hashOut[23]) & (1<<5 - 1)
+	//    (4 bytes mod 2^25, and 1 byte mod 2^5), then pack them into one 30-bit slotIdx.
+	bottomTreeIdx := binary.BigEndian.Uint32(hashOut[22:26]) & (1<<25 - 1)
+	bottomLeafIdx := uint32(hashOut[26]) & (1<<5 - 1)
 	slotIdx = bottomTreeIdx<<5 | bottomLeafIdx
 	return slotIdx, forsLeafIndices
 }
@@ -216,11 +218,11 @@ func GenerateKey(seed []byte, profile Profile) (*PrivateKey, error) {
 
 	// Step 1: Derive account-level parameters from seed via SHAKE256 (addressKeys):
 	//
-	//   - pubSeed P (18B): public seed placed at the front of every tweakable hash call.
+	//   - pubSeed P (20B): public seed placed at the front of every tweakable hash call.
 	//   - prf (32B): secret key used in Sign to derive per-message randomizer R.
 	//
-	// Since P does not exist yet, the 18-byte P slot temporarily holds
-	// "leanSPHINCS" (11B) || 0x00*6 (6B) || byte(profile) (1B).
+	// Since P does not exist yet, the 20-byte P slot temporarily holds
+	// "leanSPHINCS" (11B) || 0x00*8 (8B) || byte(profile) (1B).
 	h := newHasher(nil)
 	copy(h.buf[:n], tag)
 	h.buf[n-1] = byte(profile)
@@ -251,10 +253,10 @@ func GenerateKey(seed []byte, profile Profile) (*PrivateKey, error) {
 	k.kept = h.merkleize(leaves, setTopAddress)
 	root := k.kept[profile][0]
 
-	// Step 3: For reduced profiles (Standard: profile=10 < topHeight=18), avoid
-	// computing the remaining 2^18 - 2^10 top leaves by deriving 8 pseudorandom
-	// 18-byte "surrogate" right-sibling nodes from seed (addressSurrogate) to
-	// climb from height 10 up to the height-18 master root.
+	// Step 3: For reduced profiles (Standard: profile=10 < topHeight=20), avoid
+	// computing the remaining 2^20 - 2^10 top leaves by deriving 10 pseudorandom
+	// 20-byte "surrogate" right-sibling nodes from seed (addressSurrogate) to
+	// climb from height 10 up to the height-20 master root.
 	if topHeight := Profile(layerHeights[topLayer]); profile < topHeight {
 		// layer=topLayer (2), tree=0, typ=SURROGATE, keypair=0, word2=0, word3=0.
 		h.setAddress(topLayer, 0, addressSurrogate, 0, 0, 0)
@@ -270,19 +272,19 @@ func GenerateKey(seed []byte, profile Profile) (*PrivateKey, error) {
 		}
 	}
 
-	// Step 4: Assemble the 36-byte public key = P (18B) || PK.root (18B).
+	// Step 4: Assemble the 40-byte public key = P (20B) || PK.root (20B).
 	copy(k.pub[:n], pubSeed)
 	copy(k.pub[n:], root[:])
 	return k, nil
 }
 
-// PublicKey returns the 36-byte public key P || root.
+// PublicKey returns the 40-byte public key P || root.
 func (k *PrivateKey) PublicKey() []byte {
 	return bytes.Clone(k.pub[:])
 }
 
-// Sign deterministically signs a 36-byte message, returning a 5,646-byte
-// signature: R (18B) || FORS sig (3,168B) || 3 * (WOTS+C sig (652B) + Merkle path).
+// Sign deterministically signs a 40-byte message, returning a 6,772-byte
+// signature: R (20B) || FORS sig (3,740B) || 3 * (WOTS+C sig (804B) + Merkle path).
 func (k *PrivateKey) Sign(msg []byte) ([]byte, error) {
 	if len(msg) != MessageSize {
 		return nil, errMessageSize
@@ -291,9 +293,9 @@ func (k *PrivateKey) Sign(msg []byte) ([]byte, error) {
 	h := newHasher(pubSeed)
 	seed := k.seed[:]
 
-	// Step 1: Derive the per-message 18-byte randomizer R deterministically.
-	// Start at R0 = Keccak-256(prf || P || frame || msg)[:18], and increment R
-	// (mod 2^144) until H_msg(R, pub, msg) selects a hypertree slot whose
+	// Step 1: Derive the per-message 20-byte randomizer R deterministically.
+	// Start at R0 = Keccak-256(prf || P || frame || msg)[:20], and increment R
+	// (mod 2^160) until H_msg(R, pub, msg) selects a hypertree slot whose
 	// top-layer leaf falls inside the kept subtree [0, 2^profile).
 	var r0Hash [32]byte
 	h.kh.Reset()
@@ -316,7 +318,7 @@ func (k *PrivateKey) Sign(msg []byte) ([]byte, error) {
 		if _, topLeaf := position(slotIdx, topLayer); topLeaf < 1<<k.profile {
 			break
 		}
-		// randomizer++ as a 144-bit big-endian integer.
+		// randomizer++ as a 160-bit big-endian integer.
 		for byteIdx := n - 1; byteIdx >= 0; byteIdx-- {
 			if randomizer[byteIdx]++; randomizer[byteIdx] != 0 {
 				break
@@ -325,7 +327,7 @@ func (k *PrivateKey) Sign(msg []byte) ([]byte, error) {
 	}
 
 	// Step 2: Derive the chosen FORS instance at bottom-layer slot (htTree, htLeaf)
-	// from seed, emit the 16 secret openings, and obtain its 18B FORS public key.
+	// from seed, emit the 17 secret openings, and obtain its 20B FORS public key.
 	sig := make([]byte, 0, SignatureSize)
 	sig = append(sig, randomizer[:]...)
 	htTree, htLeaf := position(slotIdx, 0)
