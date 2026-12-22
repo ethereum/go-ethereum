@@ -793,6 +793,32 @@ func init() {
 	amsterdamToBogota := *Forks["Amsterdam"]
 	amsterdamToBogota.BogotaTime = u64(15_000)
 	Forks["AmsterdamToBogotaAtTime15k"] = &amsterdamToBogota
+
+	addAmsterdamBPOScenario("Increase", 3, 2)
+	addAmsterdamBPOScenario("Decrease", 2, 3)
+}
+
+// addAmsterdamBPOScenario registers the fixture schedule at genesis and as a
+// timestamp transition. BPO3 is the first unused slot after Amsterdam.
+func addAmsterdamBPOScenario(direction string, numerator, denominator int) {
+	var (
+		config   = *Forks["Amsterdam"]
+		schedule = *config.BlobScheduleConfig
+		previous = schedule.BPO2
+		target   = previous.Target * numerator / denominator
+	)
+	schedule.BPO3 = &params.BlobConfig{
+		Target:         target,
+		Max:            (previous.Max*target + previous.Target - 1) / previous.Target,
+		UpdateFraction: previous.UpdateFraction * uint64(target) / uint64(previous.Target),
+	}
+	config.BlobScheduleConfig = &schedule
+	config.BPO3Time = u64(0)
+	Forks["AmsterdamBPO"+direction] = &config
+
+	transition := config
+	transition.BPO3Time = u64(15_000)
+	Forks["AmsterdamToBPO"+direction+"AtTime15k"] = &transition
 }
 
 // AvailableForks returns the set of defined fork names

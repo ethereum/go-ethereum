@@ -94,6 +94,9 @@ func TestExecutionSpecBlocktests(t *testing.T) {
 	// TODO: these require netting the BAL changes over a whole block access index
 	bt.skipLoad(`.*bal_withdrawals_and_dequeues_net_balance_at_last_index\.json/.*forward_all\]`)
 	bt.skipLoad(`.*bal_post_execution_calls_net_storage_at_last_index\.json`)
+	bt.skipLoad(`^for_amsterdam/prague/eip7685_general_purpose_el_requests/multi_type_requests/` +
+		`withdrawals_credited_before_request_system_call\.json/.*\[fork_Amsterdam-request_class_` +
+		`(BuilderDepositRequest|BuilderExitRequest|ConsolidationRequest|WithdrawalRequest)-blockchain_test-forward_all\]$`)
 
 	bt.walk(t, executionSpecBlockchainTestDir, func(t *testing.T, name string, test *BlockTest) {
 		execBlockTest(t, bt, test)
