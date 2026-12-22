@@ -84,8 +84,8 @@ func TestCreation(t *testing.T) {
 				{30000000, 1765290070, ID{Hash: checksumToBytes(0x5167e2a6), Next: 1765290071}}, // Last Osaka block
 				{30000000, 1765290071, ID{Hash: checksumToBytes(0xcba2a1c0), Next: 1767747671}}, // First BPO1 block
 				{30000000, 1767747670, ID{Hash: checksumToBytes(0xcba2a1c0), Next: 1767747671}}, // Last BPO1 block
-				{30000000, 1767747671, ID{Hash: checksumToBytes(0x07c9462e), Next: 0}},          // First BPO2 block
-				{50000000, 2000000000, ID{Hash: checksumToBytes(0x07c9462e), Next: 0}},          // Future BPO2 block
+				{30000000, 1767747671, ID{Hash: checksumToBytes(0x07c9462e), Next: 0x6b58b057}}, // First BPO2 block
+				{50000000, 2000000000, ID{Hash: checksumToBytes(0xb58019c7), Next: 0}},          // Future BPO2 block
 			},
 		},
 		// Sepolia test cases
@@ -154,6 +154,7 @@ func TestValidation(t *testing.T) {
 	legacyConfig.OsakaTime = nil
 	legacyConfig.BPO1Time = nil
 	legacyConfig.BPO2Time = nil
+	legacyConfig.AmsterdamTime = nil
 
 	tests := []struct {
 		config *params.ChainConfig
@@ -357,7 +358,7 @@ func TestValidation(t *testing.T) {
 		// at some future timestamp 8888888888, for itself, but past block for local. Local is incompatible.
 		//
 		// This case detects non-upgraded nodes with majority hash power (typical Ropsten mess).
-		{params.MainnetChainConfig, 88888888, 8888888888, ID{Hash: checksumToBytes(0x07c9462e), Next: 8888888888}, ErrLocalIncompatibleOrStale},
+		{params.MainnetChainConfig, 88888888, 8888888888, ID{Hash: checksumToBytes(0xb58019c7), Next: 8888888888}, ErrLocalIncompatibleOrStale},
 
 		// Local is mainnet Shanghai. Remote is also in Shanghai, but announces Gopherium (non existing
 		// fork) at timestamp 1668000000, before Cancun. Local is incompatible.
