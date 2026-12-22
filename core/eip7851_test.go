@@ -913,8 +913,8 @@ func TestEIP8565FrameTxVouch(t *testing.T) {
 		frames := []types.Frame{
 			frameTestVerify(),
 			{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: limits, Value: new(uint256.Int), Data: make([]byte, 32)}, // vouch
-			{Mode: types.ModeDefault, Target: &reverter, GasLimits: limits, Value: new(uint256.Int)},                                     // fails -> unrolls batch
-			{Mode: types.ModeDefault, Target: &consumer, GasLimits: limits, Value: new(uint256.Int), Data: ecInput[:]},                   // must see empty ecRecover
+			{Mode: types.ModeDefault, Target: &reverter, GasLimits: limits, Value: new(uint256.Int)},                                   // fails -> unrolls batch
+			{Mode: types.ModeDefault, Target: &consumer, GasLimits: limits, Value: new(uint256.Int), Data: ecInput[:]},                 // must see empty ecRecover
 		}
 		res, err := ApplyMessage(evm, frameTestMessage(t, evm, frameTestTx(t, frames, 10, 2)), nil)
 		if err != nil {

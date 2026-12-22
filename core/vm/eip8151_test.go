@@ -173,7 +173,7 @@ func TestEIP8151Vouch(t *testing.T) {
 
 	key := crypto.Keccak256Hash(input)
 	db.SetCode(eip8151Signer, asm(PUSH1, 2, PUSH32, key[:], VOUCH, STOP), tracing.CodeChangeUnspecified)
-	db.SetVouchState(common.Address{}, key, common.Hash{1}) // The caller cannot vouch for the signer.
+	db.SetVouchState(common.Address{}, key, common.Hash{1})  // The caller cannot vouch for the signer.
 	db.SetTransientState(eip8151Signer, key, common.Hash{1}) // TSTORE does not vouch.
 	checkECRecover(t, evm, input, 3000, 3000, false, nil)
 	if _, _, err := evm.Call(common.Address{}, eip8151Signer, nil, NewGasBudget(1000, 0), new(uint256.Int)); err != nil {
