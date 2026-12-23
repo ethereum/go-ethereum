@@ -286,3 +286,23 @@ func TestDistinctNetSetAddRemove(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCheckRelayAddr(t *testing.T) {
+	tests := []struct {
+		sender, addr string
+		want         error
+	}{
+		{"127.0.0.1", "::ffff:0.0.0.0", errUnspecified},
+		{"192.168.0.1", "::ffff:127.0.0.1", errLoopback},
+		{"::ffff:127.0.0.1", "127.0.2.19", nil},
+		{"192.168.0.1", "::ffff:192.168.0.2", nil},
+		{"23.55.1.242", "::ffff:192.168.0.1", errLAN},
+	}
+
+	for _, test := range tests {
+		err := CheckRelayAddr(netip.MustParseAddr(test.sender), netip.MustParseAddr(test.addr))
+		if err != test.want {
+			t.Errorf("%s from %s: got %v, want %v", test.addr, test.sender, err, test.want)
+		}
+	}
+}
