@@ -785,7 +785,7 @@ func init() {
 	binaryTree.PBTTime = u64(0)
 	Forks["BinaryTree"] = &binaryTree
 
-	// Bogota is Amsterdam plus EIP-7851, at genesis or at timestamp 15k.
+	// Bogota is Amsterdam plus EIP-8483, at genesis or at timestamp 15k.
 	bogota := *Forks["Amsterdam"]
 	bogota.BogotaTime = u64(0)
 	Forks["Bogota"] = &bogota
@@ -793,6 +793,15 @@ func init() {
 	amsterdamToBogota := *Forks["Amsterdam"]
 	amsterdamToBogota.BogotaTime = u64(15_000)
 	Forks["AmsterdamToBogotaAtTime15k"] = &amsterdamToBogota
+
+	// Bogota2 is Bogota plus EIP-7851 and EIP-8151, at genesis or at timestamp 15k.
+	bogota2 := *Forks["Bogota"]
+	bogota2.Bogota2Time = u64(0)
+	Forks["Bogota2"] = &bogota2
+
+	bogotaToBogota2 := *Forks["Bogota"]
+	bogotaToBogota2.Bogota2Time = u64(15_000)
+	Forks["BogotaToBogota2AtTime15k"] = &bogotaToBogota2
 
 	addAmsterdamBPOScenario("Increase", 3, 2)
 	addAmsterdamBPOScenario("Decrease", 2, 3)

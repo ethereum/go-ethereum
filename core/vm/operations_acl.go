@@ -409,7 +409,7 @@ func makeCallVariantGasCallEIP7702(intrinsicFunc intrinsicGasFunc, coldCost uint
 		}
 
 		// Check if code is a delegation and if so, charge for resolution.
-		if target, ok := types.ParseDelegationForFork(evm.StateDB.GetCode(addr), evm.chainRules.IsBogota); ok {
+		if target, ok := types.ParseDelegationForFork(evm.StateDB.GetCode(addr), evm.chainRules.IsBogota2); ok {
 			if evm.StateDB.AddressInAccessList(target) {
 				eip7702Cost = params.WarmStorageReadCostEIP2929
 			} else {
@@ -502,7 +502,7 @@ func makeCallVariantGasCallEIP8037(executionFunc executionGasFunc, stateGasFunc 
 		}
 
 		// Charge for resolving a delegation.
-		if target, ok := types.ParseDelegationForFork(evm.StateDB.GetCode(addr), evm.chainRules.IsBogota); ok {
+		if target, ok := types.ParseDelegationForFork(evm.StateDB.GetCode(addr), evm.chainRules.IsBogota2); ok {
 			if evm.StateDB.AddressInAccessList(target) {
 				eip7702Cost = params.WarmAccountAccessAmsterdam
 			} else {
