@@ -39,6 +39,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/txpool/blobpool"
 	"github.com/ethereum/go-ethereum/core/txpool/legacypool"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
@@ -339,6 +340,74 @@ func TestGetModifiedAccounts(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestGetModifiedAccountsDeleted(t *testing.T) {
+	t.Parallel()
+
+	accounts := newAccounts(2)
+	victim := common.HexToAddress("0x000000000000000000000000000000000000dEaD")
+	beneficiary := accounts[1].addr
+
+	// Pre-Shanghai runtime: PUSH20 beneficiary; SELFDESTRUCT.
+	code := append([]byte{byte(vm.PUSH20)}, beneficiary.Bytes()...)
+	code = append(code, byte(vm.SELFDESTRUCT))
+
+	config := *params.TestChainConfig
+	config.ShanghaiTime = nil
+
+	genesis := &core.Genesis{
+		Config: &config,
+		Alloc: types.GenesisAlloc{
+			accounts[0].addr: {Balance: big.NewInt(params.Ether)},
+			victim:           {Balance: big.NewInt(1000), Code: code},
+		},
+	}
+
+	signer := types.HomesteadSigner{}
+	blockChain := newTestBlockChain(t, 1, genesis, func(_ int, b *core.BlockGen) {
+		tx, _ := types.SignTx(types.NewTx(&types.LegacyTx{
+			Nonce:    0,
+			To:       &victim,
+			Value:    big.NewInt(0),
+			Gas:      100_000,
+			GasPrice: b.BaseFee(),
+		}), signer, accounts[0].key)
+		b.AddTx(tx)
+	})
+	defer blockChain.Stop()
+
+	api := NewDebugAPI(&Ethereum{blockchain: blockChain})
+	header := blockChain.GetHeaderByNumber(1)
+
+	for _, tc := range []struct {
+		name string
+		fn   func() ([]common.Address, error)
+	}{
+		{
+			name: "GetModifiedAccountsByNumber",
+			fn:   func() ([]common.Address, error) { return api.GetModifiedAccountsByNumber(1, nil) },
+		},
+		{
+			name: "GetModifiedAccountsByHash",
+			fn:   func() ([]common.Address, error) { return api.GetModifiedAccountsByHash(header.Hash(), nil) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addrs, err := tc.fn()
+			assert.NoError(t, err)
+			assert.Len(t, addrs, 4) // sender, beneficiary, deleted victim, coinbase
+			if !slices.Contains(addrs, accounts[0].addr) {
+				t.Fatalf("sender %s not found in modified accounts", accounts[0].addr.Hex())
+			}
+			if !slices.Contains(addrs, beneficiary) {
+				t.Fatalf("beneficiary %s not found in modified accounts", beneficiary.Hex())
+			}
+			if !slices.Contains(addrs, victim) {
+				t.Fatalf("deleted account %s not found in modified accounts", victim.Hex())
+			}
+		})
+	}
 }
 
 // TestExecutionWitnessMissingBlock ensures that debug_executionWitness returns
