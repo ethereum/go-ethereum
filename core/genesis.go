@@ -279,6 +279,7 @@ type ChainOverrides struct {
 	OverrideAmsterdam *uint64
 	OverrideBPO1      *uint64
 	OverrideBPO2      *uint64
+	OverrideBogota    *uint64
 }
 
 // apply applies the chain overrides on the supplied chain config.
@@ -297,6 +298,9 @@ func (o *ChainOverrides) apply(cfg *params.ChainConfig) error {
 	}
 	if o.OverrideBPO2 != nil {
 		cfg.BPO2Time = o.OverrideBPO2
+	}
+	if o.OverrideBogota != nil {
+		cfg.BogotaTime = o.OverrideBogota
 	}
 	return cfg.CheckConfigForkOrder()
 }
@@ -667,10 +671,6 @@ func DefaultHoodiGenesisBlock() *Genesis {
 // SystemContractAllocs returns the genesis allocation of the system contracts
 // that the post-shanghai forks issue system calls into.
 func SystemContractAllocs() types.GenesisAlloc {
-	var (
-		pqRegistrationExcessSlot    = common.Hash{}
-		pqRegistrationPreForkExcess = common.HexToHash("0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe")
-	)
 	return types.GenesisAlloc{
 		// EIP-4788 - Beacon block root in the EVM
 		params.BeaconRootsAddress: {Nonce: 1, Code: params.BeaconRootsCode, Balance: common.Big0},
@@ -687,23 +687,9 @@ func SystemContractAllocs() types.GenesisAlloc {
 		params.BuilderExitAddress:    {Nonce: 1, Code: params.BuilderExitCode, Balance: common.Big0},
 
 		// EIP-8483 - Post-quantum material registration
-		// Mirror the constructors so the fixed fee applies until the first system call.
-		params.ValidatorPQRegistrationAddress: {
-			Nonce:   1,
-			Code:    params.ValidatorPQRegistrationCode,
-			Balance: common.Big0,
-			Storage: map[common.Hash]common.Hash{
-				pqRegistrationExcessSlot: pqRegistrationPreForkExcess,
-			},
-		},
-		params.BuilderPQRegistrationAddress: {
-			Nonce:   1,
-			Code:    params.BuilderPQRegistrationCode,
-			Balance: common.Big0,
-			Storage: map[common.Hash]common.Hash{
-				pqRegistrationExcessSlot: pqRegistrationPreForkExcess,
-			},
-		},
+		params.ValidatorPQRegistrationAddress: {Nonce: 1, Code: params.ValidatorPQRegistrationCode, Balance: common.Big0},
+		params.BuilderPQRegistrationAddress:   {Nonce: 1, Code: params.BuilderPQRegistrationCode, Balance: common.Big0},
+		params.LeanXMSSVerifierAddress:        {Nonce: 1, Code: params.LeanXMSSVerifierCode, Balance: common.Big0},
 
 		// EIP-7997 - Deterministic deployment factory
 		params.DeterministicFactoryAddress: {Nonce: 1, Code: params.DeterministicFactoryCode, Balance: common.Big0},

@@ -927,7 +927,7 @@ func (st *stateTransition) executeCall(rules params.Rules, value *uint256.Int) (
 
 		// Warm the recipient's delegation target after processing authorizations,
 		// which may have changed the recipient's delegation.
-		if addr, ok := types.ParseDelegationForFork(st.state.GetCode(*msg.To), rules.IsBogota); ok {
+		if addr, ok := types.ParseDelegationForFork(st.state.GetCode(*msg.To), rules.IsBogota2); ok {
 			st.state.AddAddressToAccessList(addr)
 		}
 	}
@@ -1036,7 +1036,7 @@ func (st *stateTransition) chargeCallRecipientEIP2780(value *uint256.Int) bool {
 			return false
 		}
 	}
-	if target, delegated := types.ParseDelegationForFork(st.state.GetCode(to), st.evm.GetRules().IsBogota); delegated {
+	if target, delegated := types.ParseDelegationForFork(st.state.GetCode(to), st.evm.GetRules().IsBogota2); delegated {
 		// Pay the delegation-target access before the target is warmed and
 		// its code resolved (loaded).
 		cost := vm.GasCosts{ExecutionGas: params.ColdAccountAccessAmsterdam}

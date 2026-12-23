@@ -105,7 +105,7 @@ func (s *Suite) validateAccessListsResponse(t *utesting.T, tc *accessListsTest, 
 		if err := rlp.DecodeBytes(raw, &accessList); err != nil {
 			return fmt.Errorf("entry %d: invalid BAL RLP: %v", idx, err)
 		}
-		if err := accessList.Validate(block.GasLimit(), len(block.Transactions())); err != nil {
+		if err := accessList.Validate(block.GasLimit(), len(block.Transactions()), s.chain.config.IsBogota(block.Number(), block.Time())); err != nil {
 			return fmt.Errorf("entry %d: BAL failed validation: %v", idx, err)
 		}
 		idx++

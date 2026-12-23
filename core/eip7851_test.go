@@ -34,18 +34,19 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 )
 
-// bogotaConfig returns the Amsterdam test config with Bogota active from genesis.
-func bogotaConfig() *params.ChainConfig {
+// bogota2Config returns the Amsterdam test config with Bogota2 active from genesis.
+func bogota2Config() *params.ChainConfig {
 	cfg := balChainConfig()
 	cfg.BogotaTime = new(uint64)
+	cfg.Bogota2Time = new(uint64)
 	return cfg
 }
 
-// apply7851 applies tx on a Bogota EVM with fees disabled. Tracing hooks see the
+// apply7851 applies tx on a Bogota2 EVM with fees disabled. Tracing hooks see the
 // state through the hooked StateDB, like block processing does.
 func apply7851(t *testing.T, sdb *state.StateDB, tx *types.Transaction, hooks *tracing.Hooks) (*ExecutionResult, error) {
 	t.Helper()
-	cfg := bogotaConfig()
+	cfg := bogota2Config()
 
 	ctx := vm.BlockContext{
 		CanTransfer:      CanTransfer,
@@ -114,9 +115,9 @@ func TestEIP7851DelegationFork(t *testing.T) {
 		code      []byte
 		delegated bool
 	}{
-		{"EIP-7851 before Bogota", forkTime - 1, types.AddressToEIP7851Delegation(target), false},
-		{"EIP-7851 at Bogota", forkTime, types.AddressToEIP7851Delegation(target), true},
-		{"EIP-7702 before Bogota", forkTime - 1, types.AddressToEIP7702Delegation(target), true},
+		{"EIP-7851 before Bogota2", forkTime - 1, types.AddressToEIP7851Delegation(target), false},
+		{"EIP-7851 at Bogota2", forkTime, types.AddressToEIP7851Delegation(target), true},
+		{"EIP-7702 before Bogota2", forkTime - 1, types.AddressToEIP7702Delegation(target), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newBALTestEnv(types.GenesisAlloc{
@@ -124,7 +125,8 @@ func TestEIP7851DelegationFork(t *testing.T) {
 				target:  {Code: []byte{byte(vm.STOP)}},
 			})
 			env.cfg.BogotaTime = new(uint64)
-			*env.cfg.BogotaTime = forkTime
+			env.cfg.Bogota2Time = new(uint64)
+			*env.cfg.Bogota2Time = forkTime
 
 			accessList, receipts := env.run(t, func(g *BlockGen) {
 				g.OffsetTime(int64(tc.timestamp) - int64(g.Timestamp()))
@@ -346,6 +348,7 @@ func TestEIP7851BlockAccessList(t *testing.T) {
 		account: {Code: types.AddressToEIP7702Delegation(set)},
 	})
 	env.cfg.BogotaTime = new(uint64)
+	env.cfg.Bogota2Time = new(uint64)
 
 	b, _ := env.run(t, func(g *BlockGen) {
 		g.AddTx(env.tx(0, &account, big.NewInt(0), 300_000, 0, pad7851(x)))

@@ -157,6 +157,8 @@ func NewEVM(blockCtx BlockContext, statedb StateDB, chainConfig *params.ChainCon
 	evm.precompiles = *activePrecompiledContracts(evm.chainRules)
 
 	switch {
+	case evm.chainRules.IsBogota2:
+		evm.table = &bogota2InstructionSet
 	case evm.chainRules.IsBogota:
 		evm.table = &bogotaInstructionSet
 	case evm.chainRules.IsAmsterdam:
@@ -708,13 +710,13 @@ func (evm *EVM) Create2(caller common.Address, code []byte, gas GasBudget, endow
 }
 
 // resolveCode returns the code associated with the account. It follows
-// EIP-7702 delegations from Prague and EIP-7851 delegations from Bogota.
+// EIP-7702 delegations from Prague and EIP-7851 delegations from Bogota2.
 func (evm *EVM) resolveCode(addr common.Address) []byte {
 	code := evm.StateDB.GetCode(addr)
 	if !evm.chainRules.IsPrague {
 		return code
 	}
-	if target, ok := types.ParseDelegationForFork(code, evm.chainRules.IsBogota); ok {
+	if target, ok := types.ParseDelegationForFork(code, evm.chainRules.IsBogota2); ok {
 		// Note we only follow one level of delegation.
 		return evm.StateDB.GetCode(target)
 	}
@@ -728,7 +730,7 @@ func (evm *EVM) resolveCode(addr common.Address) []byte {
 func (evm *EVM) resolveCodeHash(addr common.Address) common.Hash {
 	if evm.chainRules.IsPrague {
 		code := evm.StateDB.GetCode(addr)
-		if target, ok := types.ParseDelegationForFork(code, evm.chainRules.IsBogota); ok {
+		if target, ok := types.ParseDelegationForFork(code, evm.chainRules.IsBogota2); ok {
 			// Note we only follow one level of delegation.
 			return evm.StateDB.GetCodeHash(target)
 		}

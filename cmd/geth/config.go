@@ -253,6 +253,10 @@ func makeFullNode(ctx *cli.Context) *node.Node {
 		v := ctx.Uint64(utils.OverrideBPO2.Name)
 		cfg.Eth.OverrideBPO2 = &v
 	}
+	if ctx.IsSet(utils.OverrideBogota.Name) {
+		v := ctx.Uint64(utils.OverrideBogota.Name)
+		cfg.Eth.OverrideBogota = &v
+	}
 
 	// Start metrics export if enabled.
 	utils.SetupMetrics(&cfg.Metrics)

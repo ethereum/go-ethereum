@@ -373,22 +373,48 @@ func TestBlockAccessListValidateSize(t *testing.T) {
 		{"zero gas limit", 0, true},
 	}
 	for _, tc := range tests {
-		err := bal.ValidateSize(tc.gasLimit)
+		err := bal.ValidateSize(tc.gasLimit, false)
 		if (err != nil) != tc.expectError {
 			t.Errorf("%s: got err=%v, expectError=%v", tc.name, err, tc.expectError)
 		}
 	}
 
 	// Empty BAL is always valid (even with 0 gas limit).
-	if err := (&BlockAccessList{}).ValidateSize(0); err != nil {
+	if err := (&BlockAccessList{}).ValidateSize(0, false); err != nil {
 		t.Fatalf("empty BAL must pass any limit: %v", err)
+	}
+
+	// Bogota (EIP-8483) adds BALSystemItems (12000) to the item limit.
+	// Build a BAL with exactly BALSystemItems + 10 items: 1 address + (BALSystemItems + 9) reads.
+	const extra = 10
+	bogotaBAL := BlockAccessList{{
+		Address:      common.Address(testrand.Bytes(20)),
+		StorageReads: make([]*uint256.Int, params.BALSystemItems+extra-1),
+	}}
+	for i := range bogotaBAL[0].StorageReads {
+		bogotaBAL[0].StorageReads[i] = uint256.NewInt(uint64(i))
+	}
+	if got := bogotaBAL.itemCount(); got != params.BALSystemItems+extra {
+		t.Fatalf("setup: item count = %d, want %d", got, params.BALSystemItems+extra)
+	}
+	// On Bogota: gasLimit = extra * BALItemCost gives limit = extra + 12000 (exact match).
+	if err := bogotaBAL.ValidateSize(extra*params.BALItemCost, true); err != nil {
+		t.Errorf("bogota at exact limit: unexpected error: %v", err)
+	}
+	// On Bogota: one item over limit (gasLimit = (extra-1)*BALItemCost) must fail.
+	if err := bogotaBAL.ValidateSize((extra-1)*params.BALItemCost, true); err == nil {
+		t.Errorf("bogota one above limit: expected error, got nil")
+	}
+	// On Amsterdam: same gasLimit = extra * BALItemCost gives limit = extra (far below 12010), must fail.
+	if err := bogotaBAL.ValidateSize(extra*params.BALItemCost, false); err == nil {
+		t.Errorf("amsterdam above limit: expected error, got nil")
 	}
 }
 
 func TestBlockAccessListValidation(t *testing.T) {
 	// Validate the block access list after RLP decoding
 	enc := makeTestBAL(true)
-	if err := enc.Validate(math.MaxUint64, 10000); err != nil {
+	if err := enc.Validate(math.MaxUint64, 10000, false); err != nil {
 		t.Fatalf("Unexpected validation error: %v", err)
 	}
 	var buf bytes.Buffer
@@ -400,14 +426,14 @@ func TestBlockAccessListValidation(t *testing.T) {
 	if err := dec.DecodeRLP(rlp.NewStream(bytes.NewReader(buf.Bytes()), 0)); err != nil {
 		t.Fatalf("Unexpected RLP-decode error: %v", err)
 	}
-	if err := dec.Validate(math.MaxUint64, 10000); err != nil {
+	if err := dec.Validate(math.MaxUint64, 10000, false); err != nil {
 		t.Fatalf("Unexpected validation error: %v", err)
 	}
 
 	// Validate the derived block access list
 	cBAL := makeTestConstructionBAL()
 	listB := cBAL.ToEncodingObj()
-	if err := listB.Validate(math.MaxUint64, 10000); err != nil {
+	if err := listB.Validate(math.MaxUint64, 10000, false); err != nil {
 		t.Fatalf("Unexpected validation error: %v", err)
 	}
 }
@@ -453,7 +479,7 @@ func TestBlockAccessListValidationErrors(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// Two transactions, so block access indices 0 to 3 are allowed.
-			err := tt.bal.Validate(math.MaxUint64, 2)
+			err := tt.bal.Validate(math.MaxUint64, 2, false)
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("have error %v, want %q", err, tt.want)
 			}
@@ -461,7 +487,7 @@ func TestBlockAccessListValidationErrors(t *testing.T) {
 	}
 	// Interleaved, disjoint read and write sets are valid.
 	valid := BlockAccessList{{Address: addr1, StorageChanges: []encodingSlotChanges{write(2, 0, 3), write(4, 1)}, StorageReads: []*uint256.Int{u(1), u(3), u(5)}}}
-	if err := valid.Validate(math.MaxUint64, 2); err != nil {
+	if err := valid.Validate(math.MaxUint64, 2, false); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
@@ -481,7 +507,7 @@ func BenchmarkBlockAccessListValidate(b *testing.B) {
 
 	b.ReportAllocs()
 	for b.Loop() {
-		if err := list.Validate(math.MaxUint64, 100); err != nil {
+		if err := list.Validate(math.MaxUint64, 100, false); err != nil {
 			b.Fatal(err)
 		}
 	}

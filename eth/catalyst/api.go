@@ -289,7 +289,7 @@ func (api *ConsensusAPI) verifyAttributesV4(params *engine.PayloadAttributes) er
 		return attributesErr("missing slot number")
 	case params.TargetGasLimit == nil:
 		return attributesErr("missing target gas limit")
-	case !api.checkFork(params.Timestamp, forks.Amsterdam, forks.BPO3, forks.BPO4, forks.BPO5, forks.Bogota):
+	case !api.checkFork(params.Timestamp, forks.Amsterdam, forks.BPO3, forks.BPO4, forks.BPO5, forks.Bogota, forks.Bogota2):
 		return unsupportedForkErr("fcuV4 must only be called for amsterdam payloads")
 	}
 	return nil
@@ -629,6 +629,7 @@ func (api *ConsensusAPI) GetPayloadV6(payloadID engine.PayloadID) (*engine.Execu
 			forks.BPO4,
 			forks.BPO5,
 			forks.Bogota,
+			forks.Bogota2,
 		})
 }
 
@@ -1002,7 +1003,7 @@ func (api *ConsensusAPI) NewPayloadV5(ctx context.Context, params engine.Executa
 		// is present but does not decode (including the empty byte string) is
 		// not a params error, the payload is rejected as INVALID further down.
 		return invalidStatus, paramsErr("missing block access list post-amsterdam")
-	case !api.checkFork(params.Timestamp, forks.Amsterdam, forks.BPO3, forks.BPO4, forks.BPO5, forks.Bogota):
+	case !api.checkFork(params.Timestamp, forks.Amsterdam, forks.BPO3, forks.BPO4, forks.BPO5, forks.Bogota, forks.Bogota2):
 		return invalidStatus, unsupportedForkErr("newPayloadV5 must only be called for amsterdam payloads")
 	}
 	requests := convertRequests(executionRequests)
