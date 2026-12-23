@@ -279,6 +279,7 @@ type ChainOverrides struct {
 	OverrideAmsterdam *uint64
 	OverrideBPO1      *uint64
 	OverrideBPO2      *uint64
+	OverrideBogota    *uint64
 }
 
 // apply applies the chain overrides on the supplied chain config.
@@ -297,6 +298,9 @@ func (o *ChainOverrides) apply(cfg *params.ChainConfig) error {
 	}
 	if o.OverrideBPO2 != nil {
 		cfg.BPO2Time = o.OverrideBPO2
+	}
+	if o.OverrideBogota != nil {
+		cfg.BogotaTime = o.OverrideBogota
 	}
 	return cfg.CheckConfigForkOrder()
 }
