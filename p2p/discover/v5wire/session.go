@@ -17,6 +17,7 @@
 package v5wire
 
 import (
+	"container/list"
 	"crypto/ecdsa"
 	crand "crypto/rand"
 	"encoding/binary"
@@ -30,12 +31,20 @@ import (
 
 const handshakeTimeout = time.Second
 
+// maxPendingHandshakes caps the WHOAREYOU challenges kept while waiting for a
+// handshake response. When the cap is reached, the oldest challenge is dropped.
+const maxPendingHandshakes = 1024
+
 // The SessionCache keeps negotiated encryption keys and
 // state for in-progress handshakes in the Discovery v5 wire protocol.
 type SessionCache struct {
 	sessions   lru.BasicLRU[sessionID, *session]
 	handshakes map[sessionID]*Whoareyou
-	clock      mclock.Clock
+	// handshakeOrder lists pending handshake keys from oldest to newest, so
+	// expiry and eviction don't have to scan the whole map.
+	handshakeOrder *list.List
+	handshakeElems map[sessionID]*list.Element
+	clock          mclock.Clock
 
 	// hooks for overriding randomness.
 	nonceGen        func(uint32) (Nonce, error)
@@ -66,6 +75,8 @@ func NewSessionCache(maxItems int, clock mclock.Clock) *SessionCache {
 	return &SessionCache{
 		sessions:        lru.NewBasicLRU[sessionID, *session](maxItems),
 		handshakes:      make(map[sessionID]*Whoareyou),
+		handshakeOrder:  list.New(),
+		handshakeElems:  make(map[sessionID]*list.Element),
 		clock:           clock,
 		nonceGen:        generateNonce,
 		maskingIVGen:    generateMaskingIV,
@@ -128,20 +139,42 @@ func (sc *SessionCache) getHandshake(id enode.ID, addr string) *Whoareyou {
 // storeSentHandshake stores the handshake challenge sent to the given remote node.
 func (sc *SessionCache) storeSentHandshake(id enode.ID, addr string, challenge *Whoareyou) {
 	challenge.sent = sc.clock.Now()
-	sc.handshakes[sessionID{id, addr}] = challenge
+	key := sessionID{id, addr}
+	if elem, ok := sc.handshakeElems[key]; ok {
+		sc.handshakeOrder.Remove(elem)
+	}
+	sc.handshakes[key] = challenge
+	sc.handshakeElems[key] = sc.handshakeOrder.PushBack(key)
+	for len(sc.handshakes) > maxPendingHandshakes {
+		sc.removeHandshakeKey(sc.handshakeOrder.Front().Value.(sessionID))
+	}
 }
 
 // deleteHandshake deletes handshake data for the given node.
 func (sc *SessionCache) deleteHandshake(id enode.ID, addr string) {
-	delete(sc.handshakes, sessionID{id, addr})
+	sc.removeHandshakeKey(sessionID{id, addr})
+}
+
+func (sc *SessionCache) removeHandshakeKey(key sessionID) {
+	if elem, ok := sc.handshakeElems[key]; ok {
+		sc.handshakeOrder.Remove(elem)
+		delete(sc.handshakeElems, key)
+	}
+	delete(sc.handshakes, key)
 }
 
 // handshakeGC deletes timed-out handshakes.
+// Challenges are stored in send order, so this stops at the first one that is
+// still valid instead of scanning every pending handshake.
 func (sc *SessionCache) handshakeGC() {
 	deadline := sc.clock.Now().Add(-handshakeTimeout)
-	for key, challenge := range sc.handshakes {
-		if challenge.sent < deadline {
-			delete(sc.handshakes, key)
+	for e := sc.handshakeOrder.Front(); e != nil; e = sc.handshakeOrder.Front() {
+		key := e.Value.(sessionID)
+		if challenge, ok := sc.handshakes[key]; ok && challenge.sent >= deadline {
+			return
 		}
+		sc.handshakeOrder.Remove(e)
+		delete(sc.handshakeElems, key)
+		delete(sc.handshakes, key)
 	}
 }
