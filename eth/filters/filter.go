@@ -145,7 +145,9 @@ func (f *Filter) Logs(ctx context.Context) ([]*types.Log, error) {
 	if err != nil {
 		return nil, err
 	}
-	if f.rangeLimit != 0 && (end-begin) > f.rangeLimit {
+	// Note: begin can be the MaxUint64 placeholder while end is a block number. This
+	// is at most a single block range, validated once the head number is known.
+	if f.rangeLimit != 0 && begin <= end && (end-begin) > f.rangeLimit {
 		return nil, invalidParamsErr("exceed maximum block range %d", f.rangeLimit)
 	}
 	return f.rangeLogs(ctx, begin, end)
@@ -199,6 +201,12 @@ func newSearchSession(ctx context.Context, filter *Filter, mb filtermaps.Matcher
 	}
 	if err := s.updateChainView(); err != nil {
 		return nil, err
+	}
+	// If only the first block is specified as latest then the range was valid for the
+	// head seen above. Keep that block number, otherwise a new head arriving during the
+	// search would move the first block beyond the last one.
+	if s.firstBlock == math.MaxUint64 && s.lastBlock != math.MaxUint64 {
+		s.firstBlock = s.searchRange.First()
 	}
 	return s, nil
 }
@@ -388,7 +396,9 @@ func (f *Filter) rangeLogs(ctx context.Context, firstBlock, lastBlock uint64) ([
 		}()
 	}
 
-	if firstBlock > lastBlock {
+	// MaxUint64 means latest block, it can only be compared to lastBlock after it has
+	// been replaced by the actual head number in updateChainView.
+	if firstBlock > lastBlock && firstBlock != math.MaxUint64 {
 		return nil, errInvalidBlockRange
 	}
 	mb := f.sys.backend.NewMatcherBackend()
