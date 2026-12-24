@@ -36,16 +36,16 @@ import (
 )
 
 func TestEIP8483PredeployConstants(t *testing.T) {
-	if got := len(params.ValidatorPQRegistrationCode); got != 570 {
-		t.Fatalf("validator runtime bytecode length = %d, want 570", got)
+	if got := len(params.ValidatorPQRegistrationCode); got != 547 {
+		t.Fatalf("validator runtime bytecode length = %d, want 547", got)
 	}
-	if got := len(params.BuilderPQRegistrationCode); got != 504 {
-		t.Fatalf("builder runtime bytecode length = %d, want 504", got)
+	if got := len(params.BuilderPQRegistrationCode); got != 477 {
+		t.Fatalf("builder runtime bytecode length = %d, want 477", got)
 	}
-	if got := len(params.LeanXMSSVerifierCode); got != 908 {
-		t.Fatalf("leanXMSS verifier runtime bytecode length = %d, want 908", got)
+	if got := len(params.LeanXMSSVerifierCode); got != 780 {
+		t.Fatalf("leanXMSS verifier runtime bytecode length = %d, want 780", got)
 	}
-	wantVerifierHash := common.HexToHash("0x34334d08c800f1af261fec61ad580792487f1113de46147bb9c4587a167972ac")
+	wantVerifierHash := common.HexToHash("0xd3ac6a26159bcd73f8cca31bc226f7d03d16c3ade23630c7f7f2073e1a85a560")
 	if got := crypto.Keccak256Hash(params.LeanXMSSVerifierCode); got != wantVerifierHash {
 		t.Fatalf("leanXMSS verifier codehash = %s, want %s", got, wantVerifierHash)
 	}
@@ -56,9 +56,9 @@ func TestEIP8483PredeployConstants(t *testing.T) {
 		binary.BigEndian.PutUint64(s[24:], v)
 		return s
 	}
-	validatorInit := append(common.FromHex("0x61023a80600a5f395ff3"), params.ValidatorPQRegistrationCode...)
-	builderInit := append(common.FromHex("0x6101f880600a5f395ff3"), params.BuilderPQRegistrationCode...)
-	verifierInit := append(common.FromHex("0x34600e5761038c8060125f395ff35b5f5ffd"), params.LeanXMSSVerifierCode...)
+	validatorInit := append(common.FromHex("0x34600e576102238060125f395ff35b5f5ffd"), params.ValidatorPQRegistrationCode...)
+	builderInit := append(common.FromHex("0x34600e576101dd8060125f395ff35b5f5ffd"), params.BuilderPQRegistrationCode...)
+	verifierInit := append(common.FromHex("0x34600e5761030c8060125f395ff35b5f5ffd"), params.LeanXMSSVerifierCode...)
 
 	cases := []struct {
 		name     string
@@ -66,9 +66,9 @@ func TestEIP8483PredeployConstants(t *testing.T) {
 		salt     uint64
 		want     common.Address
 	}{
-		{"validator", validatorInit, 20016546, params.ValidatorPQRegistrationAddress},
-		{"builder", builderInit, 11116990, params.BuilderPQRegistrationAddress},
-		{"verifier", verifierInit, 5845599, params.LeanXMSSVerifierAddress},
+		{"validator", validatorInit, 79058036, params.ValidatorPQRegistrationAddress},
+		{"builder", builderInit, 58387999, params.BuilderPQRegistrationAddress},
+		{"verifier", verifierInit, 8465200, params.LeanXMSSVerifierAddress},
 	}
 	for _, tc := range cases {
 		got := crypto.CreateAddress2(params.DeterministicFactoryAddress, makeSalt(tc.salt), crypto.Keccak256(tc.initCode))
@@ -114,30 +114,18 @@ func TestEIP8483ContractExecution(t *testing.T) {
 	}
 	evm := vm.NewEVM(blockCtx, statedb, &cfg, vm.Config{})
 
-	const wantFee = 500_000_000_000_000 // 0.0005 ETH
-
 	gas1M := vm.NewGasBudget(1_000_000, 1_000_000)
 	gas30M := vm.NewGasBudget(30_000_000, 30_000_000)
 
-	// 1. Validator fee getter returns 0.0005 ETH.
-	ret, _, err := evm.Call(sender, params.ValidatorPQRegistrationAddress, nil, gas1M, uint256.NewInt(0))
-	if err != nil {
-		t.Fatalf("validator fee getter failed: %v", err)
+	// 1. There is no fee getter: empty user calldata reverts on both contracts.
+	if _, _, err := evm.Call(sender, params.ValidatorPQRegistrationAddress, nil, gas1M, uint256.NewInt(0)); err == nil {
+		t.Fatalf("validator call with empty calldata should revert")
 	}
-	if len(ret) != 32 || new(uint256.Int).SetBytes(ret).Uint64() != wantFee {
-		t.Fatalf("validator fee = %x, want %d", ret, wantFee)
-	}
-
-	// 2. Builder fee getter returns 0.0005 ETH.
-	ret, _, err = evm.Call(sender, params.BuilderPQRegistrationAddress, nil, gas1M, uint256.NewInt(0))
-	if err != nil {
-		t.Fatalf("builder fee getter failed: %v", err)
-	}
-	if len(ret) != 32 || new(uint256.Int).SetBytes(ret).Uint64() != wantFee {
-		t.Fatalf("builder fee = %x, want %d", ret, wantFee)
+	if _, _, err := evm.Call(sender, params.BuilderPQRegistrationAddress, nil, gas1M, uint256.NewInt(0)); err == nil {
+		t.Fatalf("builder call with empty calldata should revert")
 	}
 
-	// 3. 128-byte consolidation queues and dequeues a 150-byte record with sweep_threshold == 0.
+	// 2. 128-byte consolidation queues and dequeues a 150-byte record with sweep_threshold == 0.
 	validatorPubkey := bytes.Repeat([]byte{0xaa}, 48)
 	targetPubkey := bytes.Repeat([]byte{0xbb}, 48)
 	consolidationInput := make([]byte, 128)
@@ -145,7 +133,12 @@ func TestEIP8483ContractExecution(t *testing.T) {
 	// bytes 48:80 are 32 zero bytes (consolidation prefix)
 	copy(consolidationInput[80:128], targetPubkey)
 
-	ret, _, err = evm.Call(sender, params.ValidatorPQRegistrationAddress, consolidationInput, gas1M, uint256.NewInt(wantFee))
+	// There is no fee: a consolidation carrying value reverts.
+	if _, _, err := evm.Call(sender, params.ValidatorPQRegistrationAddress, consolidationInput, gas1M, uint256.NewInt(1)); err == nil {
+		t.Fatalf("consolidation with non-zero value should revert")
+	}
+
+	ret, _, err := evm.Call(sender, params.ValidatorPQRegistrationAddress, consolidationInput, gas1M, uint256.NewInt(0))
 	if err != nil {
 		t.Fatalf("consolidation call failed: %v", err)
 	}
@@ -177,14 +170,11 @@ func TestEIP8483ContractExecution(t *testing.T) {
 		t.Errorf("sweep_threshold = %x, want 0000", dequeued[148:150])
 	}
 
-	// 4. System call with non-empty calldata sets inhibitor.
+	// 3. System call with non-empty calldata sets inhibitor.
 	if _, _, err := evm.Call(params.SystemAddress, params.ValidatorPQRegistrationAddress, []byte{0x01}, gas30M, uint256.NewInt(0)); err != nil {
 		t.Fatalf("system call with calldata failed: %v", err)
 	}
-	if _, _, err := evm.Call(sender, params.ValidatorPQRegistrationAddress, nil, gas1M, uint256.NewInt(0)); err == nil {
-		t.Fatalf("validator fee getter should revert when inhibitor is active")
-	}
-	if _, _, err := evm.Call(sender, params.ValidatorPQRegistrationAddress, consolidationInput, gas1M, uint256.NewInt(wantFee)); err == nil {
+	if _, _, err := evm.Call(sender, params.ValidatorPQRegistrationAddress, consolidationInput, gas1M, uint256.NewInt(0)); err == nil {
 		t.Fatalf("consolidation should revert when inhibitor is active")
 	}
 }
