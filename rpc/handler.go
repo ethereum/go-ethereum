@@ -394,11 +394,12 @@ func (h *handler) removeRequestOp(op *requestOp) {
 // cancelAllRequests unblocks and removes pending requests and active subscriptions.
 func (h *handler) cancelAllRequests(err error, inflightReq *requestOp) {
 	didClose := make(map[*requestOp]bool)
-	if inflightReq != nil {
-		didClose[inflightReq] = true
-	}
-
 	for id, op := range h.respWait {
+		// Keep the in-flight request pending until the writer either reconnects
+		// or reports the result of the write on this connection.
+		if op == inflightReq {
+			continue
+		}
 		// Remove the op so that later calls will not close op.resp again.
 		delete(h.respWait, id)
 
