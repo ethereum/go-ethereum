@@ -32,6 +32,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/davecgh/go-spew/spew"
@@ -764,60 +765,87 @@ func TestClientSubscriptionChannelClose(t *testing.T) {
 	}
 }
 
-// This test checks that Client doesn't lock up when a single subscriber
-// doesn't read subscription events.
+// TestClientNotificationStorm checks that a slow subscriber doesn't block other RPC calls.
 func TestClientNotificationStorm(t *testing.T) {
 	t.Parallel()
 
+	for _, test := range []struct {
+		name  string
+		count int
+		pause bool
+	}{
+		{"reading", 8000, false},
+		{"full", maxClientSubscriptionBuffer, true},
+		{"overflow", maxClientSubscriptionBuffer + 1, true},
+		// Further notifications must not block dispatch while it unsubscribes.
+		{"after-overflow", maxClientSubscriptionBuffer + 4000, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				testClientNotificationStorm(t, test.count, test.pause)
+			})
+		})
+	}
+}
+
+func testClientNotificationStorm(t *testing.T, count int, pause bool) {
 	server := newTestServer()
 	defer server.Stop()
+	client := DialInProc(server)
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
 
-	doTest := func(count int, wantError bool) {
-		client := DialInProc(server)
-		defer client.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
+	nc := make(chan int)
+	sub, err := client.Subscribe(ctx, "nftest", nc, "someSubscription", count, 0)
+	if err != nil {
+		t.Fatal("can't subscribe:", err)
+	}
+	defer sub.Unsubscribe()
 
-		// Subscribe on the server. It will start sending many notifications
-		// very quickly.
-		nc := make(chan int)
-		sub, err := client.Subscribe(ctx, "nftest", nc, "someSubscription", count, 0)
-		if err != nil {
-			t.Fatal("can't subscribe:", err)
+	echo := func(i int) {
+		t.Helper()
+		var result int
+		if err := client.CallContext(ctx, &result, "nftest_echo", i); err != nil {
+			t.Fatalf("echo(%d): %v", i, err)
 		}
-		defer sub.Unsubscribe()
-
-		// Process each notification, try to run a call in between each of them.
-		for i := 0; i < count; i++ {
-			select {
-			case val := <-nc:
-				if val != i {
-					t.Fatalf("(%d/%d) unexpected value %d", i, count, val)
-				}
-			case err := <-sub.Err():
-				if wantError && err != ErrSubscriptionQueueOverflow {
-					t.Fatalf("(%d/%d) got error %q, want %q", i, count, err, ErrSubscriptionQueueOverflow)
-				} else if !wantError {
-					t.Fatalf("(%d/%d) got unexpected error %q", i, count, err)
-				}
-				return
-			}
-			var r int
-			err := client.CallContext(ctx, &r, "nftest_echo", i)
-			if err != nil {
-				if !wantError {
-					t.Fatalf("(%d/%d) call error: %v", i, count, err)
-				}
-				return
-			}
-		}
-		if wantError {
-			t.Fatalf("didn't get expected error")
+		if result != i {
+			t.Fatalf("echo(%d) returned %d", i, result)
 		}
 	}
+	if pause {
+		// Let the entire burst reach the client without draining the queue.
+		// An ordinary call must still work with a full or dropped subscription.
+		synctest.Wait()
+		echo(count)
+	}
+	if count > maxClientSubscriptionBuffer {
+		select {
+		case err := <-sub.Err():
+			if err != ErrSubscriptionQueueOverflow {
+				t.Fatalf("got %v, want %v", err, ErrSubscriptionQueueOverflow)
+			}
+		default:
+			t.Fatal("missing subscription queue overflow")
+		}
+		return
+	}
 
-	doTest(8000, false)
-	doTest(24000, true)
+	for i := range count {
+		select {
+		case val := <-nc:
+			if val != i {
+				t.Fatalf("notification %d: got %d", i, val)
+			}
+		case err := <-sub.Err():
+			t.Fatalf("notification %d: unexpected subscription error: %v", i, err)
+		case <-ctx.Done():
+			t.Fatalf("notification %d: %v", i, ctx.Err())
+		}
+		if !pause {
+			echo(i)
+		}
+	}
 }
 
 func TestClientSetHeader(t *testing.T) {
