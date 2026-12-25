@@ -131,7 +131,7 @@ func (tx *FrameTx) ValidateStatic() error {
 		if frame.Flags >= FlagsLimit {
 			return fmt.Errorf("%w: reserved frame flags set", ErrFrameTxInvalidFormat)
 		}
-		if frame.Value == nil {
+		if frame.Value == nil || frame.Target == nil {
 			return ErrFrameTxInvalidFormat
 		}
 		if frame.Mode != ModeSender && !frame.Value.IsZero() {
@@ -160,8 +160,8 @@ func (tx *FrameTx) ValidateStatic() error {
 		}
 		totalFrameGas += frame.GasLimits.Execution + frame.GasLimits.State
 
-		// Execution approval is only allowed for frames that resolve to
-		// the transaction sender.
+		// Execution approval is only allowed for frames that target the
+		// transaction sender.
 		if frame.Flags&ApproveExecution != 0 && frame.ResolvedTarget(tx.Sender) != tx.Sender {
 			return fmt.Errorf("%w: execution approval flag outside sender target", ErrFrameTxInvalidFormat)
 		}
@@ -368,14 +368,14 @@ const (
 type Frame struct {
 	Mode      uint64
 	Flags     uint64
-	Target    *common.Address `rlp:"nil"` // nil resolves to the transaction sender
+	Target    *common.Address // required, a frame without one doesn't decode
 	GasLimits Limits
 	Value     *uint256.Int
 	Data      []byte
 }
 
-// ResolvedTarget returns the frame's target, resolving a nil target to the
-// transaction sender.
+// ResolvedTarget returns the frame's target. A frame built without one is
+// statically invalid, and resolves to the transaction sender.
 func (f *Frame) ResolvedTarget(sender common.Address) common.Address {
 	if f.Target == nil {
 		return sender

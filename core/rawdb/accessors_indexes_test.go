@@ -205,7 +205,7 @@ func TestFindTxInBlockBody(t *testing.T) {
 		Sender:  common.Address{0x2},
 		Frames: []types.Frame{
 			{Mode: types.ModeProof, Target: &verifier, GasLimits: types.Limits{Execution: 3100}, Value: new(uint256.Int), Data: append(types.Secp256k1Claim(common.Address{0x2}, common.Hash{}), make([]byte, 65)...)},
-			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 50000}, Value: new(uint256.Int)},
+			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, Target: &common.Address{0x2}, GasLimits: types.Limits{Execution: 50000}, Value: new(uint256.Int)},
 		},
 		Fees: types.Fees{MaxFee: uint256.NewInt(1055), MaxPriorityFeePerGas: uint256.NewInt(55)},
 	})

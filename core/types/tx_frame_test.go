@@ -36,7 +36,7 @@ func testFrameTx(nonceKeys FrameNonceKeys) *FrameTx {
 	return &FrameTx{
 		ChainID:   uint256.NewInt(1),
 		NonceKeys: nonceKeys,
-		Frames:    []Frame{{Mode: ModeSender, Value: new(uint256.Int), GasLimits: Limits{Execution: 21000}}},
+		Frames:    []Frame{{Mode: ModeSender, Target: new(common.Address), Value: new(uint256.Int), GasLimits: Limits{Execution: 21000}}},
 		Fees:      Fees{MaxFee: uint256.NewInt(1), MaxPriorityFeePerGas: uint256.NewInt(1)},
 	}
 }
@@ -391,5 +391,22 @@ func TestFrameTxSetDecodedClearsHashCache(t *testing.T) {
 	}
 	if reused.Hash() != txB.Hash() || reused.PayloadHash() != txB.PayloadHash() || reused.FrameSigHash40() != txB.FrameSigHash40() {
 		t.Fatalf("reused Transaction retained stale hash cache: got %x want %x", reused.Hash(), txB.Hash())
+	}
+}
+
+// TestFrameTxRequiresTarget checks that a frame without a target is invalid,
+// and that its empty encoding doesn't decode.
+func TestFrameTxRequiresTarget(t *testing.T) {
+	tx := testFrameTx(nil)
+	tx.Frames[0].Target = nil
+	if err := tx.ValidateStatic(); err == nil {
+		t.Fatal("accepted a frame without a target")
+	}
+	raw, err := NewTx(tx).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := new(Transaction).UnmarshalBinary(raw); !errors.Is(err, ErrFrameTxInvalidFormat) {
+		t.Fatalf("decoded a frame with an empty target: %v", err)
 	}
 }
