@@ -157,7 +157,7 @@ func (l *jsonLogger) OnOpcode(pc uint64, op byte, gas tracing.Gas, cost tracing.
 		GasCost:           cost.Execution,
 		MemorySize:        len(memory),
 		Depth:             depth,
-		RefundCounter:     l.env.StateDB.GetRefund(),
+		RefundCounter:     scope.RefundBeforeOpcode(),
 		Err:               err,
 		StateGasCost:      cost.State,
 		StateGasReservoir: gas.State,
