@@ -292,6 +292,17 @@ func validatePoolInternals(pool *LegacyPool) error {
 			return fmt.Errorf("pending nonce mismatch: have %v, want %v", nonce, last+1)
 		}
 	}
+	// Ensure only pending transactions are withheld from announcement
+	for hash := range pool.all.unannounced {
+		tx := pool.all.txs[hash]
+		if tx == nil {
+			return fmt.Errorf("withheld transaction not in the pool: %x", hash)
+		}
+		from, _ := types.Sender(pool.signer, tx)
+		if list := pool.pending[from]; list == nil || list.txs.Get(tx.Nonce()) != tx {
+			return fmt.Errorf("withheld transaction not pending: %x", hash)
+		}
+	}
 	// Ensure all auths in pool are tracked
 	for _, tx := range pool.all.txs {
 		for _, addr := range tx.SetCodeAuthorities() {
