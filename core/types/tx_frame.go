@@ -597,21 +597,18 @@ func FrameTxIntrinsicGas(frames []Frame, sender common.Address) (uint64, error) 
 	return gas + z*params.TxDataZeroGas, nil
 }
 
-// FrameTxFloorGas prices the RLP wire size without encoding or copying data.
-// Only the proof bytes of an explicitly targeted protocol verifier are discounted.
+// frameFixedLength is the number of bytes the calldata floor counts for the
+// fields of a frame other than its data: the SSZ widths of its mode, flags,
+// target, gas limits and value.
+const frameFixedLength = 1 + 1 + common.AddressLength + 8 + 8 + 32
+
+// FrameTxFloorGas prices the data of each frame and the fixed width of its
+// other fields. Only the proof bytes of a protocol verifier are discounted.
 func FrameTxFloorGas(frames []Frame) (uint64, error) {
 	gas := params.FrameTxIntrinsicGas
 	for i := range frames {
 		f := &frames[i]
-		targetSize, valueSize := uint64(1), uint64(1)
-		if f.Target != nil {
-			targetSize += common.AddressLength
-		}
-		if f.Value != nil && f.Value.BitLen() > 7 {
-			valueSize += uint64(f.Value.ByteLen())
-		}
-		limits := rlp.ListSize(uint64(rlp.IntSize(f.GasLimits.Execution) + rlp.IntSize(f.GasLimits.State)))
-		size := rlp.ListSize(uint64(rlp.IntSize(f.Mode)+rlp.IntSize(f.Flags)) + targetSize + limits + valueSize + rlp.BytesSize(f.Data))
+		size := frameFixedLength + uint64(len(f.Data))
 		var proofs uint64
 		if f.Mode == ModeProof && f.Target != nil && (*f.Target == params.Secp256k1VerifierAddress || *f.Target == params.LeanSphincsVerifierAddress) {
 			n, err := claimLength(f.Data)

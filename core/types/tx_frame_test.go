@@ -133,26 +133,22 @@ func TestFrameTxNonceKeysJSON(t *testing.T) {
 	}
 }
 
-// TestFrameTxFloorGas checks the calldata floor against frames encoded
-// independently: the base cost and every encoded frame byte, discounting
-// only the proof bytes of explicitly targeted protocol verifiers.
+// TestFrameTxFloorGas checks the calldata floor: the base cost, 70 bytes for
+// each frame and every byte of its data, discounting only the proof bytes of
+// protocol verifiers.
 func TestFrameTxFloorGas(t *testing.T) {
 	target := common.BytesToAddress([]byte("target"))
 	frames := []Frame{
-		{Mode: ModeProof, Value: new(uint256.Int), GasLimits: Limits{Execution: 5000}, Data: append(Secp256k1Claim(target, common.Hash{}), make([]byte, 100)...)},
+		{Mode: ModeProof, Target: &target, Value: new(uint256.Int), GasLimits: Limits{Execution: 5000}, Data: append(Secp256k1Claim(target, common.Hash{}), make([]byte, 100)...)},
 		{Mode: ModeProof, Target: &params.Secp256k1VerifierAddress, Value: new(uint256.Int), Data: append(Secp256k1Claim(target, common.Hash{}), make([]byte, 65)...)},
 		{Mode: ModeProof, Target: &params.LeanSphincsVerifierAddress, Value: new(uint256.Int), Data: append(Secp256k1Claim(target, common.Hash{}), make([]byte, 6772)...)},
-		{Mode: ModeVerify, Flags: 1, Value: new(uint256.Int), GasLimits: Limits{Execution: 21000, State: 1000}},
+		{Mode: ModeVerify, Flags: 1, Target: &target, Value: new(uint256.Int), GasLimits: Limits{Execution: 21000, State: 1000}},
 		{Mode: ModeSender, Target: &target, Value: new(uint256.Int).Lsh(uint256.NewInt(1), 70), GasLimits: Limits{Execution: 1 << 32}, Data: []byte{0xff, 0, 0xff}},
 		{Mode: ModeDefault, Target: &target, Value: new(uint256.Int), Data: []byte{0x01}},
 	}
 	var contentBytes uint64
 	for i := range frames {
-		enc, err := rlp.EncodeToBytes(&frames[i])
-		if err != nil {
-			t.Fatal(err)
-		}
-		contentBytes += uint64(len(enc))
+		contentBytes += 70 + uint64(len(frames[i].Data))
 	}
 	const proofBytes = 65 + 6772
 	want := params.FrameTxIntrinsicGas + params.FrameTxFloorGasPerByte*(contentBytes-proofBytes) + params.ProofFloorGasPerByte*proofBytes
