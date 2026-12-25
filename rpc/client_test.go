@@ -17,6 +17,7 @@
 package rpc
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,6 +33,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/davecgh/go-spew/spew"
@@ -764,60 +767,87 @@ func TestClientSubscriptionChannelClose(t *testing.T) {
 	}
 }
 
-// This test checks that Client doesn't lock up when a single subscriber
-// doesn't read subscription events.
+// TestClientNotificationStorm checks that a slow subscriber doesn't block other RPC calls.
 func TestClientNotificationStorm(t *testing.T) {
 	t.Parallel()
 
+	for _, test := range []struct {
+		name  string
+		count int
+		pause bool
+	}{
+		{"reading", 8000, false},
+		{"full", maxClientSubscriptionBuffer, true},
+		{"overflow", maxClientSubscriptionBuffer + 1, true},
+		// Further notifications must not block dispatch while it unsubscribes.
+		{"after-overflow", maxClientSubscriptionBuffer + 4000, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				testClientNotificationStorm(t, test.count, test.pause)
+			})
+		})
+	}
+}
+
+func testClientNotificationStorm(t *testing.T, count int, pause bool) {
 	server := newTestServer()
 	defer server.Stop()
+	client := DialInProc(server)
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
 
-	doTest := func(count int, wantError bool) {
-		client := DialInProc(server)
-		defer client.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
+	nc := make(chan int)
+	sub, err := client.Subscribe(ctx, "nftest", nc, "someSubscription", count, 0)
+	if err != nil {
+		t.Fatal("can't subscribe:", err)
+	}
+	defer sub.Unsubscribe()
 
-		// Subscribe on the server. It will start sending many notifications
-		// very quickly.
-		nc := make(chan int)
-		sub, err := client.Subscribe(ctx, "nftest", nc, "someSubscription", count, 0)
-		if err != nil {
-			t.Fatal("can't subscribe:", err)
+	echo := func(i int) {
+		t.Helper()
+		var result int
+		if err := client.CallContext(ctx, &result, "nftest_echo", i); err != nil {
+			t.Fatalf("echo(%d): %v", i, err)
 		}
-		defer sub.Unsubscribe()
-
-		// Process each notification, try to run a call in between each of them.
-		for i := 0; i < count; i++ {
-			select {
-			case val := <-nc:
-				if val != i {
-					t.Fatalf("(%d/%d) unexpected value %d", i, count, val)
-				}
-			case err := <-sub.Err():
-				if wantError && err != ErrSubscriptionQueueOverflow {
-					t.Fatalf("(%d/%d) got error %q, want %q", i, count, err, ErrSubscriptionQueueOverflow)
-				} else if !wantError {
-					t.Fatalf("(%d/%d) got unexpected error %q", i, count, err)
-				}
-				return
-			}
-			var r int
-			err := client.CallContext(ctx, &r, "nftest_echo", i)
-			if err != nil {
-				if !wantError {
-					t.Fatalf("(%d/%d) call error: %v", i, count, err)
-				}
-				return
-			}
-		}
-		if wantError {
-			t.Fatalf("didn't get expected error")
+		if result != i {
+			t.Fatalf("echo(%d) returned %d", i, result)
 		}
 	}
+	if pause {
+		// Let the entire burst reach the client without draining the queue.
+		// An ordinary call must still work with a full or dropped subscription.
+		synctest.Wait()
+		echo(count)
+	}
+	if count > maxClientSubscriptionBuffer {
+		select {
+		case err := <-sub.Err():
+			if err != ErrSubscriptionQueueOverflow {
+				t.Fatalf("got %v, want %v", err, ErrSubscriptionQueueOverflow)
+			}
+		default:
+			t.Fatal("missing subscription queue overflow")
+		}
+		return
+	}
 
-	doTest(8000, false)
-	doTest(24000, true)
+	for i := range count {
+		select {
+		case val := <-nc:
+			if val != i {
+				t.Fatalf("notification %d: got %d", i, val)
+			}
+		case err := <-sub.Err():
+			t.Fatalf("notification %d: unexpected subscription error: %v", i, err)
+		case <-ctx.Done():
+			t.Fatalf("notification %d: %v", i, ctx.Err())
+		}
+		if !pause {
+			echo(i)
+		}
+	}
 }
 
 func TestClientSetHeader(t *testing.T) {
@@ -899,6 +929,181 @@ func TestClientHTTP(t *testing.T) {
 		if !reflect.DeepEqual(results[i], wantResult) {
 			t.Errorf("result %d mismatch: got %#v, want %#v", i, results[i], wantResult)
 		}
+	}
+}
+
+// delayedWriteConn lets the peer read the request before Write reports its result.
+type delayedWriteConn struct {
+	net.Conn
+	resume <-chan struct{}
+}
+
+func (c delayedWriteConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	<-c.resume
+	return n, err
+}
+
+// The returned function releases one write result at a time.
+func newDelayedWriteCodec(t *testing.T, conn net.Conn) (ServerCodec, func()) {
+	resume := make(chan struct{})
+	t.Cleanup(func() { close(resume) })
+	return NewCodec(delayedWriteConn{conn, resume}), func() { resume <- struct{}{} }
+}
+
+// Read the entire write, including the newline, before closing the pipe.
+func readClientRequest(t *testing.T, peer net.Conn) *jsonrpcMessage {
+	t.Helper()
+	peer.SetReadDeadline(time.Now().Add(time.Minute))
+	request, err := bufio.NewReader(peer).ReadBytes('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs, _ := parseMessage(request)
+	return msgs[0]
+}
+
+func TestClientDisconnectDuringWrite(t *testing.T) {
+	call := func(ctx context.Context, c *Client) error {
+		var result string
+		err := c.CallContext(ctx, &result, "test_repeat", "a", 2)
+		if err == nil && result != "aa" {
+			return fmt.Errorf("wrong result %q", result)
+		}
+		return err
+	}
+	batch := func(ctx context.Context, c *Client) error {
+		return c.BatchCallContext(ctx, []BatchElem{{Method: "test_null"}, {Method: "test_null"}})
+	}
+	subscribe := func(ctx context.Context, c *Client) error {
+		_, err := c.EthSubscribe(ctx, make(chan int), "newHeads")
+		return err
+	}
+	notify := func(ctx context.Context, c *Client) error {
+		return c.Notify(ctx, "test_null")
+	}
+	for _, test := range []struct {
+		name        string
+		send        func(context.Context, *Client) error
+		reply       bool
+		closeClient bool
+		wantErr     error
+	}{
+		{name: "call", send: call, wantErr: io.EOF},
+		{name: "batch", send: batch, wantErr: io.EOF},
+		{name: "subscribe", send: subscribe, wantErr: io.EOF},
+		{name: "notify", send: notify},
+		{name: "replied", send: call, reply: true},
+		{name: "close", send: call, closeClient: true, wantErr: io.EOF},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				p1, p2 := net.Pipe()
+				codec, resume := newDelayedWriteCodec(t, p1)
+				client := initClient(codec, new(serviceRegistry), new(clientConfig))
+				defer client.Close()
+				peer := NewCodec(p2)
+				defer peer.close()
+
+				done := make(chan error, 1)
+				go func() { done <- test.send(ctx, client) }()
+				request := readClientRequest(t, p2)
+				if test.reply {
+					if err := peer.writeJSON(ctx, request.response("aa"), false); err != nil {
+						t.Fatal(err)
+					}
+				}
+				// Wait for dispatch to process EOF before it can receive reqSent.
+				peer.close()
+				<-codec.closed()
+				if test.closeClient {
+					client.Close()
+				}
+				resume()
+				if err := <-done; !errors.Is(err, test.wantErr) {
+					t.Fatalf("got %v, want %v", err, test.wantErr)
+				}
+			})
+		})
+	}
+}
+
+func TestClientReconnectDuringWrite(t *testing.T) {
+	for _, order := range []string{"read-first", "write-first", "reply-first"} {
+		t.Run(order, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				conn, peer := net.Pipe()
+				defer peer.Close()
+				first, resume := newDelayedWriteCodec(t, conn)
+				retry, nextPeer := net.Pipe()
+				defer nextPeer.Close()
+				second, finish := newDelayedWriteCodec(t, retry)
+				client := initClient(first, new(serviceRegistry), new(clientConfig))
+				client.reconnectFunc = func(context.Context) (ServerCodec, error) {
+					return second, nil
+				}
+				defer client.Close()
+
+				// Leave one fully sent request waiting on the old connection.
+				previous := make(chan error, 1)
+				go func() { previous <- client.CallContext(ctx, nil, "test_null") }()
+				readClientRequest(t, peer)
+				resume()
+
+				var result string
+				done := make(chan error, 1)
+				go func() { done <- client.CallContext(ctx, &result, "test_repeat", "a", 2) }()
+				synctest.Wait() // The second call is blocked in Write.
+				if order == "reply-first" {
+					// Read just the JSON object. The peer can reply even though
+					// the write will fail on the trailing newline.
+					var msg jsonrpcMessage
+					if err := json.NewDecoder(iotest.OneByteReader(peer)).Decode(&msg); err != nil {
+						t.Fatal(err)
+					}
+					if err := NewCodec(peer).writeJSON(ctx, msg.response("aa"), false); err != nil {
+						t.Fatal(err)
+					}
+				}
+				wantErr := io.EOF
+				if order == "write-first" {
+					// Fail the write while the old read loop is still running.
+					wantErr = errClientReconnected
+					if err := conn.SetWriteDeadline(time.Now()); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					peer.Close()
+					<-first.closed()
+				}
+				resume()
+
+				request := readClientRequest(t, nextPeer)
+				if err := <-previous; !errors.Is(err, wantErr) {
+					t.Fatalf("previous call returned %v, want %v", err, wantErr)
+				}
+				if order == "reply-first" {
+					// Losing the replacement connection must not overwrite the reply.
+					nextPeer.Close()
+					<-second.closed()
+					client.Close()
+					finish()
+				} else {
+					finish()
+					synctest.Wait() // Process reqSent before replying on the new connection.
+					if err := NewCodec(nextPeer).writeJSON(ctx, request.response("aa"), false); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := <-done; err != nil || result != "aa" {
+					t.Fatalf("retried call returned %q, %v", result, err)
+				}
+			})
+		})
 	}
 }
 
