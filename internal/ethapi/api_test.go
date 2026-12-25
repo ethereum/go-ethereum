@@ -762,6 +762,7 @@ func TestEstimateGas(t *testing.T) {
 		b.SetPoS()
 	}))
 
+	head, _ := api.b.HeaderByNumber(context.Background(), rpc.LatestBlockNumber)
 	setCodeAuthorization, _ := types.SignSetCode(accounts[0].key, types.SetCodeAuthorization{
 		Address: accounts[0].addr,
 		Nonce:   uint64(genBlocks + 1),
@@ -1013,6 +1014,17 @@ func TestEstimateGas(t *testing.T) {
 			},
 			expectErr: core.ErrSetCodeTxCreate,
 		},
+		// Overriding the block number to head+1 must not hide the hash of head.
+		{
+			blockNumber: rpc.LatestBlockNumber,
+			call: TransactionArgs{
+				From: &accounts[0].addr,
+				// Contract: PUSH32 <head hash>; PUSH1 10; BLOCKHASH; EQ; PUSH1 44; JUMPI; PUSH1 0; DUP1; REVERT; JUMPDEST; STOP
+				Input: hex2Bytes("7f" + common.Bytes2Hex(head.Hash().Bytes()) + "600a4014602c57600080fd5b00"),
+			},
+			blockOverrides: override.BlockOverrides{Number: (*hexutil.Big)(big.NewInt(int64(genBlocks + 1)))},
+			want:           54555,
+		},
 	}
 	for i, tc := range testSuite {
 		result, err := api.EstimateGas(context.Background(), tc.call, &rpc.BlockNumberOrHash{BlockNumber: &tc.blockNumber}, &tc.overrides, &tc.blockOverrides)
@@ -1072,6 +1084,7 @@ func TestCall(t *testing.T) {
 		b.SetPoS()
 	}))
 	randomAccounts := newAccounts(3)
+	head, _ := api.b.HeaderByNumber(context.Background(), rpc.LatestBlockNumber)
 	var testSuite = []struct {
 		name           string
 		blockNumber    rpc.BlockNumber
@@ -1355,6 +1368,18 @@ func TestCall(t *testing.T) {
 				BaseFeePerGas: (*hexutil.Big)(big.NewInt(10)),
 			},
 			want: "0x000000000000000000000000000000000000000000000000000000000000000c",
+		},
+		// Overriding the block number to head+1 must not hide the hash of head.
+		{
+			name:        "blockhash-of-head-with-next-block-number-override",
+			blockNumber: rpc.LatestBlockNumber,
+			call: TransactionArgs{
+				From: &accounts[0].addr,
+				// Contract: PUSH1 10; BLOCKHASH; PUSH1 0; MSTORE; PUSH1 32; PUSH1 0; RETURN
+				Input: hex2Bytes("600a4060005260206000f3"),
+			},
+			blockOverrides: override.BlockOverrides{Number: (*hexutil.Big)(big.NewInt(int64(genBlocks + 1)))},
+			want:           head.Hash().Hex(),
 		},
 	}
 	for _, tc := range testSuite {
