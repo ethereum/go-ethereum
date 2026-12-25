@@ -597,6 +597,16 @@ var (
 		Usage:    "Maximum number of blobs per block (falls back to protocol maximum if unspecified)",
 		Category: flags.MinerCategory,
 	}
+	MinerParallelFlag = &cli.IntFlag{
+		Name:     "miner.parallel",
+		Usage:    "Number of goroutines executing transactions ahead when building blocks (with fewer than 2, transactions execute sequentially)",
+		Category: flags.MinerCategory,
+	}
+	MinerPrewarmFlag = &cli.BoolFlag{
+		Name:     "miner.prewarm",
+		Usage:    "Build the next block on each new head, to warm the state caches and keep its transactions' executions for the next payload (adds a block's execution and state root per head)",
+		Category: flags.MinerCategory,
+	}
 
 	// Account settings
 	PasswordFileFlag = &cli.PathFlag{
@@ -1740,6 +1750,12 @@ func setMiner(ctx *cli.Context, cfg *miner.Config) {
 	}
 	if ctx.IsSet(MinerMaxBlobsFlag.Name) {
 		cfg.MaxBlobsPerBlock = ctx.Int(MinerMaxBlobsFlag.Name)
+	}
+	if ctx.IsSet(MinerParallelFlag.Name) {
+		cfg.ParallelWorkers = ctx.Int(MinerParallelFlag.Name)
+	}
+	if ctx.IsSet(MinerPrewarmFlag.Name) {
+		cfg.Prewarm = ctx.Bool(MinerPrewarmFlag.Name)
 	}
 }
 
