@@ -541,8 +541,9 @@ func ExportHistory(bc *core.BlockChain, dir string, first, last uint64, newBuild
 		log.Info("Initial total difficulty computed", "td", td)
 	}
 
-	for batch := first; batch <= last; batch += uint64(era.MaxSize) {
+	for batch, next := first, uint64(0); batch <= last; batch = next {
 		idx := int(batch / uint64(era.MaxSize))
+		next = uint64(idx+1) * uint64(era.MaxSize) // first block of the next epoch
 		tmpPath := filepath.Join(dir, filename(network, idx, common.Hash{}))
 
 		if err := func() error {
@@ -554,8 +555,7 @@ func ExportHistory(bc *core.BlockChain, dir string, first, last uint64, newBuild
 
 			builder := newBuilder(f)
 
-			for j := uint64(0); j < uint64(era.MaxSize) && batch+j <= last; j++ {
-				n := batch + j
+			for n := batch; n < next && n <= last; n++ {
 				block := bc.GetBlockByNumber(n)
 				if block == nil {
 					return fmt.Errorf("block #%d not found", n)

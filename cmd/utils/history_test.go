@@ -30,6 +30,7 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/rawdb/eradb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/internal/era"
@@ -191,6 +192,82 @@ func TestHistoryImportAndExport(t *testing.T) {
 			}
 			if have, want := imported.CurrentHeader(), chain.CurrentHeader(); have.Hash() != want.Hash() {
 				t.Fatalf("imported chain does not match expected, have (%d, %s) want (%d, %s)", have.Number, have.Hash(), want.Number, want.Hash())
+			}
+		})
+	}
+}
+
+// Tests that exported files end at epoch boundaries when the first block is in
+// the middle of an epoch.
+func TestHistoryExportMidEpoch(t *testing.T) {
+	var (
+		first   = uint64(100)
+		epoch1  = uint64(era.MaxSize)
+		last    = epoch1 + 100
+		genesis = &core.Genesis{Config: params.TestChainConfig}
+	)
+	db, blocks, _ := core.GenerateChainWithGenesis(genesis, ethash.NewFaker(), int(last), nil)
+	chain, err := core.NewBlockChain(db, genesis, ethash.NewFaker(), nil)
+	if err != nil {
+		t.Fatalf("unable to initialize chain: %v", err)
+	}
+	defer chain.Stop()
+	if _, err := chain.InsertChain(blocks); err != nil {
+		t.Fatalf("error inserting chain: %v", err)
+	}
+
+	for _, tt := range []struct {
+		name     string
+		builder  func(io.Writer) era.Builder
+		filename func(network string, epoch int, root common.Hash) string
+		from     func(f era.ReadAtSeekCloser) (era.Era, error)
+	}{
+		{"era1", onedb.NewBuilder, onedb.Filename, onedb.From},
+		{"ere", execdb.NewBuilder, execdb.Filename, execdb.From},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := ExportHistory(chain, dir, first, last, tt.builder, tt.filename); err != nil {
+				t.Fatalf("error exporting history: %v", err)
+			}
+
+			// Check the block range of each file.
+			entries, err := era.ReadDir(dir, "mainnet")
+			if err != nil {
+				t.Fatalf("error reading era dir: %v", err)
+			}
+			ranges := []struct{ start, count uint64 }{
+				{first, epoch1 - first},
+				{epoch1, last - epoch1 + 1},
+			}
+			if len(entries) != len(ranges) {
+				t.Fatalf("wrong number of era files: have %d, want %d", len(entries), len(ranges))
+			}
+			for i, want := range ranges {
+				f, err := os.Open(filepath.Join(dir, entries[i]))
+				if err != nil {
+					t.Fatalf("error opening era file: %v", err)
+				}
+				e, err := tt.from(f)
+				if err != nil {
+					t.Fatalf("error opening era: %v", err)
+				}
+				if e.Start() != want.start || e.Count() != want.count {
+					t.Errorf("wrong range in %s: have start %d count %d, want start %d count %d", entries[i], e.Start(), e.Count(), want.start, want.count)
+				}
+				e.Close()
+			}
+
+			// The era store must be able to serve the second epoch.
+			store, err := eradb.New(dir)
+			if err != nil {
+				t.Fatalf("error opening era store: %v", err)
+			}
+			defer store.Close()
+			for _, n := range []uint64{epoch1, last} {
+				if body, err := store.GetRawBody(n); err != nil || body == nil {
+					t.Errorf("block %d not available in era store: found=%t, err=%v", n, body != nil, err)
+				}
 			}
 		})
 	}
