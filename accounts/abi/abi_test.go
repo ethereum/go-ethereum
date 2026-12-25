@@ -152,6 +152,28 @@ func TestReader(t *testing.T) {
 	}
 }
 
+func TestUnmarshalJSONReuse(t *testing.T) {
+	t.Parallel()
+	data := []byte(`[
+		{"type":"constructor","inputs":[{"name":"owner","type":"address"}]},
+		{"type":"fallback","stateMutability":"nonpayable"},
+		{"type":"receive","stateMutability":"payable"}
+	]`)
+	var abi ABI
+	if err := abi.UnmarshalJSON(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := abi.UnmarshalJSON(data); err != nil {
+		t.Errorf("decoding the same ABI twice: %v", err)
+	}
+	if err := abi.UnmarshalJSON([]byte("[]")); err != nil {
+		t.Fatal(err)
+	}
+	if len(abi.Constructor.Inputs) != 0 || abi.HasFallback() || abi.HasReceive() {
+		t.Fatal("empty ABI retained special functions from the previous decode")
+	}
+}
+
 func TestInvalidABI(t *testing.T) {
 	t.Parallel()
 	json := `[{ "type" : "function", "name" : "", "constant" : fals }]`
