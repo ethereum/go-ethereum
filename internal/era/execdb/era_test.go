@@ -472,3 +472,20 @@ func mustEncode(obj any) []byte {
 	}
 	return b
 }
+
+func TestOpenMalformedIndex(t *testing.T) {
+	t.Parallel()
+
+	p := filepath.Join(t.TempDir(), "overflow.ere")
+	buf := make([]byte, 32)
+	binary.LittleEndian.PutUint64(buf[16:24], 1<<32) // components
+	binary.LittleEndian.PutUint64(buf[24:32], 1<<31) // count
+	if err := os.WriteFile(p, buf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e, err := Open(p)
+	if err == nil {
+		e.Close()
+		t.Fatal("expected error opening malformed Ere file")
+	}
+}

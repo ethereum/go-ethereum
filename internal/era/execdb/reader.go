@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"math/bits"
 	"os"
 	"slices"
 
@@ -261,7 +262,25 @@ func (e *Era) loadIndex() error {
 	e.m.components = binary.LittleEndian.Uint64(b[0:8])
 	e.m.count = binary.LittleEndian.Uint64(b[8:16])
 
-	payloadlen := 8 + 8*e.m.count*e.m.components + 16 // 8 for start block, 8 per property per block, 16 for the number of properties and the number of blocks
+	// payloadlen = 8 (start block) + 8 per property per block + 16 (component count and block count).
+	// Reject counts whose product overflows uint64 or whose index cannot fit in the file.
+	hi, entries := bits.Mul64(e.m.count, e.m.components)
+	if hi != 0 {
+		return fmt.Errorf("Ere index size overflows: count %d, components %d", e.m.count, e.m.components)
+	}
+	hi, indexBytes := bits.Mul64(entries, 8)
+	if hi != 0 {
+		return fmt.Errorf("Ere index size overflows: count %d, components %d", e.m.count, e.m.components)
+	}
+	// Compare the index bytes against the file length before adding the
+	// fixed 24-byte header and trailer, so that sum cannot wrap.
+	if e.m.length < 0 || indexBytes > uint64(e.m.length) {
+		return fmt.Errorf("Ere index of %d bytes exceeds file length %d", indexBytes, e.m.length)
+	}
+	payloadlen := 8 + indexBytes + 16
+	if payloadlen > uint64(e.m.length) || uint64(e.m.length)-payloadlen < 8 {
+		return fmt.Errorf("Ere index of %d bytes exceeds file length %d", payloadlen, e.m.length)
+	}
 	tlvstart := e.m.length - int64(payloadlen) - 8
 	_, err = e.f.ReadAt(b[:8], tlvstart+8)
 	if err != nil {
@@ -290,6 +309,9 @@ func (e *Era) detectLayout() (map[componentType]int, error) {
 		era.TypeCompressedSlimReceipts: receipts,
 		era.TypeTotalDifficulty:        td,
 		era.TypeProof:                  proof,
+	}
+	if e.m.components > uint64(len(tagToComponent)) {
+		return nil, fmt.Errorf("Ere index has too many components: %d", e.m.components)
 	}
 	layout := make(map[componentType]int, e.m.components)
 	for slot := 0; slot < int(e.m.components); slot++ {

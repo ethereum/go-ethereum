@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"math/bits"
 	"os"
 	"slices"
 	"sync"
@@ -270,8 +271,14 @@ func readMetadata(f ReadAtSeekCloser) (m metadata, err error) {
 	}
 	m.count = binary.LittleEndian.Uint64(b)
 	// Read start. It's at the offset -sizeof(m.count) -
-	// count*sizeof(indexEntry) - sizeof(m.start)
-	if _, err = f.ReadAt(b[8:], m.length-16-int64(m.count*8)); err != nil {
+	// count*sizeof(indexEntry) - sizeof(m.start).
+	// Reject a count whose index cannot fit in the file, including counts
+	// large enough that count*8 overflows uint64.
+	hi, indexBytes := bits.Mul64(m.count, 8)
+	if hi != 0 || m.length < 16 || indexBytes > uint64(m.length-16) {
+		return m, fmt.Errorf("Era1 index count %d exceeds file length %d", m.count, m.length)
+	}
+	if _, err = f.ReadAt(b[8:], m.length-16-int64(indexBytes)); err != nil {
 		return
 	}
 	m.start = binary.LittleEndian.Uint64(b[8:])
