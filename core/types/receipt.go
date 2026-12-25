@@ -407,20 +407,30 @@ func (rs Receipts) DeriveFields(config *params.ChainConfig, blockHash common.Has
 	return nil
 }
 
+// EncodeForStorage encodes a block's receipts in the database format.
+func (rs Receipts) EncodeForStorage() (rlp.RawValue, error) {
+	w := rlp.NewEncoderBuffer(nil)
+	defer w.Flush()
+
+	list := w.List()
+	for _, receipt := range rs {
+		if err := rlp.Encode(w, (*ReceiptForStorage)(receipt)); err != nil {
+			return nil, err
+		}
+	}
+	w.ListEnd(list)
+	return w.ToBytes(), nil
+}
+
 // EncodeBlockReceiptLists encodes a list of block receipt lists into RLP.
 func EncodeBlockReceiptLists(receipts []Receipts) []rlp.RawValue {
-	var storageReceipts []*ReceiptForStorage
 	result := make([]rlp.RawValue, len(receipts))
-	for i, receipt := range receipts {
-		storageReceipts = storageReceipts[:0]
-		for _, r := range receipt {
-			storageReceipts = append(storageReceipts, (*ReceiptForStorage)(r))
-		}
-		bytes, err := rlp.EncodeToBytes(storageReceipts)
+	for i, list := range receipts {
+		encoded, err := list.EncodeForStorage()
 		if err != nil {
 			log.Crit("Failed to encode block receipts", "err", err)
 		}
-		result[i] = bytes
+		result[i] = encoded
 	}
 	return result
 }

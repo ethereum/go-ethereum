@@ -186,6 +186,14 @@ type Body struct {
 	Withdrawals  []*Withdrawal `rlp:"optional"`
 }
 
+// EncodedBlock holds the components of a block downloaded during sync.
+type EncodedBlock struct {
+	Header     *Header
+	Body       rlp.RawValue // Block body in wire and storage format.
+	Receipts   rlp.RawValue // Block receipts in storage format.
+	AccessList rlp.RawValue // Encoded block access list, nil if unavailable.
+}
+
 // Block represents an Ethereum block.
 //
 // Note the Block type tries to be 'immutable', and contains certain caches that rely
@@ -378,6 +386,28 @@ func (b *Block) EncodeRLP(w io.Writer) error {
 // Note the returned data is not an independent copy.
 func (b *Block) Body() *Body {
 	return &Body{b.transactions, b.uncles, b.withdrawals}
+}
+
+// EncodeForStorage encodes the body and optional access list for insertion
+// alongside the supplied receipts in storage format.
+func (b *Block) EncodeForStorage(receipts rlp.RawValue) (EncodedBlock, error) {
+	body, err := rlp.EncodeToBytes(b.Body())
+	if err != nil {
+		return EncodedBlock{}, fmt.Errorf("encode block body: %w", err)
+	}
+	var accessList rlp.RawValue
+	if b.accessList != nil {
+		accessList, err = rlp.EncodeToBytes(b.accessList)
+		if err != nil {
+			return EncodedBlock{}, fmt.Errorf("encode block access list: %w", err)
+		}
+	}
+	return EncodedBlock{
+		Header:     b.Header(),
+		Body:       body,
+		Receipts:   receipts,
+		AccessList: accessList,
+	}, nil
 }
 
 // Accessors for body data. These do not return a copy because the content
