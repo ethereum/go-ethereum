@@ -18,9 +18,14 @@ package miner
 
 import (
 	"context"
+	"errors"
+	"maps"
 	"math/big"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ethereum/go-ethereum/beacon/engine"
@@ -34,6 +39,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/txpool/legacypool"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/params"
@@ -110,6 +116,8 @@ func newTestWorkerBackend(t *testing.T, chainConfig *params.ChainConfig, engine 
 		Config: chainConfig,
 		Alloc:  types.GenesisAlloc{testBankAddress: {Balance: testBankFunds}},
 	}
+	// The forks with system calls need their contracts from genesis.
+	maps.Copy(gspec.Alloc, core.SystemContractAllocs())
 	switch e := engine.(type) {
 	case *clique.Clique:
 		gspec.ExtraData = make([]byte, 32+common.AddressLength+crypto.SignatureLength)
@@ -193,6 +201,234 @@ func TestBuildPayload(t *testing.T) {
 	dataTwo := payload.Resolve()
 	if !reflect.DeepEqual(dataOne, dataTwo) {
 		t.Fatal("Unexpected payload data")
+	}
+}
+
+// gateEngine holds one call of Prepare (before a build's fill) or Finalize (in
+// its seal) until the test opens the gate.
+type gateEngine struct {
+	consensus.Engine
+	prepares, finalizes atomic.Int32 // calls so far
+	holdPrepare         int32        // the Prepare call that waits, if not 0
+	holdFinalize        int32        // the Finalize call that waits, if not 0
+	fail                bool         // the held Prepare fails
+	open                chan struct{}
+}
+
+func (e *gateEngine) Prepare(chain consensus.ChainHeaderReader, header *types.Header) error {
+	if e.prepares.Add(1) == e.holdPrepare {
+		<-e.open
+		if e.fail {
+			return errors.New("prepare failed")
+		}
+	}
+	return e.Engine.Prepare(chain, header)
+}
+
+func (e *gateEngine) Finalize(chain consensus.ChainHeaderReader, header *types.Header, state vm.StateDB, body *types.Body) {
+	if e.finalizes.Add(1) == e.holdFinalize {
+		<-e.open
+	}
+	e.Engine.Finalize(chain, header, state, body)
+}
+
+// gatePool holds the fill when it pulls up one transaction, until the test opens
+// the gate.
+type gatePool struct {
+	*legacypool.LegacyPool
+	hold common.Hash
+	open chan struct{}
+}
+
+func (p *gatePool) Pending(filter txpool.PendingFilter) (map[common.Address][]*txpool.LazyTransaction, int) {
+	pending, n := p.LegacyPool.Pending(filter)
+	for _, txs := range pending {
+		for _, ltx := range txs {
+			if ltx.Hash == p.hold {
+				ltx.Tx, ltx.Pool = nil, p
+			}
+		}
+	}
+	return pending, n
+}
+
+func (p *gatePool) Get(hash common.Hash) *types.Transaction {
+	if hash == p.hold {
+		<-p.open
+	}
+	return p.LegacyPool.Get(hash)
+}
+
+// TestResolveBuildInFlight checks what Resolve delivers while a full build is in
+// flight: what the build committed before the call, if it seals in time and pays
+// more than the full block at hand.
+func TestResolveBuildInFlight(t *testing.T) {
+	core.SenderCacher() // start its workers outside the bubbles, where blocks are imported
+	tests := []struct {
+		name     string
+		finalize bool          // the build waits in its seal, not before its fill
+		fill     bool          // the build waits in its fill, before its second transaction, past its recommit timer
+		build    int32         // which full build waits, from 1
+		fail     bool          // the build fails at the gate
+		after    bool          // the gate opens only after Resolve returns
+		arrive   bool          // a transaction arrives after the first full build
+		full     bool          // resolve with ResolveFull
+		built    bool          // a full build's block is delivered
+		txs      int           // transactions delivered
+		wait     time.Duration // time Resolve takes
+	}{
+		{name: "before the fill", build: 1, built: true, txs: 0},
+		{name: "in the fill", fill: true, built: true, txs: 1, wait: resolveWait * 3 / 4},
+		{name: "in the seal", finalize: true, build: 1, built: true, txs: 1},
+		{name: "seal too late", finalize: true, build: 1, after: true, txs: 0, wait: resolveWait},
+		{name: "build fails", build: 1, fail: true, txs: 0},
+		{name: "a later build pays more", finalize: true, build: 2, arrive: true, built: true, txs: 2},
+		{name: "a later build pays less", build: 2, built: true, txs: 1},
+		{name: "a later build fails", build: 2, fail: true, built: true, txs: 1},
+		{name: "a later build seals too late", finalize: true, build: 2, arrive: true, after: true, built: true, txs: 1, wait: resolveWait},
+		{name: "ResolveFull after a failed build", build: 1, fail: true, full: true, built: true, txs: 1, wait: testConfig.Recommit},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var (
+					config = params.AllDevChainProtocolChanges
+					err    error
+				)
+				w, b := newTestWorker(t, config, beacon.New(ethash.NewFaker()), rawdb.NewMemoryDatabase(), 0)
+				t.Cleanup(b.chain.Stop)
+				t.Cleanup(func() { b.txPool.Close() })
+
+				// The empty block takes the first call of each.
+				gate := &gateEngine{Engine: w.engine, fail: tt.fail, open: make(chan struct{})}
+				openGate := sync.OnceFunc(func() { close(gate.open) })
+				t.Cleanup(openGate)
+				switch {
+				case tt.finalize:
+					gate.holdFinalize = tt.build + 1
+				case !tt.fill:
+					gate.holdPrepare = tt.build + 1
+				}
+				w.engine = gate
+
+				// Transfers to an existing account; in the fill, the second is held
+				// while the fill pulls it up from the pool.
+				signer := types.LatestSigner(config)
+				transfer := func(nonce uint64) *types.Transaction {
+					return types.MustSignNewTx(testBankKey, signer, &types.DynamicFeeTx{
+						ChainID:   config.ChainID,
+						Nonce:     nonce,
+						To:        &testBankAddress,
+						Value:     big.NewInt(1000),
+						Gas:       params.TxGas,
+						GasTipCap: big.NewInt(params.GWei),
+						GasFeeCap: big.NewInt(params.InitialBaseFee + params.GWei),
+					})
+				}
+				txs := []*types.Transaction{transfer(0)}
+				pool := &gatePool{LegacyPool: legacypool.New(testTxPoolConfig, b.chain), open: gate.open}
+				if tt.fill {
+					txs = append(txs, transfer(1))
+					pool.hold = txs[1].Hash()
+				}
+				w.txpool, err = txpool.New(testTxPoolConfig.PriceLimit, b.chain, []txpool.SubPool{pool})
+				if err != nil {
+					t.Fatalf("Failed to create pool: %v", err)
+				}
+				t.Cleanup(func() { w.txpool.Close() })
+				for i, err := range w.txpool.Add(txs, true) {
+					if err != nil {
+						t.Fatalf("Failed to add transaction %d: %v", i, err)
+					}
+				}
+				slot := uint64(1)
+				payload, err := w.buildPayload(context.Background(), &BuildPayloadArgs{
+					Parent:       b.chain.CurrentBlock().Hash(),
+					Timestamp:    uint64(time.Now().Unix()),
+					FeeRecipient: testUserAddress,
+					Withdrawals:  []*types.Withdrawal{},
+					BeaconRoot:   &common.Hash{},
+					SlotNum:      &slot,
+				}, false)
+				if err != nil {
+					t.Fatalf("Failed to build payload: %v", err)
+				}
+				for i := range tt.build - 1 {
+					synctest.Wait() // the build is sealed, the next waits for the recommit timer
+					if tt.arrive && i == 0 {
+						if err := w.txpool.Add([]*types.Transaction{transfer(1)}, true)[0]; err != nil {
+							t.Fatalf("Failed to add the arriving transaction: %v", err)
+						}
+					}
+					time.Sleep(testConfig.Recommit)
+				}
+				synctest.Wait() // the build waits at the gate
+				if tt.fill {
+					time.Sleep(testConfig.Recommit - resolveWait/2) // Resolve comes before the fill's recommit timer
+				}
+
+				// Two callers at once get the same block at the same time.
+				start := time.Now()
+				resolved := make(chan *engine.ExecutionPayloadEnvelope, 2)
+				for range 2 {
+					go func() {
+						if tt.full {
+							resolved <- payload.ResolveFull()
+						} else {
+							resolved <- payload.Resolve()
+						}
+					}()
+				}
+				if !tt.after {
+					synctest.Wait()
+					if tt.fill {
+						time.Sleep(resolveWait * 3 / 4) // the recommit timer fires first
+					}
+					if len(resolved) != 0 {
+						t.Fatal("Resolve returned before the build in flight ended")
+					}
+					openGate()
+				}
+				got := <-resolved
+				if got == nil {
+					t.Fatal("Resolve returned no payload")
+				}
+				if wait := time.Since(start); wait != tt.wait {
+					t.Errorf("Resolve took %v, want %v", wait, tt.wait)
+				}
+				if other := <-resolved; !reflect.DeepEqual(other, got) || time.Since(start) != tt.wait {
+					t.Errorf("Second caller got another payload or took %v, want the same after %v", time.Since(start), tt.wait)
+				}
+				if built := payload.full != nil; built != tt.built {
+					t.Errorf("Full build delivered: %v, want %v", built, tt.built)
+				} else if built {
+					chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), b.genesis, beacon.New(ethash.NewFaker()), nil)
+					if err != nil {
+						t.Fatalf("Failed to create chain: %v", err)
+					}
+					if _, err := chain.InsertChain(types.Blocks{payload.full}); err != nil {
+						t.Errorf("Delivered block doesn't import: %v", err)
+					}
+					chain.Stop()
+				}
+				openGate()
+				if n := len(got.ExecutionPayload.Transactions); n != tt.txs {
+					t.Fatalf("Resolved %d transactions, want %d", n, tt.txs)
+				}
+				// A stopped fill tries no further transaction.
+				if _, _, reverted, _ := payload.FullBlockAndReceipts(); len(reverted) != 0 {
+					t.Errorf("Tried and left out %d transactions, want none", len(reverted))
+				}
+				// A block without transactions must equal the empty one.
+				if tt.txs == 0 && got.ExecutionPayload.BlockHash != payload.ResolveEmpty().ExecutionPayload.BlockHash {
+					t.Errorf("Resolved block %x, want the empty block", got.ExecutionPayload.BlockHash)
+				}
+				synctest.Wait() // the build in flight has ended
+				if again := payload.Resolve(); !reflect.DeepEqual(again, got) {
+					t.Errorf("Second Resolve delivered block %x, want %x", again.ExecutionPayload.BlockHash, got.ExecutionPayload.BlockHash)
+				}
+			})
+		})
 	}
 }
 

@@ -74,6 +74,10 @@ func (args *BuildPayloadArgs) Id() engine.PayloadID {
 	return out
 }
 
+// resolveWait bounds how long Resolve waits for the build in flight to seal the
+// transactions it has committed.
+const resolveWait = 200 * time.Millisecond
+
 // Payload wraps the built payload(block waiting for sealing). According to the
 // engine-api specification, EL should build the initial version of the payload
 // which has an empty transaction set and then keep update it in order to maximize
@@ -97,6 +101,10 @@ type Payload struct {
 	stop          chan struct{}
 	lock          sync.Mutex
 	cond          *sync.Cond
+
+	fill     fillStop  // Stops the fill of the build in flight on Resolve
+	building bool      // Whether a full build is in flight
+	waitEnd  time.Time // Until when Resolve waits for the build in flight, if it does
 }
 
 // newPayload initializes the payload object.
@@ -121,7 +129,11 @@ func (payload *Payload) update(r *newPayloadResult, elapsed time.Duration) (resu
 
 	select {
 	case <-payload.stop:
-		return false // reject stale update
+		// Once resolved, take only the awaited build's block, if it comes before
+		// the wait's deadline.
+		if !time.Now().Before(payload.waitEnd) {
+			return false // reject stale update
+		}
 	default:
 	}
 	// Ensure the newly provided full block has a higher transaction fee.
@@ -174,15 +186,34 @@ func (payload *Payload) FullBlockAndReceipts() (*types.Block, []*types.Receipt, 
 
 // Resolve returns the latest built payload and also terminates the background
 // thread for updating payload. It's safe to be called multiple times.
+//
+// Resolve stops the fill of the build in flight, and waits up to resolveWait for
+// that build to seal what it has committed. It returns that block if it pays more
+// than the full block at hand, and otherwise the full block at hand, or the empty
+// one if there is none.
 func (payload *Payload) Resolve() *engine.ExecutionPayloadEnvelope {
 	payload.lock.Lock()
 	defer payload.lock.Unlock()
 
+	payload.fill.stop()
 	select {
 	case <-payload.stop:
 	default:
 		close(payload.stop)
+		if payload.building {
+			payload.waitEnd = time.Now().Add(resolveWait)
+			time.AfterFunc(resolveWait, func() {
+				payload.lock.Lock()
+				defer payload.lock.Unlock()
+				payload.cond.Broadcast()
+			})
+		}
 	}
+	for payload.building && time.Now().Before(payload.waitEnd) {
+		payload.cond.Wait()
+	}
+	payload.waitEnd = time.Time{}
+
 	if payload.full != nil {
 		envelope := engine.BlockToExecutableData(payload.full, payload.fullFees, payload.sidecars, payload.requests)
 		if payload.fullWitness != nil {
@@ -219,7 +250,7 @@ func (payload *Payload) ResolveFull() *engine.ExecutionPayloadEnvelope {
 	payload.lock.Lock()
 	defer payload.lock.Unlock()
 
-	if payload.full == nil {
+	for payload.full == nil {
 		select {
 		case <-payload.stop:
 			return nil
@@ -242,6 +273,30 @@ func (payload *Payload) ResolveFull() *engine.ExecutionPayloadEnvelope {
 		*envelope.Witness, _ = rlp.EncodeToBytes(payload.fullWitness) // cannot fail
 	}
 	return envelope
+}
+
+// startBuild marks a full build in flight, unless the payload was resolved. Under
+// the payload's lock, a Resolve either sees the build or keeps it from starting.
+func (payload *Payload) startBuild() bool {
+	payload.lock.Lock()
+	defer payload.lock.Unlock()
+
+	select {
+	case <-payload.stop:
+		return false
+	default:
+	}
+	payload.building = true
+	return true
+}
+
+// endBuild marks the end of the build in flight, after its block, if any, was
+// offered to update, and wakes a Resolve waiting for it.
+func (payload *Payload) endBuild() {
+	payload.lock.Lock()
+	defer payload.lock.Unlock()
+	payload.building = false
+	payload.cond.Broadcast()
 }
 
 func (miner *Miner) runBuildIteration(ctx context.Context, start time.Time, iteration int, payload *Payload, params *generateParams, witness bool) {
@@ -326,6 +381,7 @@ func (miner *Miner) buildPayload(ctx context.Context, args *BuildPayloadArgs, wi
 			slotNum:        args.SlotNum,
 			targetGasLimit: args.TargetGasLimit,
 			noTxs:          false,
+			stop:           &payload.fill,
 		}
 		for {
 			select {
@@ -335,16 +391,15 @@ func (miner *Miner) buildPayload(ctx context.Context, args *BuildPayloadArgs, wi
 				// payload was resolved during that build, both timer.C and
 				// payload.stop are ready and Go's select picks one at random.
 				// Check payload.stop first to avoid an unnecessary generateWork.
-				select {
-				case <-payload.stop:
+				if !payload.startBuild() {
 					payload.updateSpanForDelivery(bSpan)
 					log.Info("Stopping work on payload", "id", payload.id, "reason", "delivery")
 					return
-				default:
 				}
 				start := time.Now()
 				iteration++
 				miner.runBuildIteration(bCtx, start, iteration, payload, fullParams, witness)
+				payload.endBuild()
 				timer.Reset(max(0, miner.config.Recommit-time.Since(start)))
 			case <-payload.stop:
 				payload.updateSpanForDelivery(bSpan)
