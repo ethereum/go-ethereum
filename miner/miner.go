@@ -22,10 +22,12 @@ import (
 	"fmt"
 	"math/big"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/common/mclock"
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
@@ -50,6 +52,7 @@ type Config struct {
 	GasPrice            *big.Int       // Minimum gas price for mining a transaction
 	Recommit            time.Duration  // The time interval for miner to re-create mining work.
 	MaxBlobsPerBlock    int            // Maximum number of blobs per block (0 for unset uses protocol default)
+	Prewarm             bool           // Build the pending block on each new head, warming the state caches for the next payload
 }
 
 // DefaultConfig contains default settings for miner.
@@ -76,18 +79,43 @@ type Miner struct {
 	chain       *core.BlockChain
 	pending     *pending
 	pendingMu   sync.Mutex // Lock protects the pending block
+
+	clock         mclock.Clock                // Schedules the prewarm's builds
+	prewarmQuit   chan struct{}               // Closed by Close, nil unless Config.Prewarm
+	prewarmDone   chan struct{}               // Closed when the prewarm loop has returned
+	payloadParent atomic.Pointer[common.Hash] // The parent of the latest payload, which the prewarm skips
+	closeOnce     sync.Once
 }
 
 // New creates a new miner with provided config.
 func New(eth Backend, config Config, engine consensus.Engine) *Miner {
-	return &Miner{
+	miner := &Miner{
 		config:      &config,
 		chainConfig: eth.BlockChain().Config(),
 		engine:      engine,
 		txpool:      eth.TxPool(),
 		chain:       eth.BlockChain(),
 		pending:     &pending{},
+		clock:       mclock.System{},
 	}
+	if config.Prewarm {
+		heads := make(chan core.ChainHeadEvent, chainHeadChanSize)
+		sub := miner.chain.SubscribeChainHeadEvent(heads)
+		miner.prewarmQuit = make(chan struct{})
+		miner.prewarmDone = make(chan struct{})
+		go miner.prewarmLoop(heads, sub)
+	}
+	return miner
+}
+
+// Close stops the miner's background work, waiting for a build in progress.
+func (miner *Miner) Close() {
+	miner.closeOnce.Do(func() {
+		if miner.prewarmQuit != nil {
+			close(miner.prewarmQuit)
+			<-miner.prewarmDone
+		}
+	})
 }
 
 // Pending returns the currently pending block and associated receipts, logs
