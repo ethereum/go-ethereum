@@ -41,6 +41,8 @@ package execdb
 //   - In merge transition epochs, post-merge blocks store the final total
 //     difficulty (the TD at which the merge occurred).
 //   - AccumulatorRoot is only written for pre-merge or transition epochs.
+//   - Networks that started with proof-of-stake, where only the genesis block
+//     has a difficulty, have no pre-merge history and are written as post-merge.
 //   - HeaderRecord is defined in the Portal Network specification.
 //   - Proof entries are recommended by the spec but not produced by this
 //     implementation; files written here use the "noproofs" profile postfix.
@@ -153,7 +155,13 @@ func (b *Builder) AddRLP(header, body, receipts []byte, number uint64, blockHash
 	// If this marks the start of the transition, record final total
 	// difficulty value.
 	if b.ttd == nil && len(b.tds) > 0 && !hasDifficulty {
-		b.ttd = new(big.Int).Set(b.tds[len(b.tds)-1])
+		if *b.startNum == 0 && len(b.tds) == 1 {
+			// Only the genesis block has a difficulty: the network started
+			// with proof-of-stake and has no pre-merge history.
+			b.tds, b.hashes = nil, nil
+		} else {
+			b.ttd = new(big.Int).Set(b.tds[len(b.tds)-1])
+		}
 	}
 
 	// Record block data.
