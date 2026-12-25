@@ -642,6 +642,87 @@ func TestTraceCallForkOpNames(t *testing.T) {
 	}
 }
 
+// TestTraceCallAuthorizationsWithGasPrice checks that a call with gasPrice and
+// an authorization list reaches the tracer with its authorizations, so the
+// tracer can read the authorities before the authorizations are applied.
+// Not parallel: it registers a tracer in DefaultDirectory.
+func TestTraceCallAuthorizationsWithGasPrice(t *testing.T) {
+	var (
+		accounts  = newAccounts(2)
+		authority = accounts[1].addr
+		target    = common.HexToAddress("0x000000000000000000000000000000000000c0de")
+		genesis   = &core.Genesis{
+			Config:     params.MergedTestChainConfig,
+			Difficulty: common.Big0,
+			Alloc: types.GenesisAlloc{
+				accounts[0].addr: {Balance: big.NewInt(params.Ether)},
+				authority:        {Nonce: 5},
+			},
+		}
+	)
+	backend := newTestBackend(t, 0, genesis, nil)
+	defer backend.teardown()
+
+	// The tracer records the nonce of each authority at the start of the transaction.
+	DefaultDirectory.Register("authorityTracer", func(ctx *Context, cfg json.RawMessage, chainCfg *params.ChainConfig) (*Tracer, error) {
+		nonces := make(map[common.Address]hexutil.Uint64)
+		return &Tracer{
+			GetResult: func() (json.RawMessage, error) {
+				return json.Marshal(nonces)
+			},
+			Hooks: &tracing.Hooks{
+				OnTxStart: func(env *tracing.VMContext, tx *types.Transaction, from common.Address) {
+					for _, auth := range tx.SetCodeAuthorizations() {
+						if addr, err := auth.Authority(); err == nil {
+							nonces[addr] = hexutil.Uint64(env.StateDB.GetNonce(addr))
+						}
+					}
+				},
+			},
+		}, nil
+	}, false)
+
+	auth, err := types.SignSetCode(accounts[1].key, types.SetCodeAuthorization{Address: target, Nonce: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		price  = (*hexutil.Big)(big.NewInt(2 * params.GWei))
+		tracer = "authorityTracer"
+		config = &TraceCallConfig{TraceConfig: TraceConfig{Tracer: &tracer}}
+		latest = rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	)
+	for _, tc := range []struct {
+		name string
+		args ethapi.TransactionArgs
+	}{
+		{
+			name: "gasPrice",
+			args: ethapi.TransactionArgs{From: &accounts[0].addr, To: &target, GasPrice: price, AuthorizationList: []types.SetCodeAuthorization{auth}},
+		},
+		{
+			name: "gasPrice with accessList",
+			args: ethapi.TransactionArgs{From: &accounts[0].addr, To: &target, GasPrice: price, AccessList: &types.AccessList{}, AuthorizationList: []types.SetCodeAuthorization{auth}},
+		},
+		{
+			name: "maxFeePerGas",
+			args: ethapi.TransactionArgs{From: &accounts[0].addr, To: &target, MaxFeePerGas: price, MaxPriorityFeePerGas: price, AuthorizationList: []types.SetCodeAuthorization{auth}},
+		},
+	} {
+		result, err := NewAPI(backend).TraceCall(context.Background(), tc.args, &latest, config)
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
+		var have map[common.Address]hexutil.Uint64
+		if err := json.Unmarshal(result.(json.RawMessage), &have); err != nil {
+			t.Fatalf("%s: failed to unmarshal result: %v", tc.name, err)
+		}
+		if len(have) != 1 || have[authority] != 5 {
+			t.Errorf("%s: have authority nonces %s, want %s at nonce 5", tc.name, result, authority)
+		}
+	}
+}
+
 // TestTraceTransactionGasDimensionsAmsterdam checks that after Amsterdam
 // (EIP-8037) the struct logger reports the transaction's block gas
 // contributions and refund. The second transaction's calldata floor binds the
