@@ -106,6 +106,7 @@ func newPrestateTracer(ctx *tracers.Context, cfg json.RawMessage, chainConfig *p
 		Hooks: &tracing.Hooks{
 			OnTxStart:  t.OnTxStart,
 			OnTxEnd:    t.OnTxEnd,
+			OnEnterV2:  t.OnEnter,
 			OnOpcodeV2: t.OnOpcode,
 		},
 		GetResult: t.GetResult,
@@ -204,6 +205,24 @@ func (t *prestateTracer) OnTxStart(env *tracing.VMContext, tx *types.Transaction
 			continue
 		}
 		t.lookupAccount(addr)
+	}
+}
+
+// OnEnter looks up the delegation target of the transaction recipient again when
+// the top-level call starts, as the transaction's authorizations may have set or
+// changed it since OnTxStart.
+func (t *prestateTracer) OnEnter(depth int, typ byte, from common.Address, to common.Address, input []byte, gas tracing.Gas, value *big.Int) {
+	// Only the tx's top-level call: system calls also enter at depth 0 (in t8n
+	// even before OnTxStart), and a CREATE never runs delegated code.
+	if depth != 0 || typ != byte(vm.CALL) || to != t.to {
+		return
+	}
+	if t.chainConfig.IsPrague(t.env.BlockNumber, t.env.Time) {
+		code := t.env.StateDB.GetCode(to)
+		isBogota := t.chainConfig.IsBogota(t.env.BlockNumber, t.env.Time)
+		if target, ok := types.ParseDelegationForFork(code, isBogota); ok {
+			t.lookupAccount(target)
+		}
 	}
 }
 
