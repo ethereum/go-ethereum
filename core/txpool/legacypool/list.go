@@ -608,6 +608,9 @@ func (h *priceHeap) Less(i, j int) bool {
 	}
 }
 
+// cmp orders transactions by effective tip if the heap has a base fee, then by
+// fee cap, then by tip cap. tipEntry.cmp repeats this order for reheaps;
+// TestReheapByTip checks it.
 func (h *priceHeap) cmp(a, b *types.Transaction) int {
 	if h.baseFee != nil {
 		// Compare effective tips if baseFee is specified
@@ -768,25 +771,135 @@ func (l *pricedList) Reheap() {
 	defer l.reheapMu.Unlock()
 	start := time.Now()
 	l.stales.Store(0)
-	l.urgent.list = make([]*types.Transaction, 0, l.all.Count())
+	txs := make([]*types.Transaction, 0, l.all.Count())
 	l.all.Range(func(hash common.Hash, tx *types.Transaction) bool {
-		l.urgent.list = append(l.urgent.list, tx)
+		txs = append(txs, tx)
 		return true
 	})
-	heap.Init(&l.urgent)
+	l.rebuild(txs)
+	reheapTimer.Update(time.Since(start))
+}
 
+// rebuild builds both heaps from txs, in the order given.
+func (l *pricedList) rebuild(txs []*types.Transaction) {
 	// balance out the two heaps by moving the worse half of transactions into the
 	// floating heap
 	// Note: Discard would also do this before the first eviction but Reheap can do
 	// is more efficiently. Also, Underpriced would work suboptimally the first time
 	// if the floating queue was empty.
-	floatingCount := len(l.urgent.list) * floatingRatio / (urgentRatio + floatingRatio)
-	l.floating.list = make([]*types.Transaction, floatingCount)
-	for i := 0; i < floatingCount; i++ {
-		l.floating.list[i] = heap.Pop(&l.urgent).(*types.Transaction)
+	floatingCount := len(txs) * floatingRatio / (urgentRatio + floatingRatio)
+	if l.urgent.baseFee != nil {
+		l.urgent.list, l.floating.list = heapsByTip(txs, l.urgent.baseFee, floatingCount)
+	} else {
+		l.urgent.list = txs
+		heap.Init(&l.urgent)
+		l.floating.list = make([]*types.Transaction, floatingCount)
+		for i := 0; i < floatingCount; i++ {
+			l.floating.list[i] = heap.Pop(&l.urgent).(*types.Transaction)
+		}
 	}
 	heap.Init(&l.floating)
-	reheapTimer.Update(time.Since(start))
+}
+
+// tipEntry is a transaction with its effective tip at a base fee, computed once.
+type tipEntry struct {
+	tx    *types.Transaction
+	tip   uint256.Int // the effective tip, or the fee cap if below
+	below bool        // the fee cap is below the base fee: the tip is negative
+}
+
+// set sets the entry to tx and its effective tip at baseFee: the tip cap, or the
+// fee cap minus the base fee if that is less. If the fee cap is below the base
+// fee, the tip would be negative: the entry holds the fee cap instead and is
+// marked below. So is a fee beyond 256 bits, which the pool doesn't admit.
+func (a *tipEntry) set(tx *types.Transaction, baseFee *uint256.Int) {
+	a.tx = tx
+	feeCap, overflow := tx.GasFeeCapUint256()
+	if !overflow && !feeCap.Lt(baseFee) {
+		if tipCap, overflow := tx.GasTipCapUint256(); !overflow {
+			a.tip.Sub(&feeCap, baseFee)
+			if tipCap.Lt(&a.tip) {
+				a.tip = tipCap
+			}
+			a.below = false
+			return
+		}
+	}
+	a.tip, a.below = feeCap, true
+}
+
+// cmp orders tip entries as priceHeap.cmp orders their transactions at the same
+// base fee: by effective tip, then fee cap, then tip cap. Negative tips rank
+// below the others and order as their fee caps do.
+func (a *tipEntry) cmp(b *tipEntry) int {
+	if a.below != b.below {
+		if a.below {
+			return -1
+		}
+		return 1
+	}
+	if c := a.tip.Cmp(&b.tip); c != 0 {
+		return c
+	}
+	if c := a.tx.GasFeeCapCmp(b.tx); c != 0 {
+		return c
+	}
+	return a.tx.GasTipCapCmp(b.tx)
+}
+
+// tipHeap orders tip entries as priceHeap orders their transactions, so
+// container/heap moves them the same way.
+type tipHeap []tipEntry
+
+func (h tipHeap) Len() int      { return len(h) }
+func (h tipHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+
+func (h tipHeap) Less(i, j int) bool {
+	switch h[i].cmp(&h[j]) {
+	case -1:
+		return true
+	case 1:
+		return false
+	default:
+		return h[i].tx.Nonce() > h[j].tx.Nonce()
+	}
+}
+
+// Push completes heap.Interface; heapsByTip never pushes.
+func (h *tipHeap) Push(x interface{}) {
+	*h = append(*h, x.(tipEntry))
+}
+
+// Pop returns the transaction alone: an entry would allocate as an interface.
+func (h *tipHeap) Pop() interface{} {
+	old := *h
+	n := len(old)
+	tx := old[n-1].tx
+	old[n-1] = tipEntry{}
+	*h = old[0 : n-1]
+	return tx
+}
+
+// heapsByTip makes the urgent heap of txs at baseFee and moves its worst
+// floatingCount transactions out, as heap.Init and heap.Pop on a priceHeap
+// would, but with each transaction's effective tip computed once instead of at
+// every comparison. The urgent heap reuses txs.
+func heapsByTip(txs []*types.Transaction, baseFee *uint256.Int, floatingCount int) (urgent, floating []*types.Transaction) {
+	h := make(tipHeap, len(txs))
+	for i, tx := range txs {
+		h[i].set(tx, baseFee)
+	}
+	heap.Init(&h)
+	floating = make([]*types.Transaction, floatingCount)
+	for i := range floating {
+		floating[i] = heap.Pop(&h).(*types.Transaction)
+	}
+	urgent = txs[:len(h)]
+	for i := range h {
+		urgent[i] = h[i].tx
+	}
+	clear(txs[len(h):])
+	return urgent, floating
 }
 
 // SetBaseFee updates the base fee and triggers a re-heap. Note that Removed is not
