@@ -422,7 +422,7 @@ func (t *erc7562Tracer) storeUsedOpcode(opcode vm.OpCode, currentCallFrame *call
 }
 
 func (t *erc7562Tracer) handleStorageAccess(opcode vm.OpCode, scope tracing.OpContext, currentCallFrame *callFrameWithOpcodes) {
-	if opcode == vm.SLOAD || opcode == vm.SSTORE || opcode == vm.TLOAD || opcode == vm.TSTORE {
+	if (opcode == vm.SLOAD || opcode == vm.SSTORE || opcode == vm.TLOAD || opcode == vm.TSTORE) && len(scope.StackData()) > 0 {
 		slot := common.BytesToHash(peepStack(scope.StackData(), 0).Bytes())
 		addr := scope.Address()
 
@@ -445,7 +445,7 @@ func (t *erc7562Tracer) handleStorageAccess(opcode vm.OpCode, scope tracing.OpCo
 }
 
 func (t *erc7562Tracer) storeKeccak(opcode vm.OpCode, scope tracing.OpContext) {
-	if opcode == vm.KECCAK256 {
+	if opcode == vm.KECCAK256 && len(scope.StackData()) > 1 {
 		dataOffset := peepStack(scope.StackData(), 0).Uint64()
 		dataLength := peepStack(scope.StackData(), 1).Uint64()
 		preimage, err := internal.GetMemoryCopyPadded(scope.MemoryData(), int64(dataOffset), int64(dataLength))
@@ -458,7 +458,8 @@ func (t *erc7562Tracer) storeKeccak(opcode vm.OpCode, scope tracing.OpContext) {
 }
 
 func (t *erc7562Tracer) handleExtOpcodes(opcode vm.OpCode, currentCallFrame *callFrameWithOpcodes) {
-	if isEXT(t.lastOpWithStack.Opcode) {
+	// The stack can be empty if the EXTCODE* opcode failed on a stack underflow.
+	if isEXT(t.lastOpWithStack.Opcode) && len(t.lastOpWithStack.StackTopItems) > 0 {
 		addr := common.HexToAddress(t.lastOpWithStack.StackTopItems[0].Hex())
 
 		// only store the last EXTCODE* opcode per address - could even be a boolean for our current use-case
@@ -477,6 +478,9 @@ func (t *erc7562Tracer) handleAccessedContractSize(opcode vm.OpCode, scope traci
 		if !isEXT(opcode) {
 			n = 1
 		}
+		if len(scope.StackData()) <= n {
+			return
+		}
 		addr := common.BytesToAddress(peepStack(scope.StackData(), n).Bytes())
 		if _, ok := currentCallFrame.ContractSize[addr]; !ok {
 			currentCallFrame.ContractSize[addr] = &contractSizeWithOpcode{
@@ -487,6 +491,9 @@ func (t *erc7562Tracer) handleAccessedContractSize(opcode vm.OpCode, scope traci
 	}
 }
 
+// peepStack returns the n-th item from the top of the stack. The opcode hook
+// also runs for an opcode that fails on a stack underflow, so callers must
+// check the stack length first.
 func peepStack(stackData []uint256.Int, n int) *uint256.Int {
 	return &stackData[len(stackData)-n-1]
 }
