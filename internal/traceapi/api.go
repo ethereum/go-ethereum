@@ -485,8 +485,9 @@ func (env *callEnv) applyOverrides(config *params.ChainConfig, stateOverrides *o
 		return invalidParams("invalid block overrides: %v", err)
 	}
 	if stateOverrides != nil {
-		env.precompiles = vm.ActivePrecompiledContracts(config.Rules(env.vmctx.BlockNumber, env.vmctx.Random != nil, env.vmctx.Time))
-		if err := stateOverrides.Apply(env.state, env.precompiles); err != nil {
+		rules := config.Rules(env.vmctx.BlockNumber, env.vmctx.Random != nil, env.vmctx.Time)
+		env.precompiles = vm.ActivePrecompiledContracts(rules)
+		if err := stateOverrides.Apply(env.state, env.precompiles, rules); err != nil {
 			return invalidParams("invalid state overrides: %v", err)
 		}
 	}
