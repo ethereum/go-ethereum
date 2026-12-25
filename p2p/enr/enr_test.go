@@ -19,6 +19,7 @@ package enr
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/rand"
 	"testing"
@@ -276,6 +277,39 @@ func TestDecodeIncomplete(t *testing.T) {
 		err := rlp.DecodeBytes(test.input, &r)
 		if err != test.err {
 			t.Errorf("wrong error for %X: %v", test.input, err)
+		}
+	}
+}
+
+// TestDecodeValueEncoding tests that values must be well-formed, canonical RLP, at any depth.
+func TestDecodeValueEncoding(t *testing.T) {
+	tests := []struct {
+		value []byte
+		err   error
+	}{
+		{[]byte{0x05}, nil},
+		{[]byte{0x80}, nil},
+		{[]byte{0x81, 0x80}, nil},
+		{[]byte{0xC0}, nil},
+		{[]byte{0xC4, 0x05, 0xC2, 0x81, 0x80}, nil},
+		// Single byte below 0x80 encoded as a string.
+		{[]byte{0x81, 0x05}, rlp.ErrCanonSize},
+		{[]byte{0xC2, 0x81, 0x05}, rlp.ErrCanonSize},
+		{[]byte{0xC4, 0x05, 0xC2, 0x81, 0x05}, rlp.ErrCanonSize},
+		// Long form used for a short string.
+		{[]byte{0xC3, 0xB8, 0x01, 0xFF}, rlp.ErrCanonSize},
+		// Element exceeding the list it is in.
+		{[]byte{0xC1, 0x81}, rlp.ErrValueTooLarge},
+		{[]byte{0xC2, 0xC2, 0x05}, rlp.ErrValueTooLarge},
+	}
+	for _, test := range tests {
+		// The record is [signature, seq, key, value].
+		content := append([]byte{0x1, 0x2, 0x3}, test.value...)
+		input := append([]byte{0xC0 + byte(len(content))}, content...)
+
+		var r Record
+		if err := rlp.DecodeBytes(input, &r); !errors.Is(err, test.err) {
+			t.Errorf("wrong error for value %X: got %v, want %v", test.value, err, test.err)
 		}
 	}
 }

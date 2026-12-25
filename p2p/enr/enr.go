@@ -255,6 +255,9 @@ func decodeRecord(s *rlp.Stream) (dec Record, raw []byte, err error) {
 			}
 			return dec, raw, err
 		}
+		if err := checkCanonical(kv.v); err != nil {
+			return dec, raw, fmt.Errorf("invalid value for key %q: %w", kv.k, err)
+		}
 		if i > 0 {
 			if kv.k == prevkey {
 				return dec, raw, errDuplicateKey
@@ -267,6 +270,25 @@ func decodeRecord(s *rlp.Stream) (dec Record, raw []byte, err error) {
 		prevkey = kv.k
 	}
 	return dec, raw, s.ListEnd()
+}
+
+// checkCanonical verifies that b consists of well-formed, canonical RLP values. Decoding
+// into rlp.RawValue only checks the outermost header, so this needs to be done separately.
+// The recursion depth is bounded by the size limit of the record.
+func checkCanonical(b []byte) error {
+	for len(b) > 0 {
+		kind, content, rest, err := rlp.Split(b)
+		if err != nil {
+			return err
+		}
+		if kind == rlp.List {
+			if err := checkCanonical(content); err != nil {
+				return err
+			}
+		}
+		b = rest
+	}
+	return nil
 }
 
 // IdentityScheme returns the name of the identity scheme in the record.
