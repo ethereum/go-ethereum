@@ -394,6 +394,12 @@ func (t *UDPv4) RequestENR(n *enode.Node) (*enode.Node, error) {
 	if err := netutil.CheckRelayAddr(addr.Addr(), respN.IPAddr()); err != nil {
 		return nil, fmt.Errorf("invalid IP in response record: %v", err)
 	}
+	if t.netrestrict != nil && !t.netrestrict.ContainsAddr(respN.IPAddr()) {
+		return nil, errors.New("not contained in netrestrict list")
+	}
+	if respN.UDP() <= 1024 {
+		return nil, errLowPort
+	}
 	return respN, nil
 }
 
