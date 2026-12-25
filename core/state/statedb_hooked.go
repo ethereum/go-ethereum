@@ -106,6 +106,10 @@ func (s *hookedStateDB) GetTransientState(addr common.Address, key common.Hash) 
 	return s.inner.GetTransientState(addr, key)
 }
 
+func (s *hookedStateDB) ClearTransientStorage() {
+	s.inner.ClearTransientStorage()
+}
+
 func (s *hookedStateDB) SetTransientState(addr common.Address, key, value common.Hash) {
 	s.inner.SetTransientState(addr, key, value)
 }
@@ -152,6 +156,10 @@ func (s *hookedStateDB) AddAddressToAccessList(addr common.Address) {
 
 func (s *hookedStateDB) AddSlotToAccessList(addr common.Address, slot common.Hash) {
 	s.inner.AddSlotToAccessList(addr, slot)
+}
+
+func (s *hookedStateDB) SwapAccessList(warm []common.Address) func() {
+	return s.inner.SwapAccessList(warm)
 }
 
 func (s *hookedStateDB) Prepare(rules params.Rules, sender, coinbase common.Address, dest *common.Address, precompiles []common.Address, txAccesses types.AccessList) {
@@ -243,6 +251,10 @@ func (s *hookedStateDB) AddLog(log *types.Log) {
 		traced.Index = s.inner.logSize - 1
 		s.hooks.OnLog(&traced)
 	}
+}
+
+func (s *hookedStateDB) GetLogs(hash common.Hash) []*types.Log {
+	return s.inner.GetLogs(hash)
 }
 
 func (s *hookedStateDB) Finalise(rules params.Rules) *bal.ConstructionBlockAccessList {

@@ -127,16 +127,86 @@ type stTransaction struct {
 	BlobVersionedHashes  []common.Hash       `json:"blobVersionedHashes,omitempty"`
 	BlobGasFeeCap        *big.Int            `json:"maxFeePerBlobGas,omitempty"`
 	AuthorizationList    []*stAuthorization  `json:"authorizationList,omitempty"`
+
+	// Frame transaction fields (EIP-8141).
+	ChainID   *big.Int   `json:"chainId,omitempty"`
+	MaxFee    *big.Int   `json:"maxFee,omitempty"`
+	NonceKeys []*big.Int `json:"nonceKeys,omitempty"`
+	Frames    []stFrame  `json:"frames,omitempty"`
 }
 
 type stTransactionMarshaling struct {
 	GasPrice             *math.HexOrDecimal256
-	MaxFeePerGas         *math.HexOrDecimal256
-	MaxPriorityFeePerGas *math.HexOrDecimal256
+	MaxFeePerGas         *stBig
+	MaxPriorityFeePerGas *stBig
 	Nonce                *math.HexOrDecimal256
 	GasLimit             []math.HexOrDecimal64
 	PrivateKey           hexutil.Bytes
-	BlobGasFeeCap        *math.HexOrDecimal256
+	BlobGasFeeCap        *stBig
+	ChainID              *stBig
+	MaxFee               *stBig
+	NonceKeys            []*stBig
+}
+
+// stBig is an arbitrary-precision hex or decimal integer. Unlike
+// math.HexOrDecimal256 it accepts values beyond 256 bits, which fixtures use
+// to probe field bounds; range checks happen where the value is used.
+type stBig big.Int
+
+// UnmarshalText implements encoding.TextUnmarshaler.
+func (i *stBig) UnmarshalText(input []byte) error {
+	s, base := string(input), 10
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		s, base = s[2:], 16
+	} else if s == "" {
+		s = "0"
+	}
+	v, ok := new(big.Int).SetString(s, base)
+	if !ok {
+		return fmt.Errorf("invalid hex or decimal integer %q", input)
+	}
+	*i = (stBig)(*v)
+	return nil
+}
+
+// MarshalText implements encoding.TextMarshaler.
+func (i *stBig) MarshalText() ([]byte, error) {
+	return (*math.HexOrDecimal256)(i).MarshalText()
+}
+
+// stFrame is a single frame of an EIP-8141 frame transaction. The gas limits
+// are parsed as 256-bit integers so that fixtures probing their 64-bit bound
+// can be loaded; such a transaction can never be RLP-decoded and is rejected
+// when the message is built.
+type stFrame struct {
+	Mode          math.HexOrDecimal64   `json:"mode"`
+	Flags         math.HexOrDecimal64   `json:"flags"`
+	Target        *common.Address       `json:"target,omitempty"`
+	GasLimit      *math.HexOrDecimal256 `json:"gasLimit"`
+	StateGasLimit *math.HexOrDecimal256 `json:"stateGasLimit"`
+	Value         *stBig                `json:"value"`
+	Data          hexutil.Bytes         `json:"data"`
+}
+
+// stUint256 converts a fixture integer, defaulting an omitted field to zero.
+func stUint256(value *big.Int) (*uint256.Int, bool) {
+	if value == nil {
+		return new(uint256.Int), false
+	}
+	return uint256.FromBig(value)
+}
+
+// stUint64 converts a frame gas budget, rejecting a value that does not fit
+// its 64-bit encoding.
+func stUint64(v *math.HexOrDecimal256, name string) (uint64, error) {
+	if v == nil {
+		return 0, nil
+	}
+	b := (*big.Int)(v)
+	if !b.IsUint64() {
+		return 0, fmt.Errorf("%s exceeds 64 bits", name)
+	}
+	return b.Uint64(), nil
 }
 
 //go:generate go run github.com/fjl/gencodec -type stAuthorization -field-override stAuthorizationMarshaling -out gen_stauthorization.go
@@ -297,7 +367,7 @@ func (t *StateTest) RunNoVerify(subtest StateSubtest, vmconfig vm.Config, snapsh
 		}
 	}
 	post := t.json.Post[subtest.Fork][subtest.Index]
-	msg, err := t.json.Tx.toMessage(post, baseFee)
+	msg, err := t.json.Tx.toMessage(post, baseFee, types.MakeSigner(config, block.Number(), block.Time()))
 	if err != nil {
 		return st, common.Hash{}, 0, err
 	}
@@ -376,7 +446,11 @@ func (t *StateTest) RunNoVerify(subtest StateSubtest, vmconfig vm.Config, snapsh
 }
 
 func (t *StateTest) gasLimit(subtest StateSubtest) uint64 {
-	return t.json.Tx.GasLimit[t.json.Post[subtest.Fork][subtest.Index].Indexes.Gas]
+	idx := t.json.Post[subtest.Fork][subtest.Index].Indexes.Gas
+	if idx >= len(t.json.Tx.GasLimit) {
+		return 0
+	}
+	return t.json.Tx.GasLimit[idx]
 }
 
 func (t *StateTest) genesis(config *params.ChainConfig) *core.Genesis {
@@ -398,7 +472,7 @@ func (t *StateTest) genesis(config *params.ChainConfig) *core.Genesis {
 	return genesis
 }
 
-func (tx *stTransaction) toMessage(ps stPostState, baseFee *big.Int) (*core.Message, error) {
+func (tx *stTransaction) toMessage(ps stPostState, baseFee *big.Int, signer types.Signer) (*core.Message, error) {
 	// The nonce is parsed as an arbitrary-precision integer so that fixtures
 	// probing the EIP-2681 limit can be loaded; such a transaction can never
 	// be RLP-decoded and must be rejected here.
@@ -421,6 +495,60 @@ func (tx *stTransaction) toMessage(ps stPostState, baseFee *big.Int) (*core.Mess
 		}
 		from = crypto.PubkeyToAddress(key.PublicKey)
 	}
+	// EIP-8141: derive the message and gas limits from the complete payload.
+	if tx.Frames != nil {
+		chainID, overflow := stUint256(tx.ChainID)
+		if overflow {
+			return nil, errors.New("chainId exceeds 256 bits")
+		}
+		if tx.ChainID == nil {
+			chainID.SetUint64(1)
+		}
+		ftx := &types.FrameTx{
+			ChainID:             chainID,
+			Nonce:               nonce,
+			Sender:              from,
+			BlobVersionedHashes: tx.BlobVersionedHashes,
+		}
+		if ftx.Fees.MaxPriorityFeePerGas, overflow = stUint256(tx.MaxPriorityFeePerGas); overflow {
+			return nil, errors.New("fee field exceeds 256 bits")
+		}
+		if ftx.Fees.MaxFee, overflow = stUint256(tx.MaxFee); overflow {
+			return nil, errors.New("fee field exceeds 256 bits")
+		}
+		ftx.Frames = make([]types.Frame, len(tx.Frames))
+		for i := range tx.Frames {
+			frame := &tx.Frames[i]
+			execution, err := stUint64(frame.GasLimit, "gas limit")
+			if err != nil {
+				return nil, fmt.Errorf("frame %d: %v", i, err)
+			}
+			state, err := stUint64(frame.StateGasLimit, "state gas limit")
+			if err != nil {
+				return nil, fmt.Errorf("frame %d: %v", i, err)
+			}
+			value, overflow := stUint256((*big.Int)(frame.Value))
+			if overflow {
+				return nil, fmt.Errorf("frame %d: value exceeds 256 bits", i)
+			}
+			ftx.Frames[i] = types.Frame{
+				Mode:      uint64(frame.Mode),
+				Flags:     uint64(frame.Flags),
+				Target:    frame.Target,
+				GasLimits: types.Limits{Execution: execution, State: state},
+				Value:     value,
+				Data:      frame.Data,
+			}
+		}
+		ftx.NonceKeys = make([]*uint256.Int, len(tx.NonceKeys))
+		for i, key := range tx.NonceKeys {
+			if ftx.NonceKeys[i], overflow = stUint256(key); overflow {
+				return nil, fmt.Errorf("nonce key %d: fee field exceeds 256 bits", i)
+			}
+		}
+		return core.TransactionToMessage(types.NewTx(ftx), signer, baseFee)
+	}
+
 	// Parse recipient if present.
 	var to *common.Address
 	if tx.To != "" {
@@ -459,6 +587,12 @@ func (tx *stTransaction) toMessage(ps stPostState, baseFee *big.Int) (*core.Mess
 	var accessList types.AccessList
 	if tx.AccessLists != nil && tx.AccessLists[ps.Indexes.Data] != nil {
 		accessList = *tx.AccessLists[ps.Indexes.Data]
+	}
+	// Only a frame transaction's fee fields are probed beyond 256 bits.
+	for _, fee := range []*big.Int{tx.MaxFeePerGas, tx.MaxPriorityFeePerGas, tx.BlobGasFeeCap} {
+		if fee != nil && fee.BitLen() > 256 {
+			return nil, errors.New("fee field exceeds 256 bits")
+		}
 	}
 	// If baseFee provided, set gasPrice to effectiveGasPrice.
 	gasPrice := tx.GasPrice

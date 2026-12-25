@@ -18,6 +18,7 @@ package eth
 
 import (
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 )
@@ -47,8 +48,15 @@ func (p *Peer) broadcastTransactions() {
 				txs         []*types.Transaction
 				size        common.StorageSize
 			)
+			payloadLookup, _ := p.txpool.(txpool.PayloadLookup)
 			for i := 0; i < len(queue) && size < maxTxPacketSize; i++ {
-				if tx := p.txpool.Get(queue[i]); tx != nil {
+				var tx *types.Transaction
+				if payloadLookup != nil {
+					tx = payloadLookup.GetPayload(queue[i])
+				} else {
+					tx = p.txpool.Get(queue[i])
+				}
+				if tx != nil {
 					txs = append(txs, tx)
 					size += common.StorageSize(tx.Size())
 				}

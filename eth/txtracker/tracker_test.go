@@ -17,6 +17,7 @@
 package txtracker
 
 import (
+	"maps"
 	"math/big"
 	"sync"
 	"testing"
@@ -26,7 +27,9 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/event"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/trie"
+	"github.com/holiman/uint256"
 )
 
 // mockChain implements the Chain interface for testing.
@@ -224,6 +227,46 @@ func TestHandleChainHeadEmitsInclusions(t *testing.T) {
 	}
 	if len(sig.finalized) != 0 {
 		t.Errorf("expected empty finalized map, got %v", sig.finalized)
+	}
+}
+
+// TestFrameTxPayloadHash verifies that frame transactions are matched by the
+// payload hash the fetcher reports, not by the transaction hash that variants
+// with other proofs share.
+func TestFrameTxPayloadHash(t *testing.T) {
+	tr := New()
+	chain := newMockChain()
+	consumer := &mockConsumer{}
+	tr.Start(chain, consumer)
+	defer tr.Stop()
+
+	var variants [2]*types.Transaction
+	for i := range variants {
+		proof := make([]byte, 65)
+		proof[0] = byte(i)
+		variants[i] = types.NewTx(&types.FrameTx{
+			ChainID: uint256.NewInt(1),
+			Frames: []types.Frame{{
+				Mode: types.ModeProof, Target: &params.Secp256k1VerifierAddress, Value: new(uint256.Int),
+				Data: append(types.Secp256k1Claim(common.Address{1}, common.Hash{}), proof...),
+			}},
+			Fees: types.Fees{MaxFee: new(uint256.Int), MaxPriorityFeePerGas: new(uint256.Int)},
+		})
+	}
+	if variants[0].Hash() != variants[1].Hash() {
+		t.Fatal("variants have different transaction hashes")
+	}
+	tr.NotifyAccepted("peerA", []common.Hash{variants[0].PayloadHash()})
+	tr.NotifyAccepted("peerB", []common.Hash{variants[1].PayloadHash()})
+
+	chain.addBlock(1, variants[:1])
+	chain.setFinalBlock(1)
+	chain.sendHead(1)
+	waitStep(t, tr)
+
+	want := map[string]int{"peerA": 1}
+	if sig := consumer.last(t); !maps.Equal(sig.inclusions, want) || !maps.Equal(sig.finalized, want) {
+		t.Fatalf("got inclusions %v and finalizations %v, want %v", sig.inclusions, sig.finalized, want)
 	}
 }
 

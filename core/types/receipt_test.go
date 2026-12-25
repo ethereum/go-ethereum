@@ -586,3 +586,228 @@ func clearComputedFieldsOnLogs(logs []*Log) []*Log {
 	}
 	return l
 }
+
+// TestReceiptForStorageDecode mixes frame receipts with regular receipts to
+// exercise the format discriminator and detect overreads into the next item.
+func TestReceiptForStorageDecode(t *testing.T) {
+	payer := common.Address{0x3}
+	logs := []*Log{{Address: common.Address{0x1}, Topics: []common.Hash{{0x2}}, Data: []byte{0x3}}}
+	valid := []*ReceiptForStorage{{Status: ReceiptStatusSuccessful, CumulativeGasUsed: 21000, Logs: logs}}
+	// Neither consensus nor storage carries the overall status.
+	for _, test := range []struct {
+		frames []uint64
+		status uint64
+	}{
+		{[]uint64{1, 1}, ReceiptStatusSuccessful},
+		{[]uint64{1, 0}, ReceiptStatusFailed},
+		{[]uint64{1, 1, 0, 2}, ReceiptStatusFailed},
+		{[]uint64{1, 2}, ReceiptStatusFailed},
+	} {
+		receipt := &Receipt{Type: FrameTxType, CumulativeGasUsed: 90000, Payer: &payer, Logs: logs, Status: test.status}
+		for i, status := range test.frames {
+			receipt.FrameReceipts = append(receipt.FrameReceipts, FrameReceipt{
+				Status:       status,
+				GasUsed:      uint64(i+1) * 10,
+				StateGasUsed: uint64(i) * 5,
+				Logs:         []*Log{},
+			})
+		}
+		receipt.FrameReceipts[0].Logs = logs
+		receipt.Bloom = CreateBloom(receipt)
+		valid = append(valid, (*ReceiptForStorage)(receipt))
+
+		encoded, err := receipt.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var consensus, fromJSON Receipt
+		if err := consensus.UnmarshalBinary(encoded); err != nil {
+			t.Fatal(err)
+		}
+		encoded, err = json.Marshal(receipt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(encoded, &fromJSON); err != nil {
+			t.Fatal(err)
+		}
+		for _, got := range []*Receipt{&consensus, &fromJSON} {
+			if got.Status != test.status || !reflect.DeepEqual(got.FrameReceipts, receipt.FrameReceipts) {
+				t.Errorf("frames %v: got status %d, receipts %+v", test.frames, got.Status, got.FrameReceipts)
+			}
+		}
+	}
+	valid = append(valid,
+		&ReceiptForStorage{Type: DynamicFeeTxType, Status: ReceiptStatusFailed, Logs: []*Log{}},
+		&ReceiptForStorage{PostState: common.Hash{0x4}.Bytes(), CumulativeGasUsed: 1, Logs: []*Log{}},
+	)
+	enc, err := rlp.EncodeToBytes(valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded []*ReceiptForStorage
+	if err := rlp.DecodeBytes(enc, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded) != len(valid) {
+		t.Fatalf("decoded %d receipts, want %d", len(decoded), len(valid))
+	}
+	for i, receipt := range valid {
+		want := *receipt
+		if want.Type != FrameTxType {
+			want.Type = LegacyTxType // Only frame transactions retain their type.
+		}
+		if !reflect.DeepEqual(decoded[i], &want) {
+			t.Errorf("receipt %d: got %+v, want %+v", i, decoded[i], &want)
+		}
+	}
+
+	malformed := []struct {
+		name   string
+		fields []any
+	}{
+		{"invalid status", []any{[]byte{2}, uint64(1), []any{}}},
+		{"status is a list", []any{[]any{}, uint64(1), []any{}}},
+		{"missing logs", []any{[]byte{1}, uint64(1)}},
+		{"junk after logs", []any{[]byte{1}, uint64(1), []any{}, uint64(9)}},
+		{"junk after frames", []any{uint64(1), payer, []any{}, uint64(9)}},
+		{"non-canonical frame gas", []any{[]byte{0, 1}, payer, []any{}}},
+		{"frame gas overflows", []any{[]byte{1, 0, 0, 0, 0, 0, 0, 0, 0}, payer, []any{}}},
+	}
+	regular := []any{[]byte{1}, uint64(1), []any{}}
+	for _, tt := range malformed {
+		enc, err := rlp.EncodeToBytes([]any{tt.fields, regular})
+		if err != nil {
+			t.Fatalf("%s: encode error: %v", tt.name, err)
+		}
+		var got []*ReceiptForStorage
+		if err := rlp.DecodeBytes(enc, &got); err == nil {
+			t.Errorf("%s: decode accepted malformed receipt", tt.name)
+		}
+	}
+}
+
+// TestFrameReceiptUnmarshalJSON checks that frame receipts decode from both
+// the t8n encoding and the JSON-RPC one, where gasUsed spans both dimensions.
+func TestFrameReceiptUnmarshalJSON(t *testing.T) {
+	want := FrameReceipt{Status: 1, GasUsed: 100, StateGasUsed: 50, Logs: []*Log{}}
+	for _, input := range []string{
+		`{"status":1,"gasUsed":100,"stateGasUsed":50,"logs":[]}`,
+		`{"status":"0x1","gasUsed":"0x96","executionGasUsed":"0x64","stateGasUsed":"0x32","logs":[]}`,
+		`{"status":1,"executionGasUsed":"0x64","stateGasUsed":"0x32","logs":[]}`,
+	} {
+		var have FrameReceipt
+		if err := json.Unmarshal([]byte(input), &have); err != nil {
+			t.Errorf("%s: %v", input, err)
+		} else if !reflect.DeepEqual(have, want) {
+			t.Errorf("%s: want %+v, have %+v", input, want, have)
+		}
+	}
+	for _, input := range []string{
+		`{"status":"0x1","gasUsed":"0x64","executionGasUsed":"0x64","stateGasUsed":"0x32","logs":[]}`,
+		`{"gasUsed":"0x64","logs":[]}`,
+		`{"status":"0x1","logs":[]}`,
+		`{"status":"0x1","gasUsed":"0x64"}`,
+	} {
+		var have FrameReceipt
+		if err := json.Unmarshal([]byte(input), &have); err == nil {
+			t.Errorf("%s: expected error, have %+v", input, have)
+		}
+	}
+}
+
+// TestFrameReceiptWithoutLogsJSON checks that a decoded frame transaction
+// receipt without any logs survives a JSON round trip.
+func TestFrameReceiptWithoutLogsJSON(t *testing.T) {
+	receipt := &Receipt{
+		Type:              FrameTxType,
+		CumulativeGasUsed: 21000,
+		Payer:             &common.Address{0x1},
+		FrameReceipts:     []FrameReceipt{{Status: ReceiptStatusSuccessful, GasUsed: 21000}},
+	}
+	encoded, err := receipt.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded, have Receipt
+	if err := decoded.UnmarshalBinary(encoded); err != nil {
+		t.Fatal(err)
+	}
+	if encoded, err = json.Marshal(&decoded); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(encoded, &have); err != nil {
+		t.Fatalf("%s: %v", encoded, err)
+	}
+	if !reflect.DeepEqual(have.FrameReceipts, decoded.FrameReceipts) {
+		t.Errorf("want %+v, have %+v", decoded.FrameReceipts, have.FrameReceipts)
+	}
+}
+
+// TestFrameTxUnmarshalRPCNames checks that a frame transaction decodes from
+// the JSON-RPC field names as well as the transaction's own.
+func TestFrameTxUnmarshalRPCNames(t *testing.T) {
+	target := common.Address{0xbb}
+	inner := testFrameTx(nil)
+	inner.Sender = common.Address{0xaa}
+	inner.Frames[0].Target = &target
+	inner.Frames[0].GasLimits = Limits{Execution: 30000, State: 100}
+	inner.Frames[0].Data = []byte{0x1}
+	inner.Fees = Fees{MaxFee: uint256.NewInt(100), MaxPriorityFeePerGas: uint256.NewInt(2)}
+	tx := NewTx(inner)
+	own, err := json.Marshal(tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rpc := `{"type":"0x6","chainId":"0x1","nonce":"0x0","from":"0xaa00000000000000000000000000000000000000",` +
+		`"frames":[{"mode":"0x2","flags":"0x0","target":"0xbb00000000000000000000000000000000000000","executionGas":"0x7530","stateGas":"0x64","value":"0x0","data":"0x01"}],` +
+		`"nonceKeys":[],"maxPriorityFeePerGas":"0x2","maxFee":"0x64","blobVersionedHashes":[]}`
+	for _, input := range []string{string(own), rpc} {
+		var have Transaction
+		if err := json.Unmarshal([]byte(input), &have); err != nil {
+			t.Errorf("%s: %v", input, err)
+		} else if have.Hash() != tx.Hash() {
+			t.Errorf("%s: hash changed, want %x have %x", input, tx.Hash(), have.Hash())
+		}
+	}
+}
+
+// TestSlimReceiptFrameRoundTrip checks that SlimReceipt (used by era archives)
+// preserves frame payer, per-frame receipts, logs, and consensus receipt root.
+func TestSlimReceiptFrameRoundTrip(t *testing.T) {
+	payer := common.HexToAddress("0xbeef")
+	orig := &Receipt{
+		Type:              FrameTxType,
+		Status:            ReceiptStatusSuccessful,
+		CumulativeGasUsed: 55000,
+		Payer:             &payer,
+		FrameReceipts: []FrameReceipt{
+			{Status: 1, GasUsed: 30000, StateGasUsed: 1530},
+			{Status: 1, GasUsed: 25000, Logs: []*Log{{Address: payer, Data: []byte{0x42}}}},
+		},
+		Logs: []*Log{{Address: payer, Data: []byte{0x42}}},
+	}
+	encoded, err := rlp.EncodeToBytes((*SlimReceipt)(orig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded SlimReceipt
+	if err := rlp.DecodeBytes(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	got := (*Receipt)(&decoded)
+	if got.Type != FrameTxType || got.Payer == nil || *got.Payer != payer || len(got.FrameReceipts) != 2 || len(got.Logs) != 1 {
+		t.Fatalf("slim frame receipt lost fields: %+v", got)
+	}
+	gotBin, err := got.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	origBin, err := orig.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotBin, origBin) {
+		t.Fatalf("consensus receipt encoding mismatch: got %x want %x", gotBin, origBin)
+	}
+}
