@@ -785,7 +785,7 @@ func init() {
 	binaryTree.PBTTime = u64(0)
 	Forks["BinaryTree"] = &binaryTree
 
-	// Bogota is Amsterdam plus EIP-7851, at genesis or at timestamp 15k.
+	// Activate Bogota at genesis or at timestamp 15k.
 	bogota := *Forks["Amsterdam"]
 	bogota.BogotaTime = u64(0)
 	Forks["Bogota"] = &bogota
@@ -794,15 +794,17 @@ func init() {
 	amsterdamToBogota.BogotaTime = u64(15_000)
 	Forks["AmsterdamToBogotaAtTime15k"] = &amsterdamToBogota
 
-	addAmsterdamBPOScenario("Increase", 3, 2)
-	addAmsterdamBPOScenario("Decrease", 2, 3)
+	for _, fork := range []string{"Amsterdam", "Bogota"} {
+		addBPOScenario(fork, "Increase", 3, 2)
+		addBPOScenario(fork, "Decrease", 2, 3)
+	}
 }
 
-// addAmsterdamBPOScenario registers the fixture schedule at genesis and as a
-// timestamp transition. BPO3 is the first unused slot after Amsterdam.
-func addAmsterdamBPOScenario(direction string, numerator, denominator int) {
+// addBPOScenario registers the fixture schedule at genesis and as a timestamp
+// transition. BPO3 is the first unused slot after Amsterdam and Bogota.
+func addBPOScenario(fork, direction string, numerator, denominator int) {
 	var (
-		config   = *Forks["Amsterdam"]
+		config   = *Forks[fork]
 		schedule = *config.BlobScheduleConfig
 		previous = schedule.BPO2
 		target   = previous.Target * numerator / denominator
@@ -814,11 +816,11 @@ func addAmsterdamBPOScenario(direction string, numerator, denominator int) {
 	}
 	config.BlobScheduleConfig = &schedule
 	config.BPO3Time = u64(0)
-	Forks["AmsterdamBPO"+direction] = &config
+	Forks[fork+"BPO"+direction] = &config
 
 	transition := config
 	transition.BPO3Time = u64(15_000)
-	Forks["AmsterdamToBPO"+direction+"AtTime15k"] = &transition
+	Forks[fork+"ToBPO"+direction+"AtTime15k"] = &transition
 }
 
 // AvailableForks returns the set of defined fork names

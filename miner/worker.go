@@ -249,7 +249,7 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 	}
 	return &newPayloadResult{
 		block:       block,
-		fees:        totalFees(block, work.receipts),
+		fees:        totalFees(block, work.receipts, work.evm.Context.BlobBaseFee),
 		sidecars:    work.sidecars,
 		stateDB:     work.state,
 		receipts:    work.receipts,
@@ -659,11 +659,15 @@ func (miner *Miner) fillTransactions(ctx context.Context, interrupt *atomic.Int3
 }
 
 // totalFees computes total consumed miner fees in Wei. Block transactions and receipts have to have the same order.
-func totalFees(block *types.Block, receipts []*types.Receipt) *big.Int {
+func totalFees(block *types.Block, receipts []*types.Receipt, blobBaseFee *big.Int) *big.Int {
 	baseFee := block.BaseFee()
 	feesWei := new(big.Int)
 	var gasUsed, product big.Int
 	for i, tx := range block.Transactions() {
+		if paid, ok := tx.FrameTxPriorityFeePaid(receipts[i].GasUsed, baseFee, blobBaseFee); ok {
+			feesWei.Add(feesWei, paid)
+			continue
+		}
 		minerFee, _ := tx.EffectiveGasTip(baseFee)
 		gasUsed.SetUint64(receipts[i].GasUsed)
 		product.Mul(&gasUsed, minerFee)
