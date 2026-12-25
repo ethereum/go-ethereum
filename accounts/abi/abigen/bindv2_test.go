@@ -368,3 +368,57 @@ func prettyDiff(have, want string) string {
 	return fmt.Sprintf("diff after %d characters\nhave: ...%q...\nwant: ...%q...\n",
 		i, have[s:he], want[s:we])
 }
+
+func TestNormalizeInputs(t *testing.T) {
+	type normalizeInputsTc struct {
+		inp      []string
+		expected []string
+	}
+	for i, tc := range []normalizeInputsTc{
+		// Names that are keywords before normalization.
+		{[]string{"var", "const"}, []string{"arg0", "arg1"}},
+		// Names that only become keywords after the underscores are stripped.
+		{[]string{"_type", "_range"}, []string{"arg0", "arg1"}},
+		{[]string{"_proxy", "_type"}, []string{"proxy", "arg1"}},
+		{[]string{"map_", "Package"}, []string{"arg0", "arg1"}},
+		// The generic name must not collide with another input.
+		{[]string{"_type", "arg0"}, []string{"arg00", "arg0"}},
+		{[]string{"_type", "type_"}, []string{"arg0", "type0"}},
+		// Everything else is left to normalizeArgs.
+		{[]string{"_res", "Res", ""}, []string{"res", "res0", "arg2"}},
+	} {
+		var inpArgs abi.Arguments
+		for _, inpArgName := range tc.inp {
+			inpArgs = append(inpArgs, abi.Argument{Name: inpArgName})
+		}
+		res := normalizeInputs(inpArgs)
+		for j, resArg := range res {
+			if resArg.Name != tc.expected[j] {
+				t.Fatalf("mismatch for test index %d, arg index %d: expected %v. got %v", i, j, tc.expected[j], resArg.Name)
+			}
+		}
+	}
+}
+
+// TestBindV2KeywordInputs checks that a method input which is a Go keyword
+// once normalized ("_type" becomes "type") does not make BindV2 emit
+// uncompilable code.
+func TestBindV2KeywordInputs(t *testing.T) {
+	const abiJSON = `[{"type":"function","name":"getFeeInfo","stateMutability":"view","inputs":[{"name":"_proxy","type":"address"},{"name":"_type","type":"uint256"}],"outputs":[{"name":"_type","type":"uint256"},{"name":"recipient","type":"address"}]},{"type":"function","name":"setRange","stateMutability":"nonpayable","inputs":[{"name":"_range","type":"uint256"}],"outputs":[]}]`
+
+	code, err := BindV2([]string{"Fees"}, []string{abiJSON}, []string{""}, "bindtests", nil, nil)
+	if err != nil {
+		t.Fatalf("BindV2 failed: %v", err)
+	}
+	code = strings.Join(strings.Fields(code), " ")
+	for _, want := range []string{
+		"PackGetFeeInfo(proxy common.Address, arg1 *big.Int) []byte",
+		"PackSetRange(arg0 *big.Int) []byte",
+		// Outputs are exported struct fields and keep their name.
+		"Type *big.Int",
+	} {
+		if !strings.Contains(code, want) {
+			t.Errorf("generated binding does not contain %q", want)
+		}
+	}
+}
