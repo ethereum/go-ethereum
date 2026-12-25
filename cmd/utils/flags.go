@@ -587,6 +587,12 @@ var (
 		Value:    ethconfig.Defaults.Miner.Recommit,
 		Category: flags.MinerCategory,
 	}
+	MinerAppendIntervalFlag = &cli.DurationFlag{
+		Name:     "miner.appendinterval",
+		Usage:    "Time interval to add new transactions to the block being built, between re-creations (0 = off)",
+		Value:    ethconfig.Defaults.Miner.AppendInterval,
+		Category: flags.MinerCategory,
+	}
 	MinerPendingFeeRecipientFlag = &cli.StringFlag{
 		Name:     "miner.pending.feeRecipient",
 		Usage:    "0x prefixed public address for the pending block producer (not used for actual block production)",
@@ -1737,6 +1743,9 @@ func setMiner(ctx *cli.Context, cfg *miner.Config) {
 	}
 	if ctx.IsSet(MinerRecommitIntervalFlag.Name) {
 		cfg.Recommit = ctx.Duration(MinerRecommitIntervalFlag.Name)
+	}
+	if ctx.IsSet(MinerAppendIntervalFlag.Name) {
+		cfg.AppendInterval = ctx.Duration(MinerAppendIntervalFlag.Name)
 	}
 	if ctx.IsSet(MinerMaxBlobsFlag.Name) {
 		cfg.MaxBlobsPerBlock = ctx.Int(MinerMaxBlobsFlag.Name)
