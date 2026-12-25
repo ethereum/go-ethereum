@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -442,6 +443,10 @@ func (s *stat) countString() string {
 // InspectDatabase traverses the entire database and checks the size
 // of all different categories of data.
 func InspectDatabase(db ethdb.Database, keyPrefix, keyStart []byte) error {
+	return inspectDatabase(db, keyPrefix, keyStart, os.Stdout)
+}
+
+func inspectDatabase(db ethdb.Database, keyPrefix, keyStart []byte, out io.Writer) error {
 	var (
 		start = time.Now()
 		count atomic.Int64
@@ -503,14 +508,22 @@ func InspectDatabase(db ethdb.Database, keyPrefix, keyStart []byte) error {
 				// entire key range is included for inspection
 			}
 		}
-		it := db.NewIterator(append(keyPrefix, r), s)
+		// With no start key, the first partition must also include an
+		// exact match for the requested prefix, before its 0x00 suffixes.
+		includePrefix := len(keyPrefix) > 0 && len(keyStart) == 0 && r == 0
+		prefix := keyPrefix
+		if !includePrefix {
+			prefix = slices.Concat(keyPrefix, []byte{r})
+		}
+		it := db.NewIterator(prefix, s)
 		defer it.Release()
 
 		for it.Next() {
-			var (
-				key  = it.Key()
-				size = common.StorageSize(len(key) + len(it.Value()))
-			)
+			key := it.Key()
+			if includePrefix && len(key) > len(keyPrefix) && key[len(keyPrefix)] != 0 {
+				break // The next partition owns this key.
+			}
+			size := common.StorageSize(len(key) + len(it.Value()))
 			total.Add(uint64(size))
 			count.Add(1)
 
@@ -714,7 +727,7 @@ func InspectDatabase(db ethdb.Database, keyPrefix, keyStart []byte) error {
 		total.Add(uint64(ancient.size()))
 	}
 
-	table := tablewriter.NewWriter(os.Stdout)
+	table := tablewriter.NewWriter(out)
 	table.SetHeader([]string{"Database", "Category", "Size", "Items"})
 	table.SetFooter([]string{"", "Total", common.StorageSize(total.Load()).String(), fmt.Sprintf("%d", count.Load())})
 	table.AppendBulk(stats)
