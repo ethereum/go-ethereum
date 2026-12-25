@@ -47,6 +47,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/filtermaps"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -686,6 +687,9 @@ func (b testBackend) TxIndexDone() bool {
 }
 func (b testBackend) GetPoolTransactions() (types.Transactions, error)         { panic("implement me") }
 func (b testBackend) GetPoolTransaction(txHash common.Hash) *types.Transaction { panic("implement me") }
+func (b testBackend) GetPoolTransactionStatus(txHash common.Hash) (txpool.TxStatus, txpool.Withholding, []txpool.Fees) {
+	panic("implement me")
+}
 func (b testBackend) GetPoolNonce(ctx context.Context, addr common.Address) (uint64, error) {
 	return 0, nil
 }
@@ -5458,5 +5462,76 @@ func TestGetHeaderByNumberUnresolvedTag(t *testing.T) {
 		if _, err := api.GetHeaderByNumber(context.Background(), number); !errors.Is(err, failure) {
 			t.Errorf("%v failure: have %v, want %v", number, err, failure)
 		}
+	}
+}
+
+// poolStatusBackend answers for the pool's transactions, which is all that
+// txpool_transactionStatus asks a backend.
+type poolStatusBackend struct {
+	Backend
+	status   map[common.Hash]txpool.TxStatus
+	withheld map[common.Hash]txpool.Withholding
+	fees     map[common.Hash][]txpool.Fees
+}
+
+func (b *poolStatusBackend) GetPoolTransactionStatus(hash common.Hash) (txpool.TxStatus, txpool.Withholding, []txpool.Fees) {
+	return b.status[hash], b.withheld[hash], b.fees[hash]
+}
+
+func TestTxPoolTransactionStatus(t *testing.T) {
+	t.Parallel()
+
+	var (
+		lowfee   = common.Hash{1}
+		lowblob  = common.Hash{2}
+		blocked  = common.Hash{3}
+		review   = common.Hash{4}
+		queued   = common.Hash{5}
+		pending  = common.Hash{6}
+		unknown  = common.Hash{7}
+		included = common.Hash{8}
+
+		backend = &poolStatusBackend{
+			status: map[common.Hash]txpool.TxStatus{
+				lowfee:   txpool.TxStatusPending,
+				lowblob:  txpool.TxStatusPending,
+				blocked:  txpool.TxStatusPending,
+				review:   txpool.TxStatusPending,
+				queued:   txpool.TxStatusQueued,
+				pending:  txpool.TxStatusPending,
+				included: txpool.TxStatusIncluded,
+			},
+			withheld: map[common.Hash]txpool.Withholding{
+				lowfee:  txpool.WithheldLowFee,
+				lowblob: txpool.WithheldLowFee,
+				blocked: txpool.WithheldBlocked,
+				review:  txpool.WithheldReview,
+			},
+			fees: map[common.Hash][]txpool.Fees{
+				lowfee:  {{BaseFee: big.NewInt(1000)}},
+				lowblob: {{BaseFee: big.NewInt(1000), BlobFee: big.NewInt(50)}, {BaseFee: big.NewInt(900), BlobFee: big.NewInt(60)}},
+			},
+		}
+		api = NewTxPoolAPI(backend)
+	)
+	for _, tt := range []struct {
+		name string
+		hash common.Hash
+		want string
+	}{
+		{"announced", pending, `{"status":"pending"}`},
+		{"queued", queued, `{"status":"queued"}`},
+		{"low fee", lowfee, `{"status":"pending","withheld":"lowfee","minFeeCaps":[{"maxFeePerGas":"0x3e8"}]}`},
+		{"low fee blob", lowblob, `{"status":"pending","withheld":"lowfee","minFeeCaps":[{"maxFeePerGas":"0x3e8","maxFeePerBlobGas":"0x32"},{"maxFeePerGas":"0x384","maxFeePerBlobGas":"0x3c"}]}`},
+		{"blocked", blocked, `{"status":"pending","withheld":"blocked"}`},
+		{"review", review, `{"status":"pending","withheld":"review"}`},
+		{"included", included, `null`},
+		{"not in the pool", unknown, `null`},
+	} {
+		have, err := json.Marshal(api.TransactionStatus(tt.hash))
+		if err != nil {
+			t.Fatalf("%s: failed to encode: %v", tt.name, err)
+		}
+		require.JSONEqf(t, tt.want, string(have), "%s: have %s, want %s", tt.name, have, tt.want)
 	}
 }

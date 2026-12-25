@@ -163,7 +163,7 @@ func (tc *testCache) inject(t *testing.T, spec txSpec) []common.Hash {
 	meta := newBlobTxMeta(id, tc.blobpool.store.Size(id), ptx)
 	addr := crypto.PubkeyToAddress(key.PublicKey)
 	tc.blobpool.index[addr] = append(tc.blobpool.index[addr], meta)
-	tc.blobpool.lookup.track(meta)
+	tc.blobpool.lookup.track(meta, addr)
 
 	return tx.BlobHashes()
 }
