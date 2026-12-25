@@ -27,6 +27,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -2154,4 +2155,93 @@ func TestTraceCallDefaultsToLatest(t *testing.T) {
 	if !bytes.Equal(omitted, latest) {
 		t.Errorf("omitted-block result %s != latest result %s", omitted, latest)
 	}
+}
+
+func init() {
+	DefaultDirectory.Register("panicTestTracer", func(*Context, json.RawMessage, *params.ChainConfig) (*Tracer, error) {
+		return &Tracer{
+			Hooks: &tracing.Hooks{
+				OnTxStart: func(*tracing.VMContext, *types.Transaction, common.Address) {
+					panic("simulated tracer panic")
+				},
+			},
+			GetResult: func() (json.RawMessage, error) {
+				return json.RawMessage(`{}`), nil
+			},
+			Stop: func(error) {},
+		}, nil
+	}, true)
+}
+
+// TestTraceWorkerPanicRecovery checks that panics in traceBlockParallel and traceChain
+// worker goroutines are recovered and surfaced as per-transaction errors rather than
+// crashing the node process or leaking chain state references.
+func TestTraceWorkerPanicRecovery(t *testing.T) {
+	accounts := newAccounts(2)
+	genesis := &core.Genesis{
+		Config: params.TestChainConfig,
+		Alloc: types.GenesisAlloc{
+			accounts[0].addr: {Balance: big.NewInt(params.Ether)},
+			accounts[1].addr: {Balance: big.NewInt(params.Ether)},
+		},
+	}
+	var (
+		ref    atomic.Uint32
+		rel    atomic.Uint32
+		nonce  uint64
+		signer = types.HomesteadSigner{}
+	)
+	backend := newTestBackend(t, 2, genesis, func(i int, b *core.BlockGen) {
+		tx, _ := types.SignTx(types.NewTransaction(nonce, accounts[1].addr, big.NewInt(1000), params.TxGas, b.BaseFee(), nil), signer, accounts[0].key)
+		b.AddTx(tx)
+		nonce++
+	})
+	defer backend.teardown()
+	backend.refHook = func() { ref.Add(1) }
+	backend.relHook = func() { rel.Add(1) }
+
+	api := NewAPI(backend)
+	tracerName := "panicTestTracer"
+	cfg := &TraceConfig{Tracer: &tracerName}
+
+	t.Run("traceBlockParallel", func(t *testing.T) {
+		results, err := api.TraceBlockByNumber(context.Background(), rpc.BlockNumber(1), cfg)
+		if err != nil {
+			t.Fatalf("TraceBlockByNumber failed: %v", err)
+		}
+		if len(results) != 1 {
+			t.Fatalf("unexpected result count: have %d want 1", len(results))
+		}
+		if !strings.Contains(results[0].Error, "tracer panic: simulated tracer panic") {
+			t.Fatalf("expected recovered panic error, got %q", results[0].Error)
+		}
+	})
+
+	t.Run("traceChain", func(t *testing.T) {
+		ref.Store(0)
+		rel.Store(0)
+		from, err := api.blockByNumber(context.Background(), rpc.BlockNumber(0))
+		if err != nil {
+			t.Fatalf("blockByNumber(0) failed: %v", err)
+		}
+		to, err := api.blockByNumber(context.Background(), rpc.BlockNumber(2))
+		if err != nil {
+			t.Fatalf("blockByNumber(2) failed: %v", err)
+		}
+		var blocks []*blockTraceResult
+		for res := range api.traceChain(from, to, cfg, nil) {
+			blocks = append(blocks, res)
+		}
+		if len(blocks) != 2 {
+			t.Fatalf("unexpected traced block count: have %d want 2", len(blocks))
+		}
+		for _, blk := range blocks {
+			if len(blk.Traces) != 1 || !strings.Contains(blk.Traces[0].Error, "tracer panic: simulated tracer panic") {
+				t.Fatalf("block %d: expected recovered panic error, got %+v", blk.Block, blk.Traces)
+			}
+		}
+		if nref, nrel := ref.Load(), rel.Load(); nref != nrel {
+			t.Fatalf("state ref/release mismatch after panic recovery: ref=%d rel=%d", nref, nrel)
+		}
+	})
 }

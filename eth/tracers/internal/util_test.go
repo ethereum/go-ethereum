@@ -17,6 +17,7 @@
 package internal
 
 import (
+	"math"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/core/vm"
@@ -37,7 +38,9 @@ func TestMemCopying(t *testing.T) {
 		{100, -50, 0, "offset or size must not be negative", 0},                        // Error
 		{0, 1, 1024*1024 + 1, "reached limit for padding memory slice: 1048578", 0},    // Error
 		{10, 0, 1024*1024 + 100, "reached limit for padding memory slice: 1048666", 0}, // Error
-
+		{0, 1, math.MaxInt64, "reached limit for padding memory slice: 9223372036854775808", 0},
+		{32, 1, math.MaxInt64, "reached limit for padding memory slice: 9223372036854775776", 0},
+		{0, math.MaxInt64, math.MaxInt64, "reached limit for padding memory slice: 18446744073709551614", 0},
 	} {
 		mem := vm.NewMemory()
 		mem.Resize(uint64(tc.memsize))
