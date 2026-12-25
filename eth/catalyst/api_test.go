@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"math/rand"
 	"reflect"
@@ -1109,6 +1110,65 @@ func TestTrickRemoteBlockCache(t *testing.T) {
 			t.Error("invalid status: VALID on an invalid chain")
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// TestNewPayloadInvalidNumber checks that a payload on top of a known parent is
+// rejected if its number doesn't follow the parent's, instead of being treated as
+// a payload with a missing parent and handed to the syncer.
+func TestNewPayloadInvalidNumber(t *testing.T) {
+	genesis, blocks := generateMergeChain(10, true)
+	n, ethservice := startEthService(t, genesis, blocks[:8])
+	defer n.Close()
+
+	var (
+		api    = newConsensusAPIWithoutHeartbeat(ethservice)
+		parent = blocks[8]
+		valid  = blocks[9]
+	)
+	// Import the parent without making it the head. This keeps it out of the block
+	// cache, where a lookup would succeed even with the wrong number.
+	resp, err := api.NewPayloadV1(context.Background(), *engine.BlockToExecutableData(parent, nil, nil, nil).ExecutionPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Status != engine.VALID {
+		t.Fatalf("wrong parent status: have %s, want %s", resp.Status, engine.VALID)
+	}
+	for _, number := range []uint64{0, parent.NumberU64(), math.MaxUint64} {
+		t.Run(fmt.Sprint(number), func(t *testing.T) {
+			payload := engine.BlockToExecutableData(valid, nil, nil, nil).ExecutionPayload
+			payload.Number = number
+			setBlockhash(payload)
+
+			resp, err := api.NewPayloadV1(context.Background(), *payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.Status != engine.INVALID {
+				t.Errorf("wrong payload status: have %s, want %s", resp.Status, engine.INVALID)
+			}
+			if resp.LatestValidHash == nil || *resp.LatestValidHash != parent.Hash() {
+				t.Errorf("wrong latest valid hash: have %v, want %v", resp.LatestValidHash, parent.Hash())
+			}
+			// The block must stay invalid if the consensus client picks it as the head.
+			update := engine.ForkchoiceStateV1{HeadBlockHash: payload.BlockHash}
+			fcResp, err := api.ForkchoiceUpdatedV1(context.Background(), update, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fcResp.PayloadStatus.Status != engine.INVALID {
+				t.Errorf("wrong forkchoice status: have %s, want %s", fcResp.PayloadStatus.Status, engine.INVALID)
+			}
+		})
+	}
+	// The valid sibling is still accepted.
+	resp, err = api.NewPayloadV1(context.Background(), *engine.BlockToExecutableData(valid, nil, nil, nil).ExecutionPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Status != engine.VALID {
+		t.Fatalf("wrong payload status: have %s, want %s", resp.Status, engine.VALID)
 	}
 }
 

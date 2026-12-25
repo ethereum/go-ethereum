@@ -33,6 +33,7 @@ import (
 	"github.com/ethereum/go-ethereum/beacon/engine"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/stateless"
@@ -1099,9 +1100,16 @@ func (api *ConsensusAPI) newPayload(ctx context.Context, params engine.Executabl
 	if err := chain.WaitBlockWrite(ctx, block.ParentHash()); err != nil {
 		return engine.PayloadStatusV1{}, engine.GenericServerError.With(fmt.Errorf("waiting for parent of block %s: %w", block.Hash(), err))
 	}
-	parent := chain.GetBlock(block.ParentHash(), block.NumberU64()-1)
+	// Look up the parent by hash only. A wrong block number must not make a known
+	// parent look like a missing one.
+	parent := chain.GetBlockByHash(block.ParentHash())
 	if parent == nil {
 		return api.delayPayloadImport(block), nil
+	}
+	if block.NumberU64() != parent.NumberU64()+1 {
+		log.Warn("Invalid block number", "parent", parent.NumberU64(), "block", block.NumberU64())
+		api.setInvalidAncestor(block.Header(), block.Header())
+		return api.invalid(consensus.ErrInvalidNumber, parent.Header()), nil
 	}
 	if block.Time() <= parent.Time() {
 		log.Warn("Invalid timestamp", "parent", parent.Time(), "block", block.Time())
