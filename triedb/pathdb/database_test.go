@@ -143,6 +143,7 @@ type tester struct {
 // testerConfig holds configuration parameters for running a test scenario.
 type testerConfig struct {
 	stateHistory uint64 // Number of historical states to retain
+	nodeHistory  int64  // Number of trie node histories to retain, negative to disable
 	layers       int    // Number of state transitions to generate for
 	enableIndex  bool   // Enable state history indexing or not
 	journalDir   string // Directory path for persisting journal files
@@ -188,6 +189,7 @@ func newTester(t *testing.T, config *testerConfig) *tester {
 		disk, _ = rawdb.Open(kvdb, rawdb.OpenOptions{Ancient: ancient})
 		db      = New(disk, &Config{
 			StateHistory:        config.stateHistory,
+			TrienodeHistory:     config.nodeHistory,
 			EnableStateIndexing: config.enableIndex,
 			TrieCleanSize:       config.trieCacheSize(),
 			StateCleanSize:      config.stateCacheSize(),
@@ -1374,6 +1376,50 @@ func testJournal(t *testing.T, journalDir string) {
 		}
 		if err := tester.verifyState(tester.roots[i]); err == nil {
 			t.Fatal("Unexpected state")
+		}
+	}
+}
+
+func TestJournalEnableTrienodeHistory(t *testing.T) {
+	// Leave one transition in the disk buffer and two diffs without node origins.
+	tester := newTester(t, &testerConfig{
+		layers:      3,
+		nodeHistory: -1,
+	})
+	defer tester.release()
+
+	if err := tester.db.tree.cap(tester.lastHash(), 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := tester.db.Journal(tester.lastHash()); err != nil {
+		t.Fatal(err)
+	}
+	if err := tester.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Enable history on restart and persist both journaled diffs as full values.
+	config := *tester.db.config
+	config.TrienodeHistory = 0
+	config.FullValueCheckpoint = 1
+	tester.db = New(tester.db.diskdb, &config)
+	if err := tester.db.Commit(tester.lastHash(), false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Each history must match the account and storage origins recorded by the trie.
+	for i := 1; i < len(tester.nodes); i++ {
+		id := uint64(i + 1)
+		history, err := readTrienodeHistory(tester.db.trienodeFreezer, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for owner, set := range tester.nodes[i].Sets {
+			for path, origin := range set.Origins {
+				if got, want := history.nodes[owner][path], encodeNodeFull(origin); !bytes.Equal(got, want) {
+					t.Fatalf("History %d, owner %x path %x: got %x, want %x", id, owner, path, got, want)
+				}
+			}
 		}
 	}
 }
