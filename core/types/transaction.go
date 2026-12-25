@@ -704,9 +704,13 @@ func (tx *Transaction) PayloadHash() common.Hash {
 	}
 
 	var h common.Hash
-	if tx.Type() == LegacyTxType {
-		h = rlpHash(tx.inner)
-	} else {
+	switch inner := tx.inner.(type) {
+	case *LegacyTx:
+		h = rlpHash(inner)
+	case *FrameTx:
+		root := inner.root()
+		h = common.Hash(root[:common.HashLength])
+	default:
 		h = prefixedRlpHash(tx.Type(), tx.inner)
 	}
 	tx.hash.Store(&h)

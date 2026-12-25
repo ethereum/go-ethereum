@@ -34,6 +34,9 @@ import (
 // chunk is a 40-byte tree node.
 type chunk [40]byte
 
+// domainFrameTx is the EIP-6493 domain type of the frame signature hash.
+var domainFrameTx = [4]byte{0x06, 0x00, 0x00, 0x08}
+
 // zeroChunks[i] is the root of a tree of 2^i zero chunks.
 var zeroChunks [64]chunk
 

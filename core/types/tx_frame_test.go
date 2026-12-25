@@ -22,13 +22,11 @@ import (
 	"errors"
 	"math"
 	"math/big"
-	"os"
 	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/uint256"
@@ -276,41 +274,22 @@ func TestFrameTxEffectiveGasPrice(t *testing.T) {
 	}
 }
 
-// TestFrameTxHashVectors checks the signature and transaction hashes against
-// assets/eip-8141/transaction-hash-vectors.json of ethereum/EIPs at commit
-// 9d3f9505, including the already-elided projection (not a valid transaction).
+// TestFrameTxHashVectors checks the signature, transaction and payload hashes
+// against the vectors of ethereum/EIPs#12845.
 func TestFrameTxHashVectors(t *testing.T) {
-	data, err := os.ReadFile("testdata/frame-tx-hash-vectors.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var vectors []struct {
-		Name             string          `json:"name"`
-		RawTransaction   hexutil.Bytes   `json:"rawTransaction"`
-		SigHash          common.Hash     `json:"sigHash"`
-		WideSigHash      hexutil.Bytes   `json:"wideSigHash"`
-		TxHash           common.Hash     `json:"txHash"`
-		PayloadHash      *common.Hash    `json:"payloadHash"`
-		ValidTransaction *bool           `json:"validTransaction"`
-		ResolvedClaims   []hexutil.Bytes `json:"resolvedClaims"`
-	}
-	if err := json.Unmarshal(data, &vectors); err != nil {
-		t.Fatal(err)
-	}
-	for _, v := range vectors {
+	for _, v := range readFrameTxSSZVectors(t) {
 		var tx Transaction
 		if err := tx.UnmarshalBinary(v.RawTransaction); err != nil {
 			t.Fatalf("%s: %v", v.Name, err)
 		}
-		valid := v.ValidTransaction == nil || *v.ValidTransaction
-		if err := tx.FrameTxValidateStatic(); (err == nil) != valid {
-			t.Errorf("%s: static validation %v, want valid %v", v.Name, err, valid)
+		// The EIP-8250 vectors carry nonce keys, which aren't enabled.
+		if len(tx.inner.(*FrameTx).NonceKeys) == 0 {
+			if err := tx.FrameTxValidateStatic(); err != nil {
+				t.Errorf("%s: static validation: %v", v.Name, err)
+			}
 		}
-		if v.PayloadHash != nil && tx.PayloadHash() != *v.PayloadHash {
-			t.Errorf("%s: payload hash %x, want %x", v.Name, tx.PayloadHash(), *v.PayloadHash)
-		}
-		if v.WideSigHash == nil {
-			continue // This invalid payload defines no signing preimage.
+		if tx.PayloadHash() != v.PayloadHash {
+			t.Errorf("%s: payload hash %x, want %x", v.Name, tx.PayloadHash(), v.PayloadHash)
 		}
 		for i, want := range v.ResolvedClaims {
 			got, err := ResolveClaim(tx.Frames()[i].Data, tx.FrameSigHash40())

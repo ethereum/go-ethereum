@@ -19,14 +19,12 @@ package types
 import (
 	"bytes"
 	"crypto/sha3"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	gomath "math"
 	"math/big"
-	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -229,46 +227,20 @@ func (tx *FrameTx) sigHash(chainID *big.Int) common.Hash {
 }
 
 // sigHash40 returns the 40-byte signature hash of the frame transaction, the
-// SHAKE256 hash of its encoding with the proof of every PROOF frame elided and
-// replaced by its byte length, so a proof over the hash can commit to its own
+// EIP-6493 signing hash of its payload root. The payload holds the length of
+// each proof but not its bytes, so a proof over the hash can commit to its own
 // size without containing itself.
 func (tx *FrameTx) sigHash40(chainID *big.Int) (h [40]byte) {
-	if chainID == nil {
-		chainID = tx.chainID()
+	id := tx.ChainID
+	if chainID != nil {
+		id, _ = uint256.FromBig(chainID)
 	}
-	frames := tx.Frames
-	copied := false
-	for i := range frames {
-		if frames[i].Mode != ModeProof || frames[i].Flags&ElidedFlag != 0 {
-			continue
-		}
-		data := frames[i].Data
-		n, err := claimLength(data)
-		if err != nil {
-			continue // Malformed claims are rejected before execution.
-		}
-		if !copied {
-			frames = slices.Clone(frames)
-			copied = true
-		}
-		elided := make([]byte, n+4)
-		copy(elided, data[:n])
-		binary.BigEndian.PutUint32(elided[n:], uint32(len(data)-n))
-		frames[i].Flags |= ElidedFlag
-		frames[i].Data = elided
-	}
-	shake := sha3.NewSHAKE256()
-	shake.Write([]byte{FrameTxType})
-	rlp.Encode(shake, []any{
-		chainID,
-		tx.NonceKeys,
-		tx.Nonce,
-		tx.Sender,
-		frames,
-		tx.Fees,
-		tx.BlobVersionedHashes,
-	})
-	shake.Read(h[:])
+	root := tx.payloadRoot(id)
+	var preimage [1 + 2*len(chunk{})]byte
+	preimage[0] = 0x81 // the SHAKE256-320 signing prefix
+	copy(preimage[1:], root[:])
+	copy(preimage[1+len(root):], domainFrameTx[:])
+	copy(h[:], sha3.SumSHAKE256(preimage[:], len(h)))
 	return h
 }
 
@@ -390,7 +362,6 @@ const (
 	ApproveScopeMask           uint64 = 0x3
 	AtomicBatchFlag            uint64 = 0x4
 	FlagsLimit                 uint64 = 0x8
-	ElidedFlag                 uint64 = 0x40 // Only valid in a signing preimage.
 )
 
 // Frame is a single frame in a frame transaction.
