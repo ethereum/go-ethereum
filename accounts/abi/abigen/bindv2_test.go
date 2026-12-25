@@ -18,11 +18,14 @@ package abigen
 
 import (
 	"fmt"
+	"math/big"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 )
 
@@ -352,6 +355,62 @@ func TestConstructorArgNames(t *testing.T) {
 }
 
 // returns a "pretty diff" on two strings. Useful if the strings are large.
+// TestEventFieldsKeywordNames checks that the struct fields generated for event
+// and error arguments named after Go keywords can be filled by the abi package,
+// which looks the fields up by the camel-cased argument name.
+func TestEventFieldsKeywordNames(t *testing.T) {
+	const def = `[
+		{"type":"event","name":"Deposit","inputs":[
+			{"name":"range","type":"uint256","indexed":true},
+			{"name":"package","type":"uint256","indexed":false}]},
+		{"type":"error","name":"Failed","inputs":[{"name":"func","type":"uint256"}]}
+	]`
+	parsed, err := abi.JSON(strings.NewReader(def))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb := newContractBinder(&binder{structs: make(map[string]*tmplStruct)})
+	if err := cb.bindEvent(parsed.Events["Deposit"]); err != nil {
+		t.Fatal(err)
+	}
+	if err := cb.bindError(parsed.Errors["Failed"]); err != nil {
+		t.Fatal(err)
+	}
+	// newStruct mirrors the struct the template emits for the normalized arguments.
+	newStruct := func(args abi.Arguments) reflect.Value {
+		var fields []reflect.StructField
+		for _, arg := range args {
+			fields = append(fields, reflect.StructField{Name: abi.ToCamelCase(arg.Name), Type: arg.Type.GetType()})
+		}
+		return reflect.New(reflect.StructOf(fields))
+	}
+	word := func(n int64) []byte { return common.BigToHash(big.NewInt(n)).Bytes() }
+
+	// Decode the event the way the generated UnpackDepositEvent does.
+	event := parsed.Events["Deposit"]
+	out := newStruct(cb.events["Deposit"].Normalized.Inputs)
+	if err := parsed.UnpackIntoInterface(out.Interface(), "Deposit", word(2)); err != nil {
+		t.Fatalf("failed to unpack event data: %v", err)
+	}
+	if err := abi.ParseTopics(out.Interface(), abi.Arguments{event.Inputs[0]}, []common.Hash{common.BytesToHash(word(1))}); err != nil {
+		t.Fatalf("failed to parse event topics: %v", err)
+	}
+	if got := out.Elem().Field(0).Interface().(*big.Int); got.Int64() != 1 {
+		t.Errorf("indexed field mismatch: have %v, want 1", got)
+	}
+	if got := out.Elem().Field(1).Interface().(*big.Int); got.Int64() != 2 {
+		t.Errorf("data field mismatch: have %v, want 2", got)
+	}
+	// Decode the error the way the generated UnpackFailedError does.
+	errOut := newStruct(cb.errors["Failed"].Normalized.Inputs)
+	if err := parsed.UnpackIntoInterface(errOut.Interface(), "Failed", word(3)); err != nil {
+		t.Fatalf("failed to unpack error data: %v", err)
+	}
+	if got := errOut.Elem().Field(0).Interface().(*big.Int); got.Int64() != 3 {
+		t.Errorf("error field mismatch: have %v, want 3", got)
+	}
+}
+
 func prettyDiff(have, want string) string {
 	if have == want {
 		return ""
