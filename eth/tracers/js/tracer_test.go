@@ -19,6 +19,7 @@ package js
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"math/big"
 	"strings"
 	"testing"
@@ -357,5 +358,115 @@ func TestSetup(t *testing.T) {
 	}
 	if string(have) != `"bar"` {
 		t.Errorf("tracer returned wrong result. have: %s, want: \"bar\"\n", string(have))
+	}
+}
+
+func TestJsTracerMalformedInputs(t *testing.T) {
+	chainConfig := params.TestChainConfig
+
+	initErrCases := []struct {
+		name string
+		code string
+	}{
+		{"null literal", "null"},
+		{"undefined literal", "undefined"},
+		{"throwing result getter", "{ get result() { throw new Error('boom'); }, fault: function() {} }"},
+		{"throwing setup getter", "{ fault: function() {}, result: function() {}, get setup() { throw new Error('boom'); } }"},
+		{"throwing proxy trap", "new Proxy({}, { get: function() { throw new Error('proxy boom'); } })"},
+	}
+	for _, tc := range initErrCases {
+		t.Run("init/"+tc.name, func(t *testing.T) {
+			if _, err := newJsTracer(tc.code, nil, nil, chainConfig); err == nil {
+				t.Fatalf("expected error for malformed tracer %s", tc.name)
+			}
+		})
+	}
+
+	execCases := []struct {
+		name    string
+		code    string
+		want    string
+		wantErr bool
+	}{
+		{
+			name:    "toHex omitted arg",
+			code:    `{fault: function() {}, result: function() { return toHex(); }}`,
+			wantErr: true,
+		},
+		{
+			name:    "toHex null",
+			code:    `{fault: function() {}, result: function() { return toHex(null); }}`,
+			wantErr: true,
+		},
+		{
+			name:    "toWord omitted arg",
+			code:    `{fault: function() {}, result: function() { return toWord(); }}`,
+			wantErr: true,
+		},
+		{
+			name:    "toHex Object.create(null)",
+			code:    `{fault: function() {}, result: function() { return toHex(Object.create(null)); }}`,
+			wantErr: true,
+		},
+		{
+			name:    "toHex spoofed constructor",
+			code:    `{fault: function() {}, result: function() { return toHex({constructor: Uint8Array}); }}`,
+			wantErr: true,
+		},
+		{
+			name:    "toHex spoofed Proxy",
+			code:    `{fault: function() {}, result: function() { return toHex(new Proxy({}, { get: function(_, p) { return p === "constructor" ? Uint8Array : undefined; } })); }}`,
+			wantErr: true,
+		},
+		{
+			name:    "toHex ArrayBuffer",
+			code:    `{fault: function() {}, result: function() { return toHex(new ArrayBuffer(4)); }}`,
+			wantErr: true,
+		},
+		{
+			name:    "toHex Uint16Array",
+			code:    `{fault: function() {}, result: function() { return toHex(new Uint16Array(2)); }}`,
+			wantErr: true,
+		},
+		{
+			name:    "toHex Uint8ClampedArray with Uint8Array ctor",
+			code:    `{fault: function() {}, result: function() { var b = new Uint8ClampedArray([1, 2]); b.constructor = Uint8Array; return toHex(b); }}`,
+			want:    `"0x0102"`,
+			wantErr: false,
+		},
+	}
+	for _, tc := range execCases {
+		t.Run("exec/"+tc.name, func(t *testing.T) {
+			tracer, err := newJsTracer(tc.code, nil, nil, chainConfig)
+			if err != nil {
+				t.Fatalf("newJsTracer failed unexpectedly: %v", err)
+			}
+			res, err := runTrace(tracer, testCtx(), chainConfig, nil)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got result %s", res)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if string(res) != tc.want {
+				t.Fatalf("want %s, got %s", tc.want, string(res))
+			}
+		})
+	}
+}
+
+func TestMemoryGetUintOverflow(t *testing.T) {
+	mo := &memoryObj{memory: make([]byte, 32)}
+	for _, addr := range []int64{-1, math.MaxInt64 - 10, math.MaxInt64} {
+		if _, err := mo.getUint(addr); err == nil {
+			t.Fatalf("expected out of bound error for addr %d", addr)
+		}
+	}
+	val, err := mo.getUint(0)
+	if err != nil || val.Sign() != 0 {
+		t.Fatalf("unexpected valid getUint result: val=%v err=%v", val, err)
 	}
 }
