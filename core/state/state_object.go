@@ -358,14 +358,13 @@ func (s *stateObject) updateTrie() (Trie, error) {
 			log.Error("Storage slot is not found in pending area", "address", s.address, "slot", key)
 			continue
 		}
-		if (value != common.Hash{}) {
-			if err := tr.UpdateStorage(s.address, key[:], common.TrimLeftZeroes(value[:])); err != nil {
-				s.db.setError(err)
-				return nil, err
-			}
+		updated, err := applyStorageSlot(tr, s.address, key, value, &deletions)
+		if err != nil {
+			s.db.setError(err)
+			return nil, err
+		}
+		if updated {
 			s.db.StorageUpdated.Add(1)
-		} else {
-			deletions = append(deletions, key)
 		}
 		// Cache the items for preloading
 		used = append(used, key) // Copy needed for closure
@@ -381,6 +380,68 @@ func (s *stateObject) updateTrie() (Trie, error) {
 		s.db.prefetcher.used(s.addrHash(), s.data.Root, nil, used)
 	}
 	s.uncommittedStorage = make(Storage) // empties the commit markers
+	return tr, nil
+}
+
+// applyStorageSlot writes a non-zero storage value into tr or queues a zero
+// value for deferred deletion. Updates are applied before deletions to avoid
+// resolving unnecessary trie nodes. It returns true when tr was updated.
+func applyStorageSlot(tr Trie, addr common.Address, key, value common.Hash, deletions *[]common.Hash) (bool, error) {
+	if (value != common.Hash{}) {
+		if err := tr.UpdateStorage(addr, key[:], common.TrimLeftZeroes(value[:])); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	*deletions = append(*deletions, key)
+	return false, nil
+}
+
+// storageTrie returns an isolated in-memory storage trie reflecting the
+// account's persisted storage at s.db.originalRoot overlaid with all pending
+// and dirty mutations in this stateObject. It returns (nil, nil) if the
+// account has empty base storage and no in-memory storage mutations.
+//
+// Because IntermediateRoot/updateTrie only clears uncommittedStorage (leaving
+// pendingStorage intact until Commit) and SetStorage records the previous
+// object in stateObjectsDestruct while creating a fresh object with nil origin,
+// baseRoot + pendingStorage + dirtyStorage always reflects the current state
+// without mutating s or the underlying database.
+func (s *stateObject) storageTrie() (Trie, error) {
+	var baseRoot common.Hash
+	if _, destructed := s.db.stateObjectsDestruct[s.address]; !destructed && s.origin != nil {
+		baseRoot = s.origin.Root
+	}
+	hasBase := baseRoot != types.EmptyRootHash && baseRoot != (common.Hash{})
+	if !hasBase && len(s.pendingStorage) == 0 && len(s.dirtyStorage) == 0 {
+		return nil, nil
+	}
+	if !hasBase {
+		baseRoot = types.EmptyRootHash
+	}
+	tr, err := s.db.db.OpenStorageTrie(s.db.originalRoot, s.address, baseRoot, nil)
+	if err != nil {
+		return nil, err
+	}
+	var deletions []common.Hash
+	for key, val := range s.pendingStorage {
+		if _, dirty := s.dirtyStorage[key]; dirty {
+			continue
+		}
+		if _, err := applyStorageSlot(tr, s.address, key, val, &deletions); err != nil {
+			return nil, err
+		}
+	}
+	for key, val := range s.dirtyStorage {
+		if _, err := applyStorageSlot(tr, s.address, key, val, &deletions); err != nil {
+			return nil, err
+		}
+	}
+	for _, key := range deletions {
+		if err := tr.DeleteStorage(s.address, key[:]); err != nil {
+			return nil, err
+		}
+	}
 	return tr, nil
 }
 
