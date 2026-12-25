@@ -391,30 +391,44 @@ func (api *DebugAPI) getModifiedAccounts(startHeader, endHeader *types.Header) (
 	if err != nil {
 		return nil, err
 	}
-	oldIt, err := oldTrie.NodeIterator([]byte{})
-	if err != nil {
-		return nil, err
-	}
-	newIt, err := newTrie.NodeIterator([]byte{})
-	if err != nil {
-		return nil, err
-	}
-	diff, _ := trie.NewDifferenceIterator(oldIt, newIt)
-	iter := trie.NewIterator(diff)
-
+	seen := make(map[common.Address]struct{})
 	var dirty []common.Address
-	for iter.Next() {
-		key := newTrie.GetKey(iter.Key)
-		if key == nil {
-			return nil, fmt.Errorf("no preimage found for hash %x", iter.Key)
+
+	collectDiff := func(baseTrie, targetTrie *trie.StateTrie) error {
+		baseIt, err := baseTrie.NodeIterator([]byte{})
+		if err != nil {
+			return err
 		}
-		dirty = append(dirty, common.BytesToAddress(key))
+		targetIt, err := targetTrie.NodeIterator([]byte{})
+		if err != nil {
+			return err
+		}
+		diff, _ := trie.NewDifferenceIterator(baseIt, targetIt)
+		iter := trie.NewIterator(diff)
+		for iter.Next() {
+			key := targetTrie.GetKey(iter.Key)
+			if key == nil {
+				return fmt.Errorf("no preimage found for hash %x", iter.Key)
+			}
+			addr := common.BytesToAddress(key)
+			if _, ok := seen[addr]; !ok {
+				seen[addr] = struct{}{}
+				dirty = append(dirty, addr)
+			}
+		}
+		// Iterator.Next returns false on both exhaustion and error, so a failure to
+		// resolve a trie node mid-traversal would otherwise be reported as a complete
+		// set of modified accounts. Surface the error instead of silently truncating.
+		return iter.Err
 	}
-	// Iterator.Next returns false on both exhaustion and error, so a failure to
-	// resolve a trie node mid-traversal would otherwise be reported as a complete
-	// set of modified accounts. Surface the error instead of silently truncating.
-	if iter.Err != nil {
-		return nil, iter.Err
+
+	// Collect accounts created or modified in endHeader, then accounts deleted
+	// from startHeader.
+	if err := collectDiff(oldTrie, newTrie); err != nil {
+		return nil, err
+	}
+	if err := collectDiff(newTrie, oldTrie); err != nil {
+		return nil, err
 	}
 	return dirty, nil
 }
