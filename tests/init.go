@@ -785,7 +785,7 @@ func init() {
 	binaryTree.PBTTime = u64(0)
 	Forks["BinaryTree"] = &binaryTree
 
-	// Bogota is Amsterdam plus EIP-7851, at genesis or at timestamp 15k.
+	// Bogota activates EIP-4758 and EIP-7851 at genesis or at timestamp 15k.
 	bogota := *Forks["Amsterdam"]
 	bogota.BogotaTime = u64(0)
 	Forks["Bogota"] = &bogota

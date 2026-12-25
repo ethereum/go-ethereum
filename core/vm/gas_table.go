@@ -520,8 +520,8 @@ func gasSelfdestruct(evm *EVM, contract *Contract, stack *Stack, mem *Memory, me
 	if evm.readOnly {
 		return GasCosts{}, ErrWriteProtection
 	}
-	var gas uint64
 	// EIP150 homestead gas reprice fork:
+	var gas uint64
 	if evm.chainRules.IsEIP150 {
 		gas = params.SelfdestructGasEIP150
 		var address = common.Address(stack.back(0).Bytes20())

@@ -94,6 +94,10 @@ func validate(jt JumpTable) JumpTable {
 func newBogotaInstructionSet() JumpTable {
 	instructionSet := newAmsterdamInstructionSet()
 	enable7851(&instructionSet) // EIP-7851 (SETSELFDELEGATE opcode)
+
+	// EIP-4758 replaces SELFDESTRUCT with SENDALL at opcode 0xff.
+	instructionSet[SENDALL].execute = opSendAll
+	instructionSet[SENDALL].dynamicGas = gasSelfdestruct8037And8038
 	return validate(instructionSet)
 }
 
