@@ -514,9 +514,19 @@ func (dl *derivableRawList) EncodeIndex(i int, buf *bytes.Buffer) {
 // the transactions MPT.
 func writeTxForHash(tx []byte, buf *bytes.Buffer) {
 	k, content, _, _ := rlp.Split(tx)
-	if k == rlp.List {
+	switch {
+	case k == rlp.List:
 		buf.Write(tx) // legacy tx
-	} else {
+	case len(content) > 0 && content[0] == types.FrameTxType:
+		// The trie holds the SSZ root of a frame transaction, which only the
+		// decoded transaction yields. Undecodable bytes corrupt the root.
+		var ftx types.Transaction
+		if ftx.UnmarshalBinary(content) != nil {
+			buf.Write(content)
+			return
+		}
+		types.Transactions{&ftx}.EncodeIndex(0, buf)
+	default:
 		buf.Write(content) // typed tx
 	}
 }

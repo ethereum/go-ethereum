@@ -84,20 +84,29 @@ func (r *Receipt) EncodeRLP(out io.Writer) error {
 
 // encodeForHash encodes a receipt for the block receiptsRoot derivation.
 func (r *Receipt) encodeForHash(bloomBuf *[6]byte, out *bytes.Buffer) {
-	// For typed receipts, add the tx type.
-	if r.TxType != 0 {
-		out.WriteByte(r.TxType)
-	}
-	// Frame receipts carry no bloom: list = [gasUsed, payer, frameReceipts].
+	// The trie holds the SSZ root of a frame receipt, computed from the
+	// decoded receipt. Undecodable fields corrupt the root.
 	if r.TxType == types.FrameTxType {
-		w := rlp.NewEncoderBuffer(out)
+		var enc bytes.Buffer
+		enc.WriteByte(types.FrameTxType)
+		w := rlp.NewEncoderBuffer(&enc)
 		l := w.List()
 		w.WriteUint64(r.GasUsed)
 		w.WriteBytes(r.Payer)
 		w.Write(r.FrameReceipts)
 		w.ListEnd(l)
 		w.Flush()
+		var receipt types.Receipt
+		if receipt.UnmarshalBinary(enc.Bytes()) != nil {
+			out.WriteByte(0x00)
+			return
+		}
+		types.Receipts{&receipt}.EncodeIndex(0, out)
 		return
+	}
+	// For typed receipts, add the tx type.
+	if r.TxType != 0 {
+		out.WriteByte(r.TxType)
 	}
 	// Encode list = [postStateOrStatus, gasUsed, bloom, logs].
 	w := rlp.NewEncoderBuffer(out)

@@ -159,6 +159,16 @@ func setupFramePool(t *testing.T, slots uint64, change func(*state.StateDB)) (*F
 	return pool, chain, tracker.NewHandle(1)
 }
 
+// targetSender points the frames of tx built without a target at its sender.
+func targetSender(tx *types.FrameTx) {
+	for i := range tx.Frames {
+		if tx.Frames[i].Target == nil {
+			sender := tx.Sender
+			tx.Frames[i].Target = &sender
+		}
+	}
+}
+
 func expiryFrame(deadline uint64) types.Frame {
 	return types.Frame{
 		Mode: types.ModeVerify, Target: &params.FrameTxExpiryVerifier, GasLimits: types.Limits{Execution: 10_000},
@@ -181,6 +191,7 @@ func signedPoolTx(t *testing.T, senderID int, nonce, fee, tip uint64, deadline *
 	if alter != nil {
 		alter(inner)
 	}
+	targetSender(inner)
 	// Unless altered, the max_fee budget is fee per unit of max_gas.
 	if inner.Fees.MaxFee == nil {
 		maxGas, err := types.FrameTxMaxGas(inner.Frames, inner.Sender)
@@ -687,6 +698,7 @@ func TestRejectSponsoredAndDeployPrefixes(t *testing.T) {
 				ChainID: uint256.MustFromBig(chain.config.ChainID), Sender: sender, Frames: tc.frames,
 				Fees: types.Fees{MaxFee: uint256.NewInt(10_000_000), MaxPriorityFeePerGas: uint256.NewInt(2)},
 			}
+			targetSender(inner)
 			hash := pool.signer.Hash(types.NewTx(inner))
 			for i := range tc.signers {
 				signProofFrame(t, &inner.Frames[i], hash, poolKey(t, i+1))

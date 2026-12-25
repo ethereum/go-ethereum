@@ -88,10 +88,12 @@ func runSimulation(t *testing.T, frames []types.Frame, code map[common.Address][
 		// Prefix simulation takes protocol claims as already verified.
 		frames = append([]types.Frame{secp256k1ProofFrame(simulationSender)}, frames...)
 	}
-	tx := types.NewTx(&types.FrameTx{
+	inner := &types.FrameTx{
 		ChainID: uint256.MustFromBig(config.ChainID), Sender: simulationSender, Frames: frames,
 		Fees: types.Fees{MaxFee: uint256.NewInt(1_000_000), MaxPriorityFeePerGas: new(uint256.Int)},
-	})
+	}
+	targetSender(inner)
+	tx := types.NewTx(inner)
 	prefix, err := ClassifyPrefix(frames, simulationSender)
 	if err != nil {
 		t.Fatal(err)
@@ -219,10 +221,12 @@ func TestSimulationAuthorIndependence(t *testing.T) {
 	statedb.Finalise(rules)
 
 	frames := []types.Frame{expiryFrame(head.Time), verifyFrame(types.ApproveExecutionAndPayment)}
-	tx := types.NewTx(&types.FrameTx{
+	inner := &types.FrameTx{
 		ChainID: uint256.MustFromBig(config.ChainID), Sender: simulationSender, Frames: frames,
 		Fees: types.Fees{MaxFee: uint256.NewInt(10_000_000), MaxPriorityFeePerGas: uint256.NewInt(1)},
-	})
+	}
+	targetSender(inner)
+	tx := types.NewTx(inner)
 	prefix, err := ClassifyPrefix(frames, simulationSender)
 	if err != nil {
 		t.Fatal(err)

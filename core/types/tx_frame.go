@@ -19,14 +19,12 @@ package types
 import (
 	"bytes"
 	"crypto/sha3"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	gomath "math"
 	"math/big"
-	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -133,7 +131,7 @@ func (tx *FrameTx) ValidateStatic() error {
 		if frame.Flags >= FlagsLimit {
 			return fmt.Errorf("%w: reserved frame flags set", ErrFrameTxInvalidFormat)
 		}
-		if frame.Value == nil {
+		if frame.Value == nil || frame.Target == nil {
 			return ErrFrameTxInvalidFormat
 		}
 		if frame.Mode != ModeSender && !frame.Value.IsZero() {
@@ -162,8 +160,8 @@ func (tx *FrameTx) ValidateStatic() error {
 		}
 		totalFrameGas += frame.GasLimits.Execution + frame.GasLimits.State
 
-		// Execution approval is only allowed for frames that resolve to
-		// the transaction sender.
+		// Execution approval is only allowed for frames that target the
+		// transaction sender.
 		if frame.Flags&ApproveExecution != 0 && frame.ResolvedTarget(tx.Sender) != tx.Sender {
 			return fmt.Errorf("%w: execution approval flag outside sender target", ErrFrameTxInvalidFormat)
 		}
@@ -229,46 +227,20 @@ func (tx *FrameTx) sigHash(chainID *big.Int) common.Hash {
 }
 
 // sigHash40 returns the 40-byte signature hash of the frame transaction, the
-// SHAKE256 hash of its encoding with the proof of every PROOF frame elided and
-// replaced by its byte length, so a proof over the hash can commit to its own
+// EIP-6493 signing hash of its payload root. The payload holds the length of
+// each proof but not its bytes, so a proof over the hash can commit to its own
 // size without containing itself.
 func (tx *FrameTx) sigHash40(chainID *big.Int) (h [40]byte) {
-	if chainID == nil {
-		chainID = tx.chainID()
+	id := tx.ChainID
+	if chainID != nil {
+		id, _ = uint256.FromBig(chainID)
 	}
-	frames := tx.Frames
-	copied := false
-	for i := range frames {
-		if frames[i].Mode != ModeProof || frames[i].Flags&ElidedFlag != 0 {
-			continue
-		}
-		data := frames[i].Data
-		n, err := claimLength(data)
-		if err != nil {
-			continue // Malformed claims are rejected before execution.
-		}
-		if !copied {
-			frames = slices.Clone(frames)
-			copied = true
-		}
-		elided := make([]byte, n+4)
-		copy(elided, data[:n])
-		binary.BigEndian.PutUint32(elided[n:], uint32(len(data)-n))
-		frames[i].Flags |= ElidedFlag
-		frames[i].Data = elided
-	}
-	shake := sha3.NewSHAKE256()
-	shake.Write([]byte{FrameTxType})
-	rlp.Encode(shake, []any{
-		chainID,
-		tx.NonceKeys,
-		tx.Nonce,
-		tx.Sender,
-		frames,
-		tx.Fees,
-		tx.BlobVersionedHashes,
-	})
-	shake.Read(h[:])
+	root := tx.payloadRoot(id)
+	var preimage [1 + 2*len(chunk{})]byte
+	preimage[0] = 0x81 // the SHAKE256-320 signing prefix
+	copy(preimage[1:], root[:])
+	copy(preimage[1+len(root):], domainFrameTx[:])
+	copy(h[:], sha3.SumSHAKE256(preimage[:], len(h)))
 	return h
 }
 
@@ -390,21 +362,20 @@ const (
 	ApproveScopeMask           uint64 = 0x3
 	AtomicBatchFlag            uint64 = 0x4
 	FlagsLimit                 uint64 = 0x8
-	ElidedFlag                 uint64 = 0x40 // Only valid in a signing preimage.
 )
 
 // Frame is a single frame in a frame transaction.
 type Frame struct {
 	Mode      uint64
 	Flags     uint64
-	Target    *common.Address `rlp:"nil"` // nil resolves to the transaction sender
+	Target    *common.Address // required, a frame without one doesn't decode
 	GasLimits Limits
 	Value     *uint256.Int
 	Data      []byte
 }
 
-// ResolvedTarget returns the frame's target, resolving a nil target to the
-// transaction sender.
+// ResolvedTarget returns the frame's target. A frame built without one is
+// statically invalid, and resolves to the transaction sender.
 func (f *Frame) ResolvedTarget(sender common.Address) common.Address {
 	if f.Target == nil {
 		return sender
@@ -626,21 +597,18 @@ func FrameTxIntrinsicGas(frames []Frame, sender common.Address) (uint64, error) 
 	return gas + z*params.TxDataZeroGas, nil
 }
 
-// FrameTxFloorGas prices the RLP wire size without encoding or copying data.
-// Only the proof bytes of an explicitly targeted protocol verifier are discounted.
+// frameFixedLength is the number of bytes the calldata floor counts for the
+// fields of a frame other than its data: the SSZ widths of its mode, flags,
+// target, gas limits and value.
+const frameFixedLength = 1 + 1 + common.AddressLength + 8 + 8 + 32
+
+// FrameTxFloorGas prices the data of each frame and the fixed width of its
+// other fields. Only the proof bytes of a protocol verifier are discounted.
 func FrameTxFloorGas(frames []Frame) (uint64, error) {
 	gas := params.FrameTxIntrinsicGas
 	for i := range frames {
 		f := &frames[i]
-		targetSize, valueSize := uint64(1), uint64(1)
-		if f.Target != nil {
-			targetSize += common.AddressLength
-		}
-		if f.Value != nil && f.Value.BitLen() > 7 {
-			valueSize += uint64(f.Value.ByteLen())
-		}
-		limits := rlp.ListSize(uint64(rlp.IntSize(f.GasLimits.Execution) + rlp.IntSize(f.GasLimits.State)))
-		size := rlp.ListSize(uint64(rlp.IntSize(f.Mode)+rlp.IntSize(f.Flags)) + targetSize + limits + valueSize + rlp.BytesSize(f.Data))
+		size := frameFixedLength + uint64(len(f.Data))
 		var proofs uint64
 		if f.Mode == ModeProof && f.Target != nil && (*f.Target == params.Secp256k1VerifierAddress || *f.Target == params.LeanSphincsVerifierAddress) {
 			n, err := claimLength(f.Data)

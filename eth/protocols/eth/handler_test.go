@@ -516,6 +516,12 @@ func TestHashBody(t *testing.T) {
 			Nonce: 2,
 			Data:  []byte("testing"),
 		}),
+		// The trie holds the SSZ root of a frame transaction.
+		types.NewTx(&types.FrameTx{
+			ChainID: uint256.NewInt(1),
+			Frames:  []types.Frame{{Mode: types.ModeSender, Target: &common.Address{1}, Value: new(uint256.Int), Data: []byte("testing")}},
+			Fees:    types.Fees{MaxFee: uint256.NewInt(1), MaxPriorityFeePerGas: uint256.NewInt(1)},
+		}),
 	}
 	uncles := []*types.Header{{Number: big.NewInt(10)}}
 	body1 := &types.Body{Transactions: txs, Uncles: uncles}
