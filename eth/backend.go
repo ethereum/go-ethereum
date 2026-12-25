@@ -230,7 +230,11 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 			rawdb.WriteDatabaseVersion(chainDb, core.BlockChainVersion)
 		}
 	}
-	histPolicy, err := config.HistoryMode.Resolve(genesisHash)
+	// The rolling window is configured separately from the retention mode, and is
+	// only used (and validated) by the recent mode.
+	retention := config.HistoryMode
+	retention.Window = config.HistoryBlocks
+	histPolicy, err := retention.Resolve(genesisHash)
 	if err != nil {
 		return nil, err
 	}
