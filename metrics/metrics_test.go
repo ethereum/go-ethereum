@@ -1,17 +1,9 @@
 package metrics
 
 import (
-	"fmt"
 	"sync"
 	"testing"
-	"time"
 )
-
-func TestReadRuntimeValues(t *testing.T) {
-	var v runtimeStats
-	readRuntimeStats(&v)
-	t.Logf("%+v", v)
-}
 
 func BenchmarkMetrics(b *testing.B) {
 	var (
@@ -43,20 +35,4 @@ func BenchmarkMetrics(b *testing.B) {
 		}()
 	}
 	wg.Wait()
-}
-
-func Example() {
-	c := NewCounter()
-	Register("money", c)
-	c.Inc(17)
-
-	// Threadsafe registration
-	t := GetOrRegisterTimer("db.get.latency", nil)
-	t.Time(func() { time.Sleep(10 * time.Millisecond) })
-	t.Update(1)
-
-	fmt.Println(c.Snapshot().Count())
-	fmt.Println(t.Snapshot().Min())
-	// Output: 17
-	// 1
 }

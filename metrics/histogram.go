@@ -23,6 +23,9 @@ type Histogram interface {
 // GetOrRegisterHistogram returns an existing Histogram or constructs and
 // registers a new StandardHistogram.
 func GetOrRegisterHistogram(name string, r Registry, s Sample) Histogram {
+	if guest {
+		return guestHistogram
+	}
 	if r == nil {
 		r = DefaultRegistry
 	}
@@ -32,6 +35,9 @@ func GetOrRegisterHistogram(name string, r Registry, s Sample) Histogram {
 // GetOrRegisterHistogramLazy returns an existing Histogram or constructs and
 // registers a new StandardHistogram.
 func GetOrRegisterHistogramLazy(name string, r Registry, s func() Sample) Histogram {
+	if guest {
+		return guestHistogram
+	}
 	if r == nil {
 		r = DefaultRegistry
 	}
@@ -46,6 +52,9 @@ func NewHistogram(s Sample) Histogram {
 // NewRegisteredHistogram constructs and registers a new StandardHistogram from
 // a Sample.
 func NewRegisteredHistogram(name string, r Registry, s Sample) Histogram {
+	if guest {
+		return guestHistogram
+	}
 	c := NewHistogram(s)
 	if nil == r {
 		r = DefaultRegistry
