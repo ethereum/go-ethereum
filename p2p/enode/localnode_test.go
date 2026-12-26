@@ -136,3 +136,42 @@ func TestLocalNodeEndpoint(t *testing.T) {
 	assert.Equal(t, fallback.Port, ln.Node().UDP())
 	assert.Equal(t, initialSeq+3, ln.Node().Seq())
 }
+
+// This test checks that the record only publishes a udp6 entry when it also has
+// an ip6 entry. The IPv6 endpoint falls back to the configured UDP port, so an
+// IPv4 prediction with a different port used to add that port as udp6 to a
+// record without an IPv6 address.
+func TestLocalNodeUDP6RequiresIP6(t *testing.T) {
+	ln, db := newLocalNodeForTesting()
+	defer db.Close()
+
+	ln.SetFallbackIP(net.IP{127, 0, 0, 1})
+	ln.SetFallbackUDP(30303)
+
+	// Move the IPv4 prediction over the statement threshold to a port that
+	// differs from the fallback port.
+	for i := 0; i < iptrackMinStatements; i++ {
+		from := netip.AddrPortFrom(netip.AddrFrom4([4]byte{198, 51, 100, byte(i + 1)}), 9000)
+		ln.UDPEndpointStatement(from, netip.MustParseAddrPort("203.0.113.7:42929"))
+	}
+	node := ln.Node()
+	if have, want := node.UDP(), 42929; have != want {
+		t.Fatalf("wrong predicted UDP port: have %d, want %d", have, want)
+	}
+	var ip6 enr.IPv6
+	if err := node.Load(&ip6); err == nil {
+		t.Fatalf("unexpected ip6 entry %v", ip6)
+	}
+	var udp6 enr.UDP6
+	if err := node.Load(&udp6); err == nil {
+		t.Fatalf("record has udp6 %d without an ip6 entry", udp6)
+	}
+
+	// A dual-stack node still publishes the IPv6 port when it differs.
+	ln.SetFallbackIP(net.IP{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1})
+	if err := ln.Node().Load(&udp6); err != nil {
+		t.Fatalf("missing udp6 entry on dual-stack node: %v", err)
+	} else if udp6 != 30303 {
+		t.Fatalf("wrong udp6 port: have %d, want 30303", udp6)
+	}
+}
