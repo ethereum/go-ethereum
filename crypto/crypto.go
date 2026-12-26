@@ -151,8 +151,17 @@ func UnmarshalPubkey(pub []byte) (*ecdsa.PublicKey, error) {
 // Note: it does not use the curve from pub, instead it always
 // encodes using secp256k1.
 func FromECDSAPub(pub *ecdsa.PublicKey) []byte {
-	if pub == nil || pub.X == nil || pub.Y == nil {
+	if pub == nil {
 		return nil
+	}
+	if pub.X == nil || pub.Y == nil {
+		return append([]byte{4}, make([]byte, 64)...)
+	}
+	// The point at infinity has no coordinates. Represent it with the
+	// uncompressed prefix and 64 zero bytes, so callers deriving an address
+	// (keccak of x||y) do not panic inside elliptic.Marshal.
+	if pub.X.Sign() == 0 && pub.Y.Sign() == 0 {
+		return append([]byte{4}, make([]byte, 64)...)
 	}
 	return S256().Marshal(pub.X, pub.Y)
 }
@@ -248,6 +257,30 @@ func ValidateSignatureValues(v byte, r, s *big.Int, homestead bool) bool {
 	}
 	// Frontier: allow s to be in full N range
 	return r.Cmp(secp256k1N) < 0 && s.Cmp(secp256k1N) < 0 && (v == 0 || v == 1)
+}
+
+// infinitySignature reports whether hash and sig verify against the point at
+// infinity. That is the case for signatures made with the all-zero private
+// key: s*R == e*G (mod n), so recovery has no public key to return.
+func infinitySignature(hash, sig []byte) bool {
+	if len(sig) != 65 || sig[64] > 1 {
+		return false
+	}
+	r := new(big.Int).SetBytes(sig[:32])
+	s := new(big.Int).SetBytes(sig[32:64])
+	if !ValidateSignatureValues(sig[64], r, s, false) {
+		return false
+	}
+	rb := make([]byte, 33)
+	rb[0] = 2 + sig[64]
+	copy(rb[1:], sig[:32])
+	pub, err := DecompressPubkey(rb)
+	if err != nil {
+		return false
+	}
+	x1, y1 := S256().ScalarMult(pub.X, pub.Y, s.Bytes())
+	x2, y2 := S256().ScalarBaseMult(hash)
+	return x1.Cmp(x2) == 0 && y1.Cmp(y2) == 0
 }
 
 func PubkeyToAddress(p ecdsa.PublicKey) common.Address {
