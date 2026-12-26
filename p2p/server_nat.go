@@ -27,6 +27,9 @@ import (
 	"github.com/ethereum/go-ethereum/p2p/nat"
 )
 
+// quicPortMappingName identifies the NAT mapping of the QUIC listener.
+const quicPortMappingName = "ethereum quic"
+
 const (
 	portMapDuration        = 10 * time.Minute
 	portMapRefreshInterval = 8 * time.Minute
@@ -198,7 +201,14 @@ func (srv *Server) portMappingLoop() {
 					case "TCP":
 						srv.localnode.Set(enr.TCP(m.extPort))
 					case "UDP":
-						srv.localnode.SetFallbackUDP(m.extPort)
+						if m.name == quicPortMappingName {
+							// The QUIC mapping has its own ENR key. Writing it to the
+							// fallback UDP port would point discovery traffic at the
+							// QUIC listener.
+							srv.localnode.Set(enr.QUIC(m.extPort))
+						} else {
+							srv.localnode.SetFallbackUDP(m.extPort)
+						}
 					}
 				}
 				m.nextTime = srv.clock.Now().Add(portMapRefreshInterval)
