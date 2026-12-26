@@ -434,6 +434,9 @@ func (hc *HeaderChain) GetHeaderByNumber(number uint64) *types.Header {
 // If the 'number' is higher than the highest local header, this method will
 // return a best-effort response, containing the headers that we do have.
 func (hc *HeaderChain) GetHeadersFrom(number, count uint64) []rlp.RawValue {
+	if count == 0 {
+		return nil
+	}
 	// If the request is for future headers, we still return the portion of
 	// headers that we are able to serve
 	if current := hc.CurrentHeader().Number.Uint64(); current < number {
@@ -443,6 +446,9 @@ func (hc *HeaderChain) GetHeadersFrom(number, count uint64) []rlp.RawValue {
 		} else {
 			return nil
 		}
+	}
+	if count-1 > number {
+		count = number + 1
 	}
 	var headers []rlp.RawValue
 	// If we have some of the headers in cache already, use that before going to db.
