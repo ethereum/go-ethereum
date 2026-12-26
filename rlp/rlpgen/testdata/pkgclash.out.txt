@@ -27,16 +27,16 @@ func (obj *Test) DecodeRLP(dec *rlp.Stream) error {
 	var _tmp0 Test
 	{
 		if _, err := dec.List(); err != nil {
-			return err
+			return rlp.WrapStreamError(err, "test.Test")
 		}
 		// A:
 		var _tmp1 eth.MinerAPI
 		{
 			if _, err := dec.List(); err != nil {
-				return err
+				return rlp.WrapFieldError(rlp.WrapStreamError(err, "eth.MinerAPI"), "test.Test", "A")
 			}
 			if err := dec.ListEnd(); err != nil {
-				return err
+				return rlp.WrapFieldError(rlp.WrapStreamError(err, "eth.MinerAPI"), "test.Test", "A")
 			}
 		}
 		_tmp0.A = _tmp1
@@ -44,37 +44,37 @@ func (obj *Test) DecodeRLP(dec *rlp.Stream) error {
 		var _tmp2 eth1.GetReceiptsPacket69
 		{
 			if _, err := dec.List(); err != nil {
-				return err
+				return rlp.WrapFieldError(rlp.WrapStreamError(err, "eth.GetReceiptsPacket69"), "test.Test", "B")
 			}
 			// RequestId:
 			_tmp3, err := dec.Uint64()
 			if err != nil {
-				return err
+				return rlp.WrapFieldError(rlp.WrapFieldError(rlp.WrapStreamError(err, "uint64"), "eth.GetReceiptsPacket69", "RequestId"), "test.Test", "B")
 			}
 			_tmp2.RequestId = _tmp3
 			// GetReceiptsRequest:
-			var _tmp4 []common.Hash
+			_tmp4 := make([]common.Hash, 0)
 			if _, err := dec.List(); err != nil {
-				return err
+				return rlp.WrapFieldError(rlp.WrapFieldError(rlp.WrapStreamError(err, "eth.GetReceiptsRequest"), "eth.GetReceiptsPacket69", "GetReceiptsRequest"), "test.Test", "B")
 			}
 			for dec.MoreDataInList() {
 				var _tmp5 common.Hash
 				if err := dec.ReadBytes(_tmp5[:]); err != nil {
-					return err
+					return rlp.WrapFieldError(rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapStreamError(err, "common.Hash"), len(_tmp4)), "eth.GetReceiptsPacket69", "GetReceiptsRequest"), "test.Test", "B")
 				}
 				_tmp4 = append(_tmp4, _tmp5)
 			}
 			if err := dec.ListEnd(); err != nil {
-				return err
+				return rlp.WrapFieldError(rlp.WrapFieldError(err, "eth.GetReceiptsPacket69", "GetReceiptsRequest"), "test.Test", "B")
 			}
 			_tmp2.GetReceiptsRequest = _tmp4
 			if err := dec.ListEnd(); err != nil {
-				return err
+				return rlp.WrapFieldError(rlp.WrapStreamError(err, "eth.GetReceiptsPacket69"), "test.Test", "B")
 			}
 		}
 		_tmp0.B = _tmp2
 		if err := dec.ListEnd(); err != nil {
-			return err
+			return rlp.WrapStreamError(err, "test.Test")
 		}
 	}
 	*obj = _tmp0

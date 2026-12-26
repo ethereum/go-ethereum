@@ -89,6 +89,8 @@ func (w *Witness) DecodeRLP(s *rlp.Stream) error {
 	return w.FromExtWitness(&ext)
 }
 
+//go:generate go run ../../rlp/rlpgen -type ExtWitness -decoder -out gen_encoding_rlp.go
+
 // ExtWitness is a witness RLP encoding for transferring across clients.
 type ExtWitness struct {
 	Headers []*types.Header `json:"headers"`

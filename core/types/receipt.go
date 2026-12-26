@@ -33,6 +33,7 @@ import (
 )
 
 //go:generate go run github.com/fjl/gencodec -type Receipt -field-override receiptMarshaling -out gen_receipt_json.go
+//go:generate go run ../../rlp/rlpgen -type receiptRLP -decoder -out gen_receipt_rlp.go
 
 var (
 	receiptStatusFailedRLP     = []byte{}

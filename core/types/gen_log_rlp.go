@@ -2,6 +2,7 @@
 
 package types
 
+import "github.com/ethereum/go-ethereum/common"
 import "github.com/ethereum/go-ethereum/rlp"
 import "io"
 
@@ -17,4 +18,46 @@ func (obj *Log) EncodeRLP(_w io.Writer) error {
 	w.WriteBytes(obj.Data)
 	w.ListEnd(_tmp0)
 	return w.Flush()
+}
+
+func (obj *Log) DecodeRLP(dec *rlp.Stream) error {
+	var _tmp0 Log
+	{
+		if _, err := dec.List(); err != nil {
+			return rlp.WrapStreamError(err, "types.Log")
+		}
+		// Address:
+		var _tmp1 common.Address
+		if err := dec.ReadBytes(_tmp1[:]); err != nil {
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "common.Address"), "types.Log", "Address")
+		}
+		_tmp0.Address = _tmp1
+		// Topics:
+		_tmp2 := make([]common.Hash, 0)
+		if _, err := dec.List(); err != nil {
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "[]common.Hash"), "types.Log", "Topics")
+		}
+		for dec.MoreDataInList() {
+			var _tmp3 common.Hash
+			if err := dec.ReadBytes(_tmp3[:]); err != nil {
+				return rlp.WrapFieldError(rlp.WrapElemError(rlp.WrapStreamError(err, "common.Hash"), len(_tmp2)), "types.Log", "Topics")
+			}
+			_tmp2 = append(_tmp2, _tmp3)
+		}
+		if err := dec.ListEnd(); err != nil {
+			return rlp.WrapFieldError(err, "types.Log", "Topics")
+		}
+		_tmp0.Topics = _tmp2
+		// Data:
+		_tmp4, err := dec.Bytes()
+		if err != nil {
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "[]uint8"), "types.Log", "Data")
+		}
+		_tmp0.Data = _tmp4
+		if err := dec.ListEnd(); err != nil {
+			return rlp.WrapStreamError(err, "types.Log")
+		}
+	}
+	*obj = _tmp0
+	return nil
 }

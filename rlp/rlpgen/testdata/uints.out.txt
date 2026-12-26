@@ -18,34 +18,34 @@ func (obj *Test) DecodeRLP(dec *rlp.Stream) error {
 	var _tmp0 Test
 	{
 		if _, err := dec.List(); err != nil {
-			return err
+			return rlp.WrapStreamError(err, "test.Test")
 		}
 		// A:
 		_tmp1, err := dec.Uint8()
 		if err != nil {
-			return err
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "uint8"), "test.Test", "A")
 		}
 		_tmp0.A = _tmp1
 		// B:
 		_tmp2, err := dec.Uint16()
 		if err != nil {
-			return err
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "uint16"), "test.Test", "B")
 		}
 		_tmp0.B = _tmp2
 		// C:
 		_tmp3, err := dec.Uint32()
 		if err != nil {
-			return err
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "uint32"), "test.Test", "C")
 		}
 		_tmp0.C = _tmp3
 		// D:
 		_tmp4, err := dec.Uint64()
 		if err != nil {
-			return err
+			return rlp.WrapFieldError(rlp.WrapStreamError(err, "uint64"), "test.Test", "D")
 		}
 		_tmp0.D = _tmp4
 		if err := dec.ListEnd(); err != nil {
-			return err
+			return rlp.WrapStreamError(err, "test.Test")
 		}
 	}
 	*obj = _tmp0

@@ -43,6 +43,8 @@ const (
 	BlobSidecarVersion1 = byte(1)
 )
 
+//go:generate go run ../../rlp/rlpgen -type BlobTx -decoder -out gen_tx_blob_rlp.go
+
 // BlobTx represents an EIP-4844 transaction.
 type BlobTx struct {
 	ChainID    *uint256.Int
