@@ -566,6 +566,51 @@ func TestCancellation(t *testing.T) {
 	}
 }
 
+// TestCallArgsMemberNames checks that trace calls decode transaction fields
+// like eth_call, including the order of repeated names in different cases.
+func TestCallArgsMemberNames(t *testing.T) {
+	for _, input := range []string{
+		`{"From":"0x000000000000000000000000000000000000dead","To":"0x000000000000000000000000000000000000beef","Value":"0x1"}`,
+		`{"GAS":"0x5208","MaxFeePerGas":"0x3","MaxPriorityFeePerGas":"0x2","Nonce":"0x1","ChainID":"0x1"}`,
+		`{"DATA":"0x01","Input":"0x02","AccessList":[],"AuthorizationList":[]}`,
+		`{"MaxFeePerBlobGas":"0x7","BlobVersionedHashes":[]}`,
+		`{"gasprice":"0x1","gasPrice":"0x2"}`,
+		`{"gasPrice":"0x2","gasprice":"0x1"}`,
+		`{"to":"0x000000000000000000000000000000000000beef","TO":null}`,
+	} {
+		var want ethapi.TransactionArgs
+		if err := json.Unmarshal([]byte(input), &want); err != nil {
+			t.Fatal(err)
+		}
+		var got CallArgs
+		if err := json.Unmarshal([]byte(input), &got); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got.TransactionArgs, want) {
+			t.Errorf("%s: trace_call decoded %+v, eth_call decoded %+v", input, got.TransactionArgs, want)
+		}
+	}
+}
+
+// TestCallArgsExtensions checks trace-specific type handling and that fields
+// outside the unsigned call object are ignored, even if TransactionArgs knows them.
+func TestCallArgsExtensions(t *testing.T) {
+	var args CallArgs
+	input := `{"TYPE":"0x02","blobs":true,"commitments":true,"proofs":true}`
+	if err := json.Unmarshal([]byte(input), &args); err != nil {
+		t.Fatal(err)
+	}
+	if args.Type == nil || *args.Type != 2 {
+		t.Errorf("wrong call type: %v", args.Type)
+	}
+	if err := json.Unmarshal([]byte(`{"type":"0x1","Type":null}`), &args); err != nil || args.Type != nil {
+		t.Errorf("null call type: have %v, error %v", args.Type, err)
+	}
+	if err := json.Unmarshal([]byte(`{"Type":"0x5"}`), &args); err == nil {
+		t.Error("accepted unsupported call type")
+	}
+}
+
 func TestExplicitCallType(t *testing.T) {
 	api, _ := newTestAPI(t, []byte{0x00}, nil)
 	for _, kind := range []hexutil.Uint64{0, 1, 2} {
