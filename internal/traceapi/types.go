@@ -75,32 +75,36 @@ type CallArgs struct {
 }
 
 func (a *CallArgs) UnmarshalJSON(input []byte) error {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(input, &fields); err != nil {
+	// Decode only unsigned call fields. Embedding TransactionArgs here would
+	// also accept blob sidecars and future transaction-only fields. A struct
+	// lets encoding/json match names and process duplicates just like eth_call.
+	var call *struct {
+		From                 *common.Address              `json:"from"`
+		To                   *common.Address              `json:"to"`
+		Gas                  *hexutil.Uint64              `json:"gas"`
+		GasPrice             *hexutil.Big                 `json:"gasPrice"`
+		MaxFeePerGas         *hexutil.Big                 `json:"maxFeePerGas"`
+		MaxPriorityFeePerGas *hexutil.Big                 `json:"maxPriorityFeePerGas"`
+		Value                *hexutil.Big                 `json:"value"`
+		Nonce                *hexutil.Uint64              `json:"nonce"`
+		Data                 *hexutil.Bytes               `json:"data"`
+		Input                *hexutil.Bytes               `json:"input"`
+		AccessList           *types.AccessList            `json:"accessList"`
+		ChainID              *hexutil.Big                 `json:"chainId"`
+		BlobFeeCap           *hexutil.Big                 `json:"maxFeePerBlobGas"`
+		BlobHashes           []common.Hash                `json:"blobVersionedHashes"`
+		AuthorizationList    []types.SetCodeAuthorization `json:"authorizationList"`
+		Type                 *string                      `json:"type"`
+	}
+	if err := json.Unmarshal(input, &call); err != nil {
 		return err
 	}
-	if fields == nil {
+	if call == nil {
 		return fmt.Errorf("call must be an object")
 	}
-	*a = CallArgs{}
-	for key, value := range fields {
-		switch key {
-		case "from", "to", "gas", "gasPrice", "maxFeePerGas", "maxPriorityFeePerGas", "value", "data", "input", "nonce", "type", "accessList", "chainId", "maxFeePerBlobGas", "blobVersionedHashes", "authorizationList":
-		default:
-			delete(fields, key)
-			continue
-		}
-		// An explicit null is an omitted member; only a null to has a meaning
-		// of its own, contract creation.
-		if key != "to" && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
-			delete(fields, key)
-		}
-	}
-	if raw, ok := fields["type"]; ok {
-		var encoded string
-		if err := json.Unmarshal(raw, &encoded); err != nil {
-			return err
-		}
+	var txType *hexutil.Uint64
+	if call.Type != nil {
+		encoded := *call.Type
 		// The type is a hex byte, allowing both 0x2 and 0x02.
 		if len(encoded) == 3 && encoded[:2] == "0x" {
 			encoded = "0x0" + encoded[2:]
@@ -113,15 +117,29 @@ func (a *CallArgs) UnmarshalJSON(input []byte) error {
 		if kind > types.SetCodeTxType {
 			return fmt.Errorf("unsigned trace calls support transaction types 0 through 4")
 		}
-		a.Type = &kind
+		txType = &kind
 	}
-	// Filter before decoding so fields outside the call object cannot accidentally
-	// acquire meaning from TransactionArgs (for example, blob sidecars).
-	filtered, err := json.Marshal(fields)
-	if err != nil {
-		return err
+	*a = CallArgs{
+		Type: txType,
+		TransactionArgs: ethapi.TransactionArgs{
+			From:                 call.From,
+			To:                   call.To,
+			Gas:                  call.Gas,
+			GasPrice:             call.GasPrice,
+			MaxFeePerGas:         call.MaxFeePerGas,
+			MaxPriorityFeePerGas: call.MaxPriorityFeePerGas,
+			Value:                call.Value,
+			Nonce:                call.Nonce,
+			Data:                 call.Data,
+			Input:                call.Input,
+			AccessList:           call.AccessList,
+			ChainID:              call.ChainID,
+			BlobFeeCap:           call.BlobFeeCap,
+			BlobHashes:           call.BlobHashes,
+			AuthorizationList:    call.AuthorizationList,
+		},
 	}
-	return json.Unmarshal(filtered, &a.TransactionArgs)
+	return nil
 }
 
 // CallManyEntry is exactly one [call, traceTypes] pair.
