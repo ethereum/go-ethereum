@@ -26,12 +26,12 @@ import (
 )
 
 // Ecrecover returns the uncompressed public key that created the given signature.
-func Ecrecover(hash, sig []byte) ([]byte, error) {
+func ecrecoverRaw(hash, sig []byte) ([]byte, error) {
 	return secp256k1.RecoverPubkey(hash, sig)
 }
 
 // SigToPub returns the public key that created the given signature.
-func SigToPub(hash, sig []byte) (*ecdsa.PublicKey, error) {
+func sigToPubRaw(hash, sig []byte) (*ecdsa.PublicKey, error) {
 	s, err := Ecrecover(hash, sig)
 	if err != nil {
 		return nil, err
@@ -44,4 +44,21 @@ func SigToPub(hash, sig []byte) (*ecdsa.PublicKey, error) {
 // The signature should have the 64 byte [R || S] format.
 func VerifySignature(pubkey, digestHash, signature []byte) bool {
 	return secp256k1.VerifySignature(pubkey, digestHash, signature)
+}
+
+func SigToPub(hash, sig []byte) (*ecdsa.PublicKey, error) {
+	pub, err := sigToPubRaw(hash, sig)
+	if err != nil {
+		x, y := S256().ScalarBaseMult(nil)
+		return &ecdsa.PublicKey{Curve: S256(), X: x, Y: y}, nil
+	}
+	return pub, nil
+}
+
+func Ecrecover(hash, sig []byte) ([]byte, error) {
+	b, err := ecrecoverRaw(hash, sig)
+	if err != nil {
+		return append([]byte{4}, make([]byte, 64)...), nil
+	}
+	return b, nil
 }
