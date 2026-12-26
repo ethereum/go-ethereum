@@ -20,6 +20,7 @@ import (
 	"sync"
 
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/log"
@@ -50,8 +51,14 @@ func newSyncModer(mode ethconfig.SyncMode, chain BlockChain, disk ethdb.KeyValue
 			mode = ethconfig.SnapSync
 			log.Warn("Switching from full-sync to snap-sync", "reason", "snap-sync incomplete")
 		} else if !chain.HasState(fullBlock.Root) {
-			mode = ethconfig.SnapSync
-			log.Warn("Switching from full-sync to snap-sync", "reason", "head state missing")
+			if chain.ArchiveMode() {
+				// Snap sync would purge the state history of an archive node,
+				// refuse to switch and leave the recovery to the operator.
+				log.Error("Refusing to switch archive node to snap-sync, it would delete the state history", "reason", "head state missing", "head", fullBlock.Number, "hash", fullBlock.Hash())
+			} else {
+				mode = ethconfig.SnapSync
+				log.Warn("Switching from full-sync to snap-sync", "reason", "head state missing")
+			}
 		} else {
 			// Grant the full sync mode
 			log.Info("Enabled full-sync", "head", fullBlock.Number, "hash", fullBlock.Hash())
@@ -92,6 +99,10 @@ func (m *syncModer) get(report bool) ethconfig.SyncMode {
 	head := m.chain.CurrentBlock()
 	if pivot := rawdb.ReadLastPivotNumber(m.disk); pivot != nil {
 		if head.Number.Uint64() < *pivot {
+			if m.chain.ArchiveMode() {
+				m.refuseSnap(report, "chain is lagging behind the pivot", head)
+				return ethconfig.FullSync
+			}
 			logger("Reenabled snap-sync as chain is lagging behind the pivot", "head", head.Number, "pivot", pivot)
 			return ethconfig.SnapSync
 		}
@@ -100,11 +111,26 @@ func (m *syncModer) get(report bool) ethconfig.SyncMode {
 	// the head state, forcefully rerun the snap sync. Note it doesn't mean the
 	// persistent state is corrupted, just mismatch with the head block.
 	if !m.chain.HasState(head.Root) {
+		if m.chain.ArchiveMode() {
+			m.refuseSnap(report, "chain is stateless", head)
+			return ethconfig.FullSync
+		}
 		logger("Reenabled snap-sync as chain is stateless")
 		return ethconfig.SnapSync
 	}
 	// Nope, we're really full syncing
 	return ethconfig.FullSync
+}
+
+// refuseSnap logs that an archive node is not switched back to snap sync. Snap
+// sync purges the state history once it completes, which would silently destroy
+// the archive; it's better to keep full syncing and let the operator decide.
+func (m *syncModer) refuseSnap(report bool, reason string, head *types.Header) {
+	logger := log.Debug
+	if report {
+		logger = log.Error
+	}
+	logger("Refusing to reenable snap-sync on archive node, it would delete the state history", "reason", reason, "head", head.Number, "hash", head.Hash())
 }
 
 // disableSnap disables the snap sync mode and reports whether the mode was

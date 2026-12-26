@@ -179,6 +179,9 @@ type BlockChain interface {
 	// HasState checks if state trie is fully present in the database or not.
 	HasState(root common.Hash) bool
 
+	// ArchiveMode reports whether the chain retains all historical states.
+	ArchiveMode() bool
+
 	// GetHeaderByHash retrieves a header from the local chain.
 	GetHeaderByHash(common.Hash) *types.Header
 
