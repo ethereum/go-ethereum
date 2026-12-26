@@ -551,10 +551,15 @@ func (p *Peer) bufferReceipts(requestId uint64, receiptLists []*ReceiptList, las
 	// Forward the empty response to the internal handler regardless. However, note
 	// that an empty response marked as incomplete is considered invalid.
 	if len(receiptLists) == 0 {
-		delete(p.receiptBuffer, requestId)
-
 		if lastBlockIncomplete {
+			delete(p.receiptBuffer, requestId)
 			return errors.New("invalid empty receipt response with incomplete flag")
+		}
+		// An empty answer to a continuation leaves the last buffered list
+		// incomplete. Keep the complete lists before it, so that only the
+		// unfinished block has to be requested again.
+		if n := len(buffer.list); n > 0 {
+			buffer.list = buffer.list[:n-1]
 		}
 		return nil
 	}
