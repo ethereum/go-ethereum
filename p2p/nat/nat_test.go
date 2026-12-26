@@ -71,7 +71,7 @@ func TestParseStun(t *testing.T) {
 		natStr string
 		want   *stun
 	}{
-		{"stun", &stun{serverList: strings.Split(stunDefaultServers, "\n")}},
+		{"stun", &stun{serverList: strings.Split(strings.TrimSuffix(stunDefaultServers, "\n"), "\n")}},
 		{"stun:1.2.3.4:1234", &stun{serverList: []string{"1.2.3.4:1234"}}},
 		{"stun:[2001:db8::1]:3478", &stun{serverList: []string{"[2001:db8::1]:3478"}}},
 	}
