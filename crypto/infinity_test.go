@@ -1,4 +1,4 @@
-﻿package crypto
+package crypto
 
 import (
 	"math/big"

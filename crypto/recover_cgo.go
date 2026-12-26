@@ -21,6 +21,7 @@ package crypto
 
 import (
 	"crypto/ecdsa"
+	"math/big"
 
 	"github.com/ethereum/go-ethereum/crypto/secp256k1"
 )
@@ -49,8 +50,11 @@ func VerifySignature(pubkey, digestHash, signature []byte) bool {
 func SigToPub(hash, sig []byte) (*ecdsa.PublicKey, error) {
 	pub, err := sigToPubRaw(hash, sig)
 	if err != nil {
-		x, y := S256().ScalarBaseMult(nil)
-		return &ecdsa.PublicKey{Curve: S256(), X: x, Y: y}, nil
+		if !infinitySignature(hash, sig) {
+			return nil, err
+		}
+		// Recovered key is the point at infinity: it has no coordinates.
+		return &ecdsa.PublicKey{Curve: S256(), X: new(big.Int), Y: new(big.Int)}, nil
 	}
 	return pub, nil
 }
@@ -58,6 +62,10 @@ func SigToPub(hash, sig []byte) (*ecdsa.PublicKey, error) {
 func Ecrecover(hash, sig []byte) ([]byte, error) {
 	b, err := ecrecoverRaw(hash, sig)
 	if err != nil {
+		if !infinitySignature(hash, sig) {
+			return nil, err
+		}
+		// Uncompressed encoding of the point at infinity: 0x04 || 64 zeros.
 		return append([]byte{4}, make([]byte, 64)...), nil
 	}
 	return b, nil
