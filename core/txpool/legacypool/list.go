@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/holiman/uint256"
 )
@@ -58,7 +59,8 @@ type SortedMap struct {
 	items   map[uint64]*types.Transaction // Hash map storing the transaction data
 	index   *nonceHeap                    // Heap of nonces of all the stored transactions (non-strict mode)
 	cache   types.Transactions            // Cache of the transactions already sorted
-	cacheMu sync.Mutex                    // Mutex covering the cache
+	lazy    *lazyList                     // Cache of the sorted transactions as Pending serves them
+	cacheMu sync.Mutex                    // Mutex covering the caches
 }
 
 // NewSortedMap creates a new nonce-sorted transaction map.
@@ -82,7 +84,7 @@ func (m *SortedMap) Put(tx *types.Transaction) {
 		heap.Push(m.index, nonce)
 	}
 	m.cacheMu.Lock()
-	m.items[nonce], m.cache = tx, nil
+	m.items[nonce], m.cache, m.lazy = tx, nil, nil
 	m.cacheMu.Unlock()
 }
 
@@ -99,11 +101,16 @@ func (m *SortedMap) Forward(threshold uint64) types.Transactions {
 		delete(m.items, nonce)
 	}
 	// If we had a cached order, shift the front
-	m.cacheMu.Lock()
-	if m.cache != nil {
-		m.cache = m.cache[len(removed):]
+	if len(removed) > 0 {
+		m.cacheMu.Lock()
+		if m.cache != nil {
+			m.cache = m.cache[len(removed):]
+		}
+		if m.lazy != nil {
+			m.lazy = m.lazy.slice(len(removed), len(m.lazy.txs))
+		}
+		m.cacheMu.Unlock()
 	}
-	m.cacheMu.Unlock()
 	return removed
 }
 
@@ -128,7 +135,7 @@ func (m *SortedMap) reheap() {
 	}
 	heap.Init(m.index)
 	m.cacheMu.Lock()
-	m.cache = nil
+	m.cache, m.lazy = nil, nil
 	m.cacheMu.Unlock()
 }
 
@@ -146,7 +153,7 @@ func (m *SortedMap) filter(filter func(*types.Transaction) bool) types.Transacti
 	}
 	if len(removed) > 0 {
 		m.cacheMu.Lock()
-		m.cache = nil
+		m.cache, m.lazy = nil, nil
 		m.cacheMu.Unlock()
 	}
 	return removed
@@ -175,6 +182,9 @@ func (m *SortedMap) Cap(threshold int) types.Transactions {
 	if m.cache != nil {
 		m.cache = m.cache[:len(m.cache)-len(drops)]
 	}
+	if m.lazy != nil {
+		m.lazy = m.lazy.slice(0, len(m.lazy.txs)-len(drops))
+	}
 	m.cacheMu.Unlock()
 	return drops
 }
@@ -196,7 +206,7 @@ func (m *SortedMap) Remove(nonce uint64) bool {
 	}
 	delete(m.items, nonce)
 	m.cacheMu.Lock()
-	m.cache = nil
+	m.cache, m.lazy = nil, nil
 	m.cacheMu.Unlock()
 
 	return true
@@ -222,7 +232,7 @@ func (m *SortedMap) Ready(start uint64) types.Transactions {
 		heap.Pop(m.index)
 	}
 	m.cacheMu.Lock()
-	m.cache = nil
+	m.cache, m.lazy = nil, nil
 	m.cacheMu.Unlock()
 
 	return ready
@@ -236,6 +246,11 @@ func (m *SortedMap) Len() int {
 func (m *SortedMap) flatten() types.Transactions {
 	m.cacheMu.Lock()
 	defer m.cacheMu.Unlock()
+	return m.flattenLocked()
+}
+
+// flattenLocked is flatten with cacheMu held.
+func (m *SortedMap) flattenLocked() types.Transactions {
 	// If the sorting was not cached yet, create and cache it
 	if m.cache == nil {
 		m.cache = make(types.Transactions, 0, len(m.items))
@@ -258,6 +273,47 @@ func (m *SortedMap) Flatten() types.Transactions {
 	return txs
 }
 
+// lazyPending returns the leading transactions that pass filter. It caches the
+// lazy list only when the filter passes all of it: a sender can change its
+// rejected transactions for free, so a list the filter rejects or cuts short
+// gets lazy transactions only up to those returned, again on every read.
+func (m *SortedMap) lazyPending(pool txpool.LazyResolver, filter txpool.PendingFilter) []*txpool.LazyTransaction {
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	if m.lazy != nil {
+		n := m.lazy.pending(filter)
+		return m.lazy.txs[:n:n]
+	}
+	txs := m.flattenLocked()
+	n := 0
+	for n < len(txs) {
+		if f := feesOf(txs[n]); !f.passes(filter) {
+			break
+		}
+		n++
+	}
+	switch {
+	case n == 0:
+		return nil
+	case n < len(txs):
+		return newLazyList(pool, txs[:n]).txs
+	}
+	m.lazy = newLazyList(pool, txs)
+	return m.lazy.txs
+}
+
+// lazies returns the nonce-sorted transactions as Pending serves them,
+// resolvable through pool. The result is cached until the contents change, and
+// shared: callers must not modify it.
+func (m *SortedMap) lazies(pool txpool.LazyResolver) *lazyList {
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	if m.lazy == nil {
+		m.lazy = newLazyList(pool, m.flattenLocked())
+	}
+	return m.lazy
+}
+
 // LastElement returns the last element of a flattened list, thus, the
 // transaction with the highest nonce
 func (m *SortedMap) LastElement() *types.Transaction {
@@ -276,6 +332,52 @@ type list struct {
 	costcap   *uint256.Int // Price of the highest costing transaction (reset only if exceeds balance)
 	gascap    uint64       // Gas limit of the highest spending transaction (reset only if exceeds block limit)
 	totalcost *uint256.Int // Total cost of all transactions in the list
+
+	size *pendingSize   // Counter of the pool's pending transactions (pending lists only)
+	addr common.Address // Account of the list, for size
+}
+
+// newPendingList creates the pending list of addr, which reports the changes
+// of its length to size.
+func newPendingList(addr common.Address, size *pendingSize) *list {
+	l := newList(true)
+	l.addr, l.size = addr, size
+	return l
+}
+
+// resized reports the list's change of length to its counter; queued lists
+// have none.
+func (l *list) resized(before int) {
+	if l.size != nil {
+		l.size.update(l.addr, before, l.Len())
+	}
+}
+
+// pendingSize counts the pool's pending transactions, as the pending lists
+// report their changes, and keeps the accounts that have more than slots of
+// them: truncatePending reads these instead of visiting every account. Like
+// the lists, it is guarded by the pool's mu. slots is the pool's AccountSlots,
+// which doesn't change once the pool is created.
+type pendingSize struct {
+	slots uint64                      // Pending transactions an account can have without being heavy
+	total int                         // All pending transactions
+	heavy map[common.Address]struct{} // Accounts with more than slots pending transactions
+}
+
+func newPendingSize(slots uint64) *pendingSize {
+	return &pendingSize{slots: slots, heavy: make(map[common.Address]struct{})}
+}
+
+// update records that the pending list of addr went from before to after
+// transactions.
+func (s *pendingSize) update(addr common.Address, before, after int) {
+	s.total += after - before
+	switch {
+	case uint64(after) > s.slots:
+		s.heavy[addr] = struct{}{}
+	case uint64(before) > s.slots:
+		delete(s.heavy, addr)
+	}
 }
 
 // newList creates a new transaction list for maintaining nonce-indexable fast,
@@ -301,6 +403,7 @@ func (l *list) Contains(nonce uint64) bool {
 // If the new transaction is accepted into the list, the lists' cost and gas
 // thresholds are also potentially updated.
 func (l *list) Add(tx *types.Transaction, priceBump uint64) (bool, *types.Transaction) {
+	defer l.resized(l.Len())
 	// If there's an older better transaction, abort
 	old := l.txs.Get(tx.Nonce())
 	if old != nil {
@@ -355,6 +458,7 @@ func (l *list) Add(tx *types.Transaction, priceBump uint64) (bool, *types.Transa
 // provided threshold. Every removed transaction is returned for any post-removal
 // maintenance.
 func (l *list) Forward(threshold uint64) types.Transactions {
+	defer l.resized(l.Len())
 	txs := l.txs.Forward(threshold)
 	l.subTotalCost(txs)
 	return txs
@@ -370,6 +474,7 @@ func (l *list) Forward(threshold uint64) types.Transactions {
 // is lower than the costgas cap, the caps will be reset to a new high after removing
 // the newly invalidated transactions.
 func (l *list) Filter(costLimit *uint256.Int, gasLimit uint64) (types.Transactions, types.Transactions) {
+	defer l.resized(l.Len())
 	// If all transactions are below the threshold, short circuit
 	if l.costcap.Cmp(costLimit) <= 0 && l.gascap <= gasLimit {
 		return nil, nil
@@ -406,6 +511,7 @@ func (l *list) Filter(costLimit *uint256.Int, gasLimit uint64) (types.Transactio
 // Cap places a hard limit on the number of items, returning all transactions
 // exceeding that limit.
 func (l *list) Cap(threshold int) types.Transactions {
+	defer l.resized(l.Len())
 	txs := l.txs.Cap(threshold)
 	l.subTotalCost(txs)
 	return txs
@@ -415,6 +521,7 @@ func (l *list) Cap(threshold int) types.Transactions {
 // transaction was found, and also returning any transaction invalidated due to
 // the deletion (strict mode only).
 func (l *list) Remove(tx *types.Transaction) (bool, types.Transactions) {
+	defer l.resized(l.Len())
 	// Remove the transaction from the set
 	nonce := tx.Nonce()
 	if removed := l.txs.Remove(nonce); !removed {
@@ -438,6 +545,7 @@ func (l *list) Remove(tx *types.Transaction) (bool, types.Transactions) {
 // prevent getting into an invalid state. This is not something that should ever
 // happen but better to be self correcting than failing!
 func (l *list) Ready(start uint64) types.Transactions {
+	defer l.resized(l.Len())
 	txs := l.txs.Ready(start)
 	l.subTotalCost(txs)
 	return txs

@@ -17,7 +17,9 @@
 package runtime
 
 import (
+	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -884,7 +886,7 @@ func BenchmarkTracerStepVsCallFrame(b *testing.B) {
 // delegation designator incurs the correct amount of gas based on the tracer.
 func TestDelegatedAccountAccessCost(t *testing.T) {
 	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
-	statedb.SetCode(common.HexToAddress("0xff"), types.AddressToDelegation(common.HexToAddress("0xaa")), tracing.CodeChangeUnspecified)
+	statedb.SetCode(common.HexToAddress("0xff"), types.AddressToEIP7702Delegation(common.HexToAddress("0xaa")), tracing.CodeChangeUnspecified)
 	statedb.SetCode(common.HexToAddress("0xaa"), program.New().Return(0, 0).Bytes(), tracing.CodeChangeUnspecified)
 
 	for i, tc := range []struct {
@@ -1075,5 +1077,150 @@ func TestTracedCreateAccessList(t *testing.T) {
 		if hashes[0] != hashes[1] {
 			t.Errorf("%s: block access list differs when traced: untraced %x, traced %x", tc.name, hashes[0], hashes[1])
 		}
+	}
+}
+
+// TestSetSelfDelegate checks that Execute, Create and Call write the delegation
+// recorded by SETSELFDELEGATE once their frame ends (EIP-7851).
+func TestSetSelfDelegate(t *testing.T) {
+	config := *params.MergedTestChainConfig
+	config.AmsterdamTime = new(uint64)
+	config.BogotaTime = new(uint64)
+
+	var (
+		x           = common.HexToAddress("0xc0de")
+		set         = common.HexToAddress("0xa1")
+		account     = common.HexToAddress("0x1001")
+		input       = common.LeftPadBytes(x.Bytes(), 32)
+		callAccount = program.New().Mstore(input, 0).Call(nil, account, 0, 0, 32, 0, 0).Bytes()
+	)
+	for _, tc := range []struct {
+		name string
+		run  func(cfg *Config) error
+	}{
+		{"execute", func(cfg *Config) error { _, _, err := Execute(callAccount, nil, cfg); return err }},
+		{"create", func(cfg *Config) error { _, _, _, err := Create(callAccount, cfg); return err }},
+		{"call", func(cfg *Config) error { _, _, err := Call(account, input, cfg); return err }},
+	} {
+		st, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		st.SetCode(set, program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Bytes(), tracing.CodeChangeUnspecified)
+		st.SetCode(account, types.AddressToEIP7702Delegation(set), tracing.CodeChangeUnspecified)
+		if err := tc.run(&Config{ChainConfig: &config, State: st}); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if code, want := st.GetCode(account), types.AddressToEIP7851Delegation(x); !bytes.Equal(code, want) {
+			t.Errorf("%s: code %x, want %x", tc.name, code, want)
+		}
+	}
+}
+
+func TestSetSelfDelegateGas(t *testing.T) {
+	const (
+		setupGas  = 2 + 3 // PUSH0 and CALLDATALOAD
+		accessGas = 100
+		writeGas  = 9000
+		gasLimit  = 100_000
+	)
+	config := *params.MergedTestChainConfig
+	config.AmsterdamTime = new(uint64)
+	config.BogotaTime = new(uint64)
+
+	var (
+		account  = common.HexToAddress("0x1001")
+		caller   = common.HexToAddress("0x1002")
+		setter   = common.HexToAddress("0xa1")
+		target   = common.HexToAddress("0xa2")
+		enabled  = types.AddressToEIP7702Delegation(setter)
+		disabled = types.AddressToEIP7851Delegation(setter)
+
+		// A successful SETSELFDELEGATE returns before the trailing RETURN.
+		code = program.New().Push0().Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).ReturnData([]byte{1}).Bytes()
+	)
+	for _, mode := range []struct {
+		name   string
+		tracer *tracing.Hooks
+	}{
+		{name: "untraced"},
+		{name: "traced", tracer: &tracing.Hooks{}},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name     string
+				initial  []byte
+				gas      uint64
+				wantUsed uint64
+				wantCode []byte
+				wantErr  error
+			}{
+				// Reusing the stored EIP-7851 indicator costs only the access charge.
+				{"same indicator", disabled, gasLimit, setupGas + accessGas, disabled, nil},
+
+				// Switching from EIP-7702 to EIP-7851 costs a write even at the same target.
+				{"disable key without changing target", enabled, gasLimit, setupGas + accessGas + writeGas, disabled, nil},
+
+				// One gas short causes an exceptional halt and preserves the EIP-7702 indicator.
+				{"insufficient write gas", enabled, setupGas + accessGas + writeGas - 1, setupGas + accessGas + writeGas - 1, enabled, vm.ErrOutOfGas},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					st, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+					st.SetCode(setter, code, tracing.CodeChangeUnspecified)
+					st.SetCode(account, tc.initial, tracing.CodeChangeUnspecified)
+
+					cfg := &Config{
+						ChainConfig: &config,
+						State:       st,
+						GasLimit:    tc.gas,
+						EVMConfig:   vm.Config{Tracer: mode.tracer},
+					}
+					ret, left, err := Call(account, common.LeftPadBytes(setter.Bytes(), 32), cfg)
+					if !errors.Is(err, tc.wantErr) {
+						t.Fatalf("call error %v, want %v", err, tc.wantErr)
+					}
+					if len(ret) != 0 || tc.gas-left != tc.wantUsed {
+						t.Errorf("call returned %x and used %d gas, want empty output and %d gas", ret, tc.gas-left, tc.wantUsed)
+					}
+					if got := st.GetCode(account); !bytes.Equal(got, tc.wantCode) {
+						t.Errorf("account code %x, want %x", got, tc.wantCode)
+					}
+				})
+			}
+			t.Run("pending indicator", func(t *testing.T) {
+				// The first call sets target. The second either repeats target or
+				// replaces it with setter, the still-visible on-chain delegate.
+				run := func(second common.Address) uint64 {
+					t.Helper()
+					st, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+					st.SetCode(setter, code, tracing.CodeChangeUnspecified)
+					st.SetCode(account, disabled, tracing.CodeChangeUnspecified)
+
+					// Call the SETSELFDELEGATE twice:
+					// setter -> target
+					// target -> second
+					prog := program.New()
+					for _, delegate := range []common.Address{target, second} {
+						prog.MstoreSmall(delegate.Bytes(), 0).Call(nil, account, 0, 0, 32, 0, 0).Op(vm.POP)
+					}
+					st.SetCode(caller, prog.Bytes(), tracing.CodeChangeUnspecified)
+
+					cfg := &Config{
+						ChainConfig: &config,
+						State:       st,
+						GasLimit:    gasLimit,
+						EVMConfig:   vm.Config{Tracer: mode.tracer},
+					}
+					_, left, err := Call(caller, nil, cfg)
+					if err != nil {
+						t.Fatalf("call error %v", err)
+					}
+					if got, want := st.GetCode(account), types.AddressToEIP7851Delegation(second); !bytes.Equal(got, want) {
+						t.Errorf("account code %x, want %x", got, want)
+					}
+					return gasLimit - left
+				}
+				if repeated, replaced := run(target), run(setter); replaced != repeated+writeGas {
+					t.Errorf("repeating used %d gas and replacing used %d gas, want difference of %d", repeated, replaced, writeGas)
+				}
+			})
+		})
 	}
 }

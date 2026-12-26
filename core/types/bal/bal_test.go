@@ -19,6 +19,7 @@ package bal
 import (
 	"bytes"
 	"cmp"
+	"encoding/json"
 	"math"
 	"reflect"
 	"slices"
@@ -105,6 +106,34 @@ func TestBALEncoding(t *testing.T) {
 	}
 	if !reflect.DeepEqual(bal.ToEncodingObj(), &dec) {
 		t.Fatal("decoded BAL doesn't match")
+	}
+}
+
+func TestBALMarshalJSON(t *testing.T) {
+	// The RPC server calls MarshalJSON directly, even on a nil pointer.
+	if got, err := (*BlockAccessList)(nil).MarshalJSON(); err != nil || string(got) != "null" {
+		t.Fatalf("marshaled missing BAL = %s, %v, want null", got, err)
+	}
+
+	var empty BlockAccessList
+	if err := rlp.DecodeBytes(rlp.EmptyList, &empty); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := json.Marshal(&empty); err != nil || string(got) != "[]" {
+		t.Fatalf("marshaled empty BAL = %s, %v, want []", got, err)
+	}
+
+	list := BlockAccessList{{StorageChanges: []encodingSlotChanges{{Slot: uint256.NewInt(1)}}}}
+	got, err := json.Marshal(&list)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `[{"address":"0x0000000000000000000000000000000000000000","storageChanges":[{"slot":"0x1","slotChanges":[]}],"storageReads":[],"balanceChanges":[],"nonceChanges":[],"codeChanges":[]}]`
+	if string(got) != want {
+		t.Fatalf("marshaled BAL = %s, want %s", got, want)
+	}
+	if list[0].StorageReads != nil || list[0].StorageChanges[0].SlotChanges != nil {
+		t.Fatal("encoding mutated the BAL")
 	}
 }
 

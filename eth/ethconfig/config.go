@@ -69,7 +69,7 @@ var Defaults = Config{
 	Miner:                   miner.DefaultConfig,
 	TxPool:                  legacypool.DefaultConfig,
 	BlobPool:                blobpool.DefaultConfig,
-	RPCGasCap:               50000000,
+	RPCGasCap:               200_000_000,
 	RPCEVMTimeout:           5 * time.Second,
 	GPO:                     FullNodeGPO,
 	RPCTxFeeCap:             1, // 1 ether
@@ -201,17 +201,11 @@ type Config struct {
 	// (0 = no limit).
 	EngineMaxReorgDepth uint64
 
-	// OverrideOsaka (TODO: remove after the fork)
-	OverrideOsaka *uint64 `toml:",omitempty"`
-
 	// OverrideAmsterdam (TODO: remove after the fork)
 	OverrideAmsterdam *uint64 `toml:",omitempty"`
 
-	// OverrideBPO1 (TODO: remove after the fork)
-	OverrideBPO1 *uint64 `toml:",omitempty"`
-
-	// OverrideBPO2 (TODO: remove after the fork)
-	OverrideBPO2 *uint64 `toml:",omitempty"`
+	// OverrideBogota (TODO: remove after the fork)
+	OverrideBogota *uint64 `toml:",omitempty"`
 
 	// EIP-7966: eth_sendRawTransactionSync timeouts
 	TxSyncDefaultTimeout time.Duration `toml:",omitempty"`

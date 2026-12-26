@@ -237,10 +237,10 @@ func formatMemoryWord(chunk []byte) string {
 }
 
 // toLegacyJSON converts the structLog to legacy json-encoded legacy form.
-func (s *StructLog) toLegacyJSON() json.RawMessage {
+func (s *StructLog) toLegacyJSON(op string) json.RawMessage {
 	msg := structLogLegacy{
 		Pc:                s.Pc,
-		Op:                s.Op.String(),
+		Op:                op,
 		Gas:               s.Gas,
 		GasCost:           s.GasCost,
 		StateGasCost:      s.StateGasCost,
@@ -290,13 +290,15 @@ func (s *StructLog) toLegacyJSON() json.RawMessage {
 // A StructLogger can stream text with one pending opcode or store JSON logs for
 // later retrieval.
 type StructLogger struct {
-	cfg Config
-	env *tracing.VMContext
+	cfg   Config
+	env   *tracing.VMContext
+	table *vm.JumpTable // instruction set of the fork, built on the first step
 
 	storage map[common.Address]Storage
 	output  []byte
 	err     error
 	usedGas uint64
+	usage   *tracing.TxGasUsage // EIP-8037 settlement, nil before Amsterdam
 
 	writer     io.Writer         // If set, the logger will stream instead of store logs
 	logs       []json.RawMessage // buffer of json-encoded logs
@@ -332,7 +334,7 @@ func NewStructLogger(cfg *Config) *StructLogger {
 func (l *StructLogger) Hooks() *tracing.Hooks {
 	return &tracing.Hooks{
 		OnTxStart:           l.OnTxStart,
-		OnTxEnd:             l.OnTxEnd,
+		OnTxEndV2:           l.OnTxEnd,
 		OnSystemCallStartV2: l.OnSystemCallStart,
 		OnSystemCallEnd:     l.OnSystemCallEnd,
 		OnEnterV2:           l.OnEnter,
@@ -376,7 +378,7 @@ func (l *StructLogger) OnOpcode(pc uint64, opcode byte, gas tracing.Gas, cost tr
 		StateGasCost:      cost.State,
 		MemorySize:        len(memory),
 		Depth:             depth,
-		RefundCounter:     l.env.StateDB.GetRefund(),
+		RefundCounter:     scope.RefundBeforeOpcode(),
 		Err:               err,
 	}
 	if l.cfg.EnableMemory {
@@ -422,7 +424,7 @@ func (l *StructLogger) OnOpcode(pc uint64, opcode byte, gas tracing.Gas, cost tr
 
 	// create a log
 	if l.writer == nil {
-		entry := log.toLegacyJSON()
+		entry := log.toLegacyJSON(l.opName(op))
 		l.resultSize += len(entry)
 		l.logs = append(l.logs, entry)
 		return
@@ -488,7 +490,7 @@ func (l *StructLogger) updateCachedFault(pc uint64, op vm.OpCode, depth int, err
 	if err := json.Unmarshal(entry, &log); err != nil {
 		return
 	}
-	if log.Pc != pc || log.Op != op.String() || log.Depth != depth {
+	if log.Pc != pc || log.Op != l.opName(op) || log.Depth != depth {
 		return
 	}
 	log.Error = err.Error()
@@ -507,7 +509,7 @@ func (l *StructLogger) OnEnter(int, byte, common.Address, common.Address, []byte
 }
 
 // OnExit is called a call frame finishes processing.
-func (l *StructLogger) OnExit(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+func (l *StructLogger) OnExit(depth int, output []byte, gasLeft tracing.Gas, _ tracing.FrameGasUsage, err error, reverted bool) {
 	l.finishOpcode()
 
 	if depth != 0 {
@@ -538,12 +540,18 @@ func (l *StructLogger) GetResult() (json.RawMessage, error) {
 	if failed && !errors.Is(l.err, vm.ErrExecutionReverted) {
 		returnData = []byte{}
 	}
-	return json.Marshal(&ExecutionResult{
+	res := &ExecutionResult{
 		Gas:         l.usedGas,
 		Failed:      failed,
 		ReturnValue: returnData,
 		StructLogs:  l.logs,
-	})
+	}
+	if l.usage != nil {
+		res.RegularGasUsed = &l.usage.Block.Execution
+		res.StateGasUsed = &l.usage.Block.State
+		res.GasRefund = &l.usage.Refund
+	}
+	return json.Marshal(res)
 }
 
 // Stop terminates execution of the tracer at the first opportune moment.
@@ -555,7 +563,24 @@ func (l *StructLogger) Stop(err error) {
 func (l *StructLogger) OnTxStart(env *tracing.VMContext, tx *types.Transaction, from common.Address) {
 	l.canUpdate = false
 	l.env = env
+	l.table = nil
 }
+
+// opName returns the name of the opcode at the fork of the transaction.
+func (l *StructLogger) opName(op vm.OpCode) string {
+	if l.table == nil {
+		table, _ := vm.LookupInstructionSet(l.env.Rules)
+		l.table = &table
+	}
+	if l.table[op].Undefined() {
+		return fmt.Sprintf("opcode %#x not defined", int(op))
+	}
+	if op == vm.DIFFICULTY && l.env.Rules.IsMerge {
+		return "PREVRANDAO"
+	}
+	return op.String()
+}
+
 func (l *StructLogger) OnSystemCallStart(env *tracing.VMContext) {
 	l.finishOpcode()
 	l.skip = true
@@ -565,7 +590,7 @@ func (l *StructLogger) OnSystemCallEnd() {
 	l.skip = false
 }
 
-func (l *StructLogger) OnTxEnd(receipt *types.Receipt, err error) {
+func (l *StructLogger) OnTxEnd(receipt *types.Receipt, usage *tracing.TxGasUsage, err error) {
 	l.finishOpcode()
 
 	if err != nil {
@@ -578,6 +603,7 @@ func (l *StructLogger) OnTxEnd(receipt *types.Receipt, err error) {
 	if receipt != nil {
 		l.usedGas = receipt.GasUsed
 	}
+	l.usage = usage
 }
 
 // Error returns the VM error captured by the trace.
@@ -690,7 +716,7 @@ func (t *mdLogger) OnEnter(depth int, typ byte, from common.Address, to common.A
 	}
 }
 
-func (t *mdLogger) OnExit(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+func (t *mdLogger) OnExit(depth int, output []byte, gasLeft tracing.Gas, _ tracing.FrameGasUsage, err error, reverted bool) {
 	if t.skip {
 		return
 	}
@@ -782,4 +808,9 @@ type ExecutionResult struct {
 	Failed      bool              `json:"failed"`
 	ReturnValue hexutil.Bytes     `json:"returnValue"`
 	StructLogs  []json.RawMessage `json:"structLogs"`
+
+	// EIP-8037 settlement of the transaction, present from Amsterdam on.
+	RegularGasUsed *uint64 `json:"regularGasUsed,omitempty"`
+	StateGasUsed   *uint64 `json:"stateGasUsed,omitempty"`
+	GasRefund      *uint64 `json:"gasRefund,omitempty"`
 }

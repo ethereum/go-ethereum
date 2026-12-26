@@ -69,6 +69,74 @@ func TestStoreCapture(t *testing.T) {
 	}
 }
 
+func TestStructLoggerRefundBeforeOpcode(t *testing.T) {
+	const clearRefund = params.SstoreClearsScheduleRefundEIP3529
+	const restoreRefund = params.SstoreResetGasEIP2200 - params.ColdSloadCostEIP2929 - params.WarmStorageReadCostEIP2929
+
+	for _, tt := range []struct {
+		name  string
+		code  []byte
+		gas   uint64
+		err   error
+		wants []uint64
+	}{
+		{
+			name: "clear and restore",
+			code: []byte{
+				byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.SSTORE),
+				byte(vm.PUSH1), 1, byte(vm.PUSH1), 0, byte(vm.SSTORE),
+				byte(vm.STOP),
+			},
+			gas:   100_000,
+			wants: []uint64{0, 0, 0, clearRefund, clearRefund, clearRefund, restoreRefund},
+		},
+		{
+			name: "out of gas on second clear",
+			code: []byte{
+				byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.SSTORE),
+				byte(vm.PUSH1), 0, byte(vm.PUSH1), 1, byte(vm.SSTORE),
+			},
+			// The second clear passes the gas sentry and tentatively credits a
+			// refund, but cannot pay for the write to the second cold slot.
+			gas:   8_000,
+			err:   vm.ErrOutOfGas,
+			wants: []uint64{0, 0, 0, clearRefund, clearRefund, clearRefund},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			addr := common.HexToAddress("0xc0de")
+			statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+			if err != nil {
+				t.Fatal(err)
+			}
+			statedb.SetCode(addr, tt.code, tracing.CodeChangeUnspecified)
+			statedb.SetState(addr, common.Hash{}, common.Hash{31: 1})
+			statedb.SetState(addr, common.Hash{31: 1}, common.Hash{31: 1})
+			statedb.Finalise(params.Rules{})
+
+			logger := NewStructLogger(nil)
+			_, _, err = runtime.Call(addr, nil, &runtime.Config{
+				State:     statedb,
+				GasLimit:  tt.gas,
+				EVMConfig: vm.Config{Tracer: logger.Hooks()},
+			})
+			if !errors.Is(err, tt.err) {
+				t.Fatalf("execution error %v, want %v", err, tt.err)
+			}
+			logs := faultTestStructLogs(t, logger)
+			if len(logs) != len(tt.wants) {
+				t.Fatalf("got %d steps, want %d", len(logs), len(tt.wants))
+			}
+			for i, want := range tt.wants {
+				step := faultTestLog(t, logs[i])
+				if step.RefundCounter != want {
+					t.Errorf("step %d (%s): refund %d, want %d", i, step.Op, step.RefundCounter, want)
+				}
+			}
+		})
+	}
+}
+
 // Tests that blank fields don't appear in logs when JSON marshalled, to reduce
 // logs bloat and confusion. See https://github.com/ethereum/go-ethereum/issues/24487
 func TestStructLogMarshalingOmitEmpty(t *testing.T) {
@@ -135,9 +203,71 @@ func TestStructLogLegacyJSONSpecFormatting(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			have := string(tt.log.toLegacyJSON())
+			have := string(tt.log.toLegacyJSON(tt.log.Op.String()))
 			if have != tt.want {
 				t.Fatalf("mismatched results\n\thave: %v\n\twant: %v", have, tt.want)
+			}
+		})
+	}
+}
+
+// Tests that the op name comes from the opcode set of the fork: a byte that
+// the fork does not define has no name, and 0x44 is PREVRANDAO from Paris.
+func TestForkOpNames(t *testing.T) {
+	fork := func(modify func(*params.ChainConfig)) *params.ChainConfig {
+		config := *params.MergedTestChainConfig
+		modify(&config)
+		return &config
+	}
+	var (
+		paris = fork(func(c *params.ChainConfig) {
+			c.ShanghaiTime, c.CancunTime, c.PragueTime, c.OsakaTime = nil, nil, nil, nil
+		})
+		shanghai = fork(func(c *params.ChainConfig) { c.CancunTime, c.PragueTime, c.OsakaTime = nil, nil, nil })
+		prague   = fork(func(c *params.ChainConfig) { c.OsakaTime = nil })
+		osaka    = params.MergedTestChainConfig
+	)
+	tests := []struct {
+		name    string
+		config  *params.ChainConfig
+		code    []byte
+		step    int
+		wantOp  string
+		wantErr string
+	}{
+		{"difficulty before paris", params.TestChainConfig, []byte{byte(vm.DIFFICULTY)}, 0, "DIFFICULTY", ""},
+		{"prevrandao at paris", paris, []byte{byte(vm.DIFFICULTY)}, 0, "PREVRANDAO", ""},
+		{"prevrandao at osaka", osaka, []byte{byte(vm.DIFFICULTY)}, 0, "PREVRANDAO", ""},
+		{"push0 at paris", paris, []byte{byte(vm.PUSH0)}, 0, "opcode 0x5f not defined", "invalid opcode: PUSH0"},
+		{"push0 at shanghai", shanghai, []byte{byte(vm.PUSH0)}, 0, "PUSH0", ""},
+		{"clz at prague", prague, []byte{byte(vm.PUSH0), byte(vm.CLZ)}, 1, "opcode 0x1e not defined", "invalid opcode: CLZ"},
+		{"clz at osaka", osaka, []byte{byte(vm.PUSH0), byte(vm.CLZ)}, 1, "CLZ", ""},
+		{"never defined", osaka, []byte{0x0c}, 0, "opcode 0xc not defined", "invalid opcode: opcode 0xc not defined"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			blockCtx := vm.BlockContext{BlockNumber: new(big.Int), Difficulty: new(big.Int)}
+			if tt.config != params.TestChainConfig {
+				blockCtx.Random = new(common.Hash)
+			}
+			var (
+				logger   = NewStructLogger(nil)
+				evm      = vm.NewEVM(blockCtx, &dummyStatedb{}, tt.config, vm.Config{Tracer: logger.Hooks()})
+				contract = vm.NewContract(common.Address{}, common.Address{}, new(uint256.Int), vm.NewGasBudget(100000, 0), nil)
+			)
+			contract.Code = tt.code
+			logger.OnTxStart(evm.GetVMContext(), nil, common.Address{})
+			evm.Run(contract, []byte{}, false)
+
+			var have structLogLegacy
+			if err := json.Unmarshal(logger.logs[tt.step], &have); err != nil {
+				t.Fatal(err)
+			}
+			if have.Op != tt.wantOp {
+				t.Errorf("op mismatch: have %q, want %q", have.Op, tt.wantOp)
+			}
+			if have.Error != tt.wantErr {
+				t.Errorf("error mismatch: have %q, want %q", have.Error, tt.wantErr)
 			}
 		})
 	}

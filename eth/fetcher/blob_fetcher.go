@@ -364,6 +364,12 @@ func (f *BlobFetcher) loop() {
 				if _, ok := f.full[hash]; !ok {
 					if _, ok := f.partial[hash]; !ok {
 						// Not decided yet
+						//
+						// Fetching process will only start when an announcement
+						// has the full cell set.
+						if ann.cells != types.CustodyBitmapAll {
+							continue
+						}
 						var randomValue int
 						if f.rand == nil {
 							randomValue = rand.Intn(100)
@@ -372,12 +378,6 @@ func (f *BlobFetcher) loop() {
 						}
 						// For eager mode, always fetch immediately
 						if uint64(randomValue) < f.fetchProbability || f.custody.OneCount() >= kzg4844.DataPerBlob {
-							// A full request needs an announcer holding all the
-							// cells. Leave the tx undecided otherwise, so that
-							// no state is kept for an announcement we ignore.
-							if ann.cells != types.CustodyBitmapAll {
-								continue
-							}
 							f.full[hash] = struct{}{}
 						} else {
 							f.partial[hash] = struct{}{}
@@ -571,6 +571,15 @@ func (f *BlobFetcher) loop() {
 					break
 				}
 			}
+			if request == nil && len(delivery.txs) == 0 {
+				for i, req := range f.requests[delivery.origin] {
+					if req.cells == delivery.cellBitmap {
+						request = req
+						requestId = i
+						break
+					}
+				}
+			}
 			if request == nil {
 				// peer sent cells not requested. ignore
 				break
@@ -674,6 +683,12 @@ func (f *BlobFetcher) loop() {
 					}
 				}
 			}
+			for _, hash := range request.txs {
+				if f.fetches[hash] != nil && !f.recoverable(hash) {
+					f.discard(hash)
+				}
+			}
+
 			// Something was delivered, try to reschedule requests
 			f.scheduleFetches(timeoutTimer, timeoutTrigger, nil) // Partial delivery may enable others to deliver too
 

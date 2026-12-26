@@ -33,6 +33,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/math"
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
+	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/forkid"
 	"github.com/ethereum/go-ethereum/core/state"
@@ -141,7 +142,7 @@ func (api *EthereumAPI) FeeHistory(ctx context.Context, blockCount math.HexOrDec
 	return results, nil
 }
 
-// BlobBaseFee returns the base fee for blob gas at the current head.
+// BlobBaseFee returns the base fee for blob gas of the next block.
 func (api *EthereumAPI) BlobBaseFee(ctx context.Context) *hexutil.Big {
 	return (*hexutil.Big)(api.b.BlobBaseFee(ctx))
 }
@@ -677,6 +678,26 @@ func (api *BlockChainAPI) GetBlockReceipts(ctx context.Context, blockNrOrHash rp
 		if block == nil {
 			return nil, errors.New("pending receipts is not available")
 		}
+		// Pending receipts are consensus-only and shared with the miner. Copy the
+		// receipts and logs before deriving fields for this RPC response.
+		pendingReceipts := receipts
+		receipts = make(types.Receipts, len(pendingReceipts))
+		for i, receipt := range pendingReceipts {
+			cpy := *receipt
+			cpy.Logs = make([]*types.Log, len(receipt.Logs))
+			for j, log := range receipt.Logs {
+				logCopy := *log
+				cpy.Logs[j] = &logCopy
+			}
+			receipts[i] = &cpy
+		}
+		var blobGasPrice *big.Int
+		if block.ExcessBlobGas() != nil {
+			blobGasPrice = eip4844.CalcBlobFee(api.b.ChainConfig(), block.Header())
+		}
+		if err := receipts.DeriveFields(api.b.ChainConfig(), block.Hash(), block.NumberU64(), block.Time(), block.BaseFee(), blobGasPrice, block.Transactions()); err != nil {
+			return nil, err
+		}
 	} else {
 		block, err = api.b.BlockByNumberOrHash(ctx, blockNrOrHash)
 		if block == nil || err != nil {
@@ -1131,9 +1152,12 @@ func newRPCTransaction(tx *types.Transaction, blockHash common.Hash, blockNumber
 
 	switch tx.Type() {
 	case types.LegacyTxType:
-		// if a legacy transaction has an EIP-155 chain id, include it explicitly
-		if id := tx.ChainId(); id.Sign() != 0 {
-			result.ChainID = (*hexutil.Big)(id)
+		// if a legacy transaction has an EIP-155 chain id, include it explicitly.
+		// An unprotected transaction (v of 0, 1, 27 or 28) carries no chain id.
+		if tx.Protected() {
+			if id := tx.ChainId(); id.Sign() != 0 {
+				result.ChainID = (*hexutil.Big)(id)
+			}
 		}
 
 	case types.AccessListTxType:

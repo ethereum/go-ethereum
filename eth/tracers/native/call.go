@@ -65,6 +65,13 @@ type callFrame struct {
 	Value            *big.Int `json:"value,omitempty" rlp:"optional"`
 	revertedSnapshot bool
 
+	// From Amsterdam, the root reports transaction settlement. Nested frames
+	// report execution and net state gas for the frame and its descendants.
+	// State gas can be negative when a frame refills more than it charges.
+	RegularGasUsed *uint64  `json:"regularGasUsed,omitempty" rlp:"-"`
+	StateGasUsed   *big.Int `json:"stateGasUsed,omitempty" rlp:"-"`
+	GasRefund      *uint64  `json:"gasRefund,omitempty" rlp:"-"`
+
 	// StateGasReservoir is the EIP-8037 state gas reservoir the frame was
 	// entered with, set from Amsterdam on. Not part of the RLP encoding.
 	StateGasReservoir *uint64 `json:"stateGasReservoir,omitempty" rlp:"-"`
@@ -110,6 +117,9 @@ type callFrameMarshaling struct {
 	TypeString        string `json:"type"`
 	Gas               hexutil.Uint64
 	GasUsed           hexutil.Uint64
+	RegularGasUsed    *hexutil.Uint64
+	StateGasUsed      *hexutil.Big
+	GasRefund         *hexutil.Uint64
 	Value             *hexutil.Big
 	Input             hexutil.Bytes
 	Output            hexutil.Bytes
@@ -141,7 +151,7 @@ func newCallTracer(ctx *tracers.Context, cfg json.RawMessage, chainConfig *param
 	return &tracers.Tracer{
 		Hooks: &tracing.Hooks{
 			OnTxStart: t.OnTxStart,
-			OnTxEnd:   t.OnTxEnd,
+			OnTxEndV2: t.OnTxEnd,
 			OnEnterV2: t.OnEnter,
 			OnExitV2:  t.OnExit,
 			OnLog:     t.OnLog,
@@ -193,7 +203,7 @@ func (t *callTracer) OnEnter(depth int, typ byte, from common.Address, to common
 
 // OnExit is called when EVM exits a scope, even if the scope didn't
 // execute any code.
-func (t *callTracer) OnExit(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+func (t *callTracer) OnExit(depth int, output []byte, gasLeft tracing.Gas, usage tracing.FrameGasUsage, err error, reverted bool) {
 	if depth == 0 {
 		t.captureEnd(output, err, reverted)
 		return
@@ -214,6 +224,11 @@ func (t *callTracer) OnExit(depth int, output []byte, gasLeft tracing.Gas, err e
 	size -= 1
 
 	call.GasUsed = gasUsed(call.Gas, gasLeft)
+	if t.isAmsterdam {
+		regular := usage.Execution
+		call.RegularGasUsed = &regular
+		call.StateGasUsed = big.NewInt(usage.State)
+	}
 	call.processOutput(output, err, reverted)
 	// Nest call into parent.
 	t.callstack[size-1].Calls = append(t.callstack[size-1].Calls, call)
@@ -240,13 +255,18 @@ func (t *callTracer) OnTxStart(env *tracing.VMContext, tx *types.Transaction, fr
 	t.isAmsterdam = env.Rules.IsAmsterdam
 }
 
-func (t *callTracer) OnTxEnd(receipt *types.Receipt, err error) {
+func (t *callTracer) OnTxEnd(receipt *types.Receipt, usage *tracing.TxGasUsage, err error) {
 	// Error happened during tx validation.
 	if err != nil {
 		return
 	}
 	if receipt != nil {
 		t.callstack[0].GasUsed = receipt.GasUsed
+	}
+	if usage != nil {
+		t.callstack[0].RegularGasUsed = &usage.Block.Execution
+		t.callstack[0].StateGasUsed = new(big.Int).SetUint64(usage.Block.State)
+		t.callstack[0].GasRefund = &usage.Refund
 	}
 	if t.config.WithLog {
 		// Logs are not emitted when the call fails

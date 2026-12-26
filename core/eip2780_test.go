@@ -171,7 +171,7 @@ func TestEIP2780Gas(t *testing.T) {
 	base7702 := types.GenesisAlloc{
 		existingEOA:  {Balance: big.NewInt(1)},
 		stopContract: {Code: []byte{0x00}}, // STOP
-		delegated:    {Code: types.AddressToDelegation(emptyTarget)},
+		delegated:    {Code: types.AddressToEIP7702Delegation(emptyTarget)},
 	}
 	// valueCreateTx builds a contract-creation transaction carrying value.
 	valueCreateTx := func(value int64) *types.Transaction {
@@ -293,7 +293,7 @@ func TestEIP2780DelegatedWarmTarget(t *testing.T) {
 		delegated = common.HexToAddress("0xde1e000000000000000000000000000000000002")
 	)
 	sdb := mkState(senderAlloc(types.GenesisAlloc{
-		delegated: {Code: types.AddressToDelegation(target)},
+		delegated: {Code: types.AddressToEIP7702Delegation(target)},
 	}))
 	al := types.AccessList{{Address: target}}
 	res, gp, err := applyMsg(t, sdb, callTxAL(0, delegated, 0, 100_000, al))
@@ -469,7 +469,7 @@ func TestEIP2780RecipientOOG(t *testing.T) {
 func TestEIP2780SelfTransferDelegated(t *testing.T) {
 	target := common.HexToAddress("0x7a76000000000000000000000000000000000003") // codeless
 	sdb := mkState(types.GenesisAlloc{
-		senderAddr: {Balance: big.NewInt(1e18), Code: types.AddressToDelegation(target)},
+		senderAddr: {Balance: big.NewInt(1e18), Code: types.AddressToEIP7702Delegation(target)},
 	})
 	res, gp, err := applyMsg(t, sdb, callTx(0, senderAddr, 1, 100_000, nil))
 	if err != nil {
@@ -635,7 +635,7 @@ func TestEIP2780DelegationWarmth(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sdb := mkState(senderAlloc(types.GenesisAlloc{
-				recipient: {Code: types.AddressToDelegation(tc.target)},
+				recipient: {Code: types.AddressToEIP7702Delegation(tc.target)},
 			}))
 			res, gp, err := applyMsgCoinbase(t, sdb, callTx(0, recipient, 0, 100_000, nil), tc.coinbase)
 			if err != nil || res.Err != nil {
@@ -650,7 +650,7 @@ func TestEIP2780DelegationWarmth(t *testing.T) {
 	// so pin just the pre-frame recipient-target charge rather than the later
 	// frame result. The recipient was warmed as tx.to before this charge.
 	sdb := mkState(senderAlloc(types.GenesisAlloc{
-		recipient: {Code: types.AddressToDelegation(recipient)},
+		recipient: {Code: types.AddressToEIP7702Delegation(recipient)},
 	}))
 	to := recipient
 	st := newStateTransition(amsterdamCoreEVM(sdb), &Message{To: &to, Value: new(uint256.Int)}, NewGasPool(100_000))
@@ -1121,7 +1121,7 @@ func TestEIP2780DelegationTargetPrewarmed(t *testing.T) {
 
 	t.Run("target is sender", func(t *testing.T) {
 		sdb := mkState(senderAlloc(types.GenesisAlloc{
-			delegatedAcct: {Code: types.AddressToDelegation(senderAddr)},
+			delegatedAcct: {Code: types.AddressToEIP7702Delegation(senderAddr)},
 		}))
 		res, gp, err := applyMsg(t, sdb, callTx(0, delegatedAcct, 0, 100_000, nil))
 		if err != nil {
@@ -1147,7 +1147,7 @@ func TestEIP2780DelegationTargetPrewarmed(t *testing.T) {
 		// the freshly warmed, codeless authority at the warm rate.
 		authClear, authority := signAuth(t, authKeyA, common.Address{}, 0)
 		sdb := mkState(senderAlloc(types.GenesisAlloc{
-			delegatedAcct: {Code: types.AddressToDelegation(authority)},
+			delegatedAcct: {Code: types.AddressToEIP7702Delegation(authority)},
 		}))
 		res, gp, err := applyMsg(t, sdb, setCodeTx(0, delegatedAcct, []types.SetCodeAuthorization{authClear}))
 		if err != nil {

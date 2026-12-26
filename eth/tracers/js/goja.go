@@ -316,7 +316,7 @@ func (t *jsTracer) onStart(from common.Address, to common.Address, create bool, 
 		return
 	}
 	t.ctx["to"] = toVal
-	inputVal, err := t.toBuf(t.vm, input)
+	inputVal, err := t.toBuf(t.vm, common.CopyBytes(input))
 	if err != nil {
 		t.err = err
 		return
@@ -419,7 +419,7 @@ func (t *jsTracer) OnEnter(depth int, typ byte, from common.Address, to common.A
 
 // OnExit is called when EVM exits a scope, even if the scope didn't
 // execute any code.
-func (t *jsTracer) OnExit(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+func (t *jsTracer) OnExit(depth int, output []byte, gasLeft tracing.Gas, _ tracing.FrameGasUsage, err error, reverted bool) {
 	var gasUsed uint64
 	if n := len(t.frameGas); n > 0 {
 		if gas := t.frameGas[n-1]; gas > gasLeft.Execution {
@@ -795,7 +795,7 @@ func (do *dbObj) GetCode(addrSlice goja.Value) goja.Value {
 	}
 	addr := common.BytesToAddress(a)
 	code := do.db.GetCode(addr)
-	res, err := do.toBuf(do.vm, code)
+	res, err := do.toBuf(do.vm, common.CopyBytes(code))
 	if err != nil {
 		do.vm.Interrupt(err)
 		return nil

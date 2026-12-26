@@ -577,58 +577,137 @@ func TestTraceCallExecutionGasCapAmsterdam(t *testing.T) {
 	}
 }
 
-// TestTraceCallBlockOverridesRPC checks that debug_traceCall rejects block
-// override keys the schema does not define, case-duplicate keys, and a
-// difficulty override on a post-merge block, each with error code -32602.
-func TestTraceCallBlockOverridesRPC(t *testing.T) {
+// TestTraceCallForkOpNames checks that the struct logger names opcodes from the
+// opcode set of the block's fork.
+func TestTraceCallForkOpNames(t *testing.T) {
 	t.Parallel()
 
 	var (
 		accounts = newAccounts(1)
+		contract = common.HexToAddress("0x000000000000000000000000000000000000c0de")
+		code     = []byte{byte(vm.DIFFICULTY), byte(vm.POP), byte(vm.PUSH0)}
+	)
+	for _, tc := range []struct {
+		name       string
+		config     *params.ChainConfig
+		difficulty *big.Int
+		want       []tracedOpcodeLog
+	}{
+		{
+			name:   "london",
+			config: params.TestChainConfig,
+			want: []tracedOpcodeLog{
+				{Op: "DIFFICULTY"},
+				{Op: "POP"},
+				{Op: "opcode 0x5f not defined", Error: "invalid opcode: PUSH0"},
+			},
+		},
+		{
+			name:       "osaka",
+			config:     params.MergedTestChainConfig,
+			difficulty: common.Big0,
+			want:       []tracedOpcodeLog{{Op: "PREVRANDAO"}, {Op: "POP"}, {Op: "PUSH0"}, {Op: "STOP"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			genesis := &core.Genesis{
+				Config:     tc.config,
+				Difficulty: tc.difficulty,
+				Alloc: types.GenesisAlloc{
+					accounts[0].addr: {Balance: big.NewInt(params.Ether)},
+					contract:         {Code: code},
+				},
+			}
+			backend := newTestBackend(t, 0, genesis, nil)
+			defer backend.teardown()
+
+			latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+			result, err := NewAPI(backend).TraceCall(context.Background(), ethapi.TransactionArgs{From: &accounts[0].addr, To: &contract}, &latest, nil)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			var have tracedOpcodeResult
+			if err := json.Unmarshal(result.(json.RawMessage), &have); err != nil {
+				t.Fatalf("failed to unmarshal result: %v", err)
+			}
+			if len(have.StructLogs) != len(tc.want) {
+				t.Fatalf("have %d steps, want %d: %s", len(have.StructLogs), len(tc.want), result)
+			}
+			for i, want := range tc.want {
+				if have.StructLogs[i].Op != want.Op || have.StructLogs[i].Error != want.Error {
+					t.Errorf("step %d: have op %q error %q, want op %q error %q", i, have.StructLogs[i].Op, have.StructLogs[i].Error, want.Op, want.Error)
+				}
+			}
+		})
+	}
+}
+
+// TestTraceTransactionGasDimensionsAmsterdam checks that after Amsterdam
+// (EIP-8037) the struct logger reports the transaction's block gas
+// contributions and refund. The second transaction's calldata floor binds the
+// execution dimension but not the receipt.
+func TestTraceTransactionGasDimensionsAmsterdam(t *testing.T) {
+	t.Parallel()
+
+	var (
+		accounts = newAccounts(1)
+		config   = *params.MergedTestChainConfig
 		genesis  = &core.Genesis{
-			Config:     params.MergedTestChainConfig,
+			Config:     &config,
 			Difficulty: common.Big0,
 			GasLimit:   60_000_000,
-			Alloc:      types.GenesisAlloc{accounts[0].addr: {Balance: big.NewInt(params.Ether)}},
+			Alloc: types.GenesisAlloc{
+				accounts[0].addr:                 {Balance: big.NewInt(params.Ether)},
+				params.BeaconRootsAddress:        {Nonce: 1, Code: params.BeaconRootsCode, Balance: common.Big0},
+				params.HistoryStorageAddress:     {Nonce: 1, Code: params.HistoryStorageCode, Balance: common.Big0},
+				params.WithdrawalQueueAddress:    {Nonce: 1, Code: params.WithdrawalQueueCode, Balance: common.Big0},
+				params.ConsolidationQueueAddress: {Nonce: 1, Code: params.ConsolidationQueueCode, Balance: common.Big0},
+				params.BuilderDepositAddress:     {Nonce: 1, Code: params.BuilderDepositCode, Balance: common.Big0},
+				params.BuilderExitAddress:        {Nonce: 1, Code: params.BuilderExitCode, Balance: common.Big0},
+			},
 		}
+		signer = types.LatestSigner(&config)
+		hashes []common.Hash
 	)
-	backend := newTestBackend(t, 0, genesis, nil)
+	config.AmsterdamTime = new(uint64)
+	backend := newTestMergedBackend(t, 1, genesis, func(i int, b *core.BlockGen) {
+		// Value transfers to non-existent accounts, without and with calldata.
+		for j, data := range [][]byte{nil, bytes.Repeat([]byte{0xff}, 64)} {
+			to := common.BigToAddress(big.NewInt(int64(0xc0ffe + j)))
+			tx, _ := types.SignNewTx(accounts[0].key, signer, &types.DynamicFeeTx{
+				ChainID:   config.ChainID,
+				Nonce:     uint64(j),
+				To:        &to,
+				Value:     big.NewInt(1),
+				Gas:       0x40000,
+				GasFeeCap: b.BaseFee(),
+				Data:      data,
+			})
+			b.AddTx(tx)
+			hashes = append(hashes, tx.Hash())
+		}
+	})
 	defer backend.teardown()
+	api := NewAPI(backend)
 
-	server := rpc.NewServer()
-	defer server.Stop()
-	if err := server.RegisterName("debug", NewAPI(backend)); err != nil {
-		t.Fatalf("failed to register API: %v", err)
-	}
-	client := rpc.DialInProc(server)
-	defer client.Close()
-
-	for _, tc := range []struct {
-		overrides string
-		wantErr   string
-	}{
-		{overrides: `{"gasLimit":"0x1000000"}`},
-		{overrides: `{"GasLimit":"0x1000000"}`},
-		{overrides: `{"fooBar":"0x1"}`, wantErr: `invalid argument 2: unknown field "fooBar" in block override`},
-		{overrides: `{"gasLimit":"0x1000000","GasLimit":"0x1000000"}`, wantErr: `invalid argument 2: keys "GasLimit" and "gasLimit" in block override name the same field`},
-		{overrides: `{"difficulty":"0x1"}`, wantErr: "difficulty override is not allowed after the merge"},
+	for i, want := range [][4]uint64{
+		// gas, regularGasUsed, stateGasUsed, gasRefund
+		{204600, 21000, 183600, 0},
+		{205624, 25096, 183600, 0},
 	} {
-		config := fmt.Sprintf(`{"blockOverrides":%s}`, tc.overrides)
-		var result json.RawMessage
-		err := client.Call(&result, "debug_traceCall", ethapi.TransactionArgs{From: &accounts[0].addr, To: &accounts[0].addr}, "latest", json.RawMessage(config))
-		if tc.wantErr == "" {
-			if err != nil {
-				t.Errorf("%s: unexpected error: %v", tc.overrides, err)
-			}
-			continue
+		res, err := api.TraceTransaction(context.Background(), hashes[i], nil)
+		if err != nil {
+			t.Fatalf("tx %d: failed to trace transaction: %v", i, err)
 		}
-		var rpcErr rpc.Error
-		if !errors.As(err, &rpcErr) {
-			t.Errorf("%s: want rpc error, have %v", tc.overrides, err)
-			continue
+		var have logger.ExecutionResult
+		if err := json.Unmarshal(res.(json.RawMessage), &have); err != nil {
+			t.Fatalf("tx %d: failed to unmarshal result: %v", i, err)
 		}
-		if rpcErr.ErrorCode() != -32602 || rpcErr.Error() != tc.wantErr {
-			t.Errorf("%s: have %d %q, want -32602 %q", tc.overrides, rpcErr.ErrorCode(), rpcErr.Error(), tc.wantErr)
+		if have.RegularGasUsed == nil || have.StateGasUsed == nil || have.GasRefund == nil {
+			t.Fatalf("tx %d: missing gas dimensions: %s", i, res)
+		}
+		if got := [4]uint64{have.Gas, *have.RegularGasUsed, *have.StateGasUsed, *have.GasRefund}; got != want {
+			t.Errorf("tx %d: gas mismatch: have %v, want %v", i, got, want)
 		}
 	}
 }
@@ -1558,7 +1637,7 @@ func TestTraceBlockWithBasefee(t *testing.T) {
 		// Trace head block
 		{
 			blockNumber: rpc.BlockNumber(genBlocks),
-			want:        fmt.Sprintf(`[{"txHash":"%#x","result":{"gas":21002,"failed":false,"returnValue":"0x","structLogs":[{"pc":0,"op":"BASEFEE","gas":84000,"gasCost":2,"depth":1,"stack":[]},{"pc":1,"op":"STOP","gas":83998,"gasCost":0,"depth":1,"stack":["%#x"]}]}}]`, txHash, baseFee),
+			want:        fmt.Sprintf(`[{"txHash":"%#x","result":{"gas":15002,"failed":false,"returnValue":"0x","structLogs":[{"pc":0,"op":"BASEFEE","gas":90000,"gasCost":2,"depth":1,"stack":[]},{"pc":1,"op":"STOP","gas":89998,"gasCost":0,"depth":1,"stack":["%#x"]}],"regularGasUsed":15002,"stateGasUsed":0,"gasRefund":0}}]`, txHash, baseFee),
 		},
 	}
 	for i, tc := range testSuite {
@@ -2074,5 +2153,61 @@ func TestTraceCallDefaultsToLatest(t *testing.T) {
 	}
 	if !bytes.Equal(omitted, latest) {
 		t.Errorf("omitted-block result %s != latest result %s", omitted, latest)
+	}
+}
+
+// TestTraceCallBlockOverridesRPC checks that debug_traceCall rejects block
+// override keys the schema does not define, case-duplicate keys, and a
+// difficulty override on a post-merge block, each with error code -32602.
+func TestTraceCallBlockOverridesRPC(t *testing.T) {
+	t.Parallel()
+
+	var (
+		accounts = newAccounts(1)
+		genesis  = &core.Genesis{
+			Config:     params.MergedTestChainConfig,
+			Difficulty: common.Big0,
+			GasLimit:   60_000_000,
+			Alloc:      types.GenesisAlloc{accounts[0].addr: {Balance: big.NewInt(params.Ether)}},
+		}
+	)
+	backend := newTestBackend(t, 0, genesis, nil)
+	defer backend.teardown()
+
+	server := rpc.NewServer()
+	defer server.Stop()
+	if err := server.RegisterName("debug", NewAPI(backend)); err != nil {
+		t.Fatalf("failed to register API: %v", err)
+	}
+	client := rpc.DialInProc(server)
+	defer client.Close()
+
+	for _, tc := range []struct {
+		overrides string
+		wantErr   string
+	}{
+		{overrides: `{"gasLimit":"0x1000000"}`},
+		{overrides: `{"GasLimit":"0x1000000"}`},
+		{overrides: `{"fooBar":"0x1"}`, wantErr: `invalid argument 2: unknown field "fooBar" in block override`},
+		{overrides: `{"gasLimit":"0x1000000","GasLimit":"0x1000000"}`, wantErr: `invalid argument 2: keys "GasLimit" and "gasLimit" in block override name the same field`},
+		{overrides: `{"difficulty":"0x1"}`, wantErr: "difficulty override is not allowed after the merge"},
+	} {
+		config := fmt.Sprintf(`{"blockOverrides":%s}`, tc.overrides)
+		var result json.RawMessage
+		err := client.Call(&result, "debug_traceCall", ethapi.TransactionArgs{From: &accounts[0].addr, To: &accounts[0].addr}, "latest", json.RawMessage(config))
+		if tc.wantErr == "" {
+			if err != nil {
+				t.Errorf("%s: unexpected error: %v", tc.overrides, err)
+			}
+			continue
+		}
+		var rpcErr rpc.Error
+		if !errors.As(err, &rpcErr) {
+			t.Errorf("%s: want rpc error, have %v", tc.overrides, err)
+			continue
+		}
+		if rpcErr.ErrorCode() != -32602 || rpcErr.Error() != tc.wantErr {
+			t.Errorf("%s: have %d %q, want -32602 %q", tc.overrides, rpcErr.ErrorCode(), rpcErr.Error(), tc.wantErr)
+		}
 	}
 }

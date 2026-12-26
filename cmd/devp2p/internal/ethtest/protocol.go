@@ -17,6 +17,7 @@
 package ethtest
 
 import (
+	"github.com/ethereum/go-ethereum/eth/protocols/eth"
 	"github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/rlp"
 )
@@ -32,13 +33,26 @@ const (
 // Unexported devp2p protocol lengths from p2p package.
 const (
 	baseProtoLen = 16
-	ethProtoLen  = 22
 	// snapProtoLen accommodates snap/2 (EIP-8189) which extends snap/1 with two
 	// additional message codes (GetBlockAccessLists=0x08, BlockAccessLists=0x09).
 	// Using 10 is safe for snap/1 connections because the extra codes are simply
 	// never used on that protocol version.
 	snapProtoLen = 10
 )
+
+// ethProtoLen returns the number of eth message codes of a protocol version.
+// The count grows as new message types are introduced, so the offset of the
+// following protocol (snap) depends on the negotiated eth version.
+func ethProtoLen(version uint) uint64 {
+	switch {
+	case version >= eth.ETH72:
+		return 22
+	case version >= eth.ETH71:
+		return 20
+	default:
+		return 18
+	}
+}
 
 // Unexported handshake structure from p2p/peer.go.
 type protoHandshake struct {
@@ -62,14 +76,15 @@ const (
 )
 
 // getProto returns the protocol a certain message code is associated with
-// (assuming the negotiated capabilities are exactly {eth,snap})
-func getProto(code uint64) Proto {
+// (assuming the negotiated capabilities are exactly {eth,snap}).
+func (c *Conn) getProto(code uint64) Proto {
+	ethLen := ethProtoLen(c.negotiatedProtoVersion)
 	switch {
 	case code < baseProtoLen:
 		return baseProto
-	case code < baseProtoLen+ethProtoLen:
+	case code < baseProtoLen+ethLen:
 		return ethProto
-	case code < baseProtoLen+ethProtoLen+snapProtoLen:
+	case code < baseProtoLen+ethLen+snapProtoLen:
 		return snapProto
 	default:
 		panic("unhandled msg code beyond last protocol")
@@ -78,14 +93,14 @@ func getProto(code uint64) Proto {
 
 // protoOffset will return the offset at which the specified protocol's messages
 // begin.
-func protoOffset(proto Proto) uint64 {
+func (c *Conn) protoOffset(proto Proto) uint64 {
 	switch proto {
 	case baseProto:
 		return 0
 	case ethProto:
 		return baseProtoLen
 	case snapProto:
-		return baseProtoLen + ethProtoLen
+		return baseProtoLen + ethProtoLen(c.negotiatedProtoVersion)
 	default:
 		panic("unhandled protocol")
 	}

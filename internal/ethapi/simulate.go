@@ -78,6 +78,15 @@ func (b *simBlock) UnmarshalJSON(input []byte) error {
 	}
 	var res simBlock
 	res.BlockOverrides = dec.BlockOverrides
+	// JSON decoding accepts null withdrawal entries as nil pointers, which
+	// execution would dereference. The schema only allows withdrawal objects.
+	if res.BlockOverrides != nil && res.BlockOverrides.Withdrawals != nil {
+		for i, w := range *res.BlockOverrides.Withdrawals {
+			if w == nil {
+				return fmt.Errorf("block override withdrawals[%d] is null", i)
+			}
+		}
+	}
 	if dec.StateOverrides != nil {
 		overrides := make(override.StateOverride, len(dec.StateOverrides))
 		for addr, raw := range dec.StateOverrides {
@@ -390,7 +399,7 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 		// Simulated transactions are unsigned, so an earlier call can have the same
 		// hash. The state keys logs by transaction hash and still holds the logs of
 		// that call. Count them, so that the receipt keeps only the logs of this call.
-		earlierLogs := len(sim.state.GetLogs(txHash, blockContext.BlockNumber.Uint64(), common.Hash{}, blockContext.Time))
+		earlierLogs := len(sim.state.GetLogs(txHash))
 		msg := call.ToMessage(header.BaseFee, !sim.validate)
 		if !sim.validate {
 			msg.SkipExecutionGasCapCheck()
@@ -407,12 +416,12 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 		} else {
 			root = sim.state.IntermediateRoot(evm.GetRules()).Bytes()
 		}
-		receipts[i] = core.MakeReceipt(evm, result, sim.state, blockContext.BlockNumber, common.Hash{}, blockContext.Time, tx, gp.CumulativeUsed(), root)
+		receipts[i] = core.MakeReceipt(result, sim.state, tx, gp.CumulativeUsed(), root)
 		if earlierLogs > 0 {
 			receipts[i].Logs = receipts[i].Logs[earlierLogs:]
 			receipts[i].Bloom = types.CreateBloom(receipts[i])
 		}
-		blobGasUsed += receipts[i].BlobGasUsed
+		blobGasUsed += tx.BlobGas()
 
 		// Make sure the gas cap is still enforced. It's only for
 		// internally protection.
@@ -502,8 +511,17 @@ func (sim *simulator) sanitizeCall(call *TransactionArgs, state vm.StateDB, head
 		// so the whole gas limit is reserved in the execution dimension too.
 		remaining = min(remaining, header.GasLimit-gp.CumulativeExecution())
 	}
+	// EIP-7825 caps the gas limit of a transaction from Osaka until Amsterdam.
+	// In strict mode a call above the cap can not be included in a block.
+	capped := sim.validate && !amsterdam && sim.chainConfig.IsOsaka(header.Number, header.Time)
 	if call.Gas == nil {
-		call.Gas = (*hexutil.Uint64)(&remaining)
+		gas := remaining
+		if capped {
+			gas = min(gas, params.MaxTxGas)
+		}
+		call.Gas = (*hexutil.Uint64)(&gas)
+	} else if capped && uint64(*call.Gas) > params.MaxTxGas {
+		return false, txValidationError(fmt.Errorf("%w (cap: %d, tx: %d)", core.ErrGasLimitTooHigh, params.MaxTxGas, uint64(*call.Gas)))
 	}
 	if remaining < uint64(*call.Gas) {
 		return false, &blockGasLimitReachedError{fmt.Sprintf("block gas limit reached: remaining: %d, required: %d", remaining, *call.Gas)}

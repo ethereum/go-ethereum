@@ -4175,11 +4175,11 @@ func TestEIP7702(t *testing.T) {
 
 	// Verify delegation designations were deployed.
 	state, _ := chain.State()
-	code, want := state.GetCode(addr1), types.AddressToDelegation(auth1.Address)
+	code, want := state.GetCode(addr1), types.AddressToEIP7702Delegation(auth1.Address)
 	if !bytes.Equal(code, want) {
 		t.Fatalf("addr1 code incorrect: got %s, want %s", common.Bytes2Hex(code), common.Bytes2Hex(want))
 	}
-	code, want = state.GetCode(addr2), types.AddressToDelegation(auth2.Address)
+	code, want = state.GetCode(addr2), types.AddressToEIP7702Delegation(auth2.Address)
 	if !bytes.Equal(code, want) {
 		t.Fatalf("addr2 code incorrect: got %s, want %s", common.Bytes2Hex(code), common.Bytes2Hex(want))
 	}

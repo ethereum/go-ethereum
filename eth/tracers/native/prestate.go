@@ -150,7 +150,8 @@ func (t *prestateTracer) OnOpcode(pc uint64, opcode byte, gas tracing.Gas, cost 
 		// Lookup the delegation target
 		if t.chainConfig.IsPrague(t.env.BlockNumber, t.env.Time) {
 			code := t.env.StateDB.GetCode(addr)
-			if target, ok := types.ParseDelegation(code); ok {
+			isBogota := t.chainConfig.IsBogota(t.env.BlockNumber, t.env.Time)
+			if target, ok := types.ParseDelegationForFork(code, isBogota); ok {
 				t.lookupAccount(target)
 			}
 		}
@@ -185,7 +186,8 @@ func (t *prestateTracer) OnTxStart(env *tracing.VMContext, tx *types.Transaction
 		// Lookup the delegation target
 		if t.chainConfig.IsPrague(t.env.BlockNumber, t.env.Time) {
 			code := t.env.StateDB.GetCode(t.to)
-			if target, ok := types.ParseDelegation(code); ok {
+			isBogota := t.chainConfig.IsBogota(t.env.BlockNumber, t.env.Time)
+			if target, ok := types.ParseDelegationForFork(code, isBogota); ok {
 				t.lookupAccount(target)
 			}
 		}

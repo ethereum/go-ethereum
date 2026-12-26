@@ -52,10 +52,10 @@ func (al *accessList) Contains(address common.Address, slot common.Hash) (addres
 	return true, slotPresent
 }
 
-// newAccessList creates a new accessList.
-func newAccessList() *accessList {
+// newAccessList returns an access list with room for n addresses.
+func newAccessList(n int) *accessList {
 	return &accessList{
-		addresses: make(map[common.Address]int),
+		addresses: make(map[common.Address]int, n),
 	}
 }
 

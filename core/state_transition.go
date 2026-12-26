@@ -39,6 +39,9 @@ type ExecutionResult struct {
 	MaxUsedGas uint64 // Maximum gas consumed during execution, excluding gas refunds.
 	Err        error  // Any error encountered during the execution(listed in core/vm/errors.go)
 	ReturnData []byte // Returned data from evm(function result or data supplied with revert opcode)
+
+	// GasUsage is the EIP-8037 gas settlement reported to tracers, nil before Amsterdam.
+	GasUsage *tracing.TxGasUsage
 }
 
 // Unwrap returns the internal evm error which allows us for further
@@ -596,9 +599,10 @@ func (st *stateTransition) preCheck(rules params.Rules) error {
 	if !msg.skipEOACheck {
 		// Make sure the sender is an EOA
 		code := st.state.GetCode(msg.From)
+
 		// EIP-7702 exempts the delegation designator from EIP-3607, from Prague on.
-		_, delegated := types.ParseDelegation(code)
-		if len(code) > 0 && !(delegated && rules.IsPrague) {
+		// An EIP-7851 delegation is not exempt, since its ECDSA key is disabled.
+		if len(code) > 0 && !(types.IsEIP7702Delegation(code) && rules.IsPrague) {
 			return fmt.Errorf("%w: address %v, len(code): %d", ErrSenderNoEOA, msg.From.Hex(), len(code))
 		}
 	}
@@ -773,9 +777,14 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 	} else {
 		ret, vmerr = st.executeCall(rules, value)
 	}
+	// Write the delegations recorded by SETSELFDELEGATE now that the top-level
+	// frame is over (EIP-7851). A failed frame has already reverted them.
+	if vmerr == nil {
+		st.state.ApplyPendingDelegations()
+	}
 
 	// Settle down the gas usage and refund the ETH back if any remaining
-	gasUsed, peakUsed, err := st.settleGas(rules, floorDataGas)
+	gasUsed, peakUsed, gasUsage, err := st.settleGas(rules, floorDataGas)
 	if err != nil {
 		return nil, err
 	}
@@ -804,6 +813,7 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 		MaxUsedGas: peakUsed,
 		Err:        vmerr,
 		ReturnData: ret,
+		GasUsage:   gasUsage,
 	}, nil
 }
 
@@ -915,12 +925,9 @@ func (st *stateTransition) executeCall(rules params.Rules, value *uint256.Int) (
 		// Apply EIP-7702 authorizations.
 		st.applyAuthorizations(rules, msg.SetCodeAuthorizations)
 
-		// Perform convenience warming of sender's delegation target. Although the
-		// sender is already warmed in Prepare(..), it's possible a delegation to
-		// the account was deployed during this transaction. To handle correctly,
-		// simply wait until the final state of delegations is determined before
-		// performing the resolution and warming.
-		if addr, ok := types.ParseDelegation(st.state.GetCode(*msg.To)); ok {
+		// Warm the recipient's delegation target after processing authorizations,
+		// which may have changed the recipient's delegation.
+		if addr, ok := types.ParseDelegationForFork(st.state.GetCode(*msg.To), rules.IsBogota); ok {
 			st.state.AddAddressToAccessList(addr)
 		}
 	}
@@ -973,7 +980,7 @@ func (st *stateTransition) haltTopFrame(typ vm.OpCode, to common.Address, input 
 	if handover {
 		tracer.EmitGasChange(endGas.AsTracing(), tracing.Gas{}, tracing.GasChangeCallLeftOverReturned)
 	}
-	tracer.EmitExit(0, nil, entryGas.AsTracing(), endGas.AsTracing(), vm.VMErrorFromErr(vm.ErrOutOfGas), true)
+	tracer.EmitExit(0, nil, entryGas.AsTracing(), endGas.AsTracing(), tracing.FrameGasUsage{}, vm.VMErrorFromErr(vm.ErrOutOfGas), true)
 
 	// Handover the remaining gas back to the transaction itself.
 	if handover {
@@ -1011,7 +1018,7 @@ func (st *stateTransition) chargeRuntimeGas(cost vm.GasCosts) bool {
 //   - if the recipient is EIP-161 empty and the transaction carries value,
 //     the durable state growth of the new account;
 //
-//   - if the recipient is an EIP-7702 delegated account, resolving the
+//   - if the recipient is a delegated account, resolving the
 //     delegation loads the target's code: a cold account access, or a warm
 //     access if the target is already warm.
 //
@@ -1029,7 +1036,7 @@ func (st *stateTransition) chargeCallRecipientEIP2780(value *uint256.Int) bool {
 			return false
 		}
 	}
-	if target, delegated := types.ParseDelegation(st.state.GetCode(to)); delegated {
+	if target, delegated := types.ParseDelegationForFork(st.state.GetCode(to), st.evm.GetRules().IsBogota); delegated {
 		// Pay the delegation-target access before the target is warmed and
 		// its code resolved (loaded).
 		cost := vm.GasCosts{ExecutionGas: params.ColdAccountAccessAmsterdam}
@@ -1055,9 +1062,11 @@ func (st *stateTransition) chargeCallRecipientEIP2780(value *uint256.Int) bool {
 //     refund and the EIP-7623 calldata floor.
 //   - Charges the block gas pool (2D under Amsterdam, scalar pre-Amsterdam).
 //   - Refunds the leftover gas to the sender as ETH.
-func (st *stateTransition) settleGas(rules params.Rules, floorDataGas uint64) (gasUsed, peakUsed uint64, err error) {
+//
+// Under Amsterdam it also returns the settlement for tracers.
+func (st *stateTransition) settleGas(rules params.Rules, floorDataGas uint64) (gasUsed, peakUsed uint64, usage *tracing.TxGasUsage, err error) {
 	if st.gasRemaining.UsedStateGas < 0 {
-		return 0, 0, fmt.Errorf("negative topmost frame state gas usage, %d", st.gasRemaining.UsedStateGas)
+		return 0, 0, nil, fmt.Errorf("negative topmost frame state gas usage, %d", st.gasRemaining.UsedStateGas)
 	}
 	txStateGas := uint64(st.gasRemaining.UsedStateGas)
 
@@ -1073,7 +1082,7 @@ func (st *stateTransition) settleGas(rules params.Rules, floorDataGas uint64) (g
 	gasUsedBeforeRefund := st.msg.GasLimit - gasLeft
 
 	if gasUsedBeforeRefund < txStateGas {
-		return 0, 0, fmt.Errorf("negative topmost frame execution gas usage, total: %d, state: %d", gasUsedBeforeRefund, txStateGas)
+		return 0, 0, nil, fmt.Errorf("negative topmost frame execution gas usage, total: %d, state: %d", gasUsedBeforeRefund, txStateGas)
 	}
 	txExecutionGas := max(gasUsedBeforeRefund-txStateGas, floorDataGas)
 
@@ -1100,11 +1109,15 @@ func (st *stateTransition) settleGas(rules params.Rules, floorDataGas uint64) (g
 	// Settle down the final gas consumption in the block-level pool
 	if rules.IsAmsterdam {
 		if err = st.gp.ChargeGasAmsterdam(txExecutionGas, txStateGas, gasUsed); err != nil {
-			return 0, 0, err
+			return 0, 0, nil, err
+		}
+		usage = &tracing.TxGasUsage{
+			Block:  tracing.Gas{Execution: txExecutionGas, State: txStateGas},
+			Refund: refund,
 		}
 	} else {
 		if err = st.gp.ChargeGasLegacy(gasLeft, gasUsed); err != nil {
-			return 0, 0, err
+			return 0, 0, nil, err
 		}
 	}
 
@@ -1117,7 +1130,7 @@ func (st *stateTransition) settleGas(rules params.Rules, floorDataGas uint64) (g
 			st.evm.Config.Tracer.EmitGasChange(tracing.Gas{Execution: gasLeft}, tracing.Gas{}, tracing.GasChangeTxLeftOverReturned)
 		}
 	}
-	return gasUsed, peakUsed, nil
+	return gasUsed, peakUsed, usage, nil
 }
 
 // validateAuthorization validates an EIP-7702 authorization against the state.
@@ -1142,7 +1155,9 @@ func (st *stateTransition) validateAuthorization(auth *types.SetCodeAuthorizatio
 	// Note it is added to the access list even if the authorization is invalid.
 	st.state.AddAddressToAccessList(authority)
 	code := st.state.GetCode(authority)
-	if _, ok := types.ParseDelegation(code); len(code) != 0 && !ok {
+
+	// An EIP-7851 delegation fails this check, so its ECDSA key can't authorize.
+	if len(code) != 0 && !types.IsEIP7702Delegation(code) {
 		return authority, ErrAuthorizationDestinationHasCode
 	}
 	if have := st.state.GetNonce(authority); have != auth.Nonce {
@@ -1228,7 +1243,7 @@ func (st *stateTransition) applyAuthorization(rules params.Rules, auth *types.Se
 	}
 	// Install delegation to auth.Address if the delegation changed
 	if !curDelegated || auth.Address != oldDelegation {
-		st.state.SetCode(authority, types.AddressToDelegation(auth.Address), tracing.CodeChangeAuthorization)
+		st.state.SetCode(authority, types.AddressToEIP7702Delegation(auth.Address), tracing.CodeChangeAuthorization)
 	}
 	return nil
 }
