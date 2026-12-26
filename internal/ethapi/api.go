@@ -1454,7 +1454,9 @@ func AccessList(ctx context.Context, b Backend, blockNrOrHash rpc.BlockNumberOrH
 		msg := args.ToMessage(header.BaseFee, true)
 
 		// Apply the transaction with the access list tracer
-		tracer := logger.NewAccessListTracer(accessList, addressesToExclude)
+		// Seed from the previous run as recorded, keeping storage keys of excluded
+		// addresses so the access list only grows and the loop converges (#36400).
+		tracer := logger.NewAccessListTracerFromPrevious(accessList, addressesToExclude)
 		config := vm.Config{Tracer: tracer.Hooks(), NoBaseFee: true}
 		evm := b.GetEVM(ctx, statedb, header, &config, nil)
 
