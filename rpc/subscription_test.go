@@ -55,6 +55,60 @@ func TestNewID(t *testing.T) {
 	}
 }
 
+// closeService creates a subscription and then closes the connection through its notifier.
+type closeService struct{}
+
+func (s *closeService) CloseMe(ctx context.Context) (*Subscription, error) {
+	notifier, supported := NotifierFromContext(ctx)
+	if !supported {
+		return &Subscription{}, ErrNotificationsUnsupported
+	}
+	sub := notifier.CreateSubscription()
+	go func() {
+		<-sub.Err() // never fires, the connection ends first
+	}()
+	go notifier.Close()
+	return sub, nil
+}
+
+// TestNotifierClose checks that Close ends the connection the notifier is tied to.
+func TestNotifierClose(t *testing.T) {
+	t.Parallel()
+
+	var (
+		server                 = NewServer()
+		clientConn, serverConn = net.Pipe()
+		served                 = make(chan struct{})
+	)
+	if err := server.RegisterName("eth", &closeService{}); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		server.ServeCodec(NewCodec(serverConn), 0)
+		close(served)
+	}()
+	defer server.Stop()
+
+	request := map[string]interface{}{"id": 1, "method": "eth_subscribe", "jsonrpc": "2.0", "params": []interface{}{"closeMe"}}
+	go json.NewEncoder(clientConn).Encode(&request)
+	// Drain until the server hangs up.
+	go func() {
+		dec := json.NewDecoder(clientConn)
+		for {
+			var msg json.RawMessage
+			if dec.Decode(&msg) != nil {
+				return
+			}
+		}
+	}()
+
+	select {
+	case <-served:
+	case <-time.After(10 * time.Second):
+		t.Fatal("connection still open after Notifier.Close")
+	}
+}
+
 func TestSubscriptions(t *testing.T) {
 	t.Parallel()
 
