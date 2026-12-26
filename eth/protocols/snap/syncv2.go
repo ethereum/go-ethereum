@@ -46,6 +46,9 @@ import (
 )
 
 const (
+	// accountRetryInterval limits probes when all peers have refused state.
+	accountRetryInterval = 10 * time.Second
+
 	// maxAccessListRequestCount is the maximum number of block BALs to
 	// request in a single query. BALs average ~72 KiB compressed (per EIP-7928),
 	// and EIP-8189 recommends a 2 MiB response soft limit, so we target ~28
@@ -396,7 +399,7 @@ type syncerV2 struct {
 	//
 	// These fields should be protected by lock.
 	peers            map[string]SyncPeerV2 // Currently active peers to download from
-	statelessPeers   map[string]struct{}   // Peers that failed to deliver state data
+	statelessPeers   map[string]time.Time  // Earliest account retry, zero excludes the peer for the cycle
 	accountIdlers    map[string]struct{}   // Peers that aren't serving account requests
 	bytecodeIdlers   map[string]struct{}   // Peers that aren't serving bytecode requests
 	storageIdlers    map[string]struct{}   // Peers that aren't serving storage requests
@@ -445,7 +448,7 @@ func newSyncerV2(db ethdb.Database, scheme string) *syncerV2 {
 		rates:    msgrate.NewTrackers(log.New("proto", "snap"), 0),
 		update:   make(chan struct{}, 1),
 
-		statelessPeers:   make(map[string]struct{}),
+		statelessPeers:   make(map[string]time.Time),
 		accountIdlers:    make(map[string]struct{}),
 		storageIdlers:    make(map[string]struct{}),
 		bytecodeIdlers:   make(map[string]struct{}),
@@ -542,7 +545,7 @@ func (s *syncerV2) Sync(target *types.Header, cancel chan struct{}) error {
 		return errors.New("snap sync: pivot header is nil")
 	}
 	s.lock.Lock()
-	s.statelessPeers = make(map[string]struct{})
+	s.statelessPeers = make(map[string]time.Time)
 	s.lock.Unlock()
 
 	// Track the time when snap sync actually starts
@@ -722,6 +725,28 @@ func (s *syncerV2) FrozenPivot() *types.Header {
 	return s.pivot
 }
 
+// retryAccountPeer lets one peer try again if no connected peer can serve
+// state. Prefer the oldest refusal so a pruned peer cannot starve the rest.
+func (s *syncerV2) retryAccountPeer(now time.Time) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	var peer string
+	var oldest time.Time
+	for id := range s.peers {
+		retry, excluded := s.statelessPeers[id]
+		if !excluded {
+			return
+		}
+		if !retry.IsZero() && (oldest.IsZero() || retry.Before(oldest)) {
+			peer, oldest = id, retry
+		}
+	}
+	if !oldest.IsZero() && !now.Before(oldest) {
+		delete(s.statelessPeers, peer)
+	}
+}
+
 // download runs the bulk flat-state download. It fetches
 // account ranges, storage slots, and bytecodes, writing flat state to disk.
 func (s *syncerV2) downloadState(cancel chan struct{}) error {
@@ -732,6 +757,9 @@ func (s *syncerV2) downloadState(cancel chan struct{}) error {
 	peerDrop := make(chan string, 16)
 	peerDropSub := s.peerDrop.Subscribe(peerDrop)
 	defer peerDropSub.Unsubscribe()
+
+	retry := time.NewTicker(accountRetryInterval)
+	defer retry.Stop()
 
 	// Create ephemeral channels for this download cycle
 	var (
@@ -775,6 +803,9 @@ func (s *syncerV2) downloadState(cancel chan struct{}) error {
 		// Wait for something to happen
 		idleStart := time.Now()
 		select {
+		case now := <-retry.C:
+			s.profile.idle.observe(time.Since(idleStart))
+			s.retryAccountPeer(now)
 		case <-s.update:
 			// Something happened (new peer, delivery, timeout), recheck tasks
 			s.profile.idle.observe(time.Since(idleStart))
@@ -1198,7 +1229,7 @@ func (s *syncerV2) processAccessListResponse(res *accessListResponse, headers ma
 	}
 	if stateless {
 		s.lock.Lock()
-		s.statelessPeers[res.req.peer] = struct{}{}
+		s.statelessPeers[res.req.peer] = time.Time{}
 		s.lock.Unlock()
 	}
 	// Re-add hashes that were not served back or invalid to pending
@@ -2545,7 +2576,10 @@ func (s *syncerV2) OnAccounts(peer SyncPeerV2, id uint64, hashes []common.Hash, 
 	// synced to our head.
 	if len(hashes) == 0 && len(accounts) == 0 && len(proof) == 0 {
 		logger.Debug("Peer rejected account range request", "root", s.pivot.Root)
-		s.statelessPeers[peer.ID()] = struct{}{}
+		// A concurrent storage or bytecode refusal must remain permanent.
+		if _, excluded := s.statelessPeers[peer.ID()]; !excluded {
+			s.statelessPeers[peer.ID()] = time.Now().Add(accountRetryInterval)
+		}
 		s.lock.Unlock()
 
 		// Signal this request as failed, and ready for rescheduling
@@ -2649,7 +2683,7 @@ func (s *syncerV2) OnByteCodes(peer SyncPeerV2, id uint64, bytecodes [][]byte) e
 	// yet synced.
 	if len(bytecodes) == 0 {
 		logger.Debug("Peer rejected bytecode request")
-		s.statelessPeers[peer.ID()] = struct{}{}
+		s.statelessPeers[peer.ID()] = time.Time{}
 		s.lock.Unlock()
 
 		// Signal this request as failed, and ready for rescheduling
@@ -2779,7 +2813,7 @@ func (s *syncerV2) OnStorage(peer SyncPeerV2, id uint64, hashes [][]common.Hash,
 	// synced to our head.
 	if len(hashes) == 0 && len(proof) == 0 {
 		logger.Debug("Peer rejected storage request")
-		s.statelessPeers[peer.ID()] = struct{}{}
+		s.statelessPeers[peer.ID()] = time.Time{}
 		s.lock.Unlock()
 		s.scheduleRevertStorageRequest(req) // reschedule request
 		return nil
@@ -2906,7 +2940,7 @@ func (s *syncerV2) OnAccessLists(peer SyncPeerV2, id uint64, accessLists rlp.Raw
 	// the requested data.
 	if len(bals) == 0 {
 		logger.Debug("Peer rejected BAL request")
-		s.statelessPeers[peer.ID()] = struct{}{}
+		s.statelessPeers[peer.ID()] = time.Time{}
 		s.lock.Unlock()
 
 		// Signal this request as failed, and ready for rescheduling
