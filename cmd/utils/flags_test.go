@@ -160,6 +160,17 @@ func newTestContext(t *testing.T, args []string, flags ...cli.Flag) *cli.Context
 
 	set := flag.NewFlagSet("test", flag.ContinueOnError)
 	for _, f := range flags {
+		// Apply mutates the flag, so give each parallel test its own copy.
+		// A shallow copy suffices for flags without shared mutable values.
+		v := reflect.ValueOf(f)
+		if f == nil || (v.Kind() == reflect.Pointer && v.IsNil()) {
+			t.Fatal("nil test flag")
+		}
+		if v.Kind() == reflect.Pointer {
+			local := reflect.New(v.Type().Elem())
+			local.Elem().Set(v.Elem())
+			f = local.Interface().(cli.Flag)
+		}
 		if err := f.Apply(set); err != nil {
 			t.Fatal(err)
 		}
