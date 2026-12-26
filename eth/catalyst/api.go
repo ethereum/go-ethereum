@@ -323,6 +323,7 @@ func (api *ConsensusAPI) forkchoiceUpdated(ctx context.Context, update engine.Fo
 	}
 	// Stash away the last update to warn the user if the beacon client goes offline
 	api.lastForkchoiceUpdate.Store(time.Now().Unix())
+	api.eth.MarkCLContacted()
 
 	// Wait for a validated payload to finish writing before treating an
 	// unknown head as a sync target.
@@ -1079,6 +1080,7 @@ func (api *ConsensusAPI) newPayload(ctx context.Context, params engine.Executabl
 	}
 	// Stash away the last update to warn the user if the beacon client goes offline
 	api.lastNewPayloadUpdate.Store(time.Now().Unix())
+	api.eth.MarkCLContacted()
 
 	// Wait for a pending write of this payload so a duplicate sees it as known.
 	chain := api.eth.BlockChain()
