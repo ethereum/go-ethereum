@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -593,6 +594,59 @@ func testSyncV2(t *testing.T, scheme string) {
 	}
 	verifyTrie(scheme, syncer.db, sourceAccountTrie.Hash(), t)
 	verifyAdoptedSyncedState(scheme, syncer.db, sourceAccountTrie.Hash(), elems, t)
+}
+
+// TestSyncV2RetryEmptyAccountRange checks that the only peer can catch up
+// and serve the pivot without reconnecting or restarting the sync.
+func TestSyncV2RetryEmptyAccountRange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		scheme, tr, elems := makeAccountTrieNoStorage(100, rawdb.HashScheme)
+		cancel := make(chan struct{})
+		var once sync.Once
+		stop := func() { once.Do(func() { close(cancel) }) }
+		defer stop()
+		peer := newTestPeerV2("source", t, stop)
+		peer.accountTrie, peer.accountValues = tr.Copy(), elems
+		start := time.Now()
+		peer.accountRequestV2Handler = func(p *testPeerV2, id uint64, root, origin, limit common.Hash, cap int) error {
+			if p.nAccountRequests.Load() <= 2 {
+				return p.remote.OnAccounts(p, id, nil, nil, nil)
+			}
+			return defaultAccountRequestHandlerV2(p, id, root, origin, limit, cap)
+		}
+		syncer := setupSyncerV2(scheme, peer)
+		timeout := time.AfterFunc(time.Minute, stop)
+		defer timeout.Stop()
+		if err := syncer.Sync(mkPivot(0, tr.Hash()), cancel); err != nil {
+			t.Fatalf("sync failed (account requests: %d): %v", peer.nAccountRequests.Load(), err)
+		}
+		if elapsed := time.Since(start); elapsed < 2*accountRetryInterval {
+			t.Fatalf("retried two empty replies too quickly: %v", elapsed)
+		}
+		verifyTrie(scheme, syncer.db, tr.Hash(), t)
+	})
+}
+
+// TestRetryAccountPeer checks that only the oldest eligible refusal is
+// retried, and only while the entire peer set is excluded.
+func TestRetryAccountPeer(t *testing.T) {
+	s := setupSyncerV2(rawdb.HashScheme, newTestPeerV2("a", t, nil), newTestPeerV2("b", t, nil), newTestPeerV2("c", t, nil))
+	now := time.Now()
+	s.statelessPeers["a"] = now
+	s.statelessPeers["b"] = now.Add(time.Second)
+	s.retryAccountPeer(now.Add(time.Minute))
+	if len(s.statelessPeers) != 2 {
+		t.Fatal("retried while a healthy peer was available")
+	}
+	s.statelessPeers["c"] = time.Time{}
+	s.retryAccountPeer(now.Add(-time.Second))
+	if len(s.statelessPeers) != 3 {
+		t.Fatal("retried before the deadline")
+	}
+	s.retryAccountPeer(now.Add(time.Minute))
+	if _, excluded := s.statelessPeers["a"]; excluded || len(s.statelessPeers) != 2 {
+		t.Fatal("expected only the oldest account refusal to be retried")
+	}
 }
 
 // TestSyncV2FullAccountRangeNoProof tests sync against a peer that omits the proof for the
