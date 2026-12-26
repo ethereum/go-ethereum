@@ -223,8 +223,13 @@ func textToRlp(r io.Reader) ([]byte, error) {
 	if err := scanner.Err(); err != nil {
 		return nil, err
 	}
-	data, err := rlp.EncodeToBytes(obj[0])
-	return data, err
+	var out bytes.Buffer
+	for _, value := range obj {
+		if err := rlp.Encode(&out, value); err != nil {
+			return nil, err
+		}
+	}
+	return out.Bytes(), nil
 }
 
 type inStream struct {
