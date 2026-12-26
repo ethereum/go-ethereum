@@ -90,9 +90,6 @@ func (h *runtimeHistogramSnapshot) calc() {
 		min   int64
 		max   float64
 	)
-	if len(h.internal.Counts) == 0 {
-		return
-	}
 	for i, c := range h.internal.Counts {
 		if c == 0 {
 			continue
@@ -113,6 +110,9 @@ func (h *runtimeHistogramSnapshot) calc() {
 		if first || edge > max {
 			max = edge
 		}
+	}
+	if count == 0 {
+		return
 	}
 	h.min = min
 	h.max = int64(max)
