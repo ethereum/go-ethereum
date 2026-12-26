@@ -17,6 +17,8 @@
 package eth
 
 import (
+	"time"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
@@ -26,6 +28,11 @@ const (
 	// This is the target size for the packs of transactions or announcements. A
 	// pack can get larger than this if a single transactions exceeds this size.
 	maxTxPacketSize = 100 * 1024
+
+	// announceInterval is the shortest time between the starts of two transaction
+	// announcements to a peer, unless the first left hashes it could have taken.
+	// Hashes queued within the interval go out together when it ends.
+	announceInterval = 10 * time.Millisecond
 )
 
 // broadcastTransactions is a write loop that schedules transaction broadcasts
@@ -104,10 +111,26 @@ func (p *Peer) announceTransactions() {
 		done   chan struct{}         // Non-nil if background announcer is running
 		fail   = make(chan error, 1) // Channel used to receive network error
 		failed bool                  // Flag whether a send failed, discard everything onward
+
+		last  time.Time          // Start of the last announcement
+		drain bool               // Whether the next announcement may go at once
+		timer = time.NewTimer(0) // Timer for the end of the announce interval
+		wait  <-chan time.Time   // Non-nil while collecting until the interval ends
 	)
+	timer.Stop()
+	defer timer.Stop()
+
 	for {
+		// If the last announcement started less than the interval ago, collect
+		// until the interval ends, unless the queue fills an announcement
+		if done == nil && wait == nil && len(queue) > 0 && !drain && len(queue)*common.HashLength < maxTxPacketSize {
+			if rest := announceInterval - time.Since(last); rest > 0 {
+				timer.Reset(rest)
+				wait = timer.C
+			}
+		}
 		// If there's no in-flight announce running, check if a new one is needed
-		if done == nil && len(queue) > 0 {
+		if done == nil && wait == nil && len(queue) > 0 {
 			// Pile transaction hashes until we reach our allowed network limit
 			var (
 				count        int
@@ -117,6 +140,7 @@ func (p *Peer) announceTransactions() {
 				mask         types.CustodyBitmap
 				size         common.StorageSize
 				processed    = make(map[int]bool)
+				skipped      bool // Whether blob txs of another custody were left for later
 			)
 			for count = 0; count < len(queue) && size < maxTxPacketSize; count++ {
 				if meta := p.txpool.GetMetadata(queue[count]); meta != nil {
@@ -136,6 +160,7 @@ func (p *Peer) announceTransactions() {
 							if mask != *custody {
 								// Leave this in the queue so that it can be included
 								// in a later announcement.
+								skipped = true
 								continue
 							}
 						}
@@ -151,6 +176,10 @@ func (p *Peer) announceTransactions() {
 				}
 				processed[count] = true
 			}
+			// If the announcement left hashes it could have taken, the next one
+			// may go at once
+			drain = count < len(queue) || skipped
+
 			// Shift and trim queue using processed map
 			var remaining []common.Hash
 			for i, h := range queue {
@@ -159,9 +188,13 @@ func (p *Peer) announceTransactions() {
 				}
 			}
 			queue = remaining
+			if len(queue) > maxQueuedTxAnns {
+				queue = queue[:copy(queue, queue[len(queue)-maxQueuedTxAnns:])]
+			}
 
 			// If there's anything available to transfer, fire up an async writer
 			if len(pending) > 0 {
+				last = time.Now()
 				done = make(chan struct{})
 				go func() {
 					if err := p.sendPooledTransactionHashes(pending, pendingTypes, pendingSizes, mask); err != nil {
@@ -182,10 +215,18 @@ func (p *Peer) announceTransactions() {
 			}
 			// New batch of transactions to be broadcast, queue them (with cap)
 			queue = append(queue, hashes...)
-			if len(queue) > maxQueuedTxAnns {
+			if wait != nil && len(queue)*common.HashLength >= maxTxPacketSize {
+				// A full announcement doesn't wait, and goes before the cap
+				// could drop collected hashes
+				timer.Stop()
+				wait = nil
+			} else if len(queue) > maxQueuedTxAnns {
 				// Fancy copy and resize to ensure buffer doesn't grow indefinitely
 				queue = queue[:copy(queue, queue[len(queue)-maxQueuedTxAnns:])]
 			}
+
+		case <-wait:
+			wait = nil
 
 		case <-done:
 			done = nil
