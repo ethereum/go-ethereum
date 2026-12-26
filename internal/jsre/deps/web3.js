@@ -1007,7 +1007,7 @@ var formatInputReal = function (value) {
  * @returns {Boolean} true if it is negative, otherwise false
  */
 var signedIsNegative = function (value) {
-    return (new BigNumber(value.substr(0, 1), 16).toString(2).substr(0, 1)) === '1';
+    return parseInt(value[0], 16) >= 8;
 };
 
 /**
