@@ -828,19 +828,12 @@ SolidityCoder.prototype.decodeParams = function (types, bytes) {
 };
 
 SolidityCoder.prototype.getOffsets = function (types, solidityTypes) {
-    var lengths =  solidityTypes.map(function (solidityType, index) {
-        return solidityType.staticPartLength(types[index]);
-    });
-
-    for (var i = 1; i < lengths.length; i++) {
-         // sum with length of previous element
-        lengths[i] += lengths[i - 1];
-    }
-
-    return lengths.map(function (length, index) {
-        // remove the current length, so the length is sum of previous elements
-        var staticPartLength = solidityTypes[index].staticPartLength(types[index]);
-        return length - staticPartLength;
+    var offset = 0;
+    return solidityTypes.map(function (solidityType, index) {
+        var current = offset;
+        // A dynamic value occupies one offset word in the tuple head.
+        offset += isDynamic(solidityType, types[index]) ? 32 : solidityType.staticPartLength(types[index]);
+        return current;
     });
 };
 
