@@ -47,7 +47,7 @@ func newReceipt(tr *types.Receipt) Receipt {
 }
 
 // encodeForHash encodes a receipt for the block receiptsRoot derivation.
-func (r *Receipt) encodeForHash(bloomBuf *[6]byte, out *bytes.Buffer) {
+func (r *Receipt) encodeForHash(cache *types.BloomCache, out *bytes.Buffer) {
 	// For typed receipts, add the tx type.
 	if r.TxType != 0 {
 		out.WriteByte(r.TxType)
@@ -57,7 +57,7 @@ func (r *Receipt) encodeForHash(bloomBuf *[6]byte, out *bytes.Buffer) {
 	l := w.List()
 	w.WriteBytes(r.PostStateOrStatus)
 	w.WriteUint64(r.GasUsed)
-	bloom := r.bloom(bloomBuf)
+	bloom := r.bloom(cache)
 	w.WriteBytes(bloom[:])
 	w.Write(r.Logs)
 	w.ListEnd(l)
@@ -68,7 +68,7 @@ func (r *Receipt) encodeForHash(bloomBuf *[6]byte, out *bytes.Buffer) {
 // Note this doesn't check the validity of encoding, and will produce an invalid filter
 // for invalid input. This is acceptable for the purpose of this function, which is
 // recomputing the receipt hash.
-func (r *Receipt) bloom(buffer *[6]byte) types.Bloom {
+func (r *Receipt) bloom(cache *types.BloomCache) types.Bloom {
 	var b types.Bloom
 	logsIter, err := rlp.NewListIterator(r.Logs)
 	if err != nil {
@@ -77,14 +77,14 @@ func (r *Receipt) bloom(buffer *[6]byte) types.Bloom {
 	for logsIter.Next() {
 		log, _, _ := rlp.SplitList(logsIter.Value())
 		address, log, _ := rlp.SplitString(log)
-		b.AddWithBuffer(address, buffer)
+		cache.Add(&b, address)
 		topicsIter, err := rlp.NewListIterator(log)
 		if err != nil {
 			return b
 		}
 		for topicsIter.Next() {
 			topic, _, _ := rlp.SplitString(topicsIter.Value())
-			b.AddWithBuffer(topic, buffer)
+			cache.Add(&b, topic)
 		}
 	}
 	return b
@@ -193,7 +193,11 @@ func (rl *ReceiptList) EncodeForStorage() (rlp.RawValue, error) {
 
 // Derivable returns a DerivableList, which can be used to decode
 func (rl *ReceiptList) Derivable() types.DerivableList {
-	var bloomBuf [6]byte
+	return rl.derivable(new(types.BloomCache))
+}
+
+// derivable lets the receiver reuse cached log hashes across a response.
+func (rl *ReceiptList) derivable(cache *types.BloomCache) types.DerivableList {
 	return newDerivableRawList(&rl.items, func(data []byte, outbuf *bytes.Buffer) {
 		var r Receipt
 		if r.decode(data) != nil {
@@ -201,7 +205,7 @@ func (rl *ReceiptList) Derivable() types.DerivableList {
 			outbuf.WriteByte(0x00)
 			return
 		}
-		r.encodeForHash(&bloomBuf, outbuf)
+		r.encodeForHash(cache, outbuf)
 	})
 }
 
