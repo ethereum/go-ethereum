@@ -20,10 +20,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/dop251/goja"
+	"github.com/ethereum/go-ethereum/internal/jsre/deps"
 )
 
 type testNativeObjectBinding struct {
@@ -135,4 +137,47 @@ func TestLoadScript(t *testing.T) {
 		t.Errorf("expected '%v', got '%v'", exp, got)
 	}
 	jsre.Stop(false)
+}
+
+func TestWeb3Int256(t *testing.T) {
+	t.Parallel()
+
+	re := New("", os.Stdout)
+	defer re.Stop(false)
+	if err := re.Compile("bignumber.js", deps.BigNumberJS); err != nil {
+		t.Fatal(err)
+	}
+	if err := re.Compile("web3.js", deps.Web3JS); err != nil {
+		t.Fatal(err)
+	}
+	// Return a single ABI word from eth_call without connecting to a node.
+	_, err := re.Run(`
+		var Web3 = require("web3");
+		var web3 = new Web3();
+		var abi = [{type: "function", name: "get", constant: true, inputs: [], outputs: [{type: "int256"}]}];
+		var contract = web3.eth.contract(abi).at("0x0000000000000000000000000000000000000001");
+		web3.eth.call = function () { return "0x" + word; };
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	maxInt := "7" + strings.Repeat("f", 63)
+	minInt := "8" + strings.Repeat("0", 63)
+	for _, test := range []struct{ word, want string }{
+		{strings.Repeat("0", 64), "0"},
+		{maxInt, maxInt},
+		{minInt, "-" + minInt},
+		{strings.Repeat("f", 64), "-1"},
+	} {
+		if err := re.Set("word", test.word); err != nil {
+			t.Fatal(err)
+		}
+		val, err := re.Run("contract.get().toString(16)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := val.String(); got != test.want {
+			t.Errorf("int256(%s) = %s, want %s", test.word, got, test.want)
+		}
+	}
 }
