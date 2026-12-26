@@ -1038,6 +1038,39 @@ func TestEstimateGas(t *testing.T) {
 	}
 }
 
+// TestChainContextSideChainBlockHash checks that the BLOCKHASH lookup of a block off the
+// canonical chain returns the hashes of its own ancestors.
+func TestChainContextSideChainBlockHash(t *testing.T) {
+	t.Parallel()
+
+	var (
+		genesis = &core.Genesis{Config: params.MergedTestChainConfig}
+		engine  = beacon.New(ethash.NewFaker())
+		backend = newTestBackend(t, 6, genesis, engine, nil)
+	)
+	// Build a side chain that shares blocks 1-3 with the canonical chain and forks at block 4.
+	_, side, _ := core.GenerateChainWithGenesis(genesis, engine, 6, func(i int, b *core.BlockGen) {
+		if i >= 3 {
+			b.SetCoinbase(common.Address{0xaa})
+		}
+	})
+	for _, block := range side[3:] {
+		if _, err := backend.chain.InsertBlockWithoutSetHead(context.Background(), block, false); err != nil {
+			t.Fatalf("failed to insert side block %d: %v", block.NumberU64(), err)
+		}
+	}
+	tip := side[5].Header()
+	if canonical := backend.chain.GetHeaderByNumber(tip.Number.Uint64()); canonical.Hash() == tip.Hash() {
+		t.Fatal("side chain tip is canonical")
+	}
+	getHash := core.GetHashFn(tip, NewChainContext(context.Background(), backend))
+	for n := uint64(1); n < tip.Number.Uint64(); n++ {
+		if have, want := getHash(n), side[n-1].Hash(); have != want {
+			t.Errorf("block %d: have hash %x, want %x", n, have, want)
+		}
+	}
+}
+
 func TestCall(t *testing.T) {
 	t.Parallel()
 
