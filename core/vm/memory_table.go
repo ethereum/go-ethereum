@@ -20,6 +20,14 @@ func memoryKeccak256(stack *Stack) (uint64, bool) {
 	return calcMemSize64(stack.back(0), stack.back(1))
 }
 
+// memoryHasClaim expands memory only for a length a claim can have.
+func memoryHasClaim(stack *Stack) (uint64, bool) {
+	if !hasClaimLength(stack.back(2)) {
+		return 0, false
+	}
+	return calcMemSize64(stack.back(1), stack.back(2))
+}
+
 func memoryCallDataCopy(stack *Stack) (uint64, bool) {
 	return calcMemSize64(stack.back(0), stack.back(2))
 }

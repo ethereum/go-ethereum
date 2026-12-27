@@ -349,6 +349,13 @@ func makeReceipt(result *ExecutionResult, statedb *state.StateDB, tx *types.Tran
 	}
 	receipt.Logs = statedb.GetLogs(tx.Hash())
 
+	// EIP-8141 frame transaction fields.
+	if tx.Type() == types.FrameTxType {
+		receipt.Status = types.FrameTxStatus(result.FrameReceipts)
+		receipt.Payer = result.FramePayer
+		receipt.FrameReceipts = result.FrameReceipts
+	}
+
 	// GasUsed = max(tx_gas_used - gas_refund, calldata_floor_gas_cost), unchanged
 	// in the Amsterdam fork.
 	receipt.GasUsed = result.UsedGas
@@ -362,13 +369,13 @@ func deriveFullReceipt(receipt *types.Receipt, evm *vm.EVM, statedb *state.State
 
 	receipt.EffectiveGasPrice = evm.TxContext.GasPrice.ToBig()
 
-	if tx.Type() == types.BlobTxType {
+	if tx.Type() == types.BlobTxType || (tx.Type() == types.FrameTxType && len(tx.BlobHashes()) > 0) {
 		receipt.BlobGasUsed = uint64(len(tx.BlobHashes()) * params.BlobTxBlobGasPerBlob)
 		receipt.BlobGasPrice = evm.Context.BlobBaseFee
 	}
 
 	// If the transaction created a contract, store the creation address in the receipt.
-	if tx.To() == nil {
+	if tx.To() == nil && tx.Type() != types.FrameTxType {
 		receipt.ContractAddress = crypto.CreateAddress(evm.TxContext.Origin, tx.Nonce())
 	}
 

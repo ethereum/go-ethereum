@@ -267,7 +267,14 @@ func (p *StateProcessor) processParallel(ctx context.Context, block *types.Block
 		receipt := res.receipt
 
 		gasLimit := txs[i].Gas()
-		if err := gp.CheckGasAmsterdam(min(gasLimit, params.MaxTxGas), gasLimit); err != nil {
+		executionGas, stateGas := min(gasLimit, params.MaxTxGas), gasLimit
+		if txs[i].Type() == types.FrameTxType {
+			executionGas, stateGas, err = types.FrameTxGasReservation(txs[i].Frames(), *txs[i].FrameSender())
+			if err != nil {
+				return nil, fmt.Errorf("could not apply tx %d [%v]: %w", i, txs[i].Hash().Hex(), ErrGasUintOverflow)
+			}
+		}
+		if err := gp.CheckGasAmsterdam(executionGas, stateGas); err != nil {
 			return nil, fmt.Errorf("could not apply tx %d [%v]: %w", i, txs[i].Hash().Hex(), err)
 		}
 		if err := gp.ChargeGasAmsterdam(res.execution, res.state, receipt.GasUsed); err != nil {

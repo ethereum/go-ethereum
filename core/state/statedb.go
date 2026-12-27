@@ -570,6 +570,12 @@ func (s *StateDB) GetTransientState(addr common.Address, key common.Hash) common
 	return s.transientStorage.Get(addr, key)
 }
 
+// ClearTransientStorage clears the transient storage between the frames of
+// an EIP-8141 frame transaction.
+func (s *StateDB) ClearTransientStorage() {
+	s.transientStorage = newTransientStorage()
+}
+
 // GetPendingDelegation returns the pending EIP-7851 target, or zero if unset.
 func (s *StateDB) GetPendingDelegation(addr common.Address) common.Address {
 	return s.pendingDelegations[addr]
@@ -1596,6 +1602,22 @@ func (s *StateDB) Prepare(rules params.Rules, sender, coinbase common.Address, d
 
 	if rules.IsAmsterdam {
 		s.stateAccessList = bal.NewConstructionBlockAccessList()
+	}
+}
+
+// SwapAccessList installs a fresh EIP-2929 access list populated only with
+// warm addresses and returns a restore callback that reinstates the previous
+// access list. Used by EIP-8141 pure-context proof frames so contract
+// verifiers cannot observe transaction-level warming.
+func (s *StateDB) SwapAccessList(warm []common.Address) func() {
+	prev := s.accessList
+	al := newAccessList(len(warm))
+	for _, addr := range warm {
+		al.AddAddress(addr)
+	}
+	s.accessList = al
+	return func() {
+		s.accessList = prev
 	}
 }
 

@@ -249,7 +249,7 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 	}
 	return &newPayloadResult{
 		block:       block,
-		fees:        totalFees(block, work.receipts),
+		fees:        totalFees(block, work.receipts, work.evm.Context.BlobBaseFee),
 		sidecars:    work.sidecars,
 		stateDB:     work.state,
 		receipts:    work.receipts,
@@ -518,8 +518,13 @@ func (miner *Miner) commitTransactions(ctx context.Context, env *environment, pl
 			break
 		}
 		// If we don't have enough space for the next transaction, skip the account.
-		if env.gasPool.Available(isAmsterdam) < ltx.Gas {
-			log.Trace("Not enough gas left for transaction", "hash", ltx.Hash, "have", env.gasPool, "needed", ltx.Gas)
+		// Frame transactions reserve execution and state dimensions independently.
+		fits := env.gasPool.Available(isAmsterdam) >= ltx.Gas
+		if ltx.StateGas > 0 && isAmsterdam {
+			fits = env.gasPool.CheckGasAmsterdam(ltx.Gas, ltx.StateGas) == nil
+		}
+		if !fits {
+			log.Trace("Not enough gas left for transaction", "hash", ltx.Hash, "have", env.gasPool, "needed", ltx.Gas, "stateNeeded", ltx.StateGas)
 			txs.Pop()
 			continue
 		}
@@ -659,11 +664,15 @@ func (miner *Miner) fillTransactions(ctx context.Context, interrupt *atomic.Int3
 }
 
 // totalFees computes total consumed miner fees in Wei. Block transactions and receipts have to have the same order.
-func totalFees(block *types.Block, receipts []*types.Receipt) *big.Int {
+func totalFees(block *types.Block, receipts []*types.Receipt, blobBaseFee *big.Int) *big.Int {
 	baseFee := block.BaseFee()
 	feesWei := new(big.Int)
 	var gasUsed, product big.Int
 	for i, tx := range block.Transactions() {
+		if paid, ok := tx.FrameTxPriorityFeePaid(receipts[i].GasUsed, baseFee, blobBaseFee); ok {
+			feesWei.Add(feesWei, paid)
+			continue
+		}
 		minerFee, _ := tx.EffectiveGasTip(baseFee)
 		gasUsed.SetUint64(receipts[i].GasUsed)
 		product.Mul(&gasUsed, minerFee)

@@ -82,4 +82,14 @@ var (
 
 	// ErrSidecarFormatError is returned when sidecar is malformed
 	ErrSidecarFormatError = errors.New("Wrong sidecar format")
+
+	// ErrInvalidFrameTx marks a stateless frame transaction failure for which
+	// the delivering peer is responsible, not a local policy rejection.
+	ErrInvalidFrameTx = errors.New("invalid frame transaction payload")
+
+	// ErrValidationExecuted marks a rejection reached only after executing the
+	// transaction's validation code, such as an EIP-8141 validation prefix. The
+	// marked error also matches its underlying cause. Peers delivering such
+	// rejections cost far more than other invalid transactions.
+	ErrValidationExecuted = errors.New("validation code executed")
 )

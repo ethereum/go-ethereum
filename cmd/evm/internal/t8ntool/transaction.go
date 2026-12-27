@@ -140,7 +140,12 @@ func Transaction(ctx *cli.Context) error {
 			value = uint256.NewInt(1)
 		}
 		rules := chainConfig.Rules(common.Big0, true, 0)
-		cost, err := core.IntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations(), r.Address, tx.To(), value, rules)
+		var cost uint64
+		if tx.Type() == types.FrameTxType {
+			cost, err = types.FrameTxIntrinsicGas(tx.Frames(), r.Address)
+		} else {
+			cost, err = core.IntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations(), r.Address, tx.To(), value, rules)
+		}
 		if err != nil {
 			r.Error = err
 			results = append(results, r)
@@ -152,51 +157,54 @@ func Transaction(ctx *cli.Context) error {
 			results = append(results, r)
 			continue
 		}
-		// For Prague txs, validate the floor data gas.
-		if rules.IsPrague {
-			floorDataGas, err := core.FloorDataGas(rules, r.Address, tx.To(), value, tx.Data(), tx.AccessList())
-			if err != nil {
-				r.Error = err
-				results = append(results, r)
-				continue
-			}
-			if tx.Gas() < floorDataGas {
-				r.Error = fmt.Errorf("%w: have %d, want %d", core.ErrFloorDataGas, tx.Gas(), floorDataGas)
-				results = append(results, r)
-				continue
-			}
-		}
-		// Validate <256bit fields
-		switch {
-		case tx.Nonce()+1 < tx.Nonce():
-			r.Error = errors.New("nonce exceeds 2^64-1")
-		case tx.Value().BitLen() > 256:
-			r.Error = errors.New("value exceeds 256 bits")
-		case tx.GasPrice().BitLen() > 256:
-			r.Error = errors.New("gasPrice exceeds 256 bits")
-		case tx.GasTipCap().BitLen() > 256:
-			r.Error = errors.New("maxPriorityFeePerGas exceeds 256 bits")
-		case tx.GasFeeCap().BitLen() > 256:
-			r.Error = errors.New("maxFeePerGas exceeds 256 bits")
-		case tx.GasFeeCap().Cmp(tx.GasTipCap()) < 0:
-			r.Error = errors.New("maxFeePerGas < maxPriorityFeePerGas")
-		case new(big.Int).Mul(tx.GasPrice(), new(big.Int).SetUint64(tx.Gas())).BitLen() > 256:
-			r.Error = errors.New("gas * gasPrice exceeds 256 bits")
-		case new(big.Int).Mul(tx.GasFeeCap(), new(big.Int).SetUint64(tx.Gas())).BitLen() > 256:
-			r.Error = errors.New("gas * maxFeePerGas exceeds 256 bits")
-		}
-		// Check whether the init code size has been exceeded.
-		if tx.To() == nil {
-			if err := vm.CheckMaxInitCodeSize(&rules, uint64(len(tx.Data()))); err != nil {
+		if tx.Type() == types.FrameTxType {
+			if err := tx.FrameTxValidateStatic(); err != nil {
 				r.Error = err
 			}
-		}
-
-		// Check the gas limit cap and the set code transaction structure. These
-		// are stateless checks that block execution and the txpool perform on
-		// every transaction, so they are shared instead of duplicated here.
-		if err := core.CheckGasLimitCap(tx.Gas(), rules); err != nil {
-			r.Error = err
+		} else {
+			// For Prague txs, validate the floor data gas.
+			if rules.IsPrague {
+				floorDataGas, err := core.FloorDataGas(rules, r.Address, tx.To(), value, tx.Data(), tx.AccessList())
+				if err != nil {
+					r.Error = err
+					results = append(results, r)
+					continue
+				}
+				if tx.Gas() < floorDataGas {
+					r.Error = fmt.Errorf("%w: have %d, want %d", core.ErrFloorDataGas, tx.Gas(), floorDataGas)
+					results = append(results, r)
+					continue
+				}
+			}
+			// Validate <256bit fields
+			switch {
+			case tx.Nonce()+1 < tx.Nonce():
+				r.Error = errors.New("nonce exceeds 2^64-1")
+			case tx.Value().BitLen() > 256:
+				r.Error = errors.New("value exceeds 256 bits")
+			case tx.GasPrice().BitLen() > 256:
+				r.Error = errors.New("gasPrice exceeds 256 bits")
+			case tx.GasTipCap().BitLen() > 256:
+				r.Error = errors.New("maxPriorityFeePerGas exceeds 256 bits")
+			case tx.GasFeeCap().BitLen() > 256:
+				r.Error = errors.New("maxFeePerGas exceeds 256 bits")
+			case tx.GasFeeCap().Cmp(tx.GasTipCap()) < 0:
+				r.Error = errors.New("maxFeePerGas < maxPriorityFeePerGas")
+			case new(big.Int).Mul(tx.GasPrice(), new(big.Int).SetUint64(tx.Gas())).BitLen() > 256:
+				r.Error = errors.New("gas * gasPrice exceeds 256 bits")
+			case new(big.Int).Mul(tx.GasFeeCap(), new(big.Int).SetUint64(tx.Gas())).BitLen() > 256:
+				r.Error = errors.New("gas * maxFeePerGas exceeds 256 bits")
+			}
+			// Check whether the init code size has been exceeded.
+			if tx.To() == nil {
+				if err := vm.CheckMaxInitCodeSize(&rules, uint64(len(tx.Data()))); err != nil {
+					r.Error = err
+				}
+			}
+			// Check the gas limit cap and the set code transaction structure.
+			if err := core.CheckGasLimitCap(tx.Gas(), rules); err != nil {
+				r.Error = err
+			}
 		}
 		if tx.Type() == types.SetCodeTxType {
 			if err := core.CheckSetCodeTx(tx.To(), tx.SetCodeAuthorizations()); err != nil {

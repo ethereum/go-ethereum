@@ -1,0 +1,354 @@
+// Copyright 2026 The go-ethereum Authors
+// This file is part of the go-ethereum library.
+//
+// The go-ethereum library is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// The go-ethereum library is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with the go-ethereum library. If not, see <http://www.gnu.org/licenses/>.
+
+package framepool
+
+import (
+	"errors"
+	"fmt"
+	"math/big"
+
+	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/txpool"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/params"
+	"github.com/holiman/uint256"
+)
+
+// ValidateTxBasics checks stateless consensus and public-mempool policy before
+// any sender-state access. Prefix shape and budgets precede cryptography.
+func (p *FramePool) ValidateTxBasics(tx *types.Transaction) error {
+	head := p.head.Load()
+	prefix, err := p.classify(tx, head)
+	if err != nil {
+		return err
+	}
+	hash := tx.Hash()
+	p.lock.RLock()
+	known := p.all[hash] != nil
+	p.lock.RUnlock()
+	if known {
+		return txpool.ErrAlreadyKnown
+	}
+	return p.verifyProtocolClaims(tx, head, prefix)
+}
+
+func (p *FramePool) validatePolicy(tx *types.Transaction, head *types.Header) error {
+	if head == nil {
+		return ErrHeadChanged
+	}
+	return txpool.ValidateTransaction(tx, head, p.signer, &txpool.ValidationOptions{
+		Config: p.chain.Config(), Accept: 1 << types.FrameTxType,
+		MaxSize: txMaxSize, MinTip: p.gasTip.Load().ToBig(),
+	})
+}
+
+func (p *FramePool) classify(tx *types.Transaction, head *types.Header) (Prefix, error) {
+	if err := p.validatePolicy(tx, head); err != nil {
+		// For a frame transaction the signer only checks the chain ID.
+		if errors.Is(err, types.ErrFrameTxInvalidFormat) || errors.Is(err, txpool.ErrInvalidSender) {
+			return Prefix{}, p.invalidPayload(head, err)
+		}
+		return Prefix{}, err
+	}
+	sender := *tx.FrameSender() // Shared validation checked the type and sender.
+	return ClassifyPrefix(tx.Frames(), sender)
+}
+
+// invalidPayload marks only stateless consensus failures for disconnection.
+// Around a fork peers may legitimately validate under different rules.
+func (p *FramePool) invalidPayload(head *types.Header, err error) error {
+	const margin = 120 // seconds on either side of activation
+	config := p.chain.Config()
+	if config.LatestFork(head.Time-min(head.Time, margin)) != config.LatestFork(head.Time+margin) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", txpool.ErrInvalidFrameTx, err)
+}
+
+// verifyProtocolClaims checks every proof before reading sender state. A
+// valid claim is not sufficient: the sender must authorize it in VERIFY.
+func (p *FramePool) verifyProtocolClaims(tx *types.Transaction, head *types.Header, prefix Prefix) error {
+	if prefix.ProofFrames == 0 {
+		return nil
+	}
+	rules := p.chain.Config().Rules(head.Number, head.Difficulty == nil || head.Difficulty.Sign() == 0, head.Time)
+	sender, sigHash := *tx.FrameSender(), tx.FrameSigHash40()
+	proofs := tx.Frames()[:prefix.ProofFrames]
+	for i := range proofs {
+		frame := &proofs[i]
+		verifier, ok := vm.LookupProtocolVerifier(rules, frame.ResolvedTarget(sender))
+		if !ok {
+			return ErrInvalidPrefix
+		}
+		if frame.GasLimits.Execution < params.WarmAccountAccessAmsterdam+verifier.Gas {
+			return p.invalidPayload(head, fmt.Errorf("%w: proof frame %d cannot cover its verifier", core.ErrFrameTxInvalidExecution, i))
+		}
+		if !verifier.Verify(frame.VerifierInput(sigHash)) {
+			return p.invalidPayload(head, fmt.Errorf("%w: proof frame %d claim does not hold", core.ErrFrameTxInvalidExecution, i))
+		}
+	}
+	return nil
+}
+
+// Add validates and immediately integrates the batch. Prefix simulations run
+// outside the pool lock. Subscribers are notified after it is released.
+func (p *FramePool) Add(txs []*types.Transaction, _ bool) []error {
+	errs := make([]error, len(txs))
+	for i, tx := range txs {
+		errs[i] = p.add(tx)
+		if errs[i] != nil {
+			rejectedMeter.Mark(1)
+			continue
+		}
+		p.txFeed.Send(core.NewTxsEvent{Txs: []*types.Transaction{tx}})
+	}
+	return errs
+}
+
+// add marks rejections after prefix execution so the fetcher can charge for them.
+func (p *FramePool) add(tx *types.Transaction) error {
+	validatedHead := p.head.Load()
+	prefix, err := p.classify(tx, validatedHead)
+	if err != nil {
+		return err
+	}
+	entry := &frameTx{tx: tx, sender: *tx.FrameSender(), prefix: prefix, index: -1}
+	if err := p.precheck(entry); err != nil {
+		return err
+	}
+	if err := p.verifyProtocolClaims(tx, validatedHead, prefix); err != nil {
+		return err
+	}
+	if p.hasPendingAuth != nil && p.hasPendingAuth(entry.sender) {
+		return txpool.ErrInflightTxLimitReached
+	}
+	// Simulations run without the pool lock, serialized with each other and
+	// with Reset, so the head cannot move under one.
+	p.simLock.Lock()
+	defer p.simLock.Unlock()
+	// Read-state checks populate StateDB caches, so take a write lock.
+	p.lock.Lock()
+	head := p.head.Load()
+	err = p.precheckState(entry, head.Time)
+	p.lock.Unlock()
+	if err != nil {
+		return err
+	}
+	// Fork rules and the block gas limit may have changed since the basics
+	// check. Recheck only on a head change, without verifying claims.
+	if head != validatedHead {
+		if err := p.validatePolicy(tx, head); err != nil {
+			return err
+		}
+	}
+	statedb, err := p.chain.StateAt(head.Root, head.Number, head.Time)
+	if err != nil {
+		return err
+	}
+	err = p.simulate(head, statedb, tx, prefix)
+
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	if p.closed {
+		return ErrClosed
+	}
+	if err == nil {
+		err = p.commit(entry)
+	}
+	if err != nil {
+		return fmt.Errorf("%w (%w)", err, txpool.ErrValidationExecuted)
+	}
+	return nil
+}
+
+// errUnreconciled rejects admissions while the pool's read state is stale.
+var errUnreconciled = fmt.Errorf("%w: head state unavailable", ErrHeadChanged)
+
+// precheckState checks the sender against the head protected by simLock.
+// The caller holds the write lock.
+func (p *FramePool) precheckState(entry *frameTx, timestamp uint64) error {
+	if p.closed {
+		return ErrClosed
+	}
+	if p.unreconciled {
+		return errUnreconciled
+	}
+	if p.all[entry.tx.Hash()] != nil {
+		return txpool.ErrAlreadyKnown
+	}
+	if entry.prefix.expired(timestamp) {
+		return fmt.Errorf("%w: expiry deadline passed", core.ErrFrameTxInvalidExecution)
+	}
+	nonce, next := p.state.GetNonce(entry.sender), entry.tx.Nonce()
+	if next < nonce {
+		return fmt.Errorf("%w: address %v, tx: %d state: %d", core.ErrNonceTooLow, entry.sender, next, nonce)
+	}
+	if next > nonce {
+		return fmt.Errorf("%w: address %v, tx: %d state: %d", core.ErrNonceTooHigh, entry.sender, next, nonce)
+	}
+	// Only one transaction can use this balance. A replacement must cover
+	// its own max_fee, not the sum of both transactions' budgets.
+	if entry.maxCost.Gt(p.state.GetBalance(entry.sender)) {
+		return core.ErrInsufficientFunds
+	}
+	if p.reserver.Has(entry.sender) {
+		return txpool.ErrAlreadyReserved
+	}
+	return nil
+}
+
+// precheck cheaply rejects duplicates and uncompetitive transactions before
+// claims are verified or the prefix runs.
+func (p *FramePool) precheck(entry *frameTx) error {
+	p.lock.RLock()
+	defer p.lock.RUnlock()
+	if p.closed {
+		return ErrClosed
+	}
+	if p.all[entry.tx.Hash()] != nil {
+		return txpool.ErrAlreadyKnown
+	}
+	// Check the sender against the total budget. The miner uses its
+	// per-gas equivalent to filter against the base fee.
+	entry.maxCost.Set(entry.tx.FrameMaxFee())
+	entry.feeCap.Set(uint256.MustFromBig(entry.tx.GasFeeCap()))
+	entry.tipCap.Set(uint256.MustFromBig(entry.tx.GasTipCap()))
+	old, err := p.checkReplacement(entry)
+	if err != nil {
+		return err
+	}
+	entry.effectiveTip = entry.tx.EffectiveGasTipValue(p.baseFee)
+	_, err = p.capacityVictims(entry, old, false)
+	return err
+}
+
+// checkReplacement is shared by the read-only precheck and the atomic commit.
+// The caller holds at least a read lock.
+func (p *FramePool) checkReplacement(entry *frameTx) (*frameTx, error) {
+	old := p.txs[entry.sender]
+	if old != nil {
+		if old.tx.Nonce() != entry.tx.Nonce() {
+			return nil, ErrSenderPending
+		}
+		if !p.bumped(&old.maxCost, &entry.maxCost) || !p.bumped(&old.tipCap, &entry.tipCap) {
+			return nil, txpool.ErrReplaceUnderpriced
+		}
+	}
+	return old, nil
+}
+
+// commit computes all policy decisions before taking a new sender hold, then
+// performs only infallible mutations. A replacement retains its existing hold.
+func (p *FramePool) commit(entry *frameTx) error {
+	if entry.tipCap.Lt(p.gasTip.Load()) {
+		return txpool.ErrTxGasPriceTooLow
+	}
+	if p.hasPendingAuth != nil && p.hasPendingAuth(entry.sender) {
+		return txpool.ErrInflightTxLimitReached
+	}
+	old, err := p.checkReplacement(entry)
+	if err != nil {
+		return err
+	}
+	entry.effectiveTip = entry.tx.EffectiveGasTipValue(p.baseFee)
+	victims, err := p.capacityVictims(entry, old, true)
+	if err != nil {
+		return err
+	}
+	if old == nil {
+		if err := p.reserver.Hold(entry.sender); err != nil {
+			return err
+		}
+	}
+	// No fallible operations remain after the hold.
+	for _, victim := range victims {
+		p.remove(victim, true)
+		evictedMeter.Mark(1)
+	}
+	if old != nil {
+		p.remove(old, false)
+		replacedMeter.Mark(1)
+	}
+	p.insert(entry)
+	p.updateMetrics()
+	acceptedMeter.Mark(1)
+	return nil
+}
+
+func (p *FramePool) bumped(old, next *uint256.Int) bool {
+	if next.Cmp(old) <= 0 {
+		return false
+	}
+	// Cross-multiply to avoid rounding a fractional percentage bump down and
+	// to avoid wrapping even for a uint64 configuration or 256-bit fees.
+	factor := new(big.Int).Add(new(big.Int).SetUint64(p.config.PriceBump), big.NewInt(100))
+	threshold := new(big.Int).Mul(old.ToBig(), factor)
+	return new(big.Int).Mul(next.ToBig(), big.NewInt(100)).Cmp(threshold) >= 0
+}
+
+// capacityVictims checks that entry outranks every required eviction candidate.
+// collect is false for the early check, avoiding allocation of a victim list.
+func (p *FramePool) capacityVictims(entry, old *frameTx, collect bool) ([]*frameTx, error) {
+	used := p.slots
+	if old != nil {
+		used -= numSlots(old.tx)
+	}
+	needed := numSlots(entry.tx)
+	if needed <= p.config.GlobalSlots-used {
+		return nil, nil
+	}
+	needed -= p.config.GlobalSlots - used
+	if len(p.evict) == 0 {
+		return nil, txpool.ErrUnderpriced
+	}
+	// Walk the heap without popping live entries. We need at most four
+	// victims plus the replaced entry, so scan the small frontier directly.
+	front := make([]int, 1, txMaxSize/txSlotSize+2)
+	var victims []*frameTx
+	for needed > 0 {
+		if len(front) == 0 {
+			return nil, txpool.ErrUnderpriced
+		}
+		best := 0
+		for i := 1; i < len(front); i++ {
+			if p.evict.Less(front[i], front[best]) {
+				best = i
+			}
+		}
+		root := front[best]
+		front[best] = front[len(front)-1]
+		front = front[:len(front)-1]
+		for _, child := range [...]int{2*root + 1, 2*root + 2} {
+			if child < len(p.evict) {
+				front = append(front, child)
+			}
+		}
+		victim := p.evict[root]
+		if victim == old {
+			continue
+		}
+		if comparePriority(entry, victim) <= 0 {
+			return nil, txpool.ErrUnderpriced
+		}
+		if collect {
+			victims = append(victims, victim)
+		}
+		needed -= min(needed, numSlots(victim.tx))
+	}
+	return victims, nil
+}

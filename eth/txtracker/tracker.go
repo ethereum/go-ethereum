@@ -185,7 +185,7 @@ func (t *Tracker) handleChainHead(ev core.ChainHeadEvent) {
 	blockHash := block.Hash()
 	inclusions := make(map[string]int)
 	for _, tx := range block.Transactions() {
-		ti, ok := t.txs.Peek(tx.Hash())
+		ti, ok := t.txs.Peek(tx.PayloadHash())
 		if !ok || ti.AddedAt >= blockTime {
 			continue
 		}
