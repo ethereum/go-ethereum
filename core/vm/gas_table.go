@@ -89,6 +89,7 @@ func memoryCopierGas(stackpos int) gasFunc {
 
 var (
 	gasCallDataCopy   = memoryCopierGas(2)
+	gasHasClaimRead   = memoryCopierGas(2)
 	gasCodeCopy       = memoryCopierGas(2)
 	gasMcopy          = memoryCopierGas(2)
 	gasExtCodeCopy    = memoryCopierGas(3)
@@ -272,6 +273,15 @@ func gasKeccak256(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memor
 		return GasCosts{}, ErrGasUintOverflow
 	}
 	return GasCosts{ExecutionGas: gas}, nil
+}
+
+// gasHasClaim charges HASCLAIM a word cost and memory expansion, both only for
+// a length a claim can have.
+func gasHasClaim(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
+	if !hasClaimLength(stack.back(2)) {
+		return GasCosts{}, nil
+	}
+	return gasHasClaimRead(evm, contract, stack, mem, memorySize)
 }
 
 // pureMemoryGascost is used by several operations, which aside from their
@@ -678,41 +688,62 @@ func gasSelfdestruct8037And8038(evm *EVM, contract *Contract, stack *Stack, mem 
 // gasSStore8037And8038 implements the SSTORE gas charging under EIP-8037 and
 // EIP-8038. State-gas refills are returned for the interpreter to apply.
 func gasSStore8037And8038(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
+	return evm.storageWriteCost(contract.Address(), stack.peek().Bytes32(), stack.back(1).Bytes32(), contract.Gas.ExecutionGas)
+}
+
+// StoreFrameSlot performs an SSTORE on behalf of the EIP-8141 default code,
+// including normal warm/cold access, refunds, and frame state-gas ownership.
+func (evm *EVM) StoreFrameSlot(addr common.Address, slot, value common.Hash, budget *GasBudget) error {
+	cost, err := evm.storageWriteCost(addr, slot, value, budget.ExecutionGas)
+	if err != nil {
+		return ErrOutOfGas
+	}
+	if !budget.charge(cost) {
+		return ErrOutOfGas
+	}
+	if cost.StateGasRefill != 0 {
+		budget.RefundState(cost.StateGasRefill)
+	}
+	evm.StateDB.SetState(addr, slot, value)
+	return nil
+}
+
+func (evm *EVM) storageWriteCost(addr common.Address, slot, value common.Hash, executionGas uint64) (GasCosts, error) {
 	if evm.readOnly {
 		return GasCosts{}, ErrWriteProtection
 	}
 	// If we fail the minimum gas availability invariant, fail (0).
-	if contract.Gas.ExecutionGas <= params.SstoreSentryGasEIP2200 {
+	if executionGas <= params.SstoreSentryGasEIP2200 {
 		return GasCosts{}, errors.New("not enough gas for reentrancy sentry")
 	}
-	var (
-		y, x     = stack.back(1), stack.peek()
-		slot     = common.Hash(x.Bytes32())
-		stateSet = params.StorageCreationSize * evm.Context.CostPerStateByte
-	)
+	stateSet := params.StorageCreationSize * evm.Context.CostPerStateByte
 	// Check slot presence in the access list
 	access := params.WarmStorageAccessAmsterdam
-	_, slotPresent := evm.StateDB.SlotInAccessList(contract.Address(), slot)
+	_, slotPresent := evm.StateDB.SlotInAccessList(addr, slot)
 	if !slotPresent {
 		access = params.ColdStorageAccessAmsterdam
 	}
 	// Check access cost affordability before reading slot
-	if contract.Gas.ExecutionGas < access {
+	if executionGas < access {
 		return GasCosts{}, errors.New("not enough gas for slot access")
 	}
 	if !slotPresent {
-		evm.StateDB.AddSlotToAccessList(contract.Address(), slot)
+		evm.StateDB.AddSlotToAccessList(addr, slot)
 	}
 	// Read the slot value for gas cost measurement
-	var (
-		value             = common.Hash(y.Bytes32())
-		current, original = evm.StateDB.GetStateAndCommittedState(contract.Address(), slot)
-	)
+	current, original := evm.StateDB.GetStateAndCommittedState(addr, slot)
 	if current == value { // noop (1)
 		return GasCosts{ExecutionGas: access}, nil
 	}
 	if original == current { // first change of the slot (2.1)
 		if original == (common.Hash{}) { // create slot (2.1.1)
+			// Within a frame transaction, record the executing frame as the
+			// outstanding charge's owner: a later refill of this slot is
+			// attributed back to it. A failed charge rolls the record back
+			// with the halting call frame's context snapshot.
+			if fc := evm.TxContext.FrameContext; fc != nil {
+				fc.SetChargeOwner(FrameChargeKey{Address: addr, Slot: slot})
+			}
 			return GasCosts{
 				ExecutionGas: access + params.StorageWriteAmsterdam,
 				StateGas:     stateSet,
@@ -734,6 +765,12 @@ func gasSStore8037And8038(evm *EVM, contract *Contract, stack *Stack, mem *Memor
 	if original == value { // reset to original value (2.2.2)
 		if original == (common.Hash{}) { // reset to original inexistent slot (2.2.2.1)
 			stateRefill = stateSet
+			// Within a frame transaction the refill belongs to the frame that
+			// paid the creation charge: only the executing frame's own share
+			// refills its budget.
+			if fc := evm.TxContext.FrameContext; fc != nil {
+				stateRefill = fc.CreditStateRefund(FrameChargeKey{Address: addr, Slot: slot}, stateSet)
+			}
 		}
 		evm.StateDB.AddRefund(params.StorageWriteAmsterdam)
 	}

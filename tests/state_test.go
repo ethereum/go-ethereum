@@ -19,6 +19,7 @@ package tests
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"math/rand"
@@ -77,6 +78,33 @@ func TestState(t *testing.T) {
 		st.walk(t, dir, func(t *testing.T, name string, test *StateTest) {
 			execStateTest(t, st, test)
 		})
+	}
+}
+
+// Tests that the fee fields of a state test transaction read unprefixed
+// integers as decimal, prefixed ones as hexadecimal and the empty string as
+// zero, and that a fee beyond 256 bits loads but fails an ordinary transaction.
+func TestStateTransactionFees(t *testing.T) {
+	wide := `"0X1` + strings.Repeat("0", 64) + `"`
+	for i, fees := range []string{
+		`"maxFeePerGas":"10","maxPriorityFeePerGas":"0x10","maxFeePerBlobGas":""`,
+		`"maxFeePerGas":` + wide,
+		`"maxPriorityFeePerGas":` + wide,
+		`"maxFeePerBlobGas":` + wide,
+	} {
+		var tx stTransaction
+		input := `{"data":[""],"gasLimit":["21000"],"value":["0"],"sender":"0x00000000000000000000000000000000000000aa",` + fees + `}`
+		if err := json.Unmarshal([]byte(input), &tx); err != nil {
+			t.Fatalf("%s: %v", fees, err)
+		}
+		msg, err := tx.toMessage(stPostState{}, big.NewInt(7), nil)
+		if i > 0 {
+			if err == nil {
+				t.Errorf("%s: no error", fees)
+			}
+		} else if err != nil || msg.GasFeeCap.Uint64() != 10 || msg.GasTipCap.Uint64() != 16 || !msg.BlobGasFeeCap.IsZero() {
+			t.Errorf("%s: wrong message %+v, error %v", fees, msg, err)
+		}
 	}
 }
 
@@ -276,7 +304,7 @@ func runBenchmark(b *testing.B, t *StateTest) {
 				}
 			}
 			post := t.json.Post[subtest.Fork][subtest.Index]
-			msg, err := t.json.Tx.toMessage(post, baseFee)
+			msg, err := t.json.Tx.toMessage(post, baseFee, types.LatestSigner(config))
 			if err != nil {
 				b.Error(err)
 				return

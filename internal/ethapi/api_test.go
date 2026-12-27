@@ -83,7 +83,7 @@ func testTransactionMarshal(t *testing.T, tests []txData, config *params.ChainCo
 		}
 
 		// rpcTransaction
-		rpcTx := newRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil, config)
+		rpcTx := newRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil, nil, config)
 		if data, err := json.Marshal(rpcTx); err != nil {
 			t.Fatalf("test %d: marshalling failed; %v", i, err)
 		} else if err = tx2.UnmarshalJSON(data); err != nil {
@@ -476,7 +476,9 @@ func newTestBackend(t *testing.T, n int, gspec *core.Genesis, engine consensus.E
 	// system calls invalidate every generated block unless the contracts they
 	// target are deployed. Anything the caller allocated explicitly wins.
 	for addr, account := range core.SystemContractAllocs() {
-		if _, ok := gspec.Alloc[addr]; !ok {
+		// The EIP-8141 expiry verifier is not a system call target. Leaving it
+		// out keeps the block hashes recorded in testdata independent of it.
+		if _, ok := gspec.Alloc[addr]; !ok && addr != params.FrameTxExpiryVerifier {
 			gspec.Alloc[addr] = account
 		}
 	}
@@ -3570,6 +3572,18 @@ func uint256ToBytes(v *uint256.Int) *hexutil.Bytes {
 	return &r
 }
 
+// debug_getBadBlocks can marshal a header with excessBlobGas before Cancun.
+func TestBlockMarshalPreCancunExcessBlobGas(t *testing.T) {
+	tx := types.NewTx(&types.LegacyTx{GasPrice: big.NewInt(7), Gas: params.TxGas})
+	header := &types.Header{Number: big.NewInt(1), Difficulty: big.NewInt(1), ExcessBlobGas: new(uint64)}
+	block := types.NewBlockWithHeader(header).WithBody(types.Body{Transactions: []*types.Transaction{tx}})
+	fields := RPCMarshalBlock(block, true, true, params.MainnetChainConfig)
+	got := fields["transactions"].([]interface{})[0].(*RPCTransaction)
+	if got.Hash != tx.Hash() || got.BlockHash == nil || *got.BlockHash != block.Hash() || got.GasPrice.ToInt().Cmp(tx.GasPrice()) != 0 {
+		t.Fatalf("bad block lost transaction details: %+v", got)
+	}
+}
+
 func TestRPCMarshalBlock(t *testing.T) {
 	t.Parallel()
 	var (
@@ -4308,6 +4322,38 @@ func TestRPCGetPendingReceiptsDoesNotMutate(t *testing.T) {
 	after, err := json.Marshal(backend.pendingReceipts)
 	require.NoError(t, err)
 	require.Equal(t, before, after, "RPC derivation mutated the miner's receipts")
+}
+
+// The frames of a pending transaction share its logs, so their derived fields
+// must be set too, without annotating the miner's.
+func TestRPCGetPendingFrameReceipts(t *testing.T) {
+	t.Parallel()
+	backend, _ := setupReceiptBackend(t, 1)
+	var (
+		sender = common.Address{0xaa}
+		frame  = types.Frame{Mode: types.ModeSender, Value: new(uint256.Int)}
+		tx     = types.NewTx(&types.FrameTx{ChainID: uint256.NewInt(1), Sender: sender, Frames: []types.Frame{frame, frame, frame}})
+		logs   = []*types.Log{{Address: common.Address{1}}, {Address: common.Address{2}}, {Address: common.Address{3}}}
+	)
+	backend.pending = types.NewBlockWithHeader(&types.Header{Number: big.NewInt(2), Difficulty: new(big.Int), BaseFee: big.NewInt(1)}).WithBody(types.Body{Transactions: types.Transactions{tx}})
+	backend.pendingReceipts = types.Receipts{{
+		Type: types.FrameTxType, Payer: &sender, Logs: logs,
+		FrameReceipts: []types.FrameReceipt{{Logs: logs[:2]}, {}, {Logs: logs[2:]}},
+	}}
+	result, err := NewBlockChainAPI(backend).GetBlockReceipts(t.Context(), rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber))
+	require.NoError(t, err)
+
+	var have []*types.Log
+	for _, fr := range result[0]["frameReceipts"].([]rpcFrameReceipt) {
+		have = append(have, fr.Logs...)
+	}
+	require.Len(t, have, len(logs))
+	require.Equal(t, result[0]["logs"], have)
+	for i, log := range have {
+		require.Equal(t, tx.Hash(), log.TxHash)
+		require.Equal(t, uint(i), log.Index)
+		require.Equal(t, &types.Log{Address: log.Address}, logs[i], "RPC derivation mutated the miner's log")
+	}
 }
 
 func testRPCResponseWithFile(t *testing.T, testid int, result interface{}, rpc string, file string) {
@@ -5457,6 +5503,101 @@ func TestGetHeaderByNumberUnresolvedTag(t *testing.T) {
 		api = NewBlockChainAPI(headerErrorBackend{backend, failure})
 		if _, err := api.GetHeaderByNumber(context.Background(), number); !errors.Is(err, failure) {
 			t.Errorf("%v failure: have %v, want %v", number, err, failure)
+		}
+	}
+}
+
+// TestFrameTransactionRPC checks that frame transactions and their receipts
+// expose the EIP-8141 fields over RPC, and that the transaction round-trips.
+func TestFrameTransactionRPC(t *testing.T) {
+	t.Parallel()
+
+	var (
+		config    = *params.MergedTestChainConfig
+		sender    = common.Address{0xaa}
+		target    = common.Address{0xbb}
+		baseFee   = big.NewInt(7)
+		blockHash = common.Hash{0x1}
+	)
+	config.BogotaTime = new(uint64)
+	tx := types.NewTx(&types.FrameTx{
+		ChainID: uint256.MustFromBig(config.ChainID),
+		Nonce:   3,
+		Sender:  sender,
+		Frames: []types.Frame{
+			{Mode: types.ModeProof, Target: &params.Secp256k1VerifierAddress, GasLimits: types.Limits{Execution: 3100}, Value: uint256.NewInt(0), Data: append(types.Secp256k1Claim(sender, common.Hash{}), make([]byte, 65)...)},
+			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 5000}, Value: uint256.NewInt(0)},
+			{Mode: types.ModeSender, Target: &target, GasLimits: types.Limits{Execution: 30000, State: 100}, Value: uint256.NewInt(0), Data: []byte{0x1}},
+		},
+		Fees: types.Fees{
+			MaxFee:               uint256.NewInt(1e12),
+			MaxPriorityFeePerGas: uint256.NewInt(2),
+		},
+	})
+
+	data, err := json.Marshal(newRPCTransaction(tx, blockHash, 1, 0, 0, baseFee, nil, &config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded types.Transaction
+	if err := decoded.UnmarshalJSON(data); err != nil {
+		t.Fatalf("unmarshal rpc transaction: %v", err)
+	}
+	if decoded.Hash() != tx.Hash() {
+		t.Fatalf("hash changed: want %x, have %x", tx.Hash(), decoded.Hash())
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	wantFields := map[string]string{
+		"from":     `"0xaa00000000000000000000000000000000000000"`,
+		"gasPrice": `"0x9"`,
+		"maxFee":   `"0xe8d4a51000"`,
+		"frames": `[{"mode":"0x3","flags":"0x0","target":"0x00000000000000000000000000000000000081a1","executionGas":"0xc1c","stateGas":"0x0","value":"0x0","data":"0x2020000000000000000000000000aa00000000000000000000000000000000000000` + strings.Repeat("00", 32+65) + `"},` +
+			`{"mode":"0x1","flags":"0x3","executionGas":"0x1388","stateGas":"0x0","value":"0x0","data":"0x"},` +
+			`{"mode":"0x2","flags":"0x0","target":"0xbb00000000000000000000000000000000000000","executionGas":"0x7530","stateGas":"0x64","value":"0x0","data":"0x01"}]`,
+	}
+	for name, want := range wantFields {
+		require.JSONEqf(t, want, string(fields[name]), "field %s", name)
+	}
+	if _, ok := fields["sender"]; ok {
+		t.Error("unexpected field sender, the sender is reported as from")
+	}
+
+	receipt := &types.Receipt{
+		Type:   types.FrameTxType,
+		Status: types.ReceiptStatusFailed,
+		Payer:  &sender,
+		FrameReceipts: []types.FrameReceipt{
+			{Status: types.ReceiptStatusSuccessful, GasUsed: 100, StateGasUsed: 50, Logs: []*types.Log{{Address: target, Topics: []common.Hash{}}}},
+			{Status: types.ReceiptStatusFailed, GasUsed: 30000},
+		},
+	}
+	receipt.Logs = receipt.FrameReceipts[0].Logs
+	data, err = json.Marshal(MarshalReceipt(receipt, blockHash, 1, types.LatestSigner(&config), tx, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"status":"0x0","payer":"0xaa00000000000000000000000000000000000000","frameReceipts":[` +
+		`{"status":"0x1","gasUsed":"0x96","executionGasUsed":"0x64","stateGasUsed":"0x32","logs":[{"address":"0xbb00000000000000000000000000000000000000","topics":[],"data":"0x","blockNumber":"0x0","blockTimestamp":"0x0","transactionHash":"0x0000000000000000000000000000000000000000000000000000000000000000","transactionIndex":"0x0","blockHash":"0x0000000000000000000000000000000000000000000000000000000000000000","logIndex":"0x0","removed":false}]},` +
+		`{"status":"0x0","gasUsed":"0x7530","executionGasUsed":"0x7530","stateGasUsed":"0x0","logs":[]}]}`
+	var have map[string]json.RawMessage
+	if err := json.Unmarshal(data, &have); err != nil {
+		t.Fatal(err)
+	}
+	subset, _ := json.Marshal(map[string]json.RawMessage{"status": have["status"], "payer": have["payer"], "frameReceipts": have["frameReceipts"]})
+	require.JSONEq(t, want, string(subset))
+
+	// The receipt decodes back into the frame receipts it was built from.
+	var decodedReceipt types.Receipt
+	if err := json.Unmarshal(data, &decodedReceipt); err != nil {
+		t.Fatalf("unmarshal rpc receipt: %v", err)
+	}
+	for i, want := range receipt.FrameReceipts {
+		have := decodedReceipt.FrameReceipts[i]
+		if have.Status != want.Status || have.GasUsed != want.GasUsed || have.StateGasUsed != want.StateGasUsed || len(have.Logs) != len(want.Logs) {
+			t.Errorf("frame receipt %d changed: want %+v, have %+v", i, want, have)
 		}
 	}
 }

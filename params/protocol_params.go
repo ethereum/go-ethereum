@@ -31,6 +31,30 @@ const (
 	MaxTxGas      uint64 = 1 << 24   // Maximum transaction gas limit after eip-7825 (16,777,216).
 	MaxTxTotalGas uint64 = 1<<32 - 1 // Maximum total transaction gas limit after eip-8037 (4,294,967,295).
 
+	FrameTxIntrinsicGas    uint64 = 12000 // Base intrinsic cost of an EIP-8141 frame transaction (EIP-2780 TX_BASE_COST).
+	FrameTxPerFrameGas     uint64 = 475   // Fixed cost per frame in an EIP-8141 frame transaction.
+	FrameTxFloorGasPerByte uint64 = 64    // Calldata floor cost per encoded frame byte of an EIP-8141 frame transaction (FLOOR_GAS_PER_BYTE).
+	FrameTxMaxFrames              = 64    // Maximum number of frames in an EIP-8141 frame transaction.
+	FrameTxExpiryDataLen          = 8     // Required calldata length of an expiry verifier frame (EIP-8141).
+	FrameTxClaimFieldMin          = 32    // Minimum length of the key and of the msg in a PROOF frame's claim (EIP-8141).
+	FrameTxClaimFieldMax          = 64    // Maximum length of the key and of the msg in a PROOF frame's claim (EIP-8141).
+
+	ProofFloorGasPerByte uint64 = 48 // Floor cost per proof byte for a protocol verifier.
+
+	FrameTxSetDelegateSelector   byte = 0x00
+	FrameTxSetDelegateDataLength      = 1 + common.AddressLength
+	FrameTxSetKeySelector        byte = 0x01
+
+	// Gas the protocol verifiers of EIP-8141 charge a PROOF frame on every
+	// input, after the frame's entry access charge.
+	Secp256k1VerifierGas   uint64 = 3000
+	LeanSphincsVerifierGas uint64 = 23500
+
+	// Sizes of the leanSPHINCS public key, PK.seed || PK.root, claimed by a
+	// LEANSPHINCS_VERIFIER proof frame, and of the signature proving it (EIP-8141).
+	LeanSphincsPublicKeyLength = 40
+	LeanSphincsSignatureLength = 6772
+
 	MaximumExtraDataSize  uint64 = 32    // Maximum size extra data may be after Genesis.
 	CallValueTransferGas  uint64 = 9000  // Paid for CALL when the value transfer is non-zero.
 	CallNewAccountGas     uint64 = 25000 // Paid for CALL when the destination address didn't exist prior.
@@ -249,6 +273,29 @@ var (
 var (
 	// SystemAddress is where the system-transaction is sent from as per EIP-4788
 	SystemAddress = common.HexToAddress("0xfffffffffffffffffffffffffffffffffffffffe")
+
+	// FrameTxEntryPoint is the caller of DEFAULT and VERIFY mode frames (EIP-8141).
+	FrameTxEntryPoint = common.HexToAddress("0x00000000000000000000000000000000000000aa")
+
+	// Claim-only addresses of the EIP-8141 protocol verifiers, provisional
+	// devnet assignments per EIP-8141@2a8d5a46. Only a PROOF frame targeting
+	// one directly can invoke the verifier; every message call to it halts.
+	Secp256k1VerifierAddress   = common.HexToAddress("0x81a1")
+	LeanSphincsVerifierAddress = common.HexToAddress("0x81a3")
+
+	// An ECDSA-disabled delegation to DefaultAccountAddress runs the native
+	// frame default code with the account's key stored at DefaultAccountKeySlot.
+	DefaultAccountAddress = common.HexToAddress("0x8141")
+	DefaultAccountKeySlot = common.HexToHash("0x4cf110af0614b7abfdf5bfd60516d2af6541bc1d8bea938b4179b8d8c495c500")
+
+	// FrameTxExpiryVerifier is the expiry verifier contract address
+	// (EIP-8141). The verifier is an ordinary contract deployed by a keyless
+	// transaction; the protocol does not install it.
+	FrameTxExpiryVerifier = common.HexToAddress("0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf")
+
+	// FrameTxExpiryVerifierCode is the canonical expiry verifier runtime code
+	// (EIP-8141).
+	FrameTxExpiryVerifierCode = common.FromHex("0x60083614600a575f5ffd5b5f3560c01c4211601657005b5f5ffd")
 
 	// EIP-4788 - Beacon block root in the EVM
 	BeaconRootsAddress = common.HexToAddress("0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02")

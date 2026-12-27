@@ -27,6 +27,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/uint256"
 )
@@ -52,6 +53,7 @@ const (
 	DynamicFeeTxType = 0x02
 	BlobTxType       = 0x03
 	SetCodeTxType    = 0x04
+	FrameTxType      = 0x06
 )
 
 // Transaction is an Ethereum transaction.
@@ -60,9 +62,10 @@ type Transaction struct {
 	time  time.Time // Time first seen locally (spam avoidance)
 
 	// caches
-	hash atomic.Pointer[common.Hash]
-	size atomic.Uint64
-	from atomic.Pointer[sigCache]
+	hash         atomic.Pointer[common.Hash] // Hash of the full payload, including frame proofs.
+	frameSigHash atomic.Pointer[[40]byte]
+	size         atomic.Uint64
+	from         atomic.Pointer[sigCache]
 }
 
 // NewTx creates a new transaction.
@@ -219,6 +222,8 @@ func (tx *Transaction) decodeTyped(b []byte) (TxData, error) {
 		inner = new(BlobTx)
 	case SetCodeTxType:
 		inner = new(SetCodeTx)
+	case FrameTxType:
+		inner = new(FrameTx)
 	default:
 		return nil, ErrTxTypeNotSupported
 	}
@@ -232,6 +237,11 @@ func (tx *Transaction) decodeTyped(b []byte) (TxData, error) {
 }
 
 func validateDecoded(inner TxData) error {
+	if inner.txType() == FrameTxType {
+		// Frame transactions carry no ECDSA signature values, and their
+		// chain ID is a uint256 by construction.
+		return nil
+	}
 	v, r, s := inner.rawSignatureValues()
 	if v.BitLen() > 256 || r.BitLen() > 256 || s.BitLen() > 256 {
 		return errOversizedSigValue
@@ -246,6 +256,9 @@ func validateDecoded(inner TxData) error {
 func (tx *Transaction) setDecoded(inner TxData, size uint64) {
 	tx.inner = inner
 	tx.time = time.Now()
+	tx.hash.Store(nil)
+	tx.frameSigHash.Store(nil)
+	tx.from.Store(nil)
 	if size > 0 {
 		tx.size.Store(size)
 	}
@@ -354,6 +367,12 @@ func (tx *Transaction) To() *common.Address {
 
 // Cost returns (gas * gasPrice) + (blobGas * blobGasPrice) + value.
 func (tx *Transaction) Cost() *big.Int {
+	// A frame transaction's fee is capped by its max_fee budget, which
+	// covers all of its gas, blob gas included. It transfers no top-level
+	// value.
+	if frametx, ok := tx.inner.(*FrameTx); ok {
+		return frametx.Fees.MaxFee.ToBig()
+	}
 	// Avoid allocating copies via tx.GasPrice()/tx.Value(); use inner values directly.
 	total := new(big.Int).SetUint64(tx.inner.gas())
 	total.Mul(total, tx.inner.gasPrice())
@@ -491,6 +510,9 @@ func (tx *Transaction) BlobGas() uint64 {
 	if blobtx, ok := tx.inner.(*BlobTx); ok {
 		return blobtx.blobGas()
 	}
+	if frametx, ok := tx.inner.(*FrameTx); ok {
+		return uint64(len(frametx.BlobVersionedHashes)) * params.BlobTxBlobGasPerBlob
+	}
 	return 0
 }
 
@@ -506,6 +528,9 @@ func (tx *Transaction) BlobGasFeeCap() *big.Int {
 func (tx *Transaction) BlobHashes() []common.Hash {
 	if blobtx, ok := tx.inner.(*BlobTx); ok {
 		return blobtx.BlobHashes
+	}
+	if frametx, ok := tx.inner.(*FrameTx); ok {
+		return frametx.BlobVersionedHashes
 	}
 	return nil
 }
@@ -581,6 +606,51 @@ func (tx *Transaction) SetCodeAuthorizations() []SetCodeAuthorization {
 	return setcodetx.AuthList
 }
 
+// Frames returns the frames of a frame transaction, nil otherwise.
+func (tx *Transaction) Frames() []Frame {
+	frametx, ok := tx.inner.(*FrameTx)
+	if !ok {
+		return nil
+	}
+	return frametx.Frames
+}
+
+// FrameSender returns the explicit sender of a frame transaction, nil
+// otherwise.
+func (tx *Transaction) FrameSender() *common.Address {
+	frametx, ok := tx.inner.(*FrameTx)
+	if !ok {
+		return nil
+	}
+	sender := frametx.Sender
+	return &sender
+}
+
+// FrameMaxFee returns the max_fee budget of a frame transaction, nil
+// otherwise.
+func (tx *Transaction) FrameMaxFee() *uint256.Int {
+	frametx, ok := tx.inner.(*FrameTx)
+	if !ok {
+		return nil
+	}
+	return new(uint256.Int).Set(frametx.Fees.MaxFee)
+}
+
+// FrameSigHash40 returns the 40-byte signature hash of a frame transaction,
+// whose first 32 bytes are its signature hash, or zero for other types.
+func (tx *Transaction) FrameSigHash40() [40]byte {
+	frametx, ok := tx.inner.(*FrameTx)
+	if !ok {
+		return [40]byte{}
+	}
+	if hash := tx.frameSigHash.Load(); hash != nil {
+		return *hash
+	}
+	h := frametx.sigHash40(nil)
+	tx.frameSigHash.Store(&h)
+	return h
+}
+
 // SetCodeAuthorities returns a list of unique authorities from the
 // authorization list.
 func (tx *Transaction) SetCodeAuthorities() []common.Address {
@@ -619,6 +689,16 @@ func (tx *Transaction) Time() time.Time {
 
 // Hash returns the transaction hash.
 func (tx *Transaction) Hash() common.Hash {
+	if tx.Type() == FrameTxType {
+		h := tx.FrameSigHash40()
+		return common.Hash(h[:common.HashLength])
+	}
+	return tx.PayloadHash()
+}
+
+// PayloadHash identifies the exact transaction payload for gossip. Unlike Hash
+// it commits to frame proofs; neither hash includes a pooled blob wrapper.
+func (tx *Transaction) PayloadHash() common.Hash {
 	if hash := tx.hash.Load(); hash != nil {
 		return *hash
 	}

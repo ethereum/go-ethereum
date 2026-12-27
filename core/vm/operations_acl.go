@@ -408,8 +408,10 @@ func makeCallVariantGasCallEIP7702(intrinsicFunc intrinsicGasFunc, coldCost uint
 			return GasCosts{}, ErrOutOfGas
 		}
 
-		// Check if code is a delegation and if so, charge for resolution.
-		if target, ok := types.ParseDelegationForFork(evm.StateDB.GetCode(addr), evm.chainRules.IsBogota); ok {
+		// Check if code is a delegation and if so, charge for resolution. A
+		// delegation at a protocol verifier's address is not followed, since
+		// every call to it halts (EIP-8141).
+		if target, ok := types.ParseDelegationForFork(evm.StateDB.GetCode(addr), evm.chainRules.IsBogota); ok && !evm.IsProtocolVerifier(addr) {
 			if evm.StateDB.AddressInAccessList(target) {
 				eip7702Cost = params.WarmStorageReadCostEIP2929
 			} else {
@@ -501,8 +503,9 @@ func makeCallVariantGasCallEIP8037(executionFunc executionGasFunc, stateGasFunc 
 			return GasCosts{}, ErrOutOfGas
 		}
 
-		// Charge for resolving a delegation.
-		if target, ok := types.ParseDelegationForFork(evm.StateDB.GetCode(addr), evm.chainRules.IsBogota); ok {
+		// Charge for resolving a delegation. A delegation at a protocol verifier's
+		// address is not followed, since every call to it halts (EIP-8141).
+		if target, ok := types.ParseDelegationForFork(evm.StateDB.GetCode(addr), evm.chainRules.IsBogota); ok && !evm.IsProtocolVerifier(addr) {
 			if evm.StateDB.AddressInAccessList(target) {
 				eip7702Cost = params.WarmAccountAccessAmsterdam
 			} else {
