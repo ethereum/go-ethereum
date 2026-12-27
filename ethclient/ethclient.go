@@ -968,6 +968,11 @@ type SimulateBlockResult struct {
 	FeeRecipient  common.Address       `json:"miner"`
 	BaseFeePerGas *big.Int             `json:"baseFeePerGas,omitempty"`
 	Calls         []SimulateCallResult `json:"calls"`
+
+	// Transactions contains transaction hashes, or full RPC objects when
+	// ReturnFullTransactions is set. Simulated transactions are unsigned,
+	// so the sender is available only in the RPC object.
+	Transactions []json.RawMessage `json:"transactions"`
 }
 
 type simulateBlockResultMarshaling struct {
