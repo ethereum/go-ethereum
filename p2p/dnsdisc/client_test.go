@@ -263,6 +263,53 @@ func TestIteratorRootRecheckOnFail(t *testing.T) {
 	checkIterator(t, it, nodes)
 }
 
+// This test checks that a root whose sequence number is lower than the last accepted
+// one is rejected, i.e. an earlier root can't be served again to move the tree back to
+// a previous set of nodes.
+func TestClientRootSeqRollback(t *testing.T) {
+	var (
+		clock    = new(mclock.Simulated)
+		nodes    = testNodes(testKeys(2))
+		resolver = newMapResolver()
+		c        = NewClient(Config{
+			Resolver:  resolver,
+			Logger:    testlog.Logger(t, log.LvlTrace),
+			RateLimit: 500,
+		})
+	)
+	c.clock = clock
+	current, url := makeTestTreeWithSeq("n", 2, nodes[:1])
+	earlier, _ := makeTestTreeWithSeq("n", 1, nodes[1:])
+
+	loc, err := parseLink(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct := newClientTree(c, new(linkCache), loc)
+
+	// Sync the current root.
+	resolver.add(current.ToTXT("n"))
+	if err := ct.updateRoot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if ct.root.seq != 2 {
+		t.Fatalf("root seq is %d, want 2", ct.root.seq)
+	}
+
+	// Serve the earlier root again. It is signed correctly, but must not be accepted.
+	clear(resolver)
+	resolver.add(earlier.ToTXT("n"))
+	if err := ct.updateRoot(context.Background()); !errors.Is(err, errStaleRoot) {
+		t.Fatalf("updateRoot error is %v, want %v", err, errStaleRoot)
+	}
+	if ct.root.seq != 2 {
+		t.Errorf("root seq is %d, want 2", ct.root.seq)
+	}
+	if ct.enrs.root != current.root.eroot {
+		t.Errorf("ENR subtree root is %s, want %s", ct.enrs.root, current.root.eroot)
+	}
+}
+
 // This test checks that the iterator works correctly when the tree is initially empty.
 func TestIteratorEmptyTree(t *testing.T) {
 	var (
@@ -399,6 +446,18 @@ func checkIterator(t *testing.T, it enode.Iterator, wantNodes []*enode.Node) {
 
 func makeTestTree(domain string, nodes []*enode.Node, links []string) (*Tree, string) {
 	tree, err := MakeTree(1, nodes, links)
+	if err != nil {
+		panic(err)
+	}
+	url, err := tree.Sign(signingKeyForTesting, domain)
+	if err != nil {
+		panic(err)
+	}
+	return tree, url
+}
+
+func makeTestTreeWithSeq(domain string, seq uint, nodes []*enode.Node) (*Tree, string) {
+	tree, err := MakeTree(seq, nodes, nil)
 	if err != nil {
 		panic(err)
 	}

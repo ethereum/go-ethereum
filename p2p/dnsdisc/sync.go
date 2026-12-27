@@ -18,6 +18,7 @@ package dnsdisc
 
 import (
 	"context"
+	"fmt"
 	"math/rand"
 	"time"
 
@@ -174,6 +175,12 @@ func (ct *clientTree) updateRoot(ctx context.Context) error {
 	if err != nil {
 		ct.rootFailCount++
 		return err
+	}
+	// The sequence number of a tree never decreases, so a root carrying a lower one
+	// than the last accepted root is an earlier root being served again.
+	if ct.root != nil && root.seq < ct.root.seq {
+		ct.rootFailCount++
+		return fmt.Errorf("%w: %d, last seen %d", errStaleRoot, root.seq, ct.root.seq)
 	}
 	ct.root = &root
 	ct.rootFailCount = 0
