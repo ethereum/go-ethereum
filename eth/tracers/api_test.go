@@ -27,6 +27,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1766,6 +1767,68 @@ func TestStandardTraceBlockToFile(t *testing.T) {
 				t.Fatalf("unexpected trace result.  expected\n'%s'\n\nreceived\n'%s'\n", tc.want[j], string(traceReceived))
 			}
 		}
+	}
+}
+
+// TestStandardTraceBlockToFileOverrides checks that forks which are not active in
+// the chain config can be enabled through the config overrides.
+func TestStandardTraceBlockToFileOverrides(t *testing.T) {
+	var (
+		key, _  = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		address = crypto.PubkeyToAddress(key.PublicKey)
+		target  = common.HexToAddress("0x7217d81b76bdd8707601e959454e3d776aee5f43")
+		zero    = uint64(0)
+		alloc   = core.SystemContractAllocs()
+	)
+	alloc[address] = types.Account{Balance: big.NewInt(params.Ether)}
+	// SLOTNUM is only defined from Amsterdam on.
+	alloc[target] = types.Account{Nonce: 1, Code: []byte{byte(vm.SLOTNUM), byte(vm.POP)}}
+
+	genesis := &core.Genesis{Config: params.MergedTestChainConfig, Alloc: alloc}
+	backend := newTestMergedBackend(t, 1, genesis, func(i int, b *core.BlockGen) {
+		tx, _ := types.SignTx(types.NewTx(&types.LegacyTx{
+			To:       &target,
+			Gas:      100000,
+			GasPrice: b.BaseFee(),
+		}), types.HomesteadSigner{}, key)
+		b.AddTx(tx)
+	})
+	defer backend.teardown()
+
+	var (
+		api     = NewAPI(backend)
+		invalid = "invalid opcode: SLOTNUM"
+	)
+	for _, tc := range []struct {
+		name      string
+		overrides *params.ChainConfig
+		wantValid bool
+	}{
+		{name: "none", overrides: nil, wantValid: false},
+		{name: "amsterdam", overrides: &params.ChainConfig{AmsterdamTime: &zero}, wantValid: true},
+		{name: "bogota", overrides: &params.ChainConfig{BogotaTime: &zero}, wantValid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			block, _ := api.blockByNumber(context.Background(), rpc.LatestBlockNumber)
+			files, err := api.StandardTraceBlockToFile(context.Background(), block.Hash(), &StdTraceConfig{
+				Config: logger.Config{Overrides: tc.overrides},
+			})
+			if err != nil {
+				t.Fatalf("failed to trace block: %v", err)
+			}
+			if len(files) != 1 {
+				t.Fatalf("have %d trace files, want 1", len(files))
+			}
+			defer os.Remove(files[0])
+
+			trace, err := os.ReadFile(files[0])
+			if err != nil {
+				t.Fatalf("could not read trace file: %v", err)
+			}
+			if valid := !strings.Contains(string(trace), invalid); valid != tc.wantValid {
+				t.Fatalf("SLOTNUM valid: have %v, want %v\n%s", valid, tc.wantValid, trace)
+			}
+		})
 	}
 }
 

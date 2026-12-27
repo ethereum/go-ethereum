@@ -1084,6 +1084,14 @@ func overrideConfig(original *params.ChainConfig, override *params.ChainConfig) 
 		copy.OsakaTime = timestamp
 		canon = false
 	}
+	if timestamp := override.AmsterdamTime; timestamp != nil {
+		copy.AmsterdamTime = timestamp
+		canon = false
+	}
+	if timestamp := override.BogotaTime; timestamp != nil {
+		copy.BogotaTime = timestamp
+		canon = false
+	}
 
 	return copy, canon
 }
