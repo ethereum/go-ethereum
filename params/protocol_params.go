@@ -214,15 +214,18 @@ const (
 
 	MaxBlockSize = 8_388_608 // maximum size of an RLP-encoded block
 
-	// BALItemCost is the gas-cost divisor for the EIP-7928 block access list
-	// size constraint: bal_items <= block_gas_limit / BALItemCost, where
-	// bal_items counts every distinct address in the BAL plus every storage
-	// key (writes + reads) carried by those accounts.
+	// BALItemCost divides the block gas limit to give the base item limit
+	// for the block access list (EIP-7928). Each distinct address and each
+	// storage key at that address count as one item.
 	//
 	// The value (2000) is set deliberately below COLD_SLOAD_COST (2100) so
 	// the bound has a small safety margin for system-contract accesses that
 	// don't consume block gas.
 	BALItemCost uint64 = 2000
+
+	// BALSystemItems is the extra allowance per block from Heze for
+	// system accesses that consume no block gas (EIP-8483).
+	BALSystemItems uint64 = 12_000
 
 	AccountCreationSize       = 120
 	StorageCreationSize       = 64
