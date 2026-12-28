@@ -46,6 +46,7 @@ Command line params that need to be supported are
     --state.chainid value          (default: 1)
     --state.fork value             (default: "GrayGlacier")
     --state.reward value           (default: 0)
+    --state.test                   (default: false)
     --trace.memory                 (default: false)
     --trace.nomemory               (default: true)
     --trace.noreturndata           (default: true)
@@ -215,6 +216,8 @@ exitcode:3 OK
 The chain configuration to be used for a transition is specified via the
 `--state.fork` CLI flag. A list of possible values and configurations can be
 found in [`tests/init.go`](../../tests/init.go).
+
+Use `--state.test` to skip block-level pre-execution and post-execution steps.
 
 #### Examples
 ##### Basic usage

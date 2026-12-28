@@ -132,6 +132,10 @@ var (
 		Usage: "Mining reward. Set to -1 to disable",
 		Value: 0,
 	}
+	StateTestFlag = &cli.BoolFlag{
+		Name:  "state.test",
+		Usage: "Run in state-test mode, skipping block-level system calls, withdrawals and execution requests",
+	}
 	ChainIDFlag = &cli.Int64Flag{
 		Name:  "state.chainid",
 		Usage: "ChainID to use",
