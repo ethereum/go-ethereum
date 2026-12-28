@@ -1,0 +1,78 @@
+{
+  "context": {
+    "difficulty": "0",
+    "gasLimit": "8000000",
+    "miner": "0x0000000000000000000000000000000000000000",
+    "number": "1",
+    "timestamp": "1000",
+    "baseFeePerGas": "0"
+  },
+  "genesis": {
+    "alloc": {
+      "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": {
+        "balance": "0x10000000000000000",
+        "nonce": "0",
+        "code": "0x",
+        "storage": {}
+      }
+    },
+    "config": {
+      "chainId": 1,
+      "homesteadBlock": 0,
+      "eip150Block": 0,
+      "eip155Block": 0,
+      "eip158Block": 0,
+      "byzantiumBlock": 0,
+      "constantinopleBlock": 0,
+      "petersburgBlock": 0,
+      "istanbulBlock": 0,
+      "berlinBlock": 0,
+      "londonBlock": 0,
+      "mergeNetsplitBlock": 0,
+      "shanghaiTime": 0,
+      "cancunTime": 0,
+      "pragueTime": 0,
+      "osakaTime": 0,
+      "amsterdamTime": 0,
+      "bogotaTime": 0,
+      "terminalTotalDifficulty": 0,
+      "terminalTotalDifficultyPassed": true
+    },
+    "difficulty": "0",
+    "extraData": "0x",
+    "gasLimit": "8000000",
+    "hash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+    "miner": "0x0000000000000000000000000000000000000000",
+    "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+    "nonce": "0x0000000000000000",
+    "number": "0",
+    "stateRoot": "0x0000000000000000000000000000000000000000000000000000000000000000",
+    "timestamp": "0"
+  },
+  "input": "0xf86f8080830f424080880de0b6b3a76400009b6099600155731111111111111111111111111111111111111111ff1ba0a3e52acda7ab15d092802ac7d0c78b527095bdadc34271f8a5db51075b854f23a058dd952aaac8e26c73c88372c4541b0961ac1948f691644b3ce70668912fb689",
+  "tracerConfig": {
+    "diffMode": true
+  },
+  "result": {
+    "pre": {
+      "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": {
+        "balance": "0x10000000000000000"
+      }
+    },
+    "post": {
+      "0x1111111111111111111111111111111111111111": {
+        "balance": "0xde0b6b3a7640000"
+      },
+      "0x6295ee1b4f6dd65047762f924ecd367c17eabf8f": {
+        "nonce": 1,
+        "storage": {
+          "0x0000000000000000000000000000000000000000000000000000000000000001": "0x0000000000000000000000000000000000000000000000000000000000000099"
+        }
+      },
+      "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": {
+        "balance": "0xf21f494c589c0000",
+        "nonce": 1
+      }
+    }
+  }
+}

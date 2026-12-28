@@ -134,12 +134,15 @@ func (t *prestateTracer) OnOpcode(pc uint64, opcode byte, gas tracing.Gas, cost 
 		addr := common.Address(stackData[stackLen-1].Bytes20())
 		t.lookupAccount(addr)
 		if op == vm.SELFDESTRUCT {
-			if t.chainConfig.IsCancun(t.env.BlockNumber, t.env.Time) {
+			switch {
+			case t.chainConfig.IsBogota(t.env.BlockNumber, t.env.Time):
+				// EIP-4758: never delete
+			case t.chainConfig.IsCancun(t.env.BlockNumber, t.env.Time):
 				// EIP-6780: only delete if created in same transaction
 				if t.created[caller] {
 					t.deleted[caller] = true
 				}
-			} else {
+			default:
 				// Pre-EIP-6780: always delete
 				t.deleted[caller] = true
 			}
