@@ -270,6 +270,8 @@ func TestSelfdestructStateTracer(t *testing.T) {
 		createdContractAddrSelfBalanceCheck = crypto.CreateAddress(factorySelfDestructBalanceCheck, 0)
 	)
 
+	// The EIP-6780 cases use the merged test config to exercise SELFDESTRUCT
+	// before Amsterdam changes the burn and Bogota activates SENDALL.
 	tests := []struct {
 		name            string
 		description     string
@@ -314,7 +316,7 @@ func TestSelfdestructStateTracer(t *testing.T) {
 			description:    "Post-EIP-6780: Existing contract selfdestructs to recipient. Balance transferred but contract NOT destroyed (code/storage remain).",
 			targetContract: contract,
 			genesis: &core.Genesis{
-				Config: params.AllDevChainProtocolChanges,
+				Config: params.MergedTestChainConfig,
 				Alloc: types.GenesisAlloc{
 					caller: {Balance: big.NewInt(params.Ether)},
 					contract: {
@@ -374,7 +376,7 @@ func TestSelfdestructStateTracer(t *testing.T) {
 			description:    "Post-EIP-6780: Factory creates contract with 100 wei, contract selfdestructs back to factory. Contract destroyed (EIP-6780 exception for same-tx creation).",
 			targetContract: factory,
 			genesis: &core.Genesis{
-				Config: params.AllDevChainProtocolChanges,
+				Config: params.MergedTestChainConfig,
 				Alloc: types.GenesisAlloc{
 					caller: {Balance: big.NewInt(params.Ether)},
 					factory: {
@@ -442,7 +444,7 @@ func TestSelfdestructStateTracer(t *testing.T) {
 			description:    "Post-EIP-6780: Existing contract A selfdestructs to B, then B sends funds back to A. Funds are NOT burnt (A still exists post-6780).",
 			targetContract: coordinator,
 			genesis: &core.Genesis{
-				Config: params.AllDevChainProtocolChanges,
+				Config: params.MergedTestChainConfig,
 				Alloc: types.GenesisAlloc{
 					caller: {Balance: big.NewInt(params.Ether)},
 					contractA: {
@@ -479,7 +481,7 @@ func TestSelfdestructStateTracer(t *testing.T) {
 			description:    "Post-EIP-6780: Factory creates A, A selfdestructs to B, B sends funds back to A. Funds are burnt (A was destroyed via EIP-6780 exception).",
 			targetContract: factoryRefund,
 			genesis: &core.Genesis{
-				Config: params.AllDevChainProtocolChanges,
+				Config: params.MergedTestChainConfig,
 				Alloc: types.GenesisAlloc{
 					caller: {Balance: big.NewInt(params.Ether)},
 					contractB: {
@@ -514,7 +516,7 @@ func TestSelfdestructStateTracer(t *testing.T) {
 			description:    "Post-EIP-6780: Pre-existing contract selfdestructs to itself. Balance NOT burnt (selfdestruct-to-self is no-op for existing contracts).",
 			targetContract: coordinatorSendAfter,
 			genesis: &core.Genesis{
-				Config: params.AllDevChainProtocolChanges,
+				Config: params.MergedTestChainConfig,
 				Alloc: types.GenesisAlloc{
 					caller: {Balance: big.NewInt(params.Ether)},
 					contractSelfDestruct: {
@@ -591,9 +593,8 @@ func TestSelfdestructStateTracer(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			// The post-6780 cases run on a config merged up to the latest fork,
-			// whose system calls invalidate the block unless their contracts are
-			// deployed. Anything the case allocated explicitly wins.
+			// Deploy the system contracts required by the post-merge cases.
+			// Anything the case allocated explicitly wins.
 			if tt.genesis.Alloc == nil {
 				tt.genesis.Alloc = types.GenesisAlloc{}
 			}
