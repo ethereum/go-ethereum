@@ -122,10 +122,12 @@ func (t *prestateTracer) OnOpcode(pc uint64, opcode byte, gas tracing.Gas, cost 
 	if t.interrupt.Load() {
 		return
 	}
-	op := vm.OpCode(opcode)
-	stackData := scope.StackData()
-	stackLen := len(stackData)
-	caller := scope.Address()
+	var (
+		op        = vm.OpCode(opcode)
+		stackData = scope.StackData()
+		stackLen  = len(stackData)
+		caller    = scope.Address()
+	)
 	switch {
 	case stackLen >= 1 && (op == vm.SLOAD || op == vm.SSTORE):
 		slot := common.Hash(stackData[stackLen-1].Bytes32())

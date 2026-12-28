@@ -32,6 +32,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/tests"
 )
 
 // accountState represents the expected final state of an account
@@ -270,8 +271,10 @@ func TestSelfdestructStateTracer(t *testing.T) {
 		createdContractAddrSelfBalanceCheck = crypto.CreateAddress(factorySelfDestructBalanceCheck, 0)
 	)
 
-	// The EIP-6780 cases use the merged test config to exercise SELFDESTRUCT
+	// The EIP-6780 cases run on Cancun to exercise SELFDESTRUCT
 	// before Amsterdam changes the burn and Bogota activates SENDALL.
+	cancunConfig := tests.Forks["Cancun"]
+
 	tests := []struct {
 		name            string
 		description     string
@@ -316,7 +319,7 @@ func TestSelfdestructStateTracer(t *testing.T) {
 			description:    "Post-EIP-6780: Existing contract selfdestructs to recipient. Balance transferred but contract NOT destroyed (code/storage remain).",
 			targetContract: contract,
 			genesis: &core.Genesis{
-				Config: params.MergedTestChainConfig,
+				Config: cancunConfig,
 				Alloc: types.GenesisAlloc{
 					caller: {Balance: big.NewInt(params.Ether)},
 					contract: {
@@ -376,7 +379,7 @@ func TestSelfdestructStateTracer(t *testing.T) {
 			description:    "Post-EIP-6780: Factory creates contract with 100 wei, contract selfdestructs back to factory. Contract destroyed (EIP-6780 exception for same-tx creation).",
 			targetContract: factory,
 			genesis: &core.Genesis{
-				Config: params.MergedTestChainConfig,
+				Config: cancunConfig,
 				Alloc: types.GenesisAlloc{
 					caller: {Balance: big.NewInt(params.Ether)},
 					factory: {
@@ -444,7 +447,7 @@ func TestSelfdestructStateTracer(t *testing.T) {
 			description:    "Post-EIP-6780: Existing contract A selfdestructs to B, then B sends funds back to A. Funds are NOT burnt (A still exists post-6780).",
 			targetContract: coordinator,
 			genesis: &core.Genesis{
-				Config: params.MergedTestChainConfig,
+				Config: cancunConfig,
 				Alloc: types.GenesisAlloc{
 					caller: {Balance: big.NewInt(params.Ether)},
 					contractA: {
@@ -481,7 +484,7 @@ func TestSelfdestructStateTracer(t *testing.T) {
 			description:    "Post-EIP-6780: Factory creates A, A selfdestructs to B, B sends funds back to A. Funds are burnt (A was destroyed via EIP-6780 exception).",
 			targetContract: factoryRefund,
 			genesis: &core.Genesis{
-				Config: params.MergedTestChainConfig,
+				Config: cancunConfig,
 				Alloc: types.GenesisAlloc{
 					caller: {Balance: big.NewInt(params.Ether)},
 					contractB: {
@@ -516,7 +519,7 @@ func TestSelfdestructStateTracer(t *testing.T) {
 			description:    "Post-EIP-6780: Pre-existing contract selfdestructs to itself. Balance NOT burnt (selfdestruct-to-self is no-op for existing contracts).",
 			targetContract: coordinatorSendAfter,
 			genesis: &core.Genesis{
-				Config: params.MergedTestChainConfig,
+				Config: cancunConfig,
 				Alloc: types.GenesisAlloc{
 					caller: {Balance: big.NewInt(params.Ether)},
 					contractSelfDestruct: {
@@ -556,7 +559,7 @@ func TestSelfdestructStateTracer(t *testing.T) {
 			description:    "Post-EIP-6780: Factory creates contract, contract selfdestructs to itself. Balance IS burnt and contract destroyed (EIP-6780 exception for same-tx creation). Runs before Amsterdam, where EIP-8246 removes the burn.",
 			targetContract: factorySelfDestructBalanceCheck,
 			genesis: &core.Genesis{
-				Config: params.MergedTestChainConfig,
+				Config: cancunConfig,
 				Alloc: types.GenesisAlloc{
 					caller: {Balance: big.NewInt(params.Ether)},
 					factorySelfDestructBalanceCheck: {
