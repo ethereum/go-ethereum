@@ -1366,6 +1366,62 @@ func TestStateDBTransientStorage(t *testing.T) {
 	}
 }
 
+func TestStateDBVouchStorage(t *testing.T) {
+	var (
+		addr  = common.Address{1}
+		key   = common.Hash{2}
+		value = common.Hash{3}
+	)
+	state, err := New(types.EmptyRootHash, NewDatabaseForTesting())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hooked := NewHookedState(state, new(tracing.Hooks))
+
+	// The hooked state forwards vouches to the underlying StateDB.
+	before := state.Snapshot()
+	hooked.SetVouchState(addr, key, value)
+	if got := hooked.GetVouchState(addr, key); got != value {
+		t.Fatalf("vouch = %x, want %x", got, value)
+	}
+
+	// Clearing a vouch in a copy must leave the original intact.
+	cpy := state.Copy()
+	snap := cpy.Snapshot()
+	cpy.SetVouchState(addr, key, common.Hash{})
+	if got := cpy.GetVouchState(addr, key); got != (common.Hash{}) {
+		t.Fatalf("cleared vouch = %x", got)
+	}
+	if got := state.GetVouchState(addr, key); got != value {
+		t.Fatalf("original vouch changed to %x", got)
+	}
+
+	// Revert the clear in the copy and the initial write in the original.
+	cpy.RevertToSnapshot(snap)
+	if got := cpy.GetVouchState(addr, key); got != value {
+		t.Fatalf("restored vouch = %x, want %x", got, value)
+	}
+	state.RevertToSnapshot(before)
+	if got := state.GetVouchState(addr, key); got != (common.Hash{}) {
+		t.Fatalf("reverted vouch = %x", got)
+	}
+
+	// Each transaction or system call starts with empty vouch storage.
+	cpy.Prepare(params.Rules{}, common.Address{}, common.Address{}, nil, nil, nil)
+	if got := cpy.GetVouchState(addr, key); got != (common.Hash{}) {
+		t.Fatalf("vouch survived Prepare: %x", got)
+	}
+
+	// Finalising the transaction discards vouches without changing the state root.
+	state.SetVouchState(addr, key, value)
+	if got := state.IntermediateRoot(params.Rules{}); got != types.EmptyRootHash {
+		t.Fatalf("vouch changed the state root to %x", got)
+	}
+	if got := state.GetVouchState(addr, key); got != (common.Hash{}) {
+		t.Fatalf("vouch survived Finalise: %x", got)
+	}
+}
+
 func TestDeleteStorage(t *testing.T) {
 	var (
 		disk     = rawdb.NewMemoryDatabase()
