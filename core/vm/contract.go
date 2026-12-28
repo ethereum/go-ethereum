@@ -38,10 +38,6 @@ type Contract struct {
 	CodeHash common.Hash
 	Input    []byte
 
-	// is the execution frame represented by this object a contract deployment
-	IsDeployment bool
-	IsSystemCall bool
-
 	// Gas carries the unified gas state for this frame: running balance,
 	// reservoir, and per-frame usage accumulators. See GasBudget.
 	Gas   GasBudget

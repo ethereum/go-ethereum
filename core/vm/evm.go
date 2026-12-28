@@ -19,6 +19,7 @@ package vm
 import (
 	"errors"
 	"math/big"
+	"slices"
 	"sync/atomic"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -131,6 +132,10 @@ type EVM struct {
 
 	readOnly   bool   // Whether to throw on stateful modifications
 	returnData []byte // Last CALL's return data for subsequent reuse
+
+	// The innermost contract running initcode, including during its
+	// DELEGATECALL and CALLCODE calls. Nil outside creation.
+	deployment *Contract
 
 	arena *stackArena
 
@@ -317,7 +322,6 @@ func (evm *EVM) Call(caller common.Address, addr common.Address, input []byte, g
 		} else {
 			// The contract is a scoped environment for this execution context only.
 			contract := NewContract(caller, addr, value, gas, evm.jumpDests)
-			contract.IsSystemCall = isSystemCall(caller)
 			contract.SetCallCode(evm.resolveCodeHash(addr), code)
 			ret, err = evm.Run(contract, input, false)
 			gas = contract.Gas
@@ -630,7 +634,6 @@ func (evm *EVM) create(caller common.Address, code []byte, gas GasBudget, value 
 	// Explicitly set the code to a null hash to prevent caching of jump analysis
 	// for the initialization code.
 	contract.SetCallCode(common.Hash{}, code)
-	contract.IsDeployment = true
 
 	ret, err = evm.initNewContract(contract, address)
 
@@ -648,47 +651,85 @@ func (evm *EVM) create(caller common.Address, code []byte, gas GasBudget, value 
 	return ret, address, contract.Gas.ExitSuccess(), err
 }
 
+// runInitcode executes the contract's creation code.
+func (evm *EVM) runInitcode(contract *Contract) ([]byte, error) {
+	parent := evm.deployment
+	evm.deployment = contract
+	defer func() { evm.deployment = parent }()
+
+	return evm.Run(contract, nil, false)
+}
+
 // initNewContract runs a new contract's creation code, performs checks on the
 // resulting code that is to be deployed, and consumes necessary gas.
 func (evm *EVM) initNewContract(contract *Contract, address common.Address) ([]byte, error) {
-	ret, err := evm.Run(contract, nil, false)
+	ret, err := evm.runInitcode(contract)
 	if err != nil {
 		return ret, err
 	}
-	// Check prefix before gas calculation.
-	// Reject code starting with 0xEF if EIP-3541 is enabled.
+	// EIP-3541 applies only to code returned by initcode.
 	if len(ret) >= 1 && ret[0] == 0xEF && evm.chainRules.IsLondon {
 		return ret, ErrInvalidCode
 	}
+
+	// EIP-7851 substitutes the pending indicator for empty initcode output.
+	// Keep the original output for callers and tracers if the deposit fails.
+	var (
+		code   = ret
+		target common.Address
+	)
+	if evm.IsEIP7851Enabled() {
+		// Any pending delegation for this address must come from this creation.
+		//
+		// Outside creation, SETSELFDELEGATE requires an existing delegation
+		// indicator. It stays in the account's code while the update is pending,
+		// so the address would have failed the collision check.
+		//
+		// During creation, the account's code is still empty, but we set its
+		// nonce to 1 before running initcode. A nested CREATE or CREATE2 at
+		// the same address would fail the nonce check.
+		target = evm.StateDB.GetPendingDelegation(address)
+	}
+	if target != (common.Address{}) {
+		if len(ret) != 0 {
+			return ret, ErrInvalidCode
+		}
+		code = types.AddressToEIP7851Delegation(target)
+	}
+
+	size := uint64(len(code))
 	if evm.chainRules.IsAmsterdam {
 		// Check max code size BEFORE charging gas so over-max code
 		// does not consume state gas (which would inflate tx_state).
-		if err := CheckMaxCodeSize(&evm.chainRules, uint64(len(ret))); err != nil {
+		if err := CheckMaxCodeSize(&evm.chainRules, size); err != nil {
 			return ret, err
 		}
 		// Charge execution gas (hash cost) before state gas.
-		executionCost := toWordSize(uint64(len(ret))) * params.Keccak256WordGas
+		executionCost := toWordSize(size) * params.Keccak256WordGas
 		if !contract.chargeExecution(executionCost, evm.Config.Tracer, tracing.GasChangeCallCodeStorage) {
 			return ret, ErrCodeStoreOutOfGas
 		}
 		// Charge state gas (code-deposit) afterwards.
-		stateCost := uint64(len(ret)) * evm.Context.CostPerStateByte
+		stateCost := size * evm.Context.CostPerStateByte
 		if !contract.chargeState(stateCost, evm.Config.Tracer, tracing.GasChangeCallCodeStorage) {
 			return ret, ErrCodeStoreOutOfGas
 		}
 	} else {
-		createDataCost := uint64(len(ret)) * params.CreateDataGas
+		createDataCost := size * params.CreateDataGas
 		if !contract.chargeExecution(createDataCost, evm.Config.Tracer, tracing.GasChangeCallCodeStorage) {
 			return ret, ErrCodeStoreOutOfGas
 		}
-		if err := CheckMaxCodeSize(&evm.chainRules, uint64(len(ret))); err != nil {
+		if err := CheckMaxCodeSize(&evm.chainRules, size); err != nil {
 			return ret, err
 		}
 	}
-	if len(ret) > 0 {
-		evm.StateDB.SetCode(address, ret, tracing.CodeChangeContractCreation)
+	if size > 0 {
+		evm.StateDB.SetCode(address, code, tracing.CodeChangeContractCreation)
 	}
-	return ret, nil
+	if target != (common.Address{}) {
+		evm.StateDB.SetPendingDelegation(address, common.Address{})
+	}
+	return code, nil
 }
 
 // Create creates a new contract using code as deployment code.
@@ -738,6 +779,11 @@ func (evm *EVM) resolveCodeHash(addr common.Address) common.Hash {
 
 // ChainConfig returns the environment's chain configuration
 func (evm *EVM) ChainConfig() *params.ChainConfig { return evm.chainConfig }
+
+// IsEIP7851Enabled reports whether SETSELFDELEGATE is enabled by Bogota or ExtraEips.
+func (evm *EVM) IsEIP7851Enabled() bool {
+	return evm.chainRules.IsBogota || slices.Contains(evm.Config.ExtraEips, 7851)
+}
 
 func (evm *EVM) captureBegin(depth int, typ OpCode, from common.Address, to common.Address, input []byte, startGas GasBudget, value *big.Int) {
 	tracer := evm.Config.Tracer

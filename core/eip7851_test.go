@@ -362,3 +362,300 @@ func TestEIP7851BlockAccessList(t *testing.T) {
 		t.Fatalf("storage changes %+v, want the slot written by the new delegate", aa.StorageChanges)
 	}
 }
+
+func TestEIP7851Initcode(t *testing.T) {
+	var (
+		created = crypto.CreateAddress(senderAddr, 0)
+		x       = common.HexToAddress("0xc0de")
+		y       = common.HexToAddress("0xbeef")
+		setX    = common.HexToAddress("0xa1")
+		setY    = common.HexToAddress("0xa2")
+		revertY = common.HexToAddress("0xa3")
+		account = common.HexToAddress("0x1001")
+		indX    = types.AddressToEIP7851Delegation(x)
+		indY    = types.AddressToEIP7851Delegation(y)
+		code    = []byte{byte(vm.STOP)}
+	)
+	alloc := senderAlloc(types.GenesisAlloc{
+		setX:    {Code: program.New().Push(x).Op(vm.SETSELFDELEGATE).Bytes()},
+		setY:    {Code: program.New().Push(y).Op(vm.SETSELFDELEGATE).Bytes()},
+		revertY: {Code: program.New().DelegateCall(nil, setY, 0, 0, 0, 0).Push0().Push0().Op(vm.REVERT).Bytes()},
+		account: {Code: types.AddressToEIP7702Delegation(setY)},
+	})
+
+	// In the diagrams, CREATE A denotes the transaction creating A.
+	// X and Y are the delegation targets set by setX and setY.
+
+	// Only the new account's delegation is deposited as part of creation.
+	//
+	// CREATE A
+	// └── A.initcode
+	//     ├── CALL account (runs setY)
+	//     │   └── SETSELFDELEGATE(Y)     pending[account] = Y
+	//     ├── SETSELFDELEGATE(X)         pending[A] = X, end initcode
+	//     └── INVALID                    unreachable
+	t.Run("creation transaction", func(t *testing.T) {
+		var (
+			changes  []common.Address
+			sdb      = mkState(alloc)
+			initcode = program.New().
+				// CALL follows account's delegation to setY, which schedules
+				// a switch to y for account and returns to initcode.
+				Call(nil, account, 0, 0, 0, 0, 0).
+
+				// Schedule x for the new account and end initcode with empty output.
+				Push(x).Op(vm.SETSELFDELEGATE).
+
+				// Fail if initcode continues.
+				Op(vm.INVALID).Bytes()
+		)
+		hooks := &tracing.Hooks{
+			OnCodeChangeV2: func(addr common.Address, _ common.Hash, _ []byte, _ common.Hash, code []byte, reason tracing.CodeChangeReason) {
+				changes = append(changes, addr)
+				if addr == created && (reason != tracing.CodeChangeContractCreation || !bytes.Equal(code, indX)) {
+					t.Errorf("creation code change %x, reason %v", code, reason)
+				}
+				if addr == account && (reason != tracing.CodeChangeSetSelfDelegate || !bytes.Equal(code, indY)) {
+					t.Errorf("redelegation code change %x, reason %v", code, reason)
+				}
+			},
+		}
+		res, err := apply7851(t, sdb, createTx(0, 500_000, initcode), hooks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Err != nil {
+			t.Fatal(res.Err)
+		}
+		// Although account requested y first, creation deposits the new account's
+		// delegation to x before the top-level frame applies the pending switch to y.
+		if len(changes) != 2 || changes[0] != created || changes[1] != account {
+			t.Fatalf("code changes %x, want %x followed by %x", changes, created, account)
+		}
+	})
+
+	for _, tc := range []struct {
+		name     string
+		initcode []byte
+		wantCode []byte
+		wantErr  error
+	}{
+		// The helper's delegation is still pending. EXTCODESIZE must give
+		// RETURN a zero length so it doesn't conflict with the deposit.
+		//
+		// CREATE A
+		// └── A.initcode
+		//     ├── DELEGATECALL setX
+		//     │   └── SETSELFDELEGATE(X)     pending[A] = X
+		//     ├── EXTCODESIZE(A)             0
+		//     └── RETURN(0, 0)               deposit indX
+		{
+			name: "delegatecall",
+			initcode: program.New().DelegateCall(nil, setX, 0, 0, 0, 0).
+				Op(vm.ADDRESS, vm.EXTCODESIZE).Push0().Op(vm.RETURN).Bytes(),
+			wantCode: indX,
+		},
+
+		// CALLCODE also preserves the constructor's account context.
+		//
+		// CREATE A
+		// └── A.initcode
+		//     └── CALLCODE setX
+		//         └── SETSELFDELEGATE(X)     pending[A] = X
+		{
+			name:     "callcode",
+			initcode: program.New().CallCode(nil, setX, 0, 0, 0, 0, 0).Bytes(),
+			wantCode: indX,
+		},
+
+		// CALL runs in the helper's own account. Its zero success bit deploys STOP.
+		//
+		// CREATE A
+		// └── A.initcode
+		//     ├── CALL setX                  returns 0
+		//     │   └── SETSELFDELEGATE(X)     fails because setX has no delegation
+		//     ├── MSTORE(0, 0)
+		//     └── RETURN(31, 1)              0x00 (STOP)
+		{
+			name:     "call to an undelegated account",
+			initcode: program.New().Call(nil, setX, 0, 0, 0, 0, 0).Push0().Op(vm.MSTORE).Return(31, 1).Bytes(),
+			wantCode: code,
+		},
+
+		// The last successful write wins, even when a later call reverts.
+		//
+		// CREATE A
+		// └── A.initcode
+		//     ├── DELEGATECALL setY
+		//     │   └── SETSELFDELEGATE(Y)         pending[A] = Y
+		//     ├── DELEGATECALL setX
+		//     │   └── SETSELFDELEGATE(X)         pending[A] = X
+		//     └── DELEGATECALL revertY
+		//         ├── DELEGATECALL setY
+		//         │   └── SETSELFDELEGATE(Y)     pending[A] = Y
+		//         └── REVERT                     restore pending[A] = X
+		{
+			name: "overwrite and revert",
+			initcode: program.New().DelegateCall(nil, setY, 0, 0, 0, 0).
+				DelegateCall(nil, setX, 0, 0, 0, 0).
+				DelegateCall(nil, revertY, 0, 0, 0, 0).Bytes(),
+			wantCode: indX,
+		},
+
+		// A reverted delegation leaves initcode free to return ordinary code.
+		//
+		// CREATE A
+		// └── A.initcode
+		//     ├── DELEGATECALL revertY
+		//     │   ├── DELEGATECALL setY
+		//     │   │   └── SETSELFDELEGATE(Y)     pending[A] = Y
+		//     │   └── REVERT                     clear pending[A]
+		//     └── RETURN 0x00                    deploy STOP
+		{
+			name:     "revert only delegation",
+			initcode: program.New().DelegateCall(nil, revertY, 0, 0, 0, 0).ReturnData(code).Bytes(),
+			wantCode: code,
+		},
+
+		// A pending delegation and a non-empty return cannot coexist.
+		//
+		// CREATE A
+		// └── A.initcode
+		//     ├── DELEGATECALL setX
+		//     │   └── SETSELFDELEGATE(X)     pending[A] = X
+		//     ├── SSTORE(1, 1)
+		//     └── RETURN 0x00                creation fails and rolls back both writes
+		{
+			name:     "conflicting runtime code",
+			initcode: program.New().DelegateCall(nil, setX, 0, 0, 0, 0).Sstore(1, 1).ReturnData(code).Bytes(),
+			wantErr:  vm.ErrInvalidCode,
+		},
+
+		// A zero target still halts initcode.
+		//
+		// CREATE A
+		// └── A.initcode
+		//     └── SETSELFDELEGATE(0)         ErrSelfDelegateZeroTarget
+		{
+			name:     "zero target",
+			initcode: program.New().Push0().Op(vm.SETSELFDELEGATE).Bytes(),
+			wantErr:  vm.ErrSelfDelegateZeroTarget,
+		},
+
+		// EIP-3541 still rejects an indicator returned directly.
+		//
+		// CREATE A
+		// └── A.initcode
+		//     └── RETURN 0xef0101 || X       ErrInvalidCode
+		{
+			name:     "return raw indicator",
+			initcode: program.New().ReturnData(indX).Bytes(),
+			wantErr:  vm.ErrInvalidCode,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sdb := mkState(alloc)
+			res, err := apply7851(t, sdb, createTx(0, 500_000, tc.initcode), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !errors.Is(res.Err, tc.wantErr) {
+				t.Fatalf("execution error %v, want %v", res.Err, tc.wantErr)
+			}
+			if got := sdb.GetPendingDelegation(created); got != (common.Address{}) {
+				t.Errorf("pending delegation to %x after creation", got)
+			}
+			if tc.wantErr != nil && sdb.Exist(created) {
+				t.Error("failed creation left an account behind")
+			}
+			if got := sdb.GetCode(created); !bytes.Equal(got, tc.wantCode) {
+				t.Errorf("deployed code %x, want %x", got, tc.wantCode)
+			}
+		})
+	}
+}
+
+// TestEIP7851InitcodeNestedCreate checks that a new delegate runs immediately,
+// but its own redelegation is deferred until the end of the transaction.
+func TestEIP7851InitcodeNestedCreate(t *testing.T) {
+	var (
+		factory  = crypto.CreateAddress(senderAddr, 0)
+		x        = common.HexToAddress("0xc0de")
+		y        = common.HexToAddress("0xbeef")
+		salt     = common.HexToHash("0x1234")
+		indX     = types.AddressToEIP7851Delegation(x)
+		indY     = types.AddressToEIP7851Delegation(y)
+		initcode = program.New().Sstore(1, 0x42).Push(x).Op(vm.SETSELFDELEGATE).Bytes()
+		delegate = program.New().Push(1).Op(vm.SLOAD).Push(2).Op(vm.SSTORE).Push(y).Op(vm.SETSELFDELEGATE).Bytes()
+	)
+	for _, tc := range []struct {
+		name   string
+		create *program.Program
+		child  common.Address
+	}{
+		// CREATE uses the factory's initial nonce.
+		//
+		// CREATE factory
+		// └── factory.initcode
+		//     ├── CREATE child (nonce 1)
+		//     │   ├── SSTORE(1, 0x42)
+		//     │   └── SETSELFDELEGATE(X)         child deposits indX
+		//     ├── CALL child (runs X)
+		//     │   ├── SSTORE(2, SLOAD(1))        copy 0x42
+		//     │   └── SETSELFDELEGATE(Y)         pending[child] = Y
+		//     ├── SSTORE(0, EXTCODEHASH(child))  still keccak256(indX)
+		//     └── SETSELFDELEGATE(X)             factory deposits indX
+		{
+			name:   "CREATE",
+			create: program.New().Mstore(initcode, 0).Push(len(initcode)).Push0().Push0().Op(vm.CREATE),
+			child:  crypto.CreateAddress(factory, 1),
+		},
+
+		// CREATE2 uses the original initcode to derive the address.
+		//
+		// CREATE factory
+		// └── factory.initcode
+		//     ├── CREATE2 child (salt, keccak256(initcode))
+		//     │   ├── SSTORE(1, 0x42)
+		//     │   └── SETSELFDELEGATE(X)         child deposits indX
+		//     ├── CALL child (runs X)
+		//     │   ├── SSTORE(2, SLOAD(1))        copy 0x42
+		//     │   └── SETSELFDELEGATE(Y)         pending[child] = Y
+		//     ├── SSTORE(0, EXTCODEHASH(child))  still keccak256(indX)
+		//     └── SETSELFDELEGATE(X)             factory deposits indX
+		{
+			name:   "CREATE2",
+			create: program.New().Create2(initcode, salt),
+			child:  crypto.CreateAddress2(factory, salt, crypto.Keccak256(initcode)),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Call the child, record its code hash, then delegate the factory itself.
+			var (
+				sdb         = mkState(senderAlloc(types.GenesisAlloc{x: {Code: delegate}}))
+				constructor = tc.create.Call(nil, tc.child, 0, 0, 0, 0, 0).
+						Op(vm.POP, vm.EXTCODEHASH).Push0().Op(vm.SSTORE).
+						Push(x).Op(vm.SETSELFDELEGATE).Bytes()
+			)
+			res, err := apply7851(t, sdb, createTx(0, 2_000_000, constructor), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Err != nil {
+				t.Fatal(res.Err)
+			}
+			if got := sdb.GetState(tc.child, common.Hash{31: 2}); got != (common.Hash{31: 0x42}) {
+				t.Errorf("delegate copied %x from initcode storage, want 0x42", got)
+			}
+			if got, want := sdb.GetState(factory, common.Hash{}), crypto.Keccak256Hash(indX); got != want {
+				t.Errorf("child code hash during creation %x, want %x", got, want)
+			}
+			if got := sdb.GetCode(tc.child); !bytes.Equal(got, indY) {
+				t.Errorf("child code %x, want %x", got, indY)
+			}
+			if got := sdb.GetCode(factory); !bytes.Equal(got, indX) {
+				t.Errorf("factory code %x, want %x", got, indX)
+			}
+		})
+	}
+}

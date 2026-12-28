@@ -1224,3 +1224,115 @@ func TestSetSelfDelegateGas(t *testing.T) {
 		})
 	}
 }
+
+func TestSetSelfDelegateInitcodeFork(t *testing.T) {
+	var (
+		config   = *params.MergedTestChainConfig
+		target   = common.HexToAddress("0xc0de")
+		initcode = program.New().Push(target).Op(vm.SETSELFDELEGATE).Bytes()
+		invalid  *vm.ErrInvalidOpCode
+	)
+	config.AmsterdamTime = new(uint64)
+	config.BogotaTime = nil
+
+	// Amsterdam rejects the opcode in initcode.
+	cfg := &Config{ChainConfig: &config}
+	_, _, _, err := Create(initcode, cfg)
+	if !errors.As(err, &invalid) {
+		t.Fatalf("creation error %v, want invalid opcode", err)
+	}
+
+	// Enabling EIP-7851 separately must also enable the indicator deposit.
+	cfg = &Config{
+		ChainConfig: &config,
+		EVMConfig:   vm.Config{ExtraEips: []int{7851}},
+	}
+	code, _, _, err := Create(initcode, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := types.AddressToEIP7851Delegation(target); !bytes.Equal(code, want) {
+		t.Errorf("deployed code %x, want %x", code, want)
+	}
+}
+
+func TestSetSelfDelegateInitcodeGas(t *testing.T) {
+	const (
+		// PUSH, SETSELFDELEGATE access and one word of code hashing.
+		executionGas = 3 + params.WarmAccountAccessAmsterdam + params.Keccak256WordGas
+		stateGas     = 23 * params.CostPerStateByte
+	)
+	var (
+		config   = *params.MergedTestChainConfig
+		target   = common.HexToAddress("0xc0de")
+		initcode = program.New().Push(target).Op(vm.SETSELFDELEGATE).Bytes()
+		wantCode = types.AddressToEIP7851Delegation(target)
+	)
+	config.AmsterdamTime = new(uint64)
+	config.BogotaTime = new(uint64)
+
+	for _, tc := range []struct {
+		name    string
+		gas     vm.GasBudget
+		wantErr error
+	}{
+		// The deposit pays for the delegation without a separate write charge.
+		{
+			name: "exact deposit",
+			gas:  vm.NewGasBudget(executionGas, stateGas),
+		},
+		// Execution gas can cover the entire deposit when the reservoir is empty.
+		{
+			name: "empty reservoir",
+			gas:  vm.NewGasBudget(executionGas+stateGas, 0),
+		},
+		// The hash charge must be paid from execution gas.
+		{
+			name:    "short on execution gas",
+			gas:     vm.NewGasBudget(executionGas-1, stateGas+1),
+			wantErr: vm.ErrCodeStoreOutOfGas,
+		},
+		// One gas short on the deposit reverts the entire creation.
+		{
+			name:    "short on state gas",
+			gas:     vm.NewGasBudget(executionGas, stateGas-1),
+			wantErr: vm.ErrCodeStoreOutOfGas,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+			cfg := &Config{
+				ChainConfig: &config,
+				State:       st,
+			}
+			setDefaults(cfg)
+
+			evm := NewEnv(cfg)
+			defer evm.Release()
+			st.Prepare(evm.GetRules(), cfg.Origin, cfg.Coinbase, nil, vm.ActivePrecompiles(evm.GetRules()), nil)
+
+			code, addr, result, err := evm.Create(cfg.Origin, initcode, tc.gas, common.U2560)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("creation error %v, want %v", err, tc.wantErr)
+			}
+			if target := st.GetPendingDelegation(addr); target != (common.Address{}) {
+				t.Errorf("delegation to %x still pending after creation", target)
+			}
+			if err != nil {
+				if len(code) != 0 {
+					t.Errorf("failed deposit returned %x, want empty output", code)
+				}
+				if st.Exist(addr) {
+					t.Error("failed deposit left an account behind")
+				}
+				return
+			}
+			if !bytes.Equal(code, wantCode) || !bytes.Equal(st.GetCode(addr), wantCode) {
+				t.Errorf("returned code %x, stored code %x, want %x", code, st.GetCode(addr), wantCode)
+			}
+			if result.UsedExecutionGas != executionGas || result.UsedStateGas != int64(stateGas) {
+				t.Errorf("gas usage %v, want %d execution and %d state gas", result, executionGas, stateGas)
+			}
+		})
+	}
+}

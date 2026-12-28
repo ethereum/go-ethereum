@@ -59,8 +59,8 @@ type StateDB interface {
 	// GetPendingDelegation returns the pending EIP-7851 target, or zero if unset.
 	GetPendingDelegation(addr common.Address) common.Address
 
-	// SetPendingDelegation records an EIP-7851 delegation of addr to target,
-	// written once the top-level frame ends.
+	// SetPendingDelegation records an EIP-7851 delegation of addr to target.
+	// A zero target clears the pending delegation.
 	SetPendingDelegation(addr, target common.Address)
 
 	// ApplyPendingDelegations writes the pending EIP-7851 delegations as code

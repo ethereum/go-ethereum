@@ -410,23 +410,20 @@ func enable8037And8038(jt *JumpTable) {
 	jt[SELFDESTRUCT].dynamicGas = gasSelfdestruct8037And8038
 }
 
-// checkSelfDelegate returns the current account's stored code if it may
-// schedule a delegation to target.
+// checkSelfDelegate returns the account's stored indicator, or nil if the
+// account is being created and has no code yet.
 func checkSelfDelegate(evm *EVM, addr, target common.Address) ([]byte, error) {
-	// Executed in a static context => exceptional halt
 	if evm.readOnly {
 		return nil, ErrWriteProtection
 	}
-	// Code is not a 23-byte delegation indicator starting with 0xef0100 or 0xef0101,
-	// exceptional halt.
-	//
-	// Let code be the raw account code stored in state for authority, not the code
-	// obtained by following the delegation indicator for the current frame.
-	code := evm.StateDB.GetCode(addr)
-	if _, ok := types.ParseDelegation(code); !ok {
-		return nil, ErrSelfDelegateNoDelegation
+	var code []byte
+	if evm.deployment == nil || evm.deployment.Address() != addr {
+		// Check the raw account code before following any delegation.
+		code = evm.StateDB.GetCode(addr)
+		if _, ok := types.ParseDelegation(code); !ok {
+			return nil, ErrSelfDelegateNoDelegation
+		}
 	}
-	// delegate_address == address(0) => exceptional halt
 	if target == (common.Address{}) {
 		return nil, ErrSelfDelegateZeroTarget
 	}
@@ -442,6 +439,10 @@ func gasSetSelfDelegate(evm *EVM, contract *Contract, stack *Stack, _ *Memory, _
 	if err != nil {
 		return GasCosts{}, nil
 	}
+	// During creation the write is charged once, at code deposit.
+	if code == nil {
+		return GasCosts{}, nil
+	}
 	// If indicator differs from the pending delegation indicator of authority,
 	// or from code if none is pending, charge SETSELFDELEGATE_WRITE_GAS.
 	if pending := evm.StateDB.GetPendingDelegation(addr); pending != (common.Address{}) {
@@ -455,8 +456,10 @@ func gasSetSelfDelegate(evm *EVM, contract *Contract, stack *Stack, _ *Memory, _
 }
 
 // opSetSelfDelegate schedules an EIP-7851 delegation and exits the frame
-// successfully with empty return data. The write is deferred to the end of
-// the top-level frame.
+// successfully with empty return data.
+//
+// Creation consumes its own delegation at code deposit. Other writes wait
+// until the top-level frame ends.
 func opSetSelfDelegate(_ *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	addr := scope.Contract.Address()
 	target := common.Address(scope.Stack.peek().Bytes20())
