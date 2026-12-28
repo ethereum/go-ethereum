@@ -30,6 +30,7 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/rawdb/eradb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/internal/era"
@@ -193,5 +194,50 @@ func TestHistoryImportAndExport(t *testing.T) {
 				t.Fatalf("imported chain does not match expected, have (%d, %s) want (%d, %s)", have.Number, have.Hash(), want.Number, want.Hash())
 			}
 		})
+	}
+}
+
+// Tests that a history export must start at the first block of an epoch.
+func TestHistoryExportStart(t *testing.T) {
+	var (
+		epoch   = uint64(era.MaxSize)
+		last    = epoch + 10
+		genesis = &core.Genesis{Config: params.TestChainConfig}
+	)
+	db, blocks, _ := core.GenerateChainWithGenesis(genesis, ethash.NewFaker(), int(last), nil)
+	chain, err := core.NewBlockChain(db, genesis, ethash.NewFaker(), nil)
+	if err != nil {
+		t.Fatalf("unable to initialize chain: %v", err)
+	}
+	defer chain.Stop()
+	if _, err := chain.InsertChain(blocks); err != nil {
+		t.Fatalf("error inserting chain: %v", err)
+	}
+
+	// A start inside an epoch must be refused before anything is written.
+	for _, first := range []uint64{1, epoch - 1, epoch + 1} {
+		dir := filepath.Join(t.TempDir(), "history")
+		if err := ExportHistory(chain, dir, first, last, execdb.NewBuilder, execdb.Filename); err == nil {
+			t.Errorf("export from block %d was not refused", first)
+		}
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Errorf("refused export from block %d created the output directory", first)
+		}
+	}
+
+	// The era store must accept an export that starts at an epoch boundary.
+	dir := t.TempDir()
+	if err := ExportHistory(chain, dir, epoch, last, execdb.NewBuilder, execdb.Filename); err != nil {
+		t.Fatalf("error exporting history: %v", err)
+	}
+	store, err := eradb.New(dir)
+	if err != nil {
+		t.Fatalf("error opening era store: %v", err)
+	}
+	defer store.Close()
+	for _, n := range []uint64{epoch, last} {
+		if body, err := store.GetRawBody(n); err != nil || body == nil {
+			t.Errorf("block %d not available in era store: found=%t, err=%v", n, body != nil, err)
+		}
 	}
 }
