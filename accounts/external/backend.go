@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net/url"
 	"sync"
 
 	"github.com/ethereum/go-ethereum"
@@ -73,6 +74,10 @@ func NewExternalSigner(endpoint string) (*ExternalSigner, error) {
 	client, err := rpc.Dial(endpoint)
 	if err != nil {
 		return nil, err
+	}
+	// The endpoint is only kept to identify the wallet, and gets logged.
+	if u, err := url.Parse(endpoint); err == nil && u.User != nil {
+		endpoint = u.Redacted()
 	}
 	extsigner := &ExternalSigner{
 		client:   client,

@@ -17,12 +17,16 @@
 package main
 
 import (
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/internal/cp"
+	"github.com/ethereum/go-ethereum/rpc"
 )
 
 // These tests are 'smoke tests' for the account related
@@ -39,6 +43,48 @@ func tmpDatadirWithKeystore(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return datadir
+}
+
+// testSigner implements the methods of clef that are needed to list accounts.
+type testSigner struct{}
+
+func (testSigner) Version() string        { return "6.0.0" }
+func (testSigner) List() []common.Address { return []common.Address{{0x11}} }
+
+// TestSignerPasswordRedacted checks that the password in the URL of an external
+// signer is neither logged nor printed.
+func TestSignerPasswordRedacted(t *testing.T) {
+	t.Parallel()
+	server := rpc.NewServer()
+	defer server.Stop()
+	if err := server.RegisterName("account", testSigner{}); err != nil {
+		t.Fatal(err)
+	}
+	httpServer := httptest.NewServer(server)
+	defer httpServer.Close()
+	addr := strings.TrimPrefix(httpServer.URL, "http://")
+
+	for _, tt := range []struct {
+		signer string
+		want   string
+	}{
+		{"http://user:secret@" + addr, "extapi://http://user:xxxxx@" + addr},
+		{"http://user:secret@127.0.0.1:80 86", "check the scheme and port"},
+		{"http://user:secret/1@127.0.0.1:8550", "check the scheme and port"},
+		{"http:/user:secret@127.0.0.1:8550", "check the scheme and port"},
+		{"http//user:secret@127.0.0.1:8550", "check the scheme and port"},
+	} {
+		geth := runGeth(t, "--signer", tt.signer, "account", "list")
+		output := string(geth.Output())
+		geth.WaitExit()
+		output += geth.StderrText()
+		if strings.Contains(output, "secret") {
+			t.Errorf("signer %q: password in output:\n%s", tt.signer, output)
+		}
+		if !strings.Contains(output, tt.want) {
+			t.Errorf("signer %q: missing %q in output:\n%s", tt.signer, tt.want, output)
+		}
+	}
 }
 
 func TestAccountListEmpty(t *testing.T) {

@@ -2443,7 +2443,7 @@ func MakeChainDatabase(ctx *cli.Context, stack *node.Node, readonly bool) ethdb.
 	)
 	switch {
 	case ctx.IsSet(RemoteDBFlag.Name):
-		log.Info("Using remote db", "url", redactURL(ctx.String(RemoteDBFlag.Name)), "headers", len(ctx.StringSlice(HttpHeaderFlag.Name)))
+		log.Info("Using remote db", "url", RedactURL(ctx.String(RemoteDBFlag.Name)), "headers", len(ctx.StringSlice(HttpHeaderFlag.Name)))
 		client, err := DialRPCWithHeaders(ctx.String(RemoteDBFlag.Name), ctx.StringSlice(HttpHeaderFlag.Name))
 		if err != nil {
 			break
@@ -2488,13 +2488,26 @@ func IsNetworkPreset(ctx *cli.Context) bool {
 	return false
 }
 
-// redactURL replaces the password in a URL, if any, so that it can be logged.
-func redactURL(rawurl string) string {
+// HiddenURL is returned by RedactURL if it can't tell where the password is.
+const HiddenURL = "xxxxx"
+
+// RedactURL replaces the password in a URL, if any, so that it can be logged.
+// A URL that is malformed, or has an '@' in an unexpected place, is hidden as a
+// whole, because any part of it could belong to the password.
+func RedactURL(rawurl string) string {
 	u, err := url.Parse(rawurl)
 	if err != nil {
-		return rawurl
+		return HiddenURL
 	}
-	return u.Redacted()
+	redacted := rawurl
+	if _, ok := u.User.Password(); ok {
+		redacted = u.Redacted()
+	}
+	u.User = nil
+	if rest := u.String(); strings.Contains(rest, "@") && strings.Contains(rest, ":") {
+		return HiddenURL
+	}
+	return redacted
 }
 
 func DialRPCWithHeaders(endpoint string, headers []string) (*rpc.Client, error) {

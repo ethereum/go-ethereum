@@ -365,10 +365,14 @@ func setAccountManagerBackends(conf *node.Config, am *accounts.Manager, keydir s
 
 	// Assemble the supported backends
 	if len(conf.ExternalSigner) > 0 {
-		log.Info("Using external signer", "url", conf.ExternalSigner)
+		redacted := utils.RedactURL(conf.ExternalSigner)
+		log.Info("Using external signer", "url", redacted)
 		if extBackend, err := external.NewExternalBackend(conf.ExternalSigner); err == nil {
 			am.AddBackend(extBackend)
 			return nil
+		} else if redacted == utils.HiddenURL {
+			// The error could quote the password
+			return errors.New("error connecting to external signer: check the scheme and port of the URL, and that special characters are percent-encoded")
 		} else {
 			return fmt.Errorf("error connecting to external signer: %v", err)
 		}

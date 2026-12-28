@@ -179,10 +179,23 @@ func TestRedactURL(t *testing.T) {
 		{"https://user:secret@example.com/rpc", "https://user:xxxxx@example.com/rpc"},
 		{"ws://user@example.com", "ws://user@example.com"},
 		{"/path/to/geth.ipc", "/path/to/geth.ipc"},
+		{`\\.\pipe\geth.ipc`, `\\.\pipe\geth.ipc`},
+		{"/path/to my/geth@1.ipc", "/path/to my/geth@1.ipc"},
+		// The position of the password is unclear
+		{"http://user:secret@example.com:80 86", HiddenURL},
+		{"http://user:sec%ret@example.com", HiddenURL},
+		{"http://user:sec/ret@example.com", HiddenURL},
+		{"http://user:12/ret@example.com", HiddenURL},
+		{"http://user:sec@re/t@example.com", HiddenURL},
+		{"http://user:secret", HiddenURL},
+		{"http://http://user:secret@example.com", HiddenURL},
+		{"http:/user:secret@example.com", HiddenURL},
+		{"http//user:secret@example.com", HiddenURL},
+		{"user:secret@example.com:8545", HiddenURL},
 	}
 	for _, tt := range tests {
-		if got := redactURL(tt.in); got != tt.want {
-			t.Errorf("redactURL(%q) = %q, want %q", tt.in, got, tt.want)
+		if got := RedactURL(tt.in); got != tt.want {
+			t.Errorf("RedactURL(%q) = %q, want %q", tt.in, got, tt.want)
 		}
 	}
 }
