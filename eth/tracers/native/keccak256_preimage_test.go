@@ -48,6 +48,10 @@ func (m *mockOpContext) StackData() []uint256.Int {
 	return m.stack
 }
 
+func (m *mockOpContext) RefundBeforeOpcode() uint64 {
+	return 0
+}
+
 func (m *mockOpContext) Address() common.Address {
 	return common.Address{}
 }

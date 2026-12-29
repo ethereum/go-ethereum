@@ -17,7 +17,6 @@
 package override
 
 import (
-	"errors"
 	"fmt"
 	"maps"
 	"math/big"
@@ -106,7 +105,7 @@ func (diff *StateOverride) Apply(statedb *state.StateDB, precompiles vm.Precompi
 			statedb.SetBalance(addr, u256Balance, tracing.BalanceChangeUnspecified)
 		}
 		if account.State != nil && account.StateDiff != nil {
-			return fmt.Errorf("account %s has both 'state' and 'stateDiff'", addr.Hex())
+			return &invalidParamsError{fmt.Sprintf("account %s has both 'state' and 'stateDiff'", addr.Hex())}
 		}
 		// Replace entire state if caller requires.
 		if account.State != nil {
@@ -125,6 +124,11 @@ func (diff *StateOverride) Apply(statedb *state.StateDB, precompiles vm.Precompi
 	statedb.Finalise(params.Rules{})
 	return nil
 }
+
+type invalidParamsError struct{ message string }
+
+func (e *invalidParamsError) Error() string  { return e.message }
+func (e *invalidParamsError) ErrorCode() int { return -32602 }
 
 // BlockOverrides is a set of header fields to override.
 type BlockOverrides struct {
@@ -146,10 +150,10 @@ func (o *BlockOverrides) Apply(blockCtx *vm.BlockContext) error {
 		return nil
 	}
 	if o.BeaconRoot != nil {
-		return errors.New(`block override "beaconRoot" is not supported for this RPC method`)
+		return &invalidParamsError{`block override "beaconRoot" is not supported for this RPC method`}
 	}
 	if o.Withdrawals != nil {
-		return errors.New(`block override "withdrawals" is not supported for this RPC method`)
+		return &invalidParamsError{`block override "withdrawals" is not supported for this RPC method`}
 	}
 	if o.Number != nil {
 		blockCtx.BlockNumber = o.Number.ToInt()

@@ -735,7 +735,7 @@ func TestEstimateGas(t *testing.T) {
 			Alloc: types.GenesisAlloc{
 				accounts[0].addr: {Balance: big.NewInt(params.Ether)},
 				accounts[1].addr: {Balance: big.NewInt(params.Ether)},
-				accounts[2].addr: {Balance: big.NewInt(params.Ether), Code: append(types.DelegationPrefix, accounts[3].addr.Bytes()...)},
+				accounts[2].addr: {Balance: big.NewInt(params.Ether), Code: append(types.EIP7702DelegationPrefix, accounts[3].addr.Bytes()...)},
 			},
 		}
 		genBlocks      = 10
@@ -1079,6 +1079,7 @@ func TestCall(t *testing.T) {
 		call           TransactionArgs
 		blockOverrides override.BlockOverrides
 		expectErr      error
+		expectErrCode  int
 		want           string
 	}{
 		// transfer on genesis
@@ -1321,7 +1322,8 @@ func TestCall(t *testing.T) {
 			blockOverrides: override.BlockOverrides{
 				BeaconRoot: &common.Hash{0, 1, 2},
 			},
-			expectErr: errors.New(`block override "beaconRoot" is not supported for this RPC method`),
+			expectErr:     errors.New(`block override "beaconRoot" is not supported for this RPC method`),
+			expectErrCode: ErrCodeInvalidParams,
 		},
 		{
 			name:        "unsupported block override withdrawals",
@@ -1330,7 +1332,8 @@ func TestCall(t *testing.T) {
 			blockOverrides: override.BlockOverrides{
 				Withdrawals: &types.Withdrawals{},
 			},
-			expectErr: errors.New(`block override "withdrawals" is not supported for this RPC method`),
+			expectErr:     errors.New(`block override "withdrawals" is not supported for this RPC method`),
+			expectErrCode: ErrCodeInvalidParams,
 		},
 		// Verify that an overridden basefee is honored when computing gasPrice
 		// from the 1559 fee fields. Returning GASPRICE opcode; expected value
@@ -1363,8 +1366,13 @@ func TestCall(t *testing.T) {
 			}
 			if !errors.Is(err, tc.expectErr) {
 				// Second try
-				if !reflect.DeepEqual(err, tc.expectErr) {
+				if err.Error() != tc.expectErr.Error() {
 					t.Errorf("test %s: error mismatch, want %v, have %v", tc.name, tc.expectErr, err)
+				}
+			}
+			if tc.expectErrCode != 0 {
+				if rpcErr, ok := err.(rpc.Error); !ok || rpcErr.ErrorCode() != tc.expectErrCode {
+					t.Errorf("test %s: want error code %d, have %v", tc.name, tc.expectErrCode, err)
 				}
 			}
 			continue
@@ -2632,6 +2640,8 @@ func TestSimulateV1TxSender(t *testing.T) {
 		sender2   = common.Address{0xaa, 0xab}
 		sender3   = common.Address{0xaa, 0xac}
 		recipient = common.Address{0xbb, 0xbb}
+		gas       = hexutil.Uint64(21000)
+		nonce     = hexutil.Uint64(1)
 		gspec     = &core.Genesis{
 			Config: params.MergedTestChainConfig,
 			Alloc: types.GenesisAlloc{
@@ -2668,13 +2678,19 @@ func TestSimulateV1TxSender(t *testing.T) {
 		{Calls: []TransactionArgs{
 			{From: &sender2, To: &recipient, Value: (*hexutil.Big)(big.NewInt(4000))},
 		}},
+		// Two calls that differ only in the sender have the same transaction hash.
+		{Calls: []TransactionArgs{
+			{From: &sender, To: &recipient, Gas: &gas, Nonce: &nonce},
+			{From: &sender3, To: &recipient, Gas: &gas, Nonce: &nonce},
+		}},
 	})
 	if err != nil {
 		t.Fatalf("simulation execution failed: %v", err)
 	}
-	require.Len(t, results, 2, "expected 2 simulated blocks")
+	require.Len(t, results, 3, "expected 3 simulated blocks")
 	require.Len(t, results[0].Block.Transactions(), 3, "expected 3 transaction in simulated block")
 	require.Len(t, results[1].Block.Transactions(), 1, "expected 1 transaction in 2nd simulated block")
+	require.Len(t, results[2].Block.Transactions(), 2, "expected 2 transaction in 3rd simulated block")
 	enc, err := json.Marshal(results)
 	if err != nil {
 		t.Fatalf("failed to marshal results: %v", err)
@@ -2682,19 +2698,24 @@ func TestSimulateV1TxSender(t *testing.T) {
 	type resultType struct {
 		Transactions []struct {
 			From common.Address `json:"from"`
+			Hash common.Hash    `json:"hash"`
 		}
 	}
 	var summary []resultType
 	if err := json.Unmarshal(enc, &summary); err != nil {
 		t.Fatalf("failed to unmarshal results: %v", err)
 	}
-	require.Len(t, summary, 2, "expected 2 simulated blocks")
+	require.Len(t, summary, 3, "expected 3 simulated blocks")
 	require.Len(t, summary[0].Transactions, 3, "expected 3 transaction in simulated block")
 	require.Equal(t, sender, summary[0].Transactions[0].From, "sender address mismatch")
 	require.Equal(t, sender2, summary[0].Transactions[1].From, "sender address mismatch")
 	require.Equal(t, sender3, summary[0].Transactions[2].From, "sender address mismatch")
 	require.Len(t, summary[1].Transactions, 1, "expected 1 transaction in simulated block")
 	require.Equal(t, sender2, summary[1].Transactions[0].From, "sender address mismatch")
+	require.Len(t, summary[2].Transactions, 2, "expected 2 transaction in 3rd simulated block")
+	require.Equal(t, summary[2].Transactions[0].Hash, summary[2].Transactions[1].Hash, "expected equal transaction hashes")
+	require.Equal(t, sender, summary[2].Transactions[0].From, "sender address mismatch")
+	require.Equal(t, sender3, summary[2].Transactions[1].From, "sender address mismatch")
 }
 
 // TestSimulateV1LogIndex checks that logs which are dropped because their call or call frame
@@ -2786,6 +2807,137 @@ func TestSimulateV1LogIndex(t *testing.T) {
 	}
 }
 
+// TestSimulateV1ReceiptsEqualHash checks that the receipt of a call holds only the logs
+// of that call when an earlier call has the same transaction hash. Each case runs twice:
+// with equal hashes, and with a different gas limit in the last call, which changes its
+// hash but not its receipt, because the gas used is the same. Both runs must give the
+// same receipts root and bloom.
+func TestSimulateV1ReceiptsEqualHash(t *testing.T) {
+	t.Parallel()
+
+	var (
+		accounts  = newAccounts(3)
+		sender1   = accounts[0].addr
+		sender2   = accounts[1].addr
+		recipient = accounts[2].addr
+		emitter   = common.HexToAddress("0xc0de000000000000000000000000000000000001")
+		reverter  = common.HexToAddress("0xc0de000000000000000000000000000000000002")
+		// CALLER PUSH0 PUSH0 LOG1 STOP
+		emitterCode = hex2Bytes("335f5fa100")
+		// CALLER PUSH0 PUSH0 LOG1, then REVERT if CALLER is sender2, else STOP
+		reverterCode = hex2Bytes("335f5fa13373" + strings.TrimPrefix(sender2.Hex(), "0x") + "14601f57005b5f5ffd")
+		value        = (*hexutil.Big)(big.NewInt(1000))
+		gas          = hexutil.Uint64(100_000)
+		amsterdam    = *params.MergedTestChainConfig
+	)
+	amsterdam.AmsterdamTime = new(uint64)
+
+	for _, tc := range []struct {
+		name   string
+		config *params.ChainConfig
+		// blocks returns the simulated blocks. The last call has the given gas limit.
+		blocks func(last *hexutil.Uint64) []simBlock
+		// lastStatus is the status of the last call.
+		lastStatus uint64
+	}{
+		{
+			name:   "one block",
+			config: params.MergedTestChainConfig,
+			blocks: func(last *hexutil.Uint64) []simBlock {
+				return []simBlock{{Calls: []TransactionArgs{
+					{From: &sender1, To: &emitter, Gas: &gas},
+					{From: &sender2, To: &emitter, Gas: last},
+				}}}
+			},
+			lastStatus: types.ReceiptStatusSuccessful,
+		},
+		{
+			name:   "two blocks",
+			config: params.MergedTestChainConfig,
+			blocks: func(last *hexutil.Uint64) []simBlock {
+				return []simBlock{
+					{Calls: []TransactionArgs{{From: &sender1, To: &emitter, Gas: &gas}}},
+					{Calls: []TransactionArgs{{From: &sender2, To: &emitter, Gas: last}}},
+				}
+			},
+			lastStatus: types.ReceiptStatusSuccessful,
+		},
+		{
+			name:   "second call reverts",
+			config: params.MergedTestChainConfig,
+			blocks: func(last *hexutil.Uint64) []simBlock {
+				return []simBlock{{Calls: []TransactionArgs{
+					{From: &sender1, To: &reverter, Gas: &gas},
+					{From: &sender2, To: &reverter, Gas: last},
+				}}}
+			},
+			lastStatus: types.ReceiptStatusFailed,
+		},
+		{
+			name:   "transfer logs after amsterdam",
+			config: &amsterdam,
+			blocks: func(last *hexutil.Uint64) []simBlock {
+				return []simBlock{{Calls: []TransactionArgs{
+					{From: &sender1, To: &recipient, Value: value, Gas: &gas},
+					{From: &sender2, To: &recipient, Value: value, Gas: last},
+				}}}
+			},
+			lastStatus: types.ReceiptStatusSuccessful,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gspec := &core.Genesis{
+				Config: tc.config,
+				Alloc: types.GenesisAlloc{
+					sender1:   {Balance: big.NewInt(params.Ether)},
+					sender2:   {Balance: big.NewInt(params.Ether)},
+					recipient: {Balance: big.NewInt(1)},
+				},
+			}
+			backend := newTestBackend(t, 1, gspec, beacon.New(ethash.NewFaker()), func(i int, b *core.BlockGen) {})
+			run := func(lastGas hexutil.Uint64) []*simBlockResult {
+				stateDB, baseHeader, err := backend.StateAndHeaderByNumberOrHash(context.Background(), rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+				if err != nil {
+					t.Fatalf("failed to get state and header: %v", err)
+				}
+				sim := &simulator{
+					b:           backend,
+					state:       stateDB,
+					base:        baseHeader,
+					chainConfig: backend.ChainConfig(),
+					budget:      newGasBudget(0),
+				}
+				blocks := tc.blocks(&lastGas)
+				blocks[0].StateOverrides = &override.StateOverride{
+					emitter:  override.OverrideAccount{Code: emitterCode},
+					reverter: override.OverrideAccount{Code: reverterCode},
+				}
+				results, err := sim.execute(context.Background(), blocks)
+				if err != nil {
+					t.Fatalf("simulation execution failed: %v", err)
+				}
+				return results
+			}
+			var (
+				equal   = run(100_000)
+				control = run(100_001)
+				hashes  = make(map[common.Hash]struct{})
+			)
+			for i := range equal {
+				for _, tx := range equal[i].Block.Transactions() {
+					hashes[tx.Hash()] = struct{}{}
+				}
+				require.Equal(t, control[i].Block.ReceiptHash(), equal[i].Block.ReceiptHash(), "block %d receipts root", i)
+				require.Equal(t, control[i].Block.Bloom(), equal[i].Block.Bloom(), "block %d bloom", i)
+			}
+			require.Len(t, hashes, 1, "expected equal transaction hashes")
+			require.Len(t, equal[0].Calls[0].Logs, 1)
+			lastBlock := equal[len(equal)-1]
+			require.Equal(t, hexutil.Uint64(tc.lastStatus), lastBlock.Calls[len(lastBlock.Calls)-1].Status)
+		})
+	}
+}
+
 // TestSimulateV1WithdrawalsByFork verifies that withdrawals and withdrawalsRoot
 // are only emitted in the simulated block result when the simulated block is
 // post-Shanghai. Pre-Shanghai blocks must omit both fields, otherwise the
@@ -2845,6 +2997,19 @@ func TestSimulateV1WithdrawalsByFork(t *testing.T) {
 		// MergedTestChainConfig has every fork active from genesis.
 		run(t, params.MergedTestChainConfig, nil, true)
 	})
+}
+
+// TestSimulateV1NullWithdrawal checks that a null withdrawal entry in a block
+// override is rejected while decoding the request. JSON decodes null entries as
+// nil pointers, which execution would dereference.
+func TestSimulateV1NullWithdrawal(t *testing.T) {
+	t.Parallel()
+
+	var block simBlock
+	raw := []byte(`{"blockOverrides":{"withdrawals":[null]},"calls":[]}`)
+	if err := json.Unmarshal(raw, &block); err == nil {
+		t.Fatal("expected a decoding error for a null withdrawal entry")
+	}
 }
 
 func TestSimulateV1DifficultyOverride(t *testing.T) {
@@ -3555,7 +3720,6 @@ func TestRPCMarshalBlock(t *testing.T) {
 						"transactionIndex": "0x1",
 						"value": "0x6f",
 						"type": "0x0",
-						"chainId": "0x7fffffffffffffee",
 						"v": "0x0",
 						"r": "0x0",
 						"s": "0x0"
@@ -3595,7 +3759,6 @@ func TestRPCMarshalBlock(t *testing.T) {
 						"transactionIndex": "0x3",
 						"value": "0x6f",
 						"type": "0x0",
-						"chainId": "0x7fffffffffffffee",
 						"v": "0x0",
 						"r": "0x0",
 						"s": "0x0"
@@ -4117,6 +4280,36 @@ func TestRPCGetBlockReceipts(t *testing.T) {
 	}
 }
 
+// Pending receipt derivation must not annotate the miner's shared receipts or logs.
+func TestRPCGetPendingReceiptsDoesNotMutate(t *testing.T) {
+	t.Parallel()
+	backend, _ := setupReceiptBackend(t, 6)
+	api := NewBlockChainAPI(backend)
+	ctx := t.Context()
+	block, err := backend.BlockByNumber(ctx, 3) // Contract call with a log.
+	require.NoError(t, err)
+	want, err := api.GetBlockReceipts(ctx, rpc.BlockNumberOrHashWithNumber(3))
+	require.NoError(t, err)
+	receipts, err := backend.GetReceipts(ctx, block.Hash())
+	require.NoError(t, err)
+	backend.pending = block
+	backend.pendingReceipts = make(types.Receipts, len(receipts))
+	for i, receipt := range receipts {
+		data, err := receipt.MarshalBinary()
+		require.NoError(t, err)
+		backend.pendingReceipts[i] = new(types.Receipt)
+		require.NoError(t, backend.pendingReceipts[i].UnmarshalBinary(data))
+	}
+	before, err := json.Marshal(backend.pendingReceipts)
+	require.NoError(t, err)
+	got, err := api.GetBlockReceipts(ctx, rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber))
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	after, err := json.Marshal(backend.pendingReceipts)
+	require.NoError(t, err)
+	require.Equal(t, before, after, "RPC derivation mutated the miner's receipts")
+}
+
 func testRPCResponseWithFile(t *testing.T, testid int, result interface{}, rpc string, file string) {
 	data, err := json.MarshalIndent(result, "", "  ")
 	if err != nil {
@@ -4289,10 +4482,10 @@ func TestCreateAccessListBlobFeeDefault(t *testing.T) {
 	})
 	api := NewBlockChainAPI(backend)
 	args := TransactionArgs{
-		From:       &funded.addr,
-		To:         &contract,
-		GasPrice:   (*hexutil.Big)(big.NewInt(params.GWei)),
-		BlobHashes: []common.Hash{{0x01}},
+		From:         &funded.addr,
+		To:           &contract,
+		MaxFeePerGas: (*hexutil.Big)(big.NewInt(params.GWei)),
+		BlobHashes:   []common.Hash{{0x01}},
 	}
 	result, err := api.CreateAccessList(context.Background(), args, nil, nil)
 	if err != nil {
@@ -4593,6 +4786,164 @@ func TestSimulateGasLimitAmsterdam(t *testing.T) {
 	var gasErr *blockGasLimitReachedError
 	if !errors.As(err, &gasErr) {
 		t.Fatalf("explicit gas: want block gas limit error, have %v", err)
+	}
+}
+
+func TestSimulateGasLimitCapOsaka(t *testing.T) {
+	t.Parallel()
+
+	const gasLimit = 30_000_000 // Block gas limit, above params.MaxTxGas
+	var (
+		accounts  = newAccounts(1)
+		atCap     = hexutil.Uint64(params.MaxTxGas)
+		aboveCap  = hexutil.Uint64(params.MaxTxGas + 1)
+		lowLimit  = hexutil.Uint64(1_000_000)
+		osaka     = *params.MergedTestChainConfig
+		prague    = *params.MergedTestChainConfig
+		amsterdam = *params.MergedTestChainConfig
+	)
+	prague.OsakaTime = nil
+	amsterdam.AmsterdamTime = new(uint64)
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+
+	simulate := func(config *params.ChainConfig, validate bool, budget uint64, block simBlock) ([]*simBlockResult, error) {
+		backend := newTestBackend(t, 0, &core.Genesis{
+			Config:     config,
+			Difficulty: common.Big0,
+			GasLimit:   gasLimit,
+			Alloc: types.GenesisAlloc{
+				accounts[0].addr: {Balance: big.NewInt(params.Ether)},
+			},
+		}, beacon.New(ethash.NewFaker()), nil)
+		state, base, err := backend.StateAndHeaderByNumberOrHash(context.Background(), latest)
+		if err != nil {
+			t.Fatalf("failed to retrieve state: %v", err)
+		}
+		sim := &simulator{
+			b:           backend,
+			state:       state,
+			base:        base,
+			chainConfig: backend.ChainConfig(),
+			budget:      newGasBudget(budget),
+			validate:    validate,
+		}
+		return sim.execute(context.Background(), []simBlock{block})
+	}
+	newArgs := func(gas *hexutil.Uint64) TransactionArgs {
+		return TransactionArgs{
+			From:         &accounts[0].addr,
+			To:           &accounts[0].addr,
+			Gas:          gas,
+			MaxFeePerGas: (*hexutil.Big)(big.NewInt(params.GWei)),
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		config    *params.ChainConfig
+		validate  bool
+		budget    uint64
+		overrides *override.BlockOverrides
+		calls     []TransactionArgs
+		wantGas   []uint64
+		wantErr   bool
+	}{
+		{
+			name:     "strict default gas is capped",
+			validate: true,
+			budget:   50_000_000,
+			calls:    []TransactionArgs{newArgs(nil)},
+			wantGas:  []uint64{params.MaxTxGas},
+		},
+		{
+			name:      "strict default gas is the gas left when below the cap",
+			validate:  true,
+			budget:    50_000_000,
+			overrides: &override.BlockOverrides{GasLimit: &lowLimit},
+			calls:     []TransactionArgs{newArgs(nil), newArgs(nil)},
+			wantGas:   []uint64{uint64(lowLimit), uint64(lowLimit) - params.TxGas},
+		},
+		{
+			name:     "strict gas at the cap",
+			validate: true,
+			budget:   50_000_000,
+			calls:    []TransactionArgs{newArgs(&atCap)},
+			wantGas:  []uint64{params.MaxTxGas},
+		},
+		{
+			name:     "strict gas above the cap",
+			validate: true,
+			budget:   50_000_000,
+			calls:    []TransactionArgs{newArgs(&aboveCap)},
+			wantErr:  true,
+		},
+		{
+			// The gas budget must not lower the gas below the cap before the check.
+			name:     "strict gas above the cap and the budget",
+			validate: true,
+			budget:   params.MaxTxGas,
+			calls:    []TransactionArgs{newArgs(&aboveCap)},
+			wantErr:  true,
+		},
+		{
+			name:     "strict gas above the cap before Osaka",
+			config:   &prague,
+			validate: true,
+			budget:   50_000_000,
+			calls:    []TransactionArgs{newArgs(&aboveCap), newArgs(nil)},
+			wantGas:  []uint64{params.MaxTxGas + 1, gasLimit - params.TxGas},
+		},
+		{
+			name:     "strict gas above the cap after Amsterdam",
+			config:   &amsterdam,
+			validate: true,
+			budget:   50_000_000,
+			calls:    []TransactionArgs{newArgs(&aboveCap)},
+			wantGas:  []uint64{params.MaxTxGas + 1},
+		},
+		{
+			name:    "non-strict default gas",
+			budget:  50_000_000,
+			calls:   []TransactionArgs{newArgs(nil)},
+			wantGas: []uint64{gasLimit},
+		},
+		{
+			name:    "non-strict gas above the cap",
+			budget:  50_000_000,
+			calls:   []TransactionArgs{newArgs(&aboveCap)},
+			wantGas: []uint64{params.MaxTxGas + 1},
+		},
+	} {
+		config := tc.config
+		if config == nil {
+			config = &osaka
+		}
+		results, err := simulate(config, tc.validate, tc.budget, simBlock{BlockOverrides: tc.overrides, Calls: tc.calls})
+		if tc.wantErr {
+			var txErr *invalidTxError
+			if !errors.As(err, &txErr) || !strings.Contains(err.Error(), core.ErrGasLimitTooHigh.Error()) {
+				t.Errorf("%s: want gas limit too high error, have %v", tc.name, err)
+			} else if txErr.ErrorCode() != ErrCodeInvalidParams {
+				t.Errorf("%s: want error code %d, have %d", tc.name, ErrCodeInvalidParams, txErr.ErrorCode())
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: unexpected error: %v", tc.name, err)
+			continue
+		}
+		txs := results[0].Block.Transactions()
+		if len(txs) != len(tc.wantGas) {
+			t.Errorf("%s: want %d transactions, have %d", tc.name, len(tc.wantGas), len(txs))
+			continue
+		}
+		for i, tx := range txs {
+			if results[0].Calls[i].Status != hexutil.Uint64(types.ReceiptStatusSuccessful) {
+				t.Errorf("%s: call %d failed: %v", tc.name, i, results[0].Calls[i].Error)
+			}
+			if tx.Gas() != tc.wantGas[i] {
+				t.Errorf("%s: call %d: want gas %d, have %d", tc.name, i, tc.wantGas[i], tx.Gas())
+			}
+		}
 	}
 }
 
@@ -5040,7 +5391,7 @@ func TestCreateAccessListAuthorizationGas(t *testing.T) {
 		for _, acc := range accounts[1:] {
 			alloc[acc.addr] = types.Account{
 				Balance: big.NewInt(params.Ether),
-				Code:    types.AddressToDelegation(common.Address{0xbb}),
+				Code:    types.AddressToEIP7702Delegation(common.Address{0xbb}),
 			}
 		}
 		config := *params.MergedTestChainConfig

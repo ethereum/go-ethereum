@@ -26,6 +26,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	godebug "runtime/debug"
@@ -61,6 +62,7 @@ import (
 	"github.com/ethereum/go-ethereum/internal/ethapi"
 	"github.com/ethereum/go-ethereum/internal/flags"
 	"github.com/ethereum/go-ethereum/internal/memlimit"
+	"github.com/ethereum/go-ethereum/internal/traceapi"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/ethereum/go-ethereum/metrics/exp"
@@ -247,24 +249,14 @@ var (
 		Value:    2048,
 		Category: flags.EthCategory,
 	}
-	OverrideOsaka = &cli.Uint64Flag{
-		Name:     "override.osaka",
-		Usage:    "Manually specify the Osaka fork timestamp, overriding the bundled setting",
-		Category: flags.EthCategory,
-	}
 	OverrideAmsterdam = &cli.Uint64Flag{
 		Name:     "override.amsterdam",
 		Usage:    "Manually specify the Amsterdam fork timestamp, overriding the bundled setting",
 		Category: flags.EthCategory,
 	}
-	OverrideBPO1 = &cli.Uint64Flag{
-		Name:     "override.bpo1",
-		Usage:    "Manually specify the bpo1 fork timestamp, overriding the bundled setting",
-		Category: flags.EthCategory,
-	}
-	OverrideBPO2 = &cli.Uint64Flag{
-		Name:     "override.bpo2",
-		Usage:    "Manually specify the bpo2 fork timestamp, overriding the bundled setting",
+	OverrideBogota = &cli.Uint64Flag{
+		Name:     "override.bogota",
+		Usage:    "Manually specify the Bogota fork timestamp, overriding the bundled setting",
 		Category: flags.EthCategory,
 	}
 	OverrideGenesisFlag = &cli.StringFlag{
@@ -2264,6 +2256,7 @@ func RegisterEthService(stack *node.Node, cfg *ethconfig.Config) (*eth.EthAPIBac
 		Fatalf("Failed to register the Ethereum service: %v", err)
 	}
 	stack.RegisterAPIs(tracers.APIs(backend.APIBackend))
+	stack.RegisterAPIs(traceapi.APIs(backend.APIBackend))
 	return backend.APIBackend, backend
 }
 
@@ -2450,7 +2443,7 @@ func MakeChainDatabase(ctx *cli.Context, stack *node.Node, readonly bool) ethdb.
 	)
 	switch {
 	case ctx.IsSet(RemoteDBFlag.Name):
-		log.Info("Using remote db", "url", ctx.String(RemoteDBFlag.Name), "headers", len(ctx.StringSlice(HttpHeaderFlag.Name)))
+		log.Info("Using remote db", "url", redactURL(ctx.String(RemoteDBFlag.Name)), "headers", len(ctx.StringSlice(HttpHeaderFlag.Name)))
 		client, err := DialRPCWithHeaders(ctx.String(RemoteDBFlag.Name), ctx.StringSlice(HttpHeaderFlag.Name))
 		if err != nil {
 			break
@@ -2493,6 +2486,15 @@ func IsNetworkPreset(ctx *cli.Context) bool {
 		}
 	}
 	return false
+}
+
+// redactURL replaces the password in a URL, if any, so that it can be logged.
+func redactURL(rawurl string) string {
+	u, err := url.Parse(rawurl)
+	if err != nil {
+		return rawurl
+	}
+	return u.Redacted()
 }
 
 func DialRPCWithHeaders(endpoint string, headers []string) (*rpc.Client, error) {

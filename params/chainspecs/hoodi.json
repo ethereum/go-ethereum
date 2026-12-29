@@ -7,6 +7,7 @@
   "eip150Block": 0,
   "eip155Block": 0,
   "eip158Block": 0,
+  "eip170Block": 0,
   "byzantiumBlock": 0,
   "constantinopleBlock": 0,
   "petersburgBlock": 0,
@@ -22,6 +23,7 @@
   "osakaTime": 1761677592,
   "bpo1Time": 1762365720,
   "bpo2Time": 1762955544,
+  "amsterdamTime": 1797361944,
   "blobSchedule": {
     "cancun": {
       "target": 3,

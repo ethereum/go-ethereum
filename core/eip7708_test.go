@@ -36,7 +36,7 @@ import (
 // programs to pin the normative edge cases independently.
 
 func transferLogs7708(sdb *state.StateDB) []*types.Log {
-	return sdb.GetLogs(common.Hash{}, 0, common.Hash{}, 0)
+	return sdb.GetLogs(common.Hash{})
 }
 
 func assertTransfer7708(t *testing.T, log *types.Log, from, to common.Address, value uint64) {
@@ -126,7 +126,7 @@ func TestEIP7708Transactions(t *testing.T) {
 
 	delegated := common.HexToAddress("0x7708000000000000000000000000000000000002")
 	sdb := mkState(senderAlloc(types.GenesisAlloc{
-		delegated:    {Code: types.AddressToDelegation(delegate8037)},
+		delegated:    {Code: types.AddressToEIP7702Delegation(delegate8037)},
 		delegate8037: {Code: []byte{0x00}},
 	}))
 	res, _, err := applyMsg(t, sdb, callTx(0, delegated, 1, 100_000, nil))

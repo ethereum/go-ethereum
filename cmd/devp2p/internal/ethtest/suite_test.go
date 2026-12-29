@@ -94,36 +94,30 @@ func testEthSuite(t *testing.T, ethVersion uint) {
 }
 
 func TestSnapSuite(t *testing.T) {
-	jwtPath, secret, err := makeJWTSecret(t)
-	if err != nil {
-		t.Fatalf("could not make jwt secret: %v", err)
-	}
-	geth, err := runGeth("./testdata", jwtPath, ethproto.ETH72)
-	if err != nil {
-		t.Fatalf("could not run geth: %v", err)
-	}
-	defer geth.Close()
+	testSnapSuite(t, ethproto.ETH72, false)
+}
 
-	suite, err := NewSuite(geth.Server().Self(), "./testdata", geth.HTTPAuthEndpoint(), common.Bytes2Hex(secret[:]))
-	if err != nil {
-		t.Fatalf("could not create new test suite: %v", err)
-	}
-	for _, test := range suite.SnapTests() {
-		t.Run(test.Name, func(t *testing.T) {
-			result := utesting.RunTests([]utesting.Test{{Name: test.Name, Fn: test.Fn}}, os.Stdout)
-			if result[0].Failed {
-				t.Fatal()
-			}
-		})
-	}
+func TestSnapSuiteEth71(t *testing.T) {
+	testSnapSuite(t, ethproto.ETH71, false)
 }
 
 func TestSnap2Suite(t *testing.T) {
+	testSnapSuite(t, ethproto.ETH72, true)
+}
+
+func TestSnap2SuiteEth71(t *testing.T) {
+	testSnapSuite(t, ethproto.ETH71, true)
+}
+
+// testSnapSuite runs the snap tests against a peer that negotiates ethVersion.
+// Snap message codes are offset by the peer's eth message count, which is
+// smaller before eth/72.
+func testSnapSuite(t *testing.T, ethVersion uint, snap2 bool) {
 	jwtPath, secret, err := makeJWTSecret(t)
 	if err != nil {
 		t.Fatalf("could not make jwt secret: %v", err)
 	}
-	geth, err := runGeth("./testdata", jwtPath, ethproto.ETH72)
+	geth, err := runGeth("./testdata", jwtPath, ethVersion)
 	if err != nil {
 		t.Fatalf("could not run geth: %v", err)
 	}
@@ -133,8 +127,20 @@ func TestSnap2Suite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("could not create new test suite: %v", err)
 	}
-	suite.requireAvailableBALs = true
-	for _, test := range suite.Snap2Tests() {
+	conn, err := suite.dialAndPeer(nil)
+	if err != nil {
+		t.Fatalf("could not peer with test node: %v", err)
+	}
+	conn.Close()
+	if conn.negotiatedProtoVersion != ethVersion {
+		t.Fatalf("negotiated eth/%d, want eth/%d", conn.negotiatedProtoVersion, ethVersion)
+	}
+	suite.requireAvailableBALs = snap2
+	tests := suite.SnapTests()
+	if snap2 {
+		tests = suite.Snap2Tests()
+	}
+	for _, test := range tests {
 		t.Run(test.Name, func(t *testing.T) {
 			result := utesting.RunTests([]utesting.Test{{Name: test.Name, Fn: test.Fn}}, os.Stdout)
 			if result[0].Failed {

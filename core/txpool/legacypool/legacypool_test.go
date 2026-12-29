@@ -262,6 +262,23 @@ func validatePoolInternals(pool *LegacyPool) error {
 	if priced != remote {
 		return fmt.Errorf("total priced transaction count %d != %d", priced, remote)
 	}
+	// Ensure the pending count kept by the lists is right
+	if pool.size.total != pending {
+		return fmt.Errorf("pending transaction count %d != %d", pool.size.total, pending)
+	}
+	heavy := 0
+	for addr, list := range pool.pending {
+		_, counted := pool.size.heavy[addr]
+		if counted != (uint64(list.Len()) > pool.config.AccountSlots) {
+			return fmt.Errorf("account %x with %d pending transactions counted as heavy: %v", addr, list.Len(), counted)
+		}
+		if counted {
+			heavy++
+		}
+	}
+	if heavy != len(pool.size.heavy) {
+		return fmt.Errorf("%d heavy accounts counted, %d pending", len(pool.size.heavy), heavy)
+	}
 	// Ensure the next nonce to assign is the correct one
 	for addr, txs := range pool.pending {
 		// Find the last transaction
@@ -821,6 +838,9 @@ func TestDropping(t *testing.T) {
 	if pool.all.Count() != 2 {
 		t.Errorf("total transaction mismatch: have %d, want %d", pool.all.Count(), 2)
 	}
+	if err := validatePoolInternals(pool); err != nil {
+		t.Fatalf("pool internal state corrupted: %v", err)
+	}
 }
 
 // Tests that if a transaction is dropped from the current pending pool (e.g. out
@@ -936,6 +956,9 @@ func TestPostponing(t *testing.T) {
 	}
 	if pool.all.Count() != len(txs)/2 {
 		t.Errorf("total transaction mismatch: have %d, want %d", pool.all.Count(), len(txs)/2)
+	}
+	if err := validatePoolInternals(pool); err != nil {
+		t.Fatalf("pool internal state corrupted: %v", err)
 	}
 }
 
@@ -2384,7 +2407,7 @@ func TestSetCodeTransactions(t *testing.T) {
 			pending: 1,
 			run: func(name string) {
 				aa := common.Address{0xaa, 0xaa}
-				statedb.SetCode(addrA, append(types.DelegationPrefix, aa.Bytes()...), tracing.CodeChangeUnspecified)
+				statedb.SetCode(addrA, append(types.EIP7702DelegationPrefix, aa.Bytes()...), tracing.CodeChangeUnspecified)
 				statedb.SetCode(aa, []byte{byte(vm.ADDRESS), byte(vm.PUSH0), byte(vm.SSTORE)}, tracing.CodeChangeUnspecified)
 
 				// Send gapped transaction, it should be rejected.
@@ -2629,6 +2652,27 @@ func TestSetCodeTransactions(t *testing.T) {
 				}
 			},
 		},
+		{
+			// A sender that got an EIP-7851 delegation can no longer sign
+			// transactions, so its pending and queued ones are dropped on reset.
+			name: "drop-sender-with-eip7851-delegation-on-reset",
+			run: func(name string) {
+				key, _ := crypto.GenerateKey()
+				addr := crypto.PubkeyToAddress(key.PublicKey)
+				testAddBalance(pool, addr, big.NewInt(params.Ether))
+				if err := pool.addRemoteSync(pricedTransaction(0, 100000, big.NewInt(1), key)); err != nil {
+					t.Fatalf("%s: failed to add pending transaction: %v", name, err)
+				}
+				if err := pool.addRemoteSync(pricedTransaction(2, 100000, big.NewInt(1), key)); err != nil {
+					t.Fatalf("%s: failed to add queued transaction: %v", name, err)
+				}
+				statedb.SetCode(addr, types.AddressToEIP7851Delegation(common.Address{0xaa}), tracing.CodeChangeUnspecified)
+				<-pool.requestReset(nil, nil)
+				if err := pool.addRemoteSync(pricedTransaction(1, 100000, big.NewInt(1), key)); !errors.Is(err, core.ErrSenderNoEOA) {
+					t.Fatalf("%s: error mismatch: want %v, have %v", name, core.ErrSenderNoEOA, err)
+				}
+			},
+		},
 	} {
 		tt.run(tt.name)
 		pending, queued := pool.Stats()
@@ -2675,7 +2719,7 @@ func TestSetCodeTransactionsReorg(t *testing.T) {
 	}
 	// Simulate the chain moving
 	blockchain.statedb.SetNonce(addrA, 1, tracing.NonceChangeAuthorization)
-	blockchain.statedb.SetCode(addrA, types.AddressToDelegation(auth.Address), tracing.CodeChangeUnspecified)
+	blockchain.statedb.SetCode(addrA, types.AddressToEIP7702Delegation(auth.Address), tracing.CodeChangeUnspecified)
 	<-pool.requestReset(nil, nil)
 	// Set an authorization for 0x00
 	auth, _ = types.SignSetCode(keyA, types.SetCodeAuthorization{
@@ -2701,6 +2745,9 @@ func TestSetCodeTransactionsReorg(t *testing.T) {
 	}
 	if err := pool.addRemoteSync(pricedTransaction(3, 100000, big.NewInt(1000), keyA)); err != nil {
 		t.Fatalf("failed to added single transaction: %v", err)
+	}
+	if err := validatePoolInternals(pool); err != nil {
+		t.Fatalf("pool internal state corrupted: %v", err)
 	}
 }
 
@@ -2799,5 +2846,43 @@ func BenchmarkMultiAccountBatchInsert(b *testing.B) {
 	b.ResetTimer()
 	for _, tx := range batches {
 		pool.addRemotesSync([]*types.Transaction{tx})
+	}
+}
+
+// BenchmarkTruncatePending measures the truncation a pool runs after every
+// reorg, just over its limit with no account over its allowance, so nothing is
+// dropped. The senders follow a 20,000-slot pool's distribution: 20,531
+// transactions from 12,550 senders, shape[n] of them holding n+1 each.
+func BenchmarkTruncatePending(b *testing.B) {
+	pool, _ := setupPool()
+	defer pool.Close()
+
+	// Fill the lists and truncate under the pool's lock, as a reorg does: the
+	// pool's own loop reads the lists.
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+
+	shape := []int{10736, 1113, 63, 34, 21, 26, 25, 32, 51, 50, 52, 58, 50, 56, 37, 146}
+	var total uint64
+	for n, senders := range shape {
+		for s := 0; s < senders; s++ {
+			key, _ := crypto.GenerateKey()
+			account := crypto.PubkeyToAddress(key.PublicKey)
+			pool.currentState.AddBalance(account, uint256.NewInt(1e18), tracing.BalanceChangeUnspecified)
+			for nonce := uint64(0); nonce <= uint64(n); nonce++ {
+				tx := dynamicFeeTx(nonce, 100000, big.NewInt(2e9), big.NewInt(1e9), key)
+				pool.promoteTx(account, tx.Hash(), tx)
+				total++
+			}
+		}
+	}
+	pool.config.GlobalSlots = total - 1
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		pool.truncatePending()
+	}
+	b.StopTimer()
+	if pending, _ := pool.stats(); uint64(pending) != total {
+		b.Fatalf("pending %d, want %d", pending, total)
 	}
 }

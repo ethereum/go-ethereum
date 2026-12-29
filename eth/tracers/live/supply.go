@@ -245,7 +245,7 @@ func (s *supplyTracer) onEnter(depth int, typ byte, from common.Address, to comm
 	s.txCallstack = append(s.txCallstack, call)
 }
 
-func (s *supplyTracer) onExit(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+func (s *supplyTracer) onExit(depth int, output []byte, gasLeft tracing.Gas, _ tracing.FrameGasUsage, err error, reverted bool) {
 	if depth == 0 {
 		// No need to handle Burned amount if transaction is reverted
 		if !reverted {

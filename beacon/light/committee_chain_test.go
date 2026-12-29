@@ -290,6 +290,31 @@ func TestCommitteeChainFork(t *testing.T) {
 	c.verifyRange(tcBase, 0, 10)
 }
 
+func TestCommitteeChainSignatureSlotFork(t *testing.T) {
+	config := newTestForks(testGenesis, params.Forks{
+		&params.Fork{Epoch: 0, Version: []byte{0}},
+		&params.Fork{Epoch: 1, Version: []byte{1}},
+	})
+	c := newCommitteeChainTest(t, config, 300, false)
+	c.addFixedCommitteeRoot(tcBase, 0, nil)
+	c.addCommittee(tcBase, 0, nil)
+
+	// The last header of epoch 0 is signed at the first slot of epoch 1 (the block
+	// of that slot is missing), under the domain of the fork of epoch 1.
+	header := types.Header{Slot: params.EpochLength - 1}
+	signedHead := GenerateTestSignedHeader(header, &config, tcBase.periods[0].committee, params.EpochLength+1, 400)
+	if ok, _, _ := c.chain.VerifySignedHeader(signedHead); !ok {
+		t.Errorf("Header signed under the fork of the signature slot rejected")
+	}
+	// A signature under the domain of the fork of the header is not valid.
+	signingRoot, _ := config.Forks.SigningRoot(header.Epoch(), header.Hash())
+	committee, _ := dummyVerifier{}.deserializeSyncCommittee(tcBase.periods[0].committee)
+	signedHead.Signature.Signature = makeDummySignature(committee.(dummySyncCommittee), signingRoot, signedHead.Signature.Signers)
+	if ok, _, _ := c.chain.VerifySignedHeader(signedHead); ok {
+		t.Errorf("Header signed under the fork of the header accepted")
+	}
+}
+
 type committeeChainTest struct {
 	t               *testing.T
 	db              *memorydb.Database

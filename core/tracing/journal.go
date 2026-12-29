@@ -60,7 +60,14 @@ func WrapWithJournal(hooks *Hooks) (*Hooks, error) {
 		hooks: hooks,
 	}
 	// Scope hooks need to be re-implemented.
-	wrapped.OnTxEnd = j.OnTxEnd
+	noTxEndHook := hooks.OnTxEnd == nil && hooks.OnTxEndV2 == nil
+	wrapped.OnTxEnd, wrapped.OnTxEndV2 = nil, nil
+	if hooks.OnTxEnd != nil || noTxEndHook {
+		wrapped.OnTxEnd = j.OnTxEnd
+	}
+	if hooks.OnTxEndV2 != nil {
+		wrapped.OnTxEndV2 = j.OnTxEndV2
+	}
 
 	noEnterHook := hooks.OnEnter == nil && hooks.OnEnterV2 == nil
 	wrapped.OnEnter, wrapped.OnEnterV2 = nil, nil
@@ -145,6 +152,13 @@ func (j *journal) OnTxEnd(receipt *types.Receipt, err error) {
 	}
 }
 
+// OnTxEndV2 resets the journal and forwards a transaction end reported through
+// the multi-dimensional hook.
+func (j *journal) OnTxEndV2(receipt *types.Receipt, usage *TxGasUsage, err error) {
+	j.reset()
+	j.hooks.OnTxEndV2(receipt, usage, err)
+}
+
 // OnEnter records a journal revision for a frame reported through the
 // single-dimensional hook.
 func (j *journal) OnEnter(depth int, typ byte, from common.Address, to common.Address, input []byte, gas uint64, value *big.Int) {
@@ -173,10 +187,10 @@ func (j *journal) OnEnterV2(depth int, typ byte, from common.Address, to common.
 // OnExitV2 is invoked when an EVM call frame ends.
 // If the call has reverted, all state changes made by that frame are undone.
 // If the call did not revert, we forget about changes in that revision.
-func (j *journal) OnExitV2(depth int, output []byte, gasLeft Gas, err error, reverted bool) {
+func (j *journal) OnExitV2(depth int, output []byte, gasLeft Gas, usage FrameGasUsage, err error, reverted bool) {
 	j.exit(reverted)
 	if j.hooks.OnExitV2 != nil {
-		j.hooks.OnExitV2(depth, output, gasLeft, err, reverted)
+		j.hooks.OnExitV2(depth, output, gasLeft, usage, err, reverted)
 	}
 }
 

@@ -17,7 +17,7 @@
 package quic
 
 import (
-	"crypto/ecdsa"
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -26,27 +26,35 @@ import (
 	"net"
 	"time"
 
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/p2p/enode"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/golang/snappy"
+	"github.com/quic-go/quic-go"
 	"github.com/quic-go/webtransport-go"
 )
 
-const (
-	quicMaxMsgSize = (1 << 24) - 1
-	quicProofLabel = "ENR-key-proof-v1"
-)
+const handshakeTimeout = 5 * time.Second
+
+const quicMaxMsgSize = (1 << 24) - 1
 
 var errQUICMsgTooLarge = errors.New("quic: message too large")
 
-// Conn is a devp2p connection carried by a single bidirectional WebTransport
-// stream.
-type Conn struct {
-	*webtransport.Stream
-	session *webtransport.Session
+// BaseConfig returns a QUIC configuration with the required options set.
+func BaseConfig() quic.Config {
+	return quic.Config{
+		EnableDatagrams:                  true,
+		EnableStreamResetPartialDelivery: true,
+	}
+}
 
-	nonce  []byte   // id-proof challenge from CONNECT
+// Conn is a devp2p connection carried by a single bidirectional WebTransport
+// stream of an accepted QUIC connection.
+type Conn struct {
+	*webtransport.Stream // this field will be nil until the WaitSession is called
+	qconn                *quic.Conn
+	session              *webtransport.Session
+	pending              chan pendingSession
+
 	caps   []string // capabilities announced in CONNECT, replaced by the chosen ones in the handshake
 	nodeID enode.ID // random peer identity assigned by the handshake
 
@@ -56,24 +64,60 @@ type Conn struct {
 	snappyWriteBuffer []byte
 }
 
+type pendingSession struct {
+	session *webtransport.Session
+	str     *webtransport.Stream
+	caps    []string
+}
+
 var _ net.Conn = (*Conn)(nil)
 
+// Close gracefully closes the webtransport session if it is set by WaitSession
+// and the quic connection.
 func (c *Conn) Close() error {
-	c.Stream.Close()
-	select {
-	case <-c.session.Context().Done(): // wait for browser to close the session
-	case <-time.After(2 * time.Second):
+	if c.session != nil {
+		c.Stream.Close()
+		select {
+		case <-c.session.Context().Done(): // wait for browser to close the session
+		case <-time.After(2 * time.Second):
+		}
+		c.session.CloseWithError(0, "")
 	}
-	return c.session.CloseWithError(0, "")
-}
-func (c *Conn) LocalAddr() net.Addr  { return c.session.LocalAddr() }
-func (c *Conn) RemoteAddr() net.Addr { return c.session.RemoteAddr() }
-
-// NewConn wraps a WebTransport session and its first bidirectional stream.
-func NewConn(session *webtransport.Session, str *webtransport.Stream, nonce []byte, caps []string) *Conn {
-	return &Conn{Stream: str, session: session, nonce: nonce, caps: caps}
+	return c.qconn.CloseWithError(0, "")
 }
 
+// CloseWithError closes the underlying QUIC connection immediately.
+// It will end the wt sessions that run on it.
+func (c *Conn) CloseWithError(code quic.ApplicationErrorCode, reason string) error {
+	return c.qconn.CloseWithError(code, reason)
+}
+
+func (c *Conn) LocalAddr() net.Addr  { return c.qconn.LocalAddr() }
+func (c *Conn) RemoteAddr() net.Addr { return c.qconn.RemoteAddr() }
+
+func newConn(qconn *quic.Conn) *Conn {
+	return &Conn{qconn: qconn, pending: make(chan pendingSession, 1)}
+}
+
+// setSession hands the WebTransport session, its message stream and the
+// capabilities announced in the CONNECT request to WaitSession. It must be
+// called at most once.
+func (c *Conn) setSession(session *webtransport.Session, str *webtransport.Stream, caps []string) {
+	c.pending <- pendingSession{session, str, caps}
+}
+
+// WaitSession blocks until the transport session is established or the QUIC connection is closed.
+func (c *Conn) WaitSession() error {
+	select {
+	case s := <-c.pending:
+		c.session, c.Stream, c.caps = s.session, s.str, s.caps
+		return nil
+	case <-c.qconn.Context().Done():
+		return context.Cause(c.qconn.Context())
+	}
+}
+
+// Caps returns the negotiated capabilities.
 func (c *Conn) Caps() []string { return c.caps }
 
 // PeerID returns the random peer identity assigned by the handshake.
@@ -82,36 +126,8 @@ func (c *Conn) NodeID() enode.ID { return c.nodeID }
 // Handshake establishes connection over the QUIC stream. This must be called
 // before any data is written or read from the connection. caps are the
 // capabilities chosen by the server.
-func (c *Conn) Handshake(prv *ecdsa.PrivateKey, caps []string) error {
-	if c.nonce == nil {
-		return errors.New("not supported")
-	}
-	if err := c.writeProof(prv, c.nonce, caps); err != nil {
-		return err
-	}
-	// assign random node id
-	rand.Read(c.nodeID[:])
-	return nil
-}
-
-func proofDigest(challenge []byte) []byte {
-	return crypto.Keccak256([]byte(quicProofLabel), challenge)
-}
-
-// handshake is the first message the server sends on the stream.
-type handshake struct {
-	Proof []byte
-	Caps  []string
-}
-
-// writeProof writes `id-proof` and chosen capabilities. Only called when
-// serving as a server.
-func (c *Conn) writeProof(prv *ecdsa.PrivateKey, challenge []byte, caps []string) error {
-	sig, err := crypto.Sign(proofDigest(challenge), prv)
-	if err != nil {
-		return err
-	}
-	enc, err := rlp.EncodeToBytes(&handshake{Proof: sig, Caps: caps})
+func (c *Conn) Handshake(caps []string) error {
+	enc, err := rlp.EncodeToBytes(caps)
 	if err != nil {
 		return err
 	}
@@ -119,6 +135,8 @@ func (c *Conn) writeProof(prv *ecdsa.PrivateKey, challenge []byte, caps []string
 		return err
 	}
 	c.caps = caps
+	// assign random node id
+	rand.Read(c.nodeID[:])
 	return nil
 }
 

@@ -41,6 +41,12 @@ type dummyStatedb struct {
 func (*dummyStatedb) GetRefund() uint64                           { return 1337 }
 func (*dummyStatedb) GetBalance(addr common.Address) *uint256.Int { return new(uint256.Int) }
 
+type testOpContext struct {
+	*vm.ScopeContext
+}
+
+func (testOpContext) RefundBeforeOpcode() uint64 { return 0 }
+
 type vmContext struct {
 	blockCtx vm.BlockContext
 	txCtx    vm.TxContext
@@ -67,7 +73,7 @@ func runTrace(tracer *tracers.Tracer, vmctx *vmContext, chaincfg *params.ChainCo
 	tracer.OnTxStart(evm.GetVMContext(), types.NewTx(&types.LegacyTx{Gas: gasLimit, GasPrice: vmctx.txCtx.GasPrice.ToBig()}), contract.Caller())
 	tracer.OnEnterV2(0, byte(vm.CALL), contract.Caller(), contract.Address(), []byte{}, tracing.Gas{Execution: startGas}, value.ToBig())
 	ret, err := evm.Run(contract, []byte{}, false)
-	tracer.OnExitV2(0, ret, tracing.Gas{Execution: contract.Gas.ExecutionGas}, err, true)
+	tracer.OnExitV2(0, ret, tracing.Gas{Execution: contract.Gas.ExecutionGas}, tracing.FrameGasUsage{}, err, true)
 	// Rest gas assumes no refund
 	tracer.OnTxEnd(&types.Receipt{GasUsed: gasLimit - contract.Gas.ExecutionGas}, nil)
 	if err != nil {
@@ -183,9 +189,9 @@ func TestHaltBetweenSteps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scope := &vm.ScopeContext{
+	scope := testOpContext{&vm.ScopeContext{
 		Contract: vm.NewContract(common.Address{}, common.Address{}, uint256.NewInt(0), vm.GasBudget{}, nil),
-	}
+	}}
 	evm := vm.NewEVM(vm.BlockContext{BlockNumber: big.NewInt(1)}, &dummyStatedb{}, chainConfig, vm.Config{Tracer: tracer.Hooks})
 	evm.SetTxContext(vm.TxContext{GasPrice: uint256.NewInt(1)})
 	tracer.OnTxStart(evm.GetVMContext(), types.NewTx(&types.LegacyTx{}), common.Address{})
@@ -210,9 +216,9 @@ func TestFaultCost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scope := &vm.ScopeContext{
+	scope := testOpContext{&vm.ScopeContext{
 		Contract: vm.NewContract(common.Address{}, common.Address{}, new(uint256.Int), vm.GasBudget{}, nil),
-	}
+	}}
 	evm := vm.NewEVM(vm.BlockContext{BlockNumber: big.NewInt(1)}, &dummyStatedb{}, params.TestChainConfig, vm.Config{Tracer: tracer.Hooks})
 	tracer.OnTxStart(evm.GetVMContext(), types.NewTx(&types.LegacyTx{}), common.Address{})
 	tracer.OnOpcodeV2(0, byte(vm.CREATE), tracing.Gas{}, tracing.OpCost{Execution: 32000, State: 183600}, scope, nil, 0, nil)
@@ -240,7 +246,7 @@ func TestNoStepExec(t *testing.T) {
 		evm.SetTxContext(vm.TxContext{GasPrice: uint256.NewInt(100)})
 		tracer.OnTxStart(evm.GetVMContext(), types.NewTx(&types.LegacyTx{}), common.Address{})
 		tracer.OnEnterV2(0, byte(vm.CALL), common.Address{}, common.Address{}, []byte{}, tracing.Gas{Execution: 1000}, big.NewInt(0))
-		tracer.OnExitV2(0, nil, tracing.Gas{Execution: 1000}, nil, false)
+		tracer.OnExitV2(0, nil, tracing.Gas{Execution: 1000}, tracing.FrameGasUsage{}, nil, false)
 		ret, err := tracer.GetResult()
 		if err != nil {
 			t.Fatal(err)
@@ -311,7 +317,7 @@ func TestEnterExit(t *testing.T) {
 		Contract: vm.NewContract(common.Address{}, common.Address{}, uint256.NewInt(0), vm.GasBudget{}, nil),
 	}
 	tracer.OnEnterV2(1, byte(vm.CALL), scope.Contract.Caller(), scope.Contract.Address(), []byte{}, tracing.Gas{Execution: 1000}, new(big.Int))
-	tracer.OnExitV2(1, []byte{}, tracing.Gas{Execution: 600}, nil, false)
+	tracer.OnExitV2(1, []byte{}, tracing.Gas{Execution: 600}, tracing.FrameGasUsage{}, nil, false)
 
 	have, err := tracer.GetResult()
 	if err != nil {

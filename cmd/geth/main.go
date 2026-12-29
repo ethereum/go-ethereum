@@ -37,6 +37,7 @@ import (
 	_ "github.com/ethereum/go-ethereum/eth/tracers/js"
 	_ "github.com/ethereum/go-ethereum/eth/tracers/live"
 	_ "github.com/ethereum/go-ethereum/eth/tracers/native"
+	_ "github.com/ethereum/go-ethereum/eth/tracers/parity"
 
 	"github.com/urfave/cli/v2"
 )
@@ -56,10 +57,8 @@ var (
 		utils.ExternalSignerFlag,
 		utils.USBFlag,
 		utils.SmartCardDaemonPathFlag,
-		utils.OverrideOsaka,
 		utils.OverrideAmsterdam,
-		utils.OverrideBPO1,
-		utils.OverrideBPO2,
+		utils.OverrideBogota,
 		utils.OverrideGenesisFlag,
 		utils.TxPoolLocalsFlag,
 		utils.TxPoolNoLocalsFlag,

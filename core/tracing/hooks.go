@@ -44,6 +44,10 @@ type OpContext interface {
 	CallValue() *uint256.Int
 	CallInput() []byte
 	ContractCode() []byte
+
+	// RefundBeforeOpcode returns the transaction refund counter before metering
+	// the opcode.
+	RefundBeforeOpcode() uint64
 }
 
 // StateDB gives tracers access to the whole state.
@@ -144,6 +148,13 @@ type (
 	// TxEndHook is called after the execution of a transaction ends.
 	TxEndHook = func(receipt *types.Receipt, err error)
 
+	// TxEndHookV2 is the multi-dimensional successor to TxEndHook. usage is the
+	// transaction's EIP-8037 gas settlement; it is nil before Amsterdam, when the
+	// transaction failed validation, and when the caller executed a message
+	// without settling it as a transaction. If both hooks are set, only V2 is
+	// invoked; register at most one.
+	TxEndHookV2 = func(receipt *types.Receipt, usage *TxGasUsage, err error)
+
 	// EnterHook is invoked when the processing of a message starts.
 	//
 	// Take note that EnterHook, when in the context of a live tracer, can be invoked
@@ -170,18 +181,17 @@ type (
 	EnterHookV2 = func(depth int, typ byte, from common.Address, to common.Address, input []byte, gas Gas, value *big.Int)
 
 	// ExitHookV2 is the multi-dimensional successor to ExitHook. It reports the
-	// budget the frame leaves behind instead of the gas it used: under EIP-8037 a
-	// frame can be refilled more state-gas than it charged, so its state usage can
-	// be negative and does not fit ExitHook's unsigned difference. Usage is the
-	// difference against the gas reported by the matching EnterHookV2. If both
-	// hooks are set, only V2 is invoked; register at most one.
-	ExitHookV2 = func(depth int, output []byte, gasLeft Gas, err error, reverted bool)
+	// remaining frame budget and the EVM's frame gas usage after exit accounting.
+	// Usage is zero for synthetic exits, such as SELFDESTRUCT and a transaction
+	// that runs out of gas before entering its root frame. If both hooks are set,
+	// only V2 is invoked; register at most one.
+	ExitHookV2 = func(depth int, output []byte, gasLeft Gas, usage FrameGasUsage, err error, reverted bool)
 
 	// OpcodeHook is invoked just prior to the execution of an opcode.
 	// If err is non-nil, cost is zero.
 	OpcodeHook = func(pc uint64, op byte, gas, cost uint64, scope OpContext, rData []byte, depth int, err error)
 
-	// FaultHook is invoked when an error occurs during the execution of an opcode.
+	// FaultHook is invoked on an exceptional halt during the execution of an opcode.
 	// Cost is zero; a preceding OpcodeHook may already have reported the computed cost.
 	FaultHook = func(pc uint64, op byte, gas, cost uint64, scope OpContext, depth int, err error)
 
@@ -294,6 +304,7 @@ type Hooks struct {
 	// VM events
 	OnTxStart     TxStartHook
 	OnTxEnd       TxEndHook
+	OnTxEndV2     TxEndHookV2
 	OnEnter       EnterHook
 	OnEnterV2     EnterHookV2
 	OnExit        ExitHook
@@ -328,6 +339,26 @@ type Hooks struct {
 
 	// Block hash read
 	OnBlockHashRead BlockHashReadHook
+}
+
+// HasTxEndHook reports whether a transaction-end hook is registered.
+func (h *Hooks) HasTxEndHook() bool {
+	return h != nil && (h.OnTxEndV2 != nil || h.OnTxEnd != nil)
+}
+
+// EmitTxEnd dispatches a transaction-end event, preferring the multi-dimensional
+// hook. The single-dimensional one receives the receipt alone.
+func (h *Hooks) EmitTxEnd(receipt *types.Receipt, usage *TxGasUsage, err error) {
+	if h == nil {
+		return
+	}
+	if h.OnTxEndV2 != nil {
+		h.OnTxEndV2(receipt, usage, err)
+		return
+	}
+	if h.OnTxEnd != nil {
+		h.OnTxEnd(receipt, err)
+	}
 }
 
 // EmitSystemCallStart dispatches a system call start, preferring the hook that
@@ -397,14 +428,14 @@ func (h *Hooks) EmitEnter(depth int, typ byte, from common.Address, to common.Ad
 }
 
 // EmitExit dispatches a frame-exit event. The multi-dimensional hook receives the
-// leftover budget; the single-dimensional one keeps receiving the execution gas
-// the frame consumed, derived from the entry budget.
-func (h *Hooks) EmitExit(depth int, output []byte, gas, gasLeft Gas, err error, reverted bool) {
+// leftover budget and frame usage. The single-dimensional hook receives the
+// decrease in the execution balance, derived from the entry budget.
+func (h *Hooks) EmitExit(depth int, output []byte, gas, gasLeft Gas, usage FrameGasUsage, err error, reverted bool) {
 	if h == nil {
 		return
 	}
 	if h.OnExitV2 != nil {
-		h.OnExitV2(depth, output, gasLeft, err, reverted)
+		h.OnExitV2(depth, output, gasLeft, usage, err, reverted)
 		return
 	}
 	if h.OnExit != nil {
@@ -533,6 +564,30 @@ const (
 type Gas struct {
 	Execution uint64 // Execution is the budget for ordinary execution gas.
 	State     uint64 // State is the budget dedicated to state-access gas (zero pre-Amsterdam).
+}
+
+// FrameGasUsage is the net gas used by an EVM frame and its descendants after
+// exit accounting.
+type FrameGasUsage struct {
+	// Execution is the pure execution gas usage. It excludes state charges
+	// even when they are paid from the execution budget.
+	Execution uint64
+
+	// State is the net cost of state gas alone, regardless of which budget
+	// paid for it. It can be negative when the frame refills more than it charges.
+	State int64
+}
+
+// TxGasUsage is the EIP-8037 gas settlement of a transaction.
+type TxGasUsage struct {
+	// Block is the transaction's contribution to the block's execution- and
+	// state-gas counters. The execution part includes the calldata floor and,
+	// per EIP-7778, is not reduced by the refund.
+	Block Gas
+
+	// Refund is the EIP-3529 refund, capped at a fifth of the gas used before
+	// refunds, as applied before the calldata floor.
+	Refund uint64
 }
 
 // OpCost is the two-dimensional cost of a single opcode (EIP-8037). State is
@@ -735,4 +790,8 @@ const (
 	// CodeChangeRevert reverts the code to a previous value on call failure.
 	// Emitted only when the tracer opts into WrapWithJournal.
 	CodeChangeRevert CodeChangeReason = 6
+
+	// CodeChangeSetSelfDelegate is when an EIP-7851 delegation recorded by
+	// SETSELFDELEGATE is written at the end of the top-level frame.
+	CodeChangeSetSelfDelegate CodeChangeReason = 7
 )

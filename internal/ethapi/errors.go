@@ -112,6 +112,7 @@ const (
 	ErrCodeClientLimitExceeded     = -38026
 	ErrCodeInternalError           = -32603
 	ErrCodeInvalidParams           = -32602
+	ErrCodeResourceNotFound        = -32001
 	ErrCodeVMError                 = -32015
 	ErrCodeTxSyncTimeout           = 4
 )
@@ -141,6 +142,8 @@ func txValidationError(err error) *invalidTxError {
 		return &invalidTxError{Message: err.Error(), Code: ErrCodeIntrinsicGas}
 	case errors.Is(err, core.ErrInsufficientFundsForTransfer):
 		return &invalidTxError{Message: err.Error(), Code: ErrCodeInsufficientFunds}
+	case errors.Is(err, core.ErrGasLimitTooHigh):
+		return &invalidTxError{Message: err.Error(), Code: ErrCodeInvalidParams}
 	case errors.Is(err, vm.ErrMaxInitCodeSizeExceeded):
 		return &invalidTxError{Message: err.Error(), Code: ErrCodeMaxInitCodeSizeExceeded}
 	}
@@ -154,6 +157,11 @@ type invalidParamsError struct{ message string }
 
 func (e *invalidParamsError) Error() string  { return e.message }
 func (e *invalidParamsError) ErrorCode() int { return ErrCodeInvalidParams }
+
+type resourceNotFoundError struct{ message string }
+
+func (e *resourceNotFoundError) Error() string  { return e.message }
+func (e *resourceNotFoundError) ErrorCode() int { return ErrCodeResourceNotFound }
 
 type clientLimitExceededError struct{ message string }
 
