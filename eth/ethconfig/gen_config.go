@@ -60,6 +60,8 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		VMTrace                 string
 		VMTraceJsonConfig       string
 		RPCGasCap               uint64
+		EnableMIP16             bool
+		MIP16Dir                string
 		RPCEVMTimeout           time.Duration
 		RPCTxFeeCap             float64
 		EngineMaxReorgDepth     uint64
@@ -113,6 +115,8 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.VMTrace = c.VMTrace
 	enc.VMTraceJsonConfig = c.VMTraceJsonConfig
 	enc.RPCGasCap = c.RPCGasCap
+	enc.EnableMIP16 = c.EnableMIP16
+	enc.MIP16Dir = c.MIP16Dir
 	enc.RPCEVMTimeout = c.RPCEVMTimeout
 	enc.RPCTxFeeCap = c.RPCTxFeeCap
 	enc.EngineMaxReorgDepth = c.EngineMaxReorgDepth
@@ -170,6 +174,8 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		VMTrace                 *string
 		VMTraceJsonConfig       *string
 		RPCGasCap               *uint64
+		EnableMIP16             *bool
+		MIP16Dir                *string
 		RPCEVMTimeout           *time.Duration
 		RPCTxFeeCap             *float64
 		EngineMaxReorgDepth     *uint64
@@ -311,6 +317,12 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	}
 	if dec.RPCGasCap != nil {
 		c.RPCGasCap = *dec.RPCGasCap
+	}
+	if dec.EnableMIP16 != nil {
+		c.EnableMIP16 = *dec.EnableMIP16
+	}
+	if dec.MIP16Dir != nil {
+		c.MIP16Dir = *dec.MIP16Dir
 	}
 	if dec.RPCEVMTimeout != nil {
 		c.RPCEVMTimeout = *dec.RPCEVMTimeout

@@ -52,6 +52,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/internal/ethapi"
+	"github.com/ethereum/go-ethereum/internal/mip16api"
 	"github.com/ethereum/go-ethereum/internal/shutdowncheck"
 	"github.com/ethereum/go-ethereum/internal/version"
 	"github.com/ethereum/go-ethereum/log"
@@ -112,6 +113,7 @@ type Ethereum struct {
 
 	filterMaps      *filtermaps.FilterMaps
 	closeFilterMaps chan chan struct{}
+	mip16           *mip16api.Indexer
 
 	// Chain event subscriptions driving updateFilterMapsHeads. The
 	// subscriptions are registered and consumed in Start.
@@ -372,6 +374,19 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	// Start the RPC service
 	eth.netRPCService = ethapi.NewNetAPI(eth.p2pServer, networkID)
 
+	// Start the optional standalone MIP-16 index
+	if config.EnableMIP16 {
+		dir := config.MIP16Dir
+		if dir == "" {
+			dir = stack.ResolvePath("mip16index")
+		}
+		idx, err := mip16api.NewIndexer(dir, eth.blockchain, eth.APIBackend)
+		if err != nil {
+			return nil, fmt.Errorf("failed to open MIP-16 index: %w", err)
+		}
+		eth.mip16 = idx
+	}
+
 	// Register the backend on the node
 	stack.RegisterAPIs(eth.APIs())
 	stack.RegisterProtocols(eth.Protocols())
@@ -413,6 +428,9 @@ func (s *Ethereum) APIs() []rpc.API {
 		}, {
 			Namespace: "eth",
 			Service:   downloader.NewDownloaderAPI(s.handler.downloader, s.blockchain),
+		}, {
+			Namespace: "eth",
+			Service:   mip16api.NewAPI(s.APIBackend, s.mip16),
 		}, {
 			Namespace: "admin",
 			Service:   NewAdminAPI(s),
@@ -610,6 +628,11 @@ func (s *Ethereum) Stop() error {
 	s.closeFilterMaps <- ch
 	<-ch
 	s.filterMaps.Stop()
+	if s.mip16 != nil {
+		if err := s.mip16.Stop(); err != nil {
+			log.Warn("Failed to cleanly close MIP-16 index", "err", err)
+		}
+	}
 	s.blobCache.Stop()
 	s.txPool.Close()
 	s.blockchain.Stop()
