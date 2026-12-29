@@ -704,9 +704,13 @@ func (tx *Transaction) PayloadHash() common.Hash {
 	}
 
 	var h common.Hash
-	if tx.Type() == LegacyTxType {
-		h = rlpHash(tx.inner)
-	} else {
+	switch inner := tx.inner.(type) {
+	case *LegacyTx:
+		h = rlpHash(inner)
+	case *FrameTx:
+		root := inner.root()
+		h = common.Hash(root[:common.HashLength])
+	default:
 		h = prefixedRlpHash(tx.Type(), tx.inner)
 	}
 	tx.hash.Store(&h)
@@ -767,9 +771,15 @@ func (s Transactions) Len() int { return len(s) }
 // constructed by decoding or via public API in this package.
 func (s Transactions) EncodeIndex(i int, w *bytes.Buffer) {
 	tx := s[i]
-	if tx.Type() == LegacyTxType {
-		rlp.Encode(w, tx.inner)
-	} else {
+	switch inner := tx.inner.(type) {
+	case *LegacyTx:
+		rlp.Encode(w, inner)
+	case *FrameTx:
+		// The trie holds the SSZ root of a frame transaction (EIP-8141).
+		root := inner.root()
+		w.WriteByte(FrameTxType)
+		w.Write(root[:])
+	default:
 		tx.encodeTyped(w)
 	}
 }

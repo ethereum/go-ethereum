@@ -22,13 +22,11 @@ import (
 	"errors"
 	"math"
 	"math/big"
-	"os"
 	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/uint256"
@@ -38,7 +36,7 @@ func testFrameTx(nonceKeys FrameNonceKeys) *FrameTx {
 	return &FrameTx{
 		ChainID:   uint256.NewInt(1),
 		NonceKeys: nonceKeys,
-		Frames:    []Frame{{Mode: ModeSender, Value: new(uint256.Int), GasLimits: Limits{Execution: 21000}}},
+		Frames:    []Frame{{Mode: ModeSender, Target: new(common.Address), Value: new(uint256.Int), GasLimits: Limits{Execution: 21000}}},
 		Fees:      Fees{MaxFee: uint256.NewInt(1), MaxPriorityFeePerGas: uint256.NewInt(1)},
 	}
 }
@@ -135,26 +133,22 @@ func TestFrameTxNonceKeysJSON(t *testing.T) {
 	}
 }
 
-// TestFrameTxFloorGas checks the calldata floor against frames encoded
-// independently: the base cost and every encoded frame byte, discounting
-// only the proof bytes of explicitly targeted protocol verifiers.
+// TestFrameTxFloorGas checks the calldata floor: the base cost, 70 bytes for
+// each frame and every byte of its data, discounting only the proof bytes of
+// protocol verifiers.
 func TestFrameTxFloorGas(t *testing.T) {
 	target := common.BytesToAddress([]byte("target"))
 	frames := []Frame{
-		{Mode: ModeProof, Value: new(uint256.Int), GasLimits: Limits{Execution: 5000}, Data: append(Secp256k1Claim(target, common.Hash{}), make([]byte, 100)...)},
+		{Mode: ModeProof, Target: &target, Value: new(uint256.Int), GasLimits: Limits{Execution: 5000}, Data: append(Secp256k1Claim(target, common.Hash{}), make([]byte, 100)...)},
 		{Mode: ModeProof, Target: &params.Secp256k1VerifierAddress, Value: new(uint256.Int), Data: append(Secp256k1Claim(target, common.Hash{}), make([]byte, 65)...)},
 		{Mode: ModeProof, Target: &params.LeanSphincsVerifierAddress, Value: new(uint256.Int), Data: append(Secp256k1Claim(target, common.Hash{}), make([]byte, 6772)...)},
-		{Mode: ModeVerify, Flags: 1, Value: new(uint256.Int), GasLimits: Limits{Execution: 21000, State: 1000}},
+		{Mode: ModeVerify, Flags: 1, Target: &target, Value: new(uint256.Int), GasLimits: Limits{Execution: 21000, State: 1000}},
 		{Mode: ModeSender, Target: &target, Value: new(uint256.Int).Lsh(uint256.NewInt(1), 70), GasLimits: Limits{Execution: 1 << 32}, Data: []byte{0xff, 0, 0xff}},
 		{Mode: ModeDefault, Target: &target, Value: new(uint256.Int), Data: []byte{0x01}},
 	}
 	var contentBytes uint64
 	for i := range frames {
-		enc, err := rlp.EncodeToBytes(&frames[i])
-		if err != nil {
-			t.Fatal(err)
-		}
-		contentBytes += uint64(len(enc))
+		contentBytes += 70 + uint64(len(frames[i].Data))
 	}
 	const proofBytes = 65 + 6772
 	want := params.FrameTxIntrinsicGas + params.FrameTxFloorGasPerByte*(contentBytes-proofBytes) + params.ProofFloorGasPerByte*proofBytes
@@ -276,41 +270,22 @@ func TestFrameTxEffectiveGasPrice(t *testing.T) {
 	}
 }
 
-// TestFrameTxHashVectors checks the signature and transaction hashes against
-// assets/eip-8141/transaction-hash-vectors.json of ethereum/EIPs at commit
-// 9d3f9505, including the already-elided projection (not a valid transaction).
+// TestFrameTxHashVectors checks the signature, transaction and payload hashes
+// against the vectors of ethereum/EIPs#12845.
 func TestFrameTxHashVectors(t *testing.T) {
-	data, err := os.ReadFile("testdata/frame-tx-hash-vectors.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var vectors []struct {
-		Name             string          `json:"name"`
-		RawTransaction   hexutil.Bytes   `json:"rawTransaction"`
-		SigHash          common.Hash     `json:"sigHash"`
-		WideSigHash      hexutil.Bytes   `json:"wideSigHash"`
-		TxHash           common.Hash     `json:"txHash"`
-		PayloadHash      *common.Hash    `json:"payloadHash"`
-		ValidTransaction *bool           `json:"validTransaction"`
-		ResolvedClaims   []hexutil.Bytes `json:"resolvedClaims"`
-	}
-	if err := json.Unmarshal(data, &vectors); err != nil {
-		t.Fatal(err)
-	}
-	for _, v := range vectors {
+	for _, v := range readFrameTxSSZVectors(t) {
 		var tx Transaction
 		if err := tx.UnmarshalBinary(v.RawTransaction); err != nil {
 			t.Fatalf("%s: %v", v.Name, err)
 		}
-		valid := v.ValidTransaction == nil || *v.ValidTransaction
-		if err := tx.FrameTxValidateStatic(); (err == nil) != valid {
-			t.Errorf("%s: static validation %v, want valid %v", v.Name, err, valid)
+		// The EIP-8250 vectors carry nonce keys, which aren't enabled.
+		if len(tx.inner.(*FrameTx).NonceKeys) == 0 {
+			if err := tx.FrameTxValidateStatic(); err != nil {
+				t.Errorf("%s: static validation: %v", v.Name, err)
+			}
 		}
-		if v.PayloadHash != nil && tx.PayloadHash() != *v.PayloadHash {
-			t.Errorf("%s: payload hash %x, want %x", v.Name, tx.PayloadHash(), *v.PayloadHash)
-		}
-		if v.WideSigHash == nil {
-			continue // This invalid payload defines no signing preimage.
+		if tx.PayloadHash() != v.PayloadHash {
+			t.Errorf("%s: payload hash %x, want %x", v.Name, tx.PayloadHash(), v.PayloadHash)
 		}
 		for i, want := range v.ResolvedClaims {
 			got, err := ResolveClaim(tx.Frames()[i].Data, tx.FrameSigHash40())
@@ -412,5 +387,22 @@ func TestFrameTxSetDecodedClearsHashCache(t *testing.T) {
 	}
 	if reused.Hash() != txB.Hash() || reused.PayloadHash() != txB.PayloadHash() || reused.FrameSigHash40() != txB.FrameSigHash40() {
 		t.Fatalf("reused Transaction retained stale hash cache: got %x want %x", reused.Hash(), txB.Hash())
+	}
+}
+
+// TestFrameTxRequiresTarget checks that a frame without a target is invalid,
+// and that its empty encoding doesn't decode.
+func TestFrameTxRequiresTarget(t *testing.T) {
+	tx := testFrameTx(nil)
+	tx.Frames[0].Target = nil
+	if err := tx.ValidateStatic(); err == nil {
+		t.Fatal("accepted a frame without a target")
+	}
+	raw, err := NewTx(tx).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := new(Transaction).UnmarshalBinary(raw); !errors.Is(err, ErrFrameTxInvalidFormat) {
+		t.Fatalf("decoded a frame with an empty target: %v", err)
 	}
 }

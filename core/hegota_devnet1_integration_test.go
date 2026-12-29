@@ -226,6 +226,7 @@ func TestHegotaDevnet1CounterfactualPQAccount(t *testing.T) {
 		},
 		Fees: types.Fees{MaxFee: uint256.NewInt(1e15), MaxPriorityFeePerGas: uint256.NewInt(2)},
 	}
+	targetSender(ftx)
 	tx := types.NewTx(ftx)
 	sigHash40 := tx.FrameSigHash40()
 	sig, err := sk.Sign(sigHash40[:])
@@ -309,6 +310,7 @@ func TestHegotaDevnet1AuditRegressions(t *testing.T) {
 			},
 			Fees: types.Fees{MaxFee: uint256.NewInt(1e15), MaxPriorityFeePerGas: uint256.NewInt(1)},
 		}
+		targetSender(ftx)
 		tx := types.NewTx(ftx)
 
 		for _, coinbase := range []common.Address{common.HexToAddress("0x1111"), delegateD} {
@@ -348,6 +350,7 @@ func TestHegotaDevnet1AuditRegressions(t *testing.T) {
 			},
 			Fees: types.Fees{MaxFee: uint256.NewInt(1e15), MaxPriorityFeePerGas: uint256.NewInt(1)},
 		}
+		targetSender(ftx)
 		tx := types.NewTx(ftx)
 		sdb := mkState(alloc)
 		sdb.SetTxContext(tx.Hash(), 0, 1)

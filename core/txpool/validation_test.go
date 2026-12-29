@@ -267,8 +267,8 @@ func TestValidateFrameTransaction(t *testing.T) {
 				ChainID: uint256.MustFromBig(config.ChainID),
 				Sender:  common.Address{0xaa},
 				Frames: []types.Frame{
-					{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 5000}, Value: uint256.NewInt(0)},
-					{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 30000}, Value: uint256.NewInt(0)},
+					{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, Target: &common.Address{0xaa}, GasLimits: types.Limits{Execution: 5000}, Value: uint256.NewInt(0)},
+					{Mode: types.ModeSender, Target: &common.Address{0xaa}, GasLimits: types.Limits{Execution: 30000}, Value: uint256.NewInt(0)},
 				},
 				Fees: types.Fees{
 					MaxFee:               uint256.NewInt(100_000_000),

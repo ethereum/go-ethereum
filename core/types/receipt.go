@@ -533,7 +533,10 @@ func (rs Receipts) Len() int { return len(rs) }
 func (rs Receipts) EncodeIndex(i int, w *bytes.Buffer) {
 	r := rs[i]
 	if r.Type == FrameTxType {
-		r.encodeTyped(nil, w)
+		// The trie holds the SSZ root of a frame transaction receipt (EIP-8141).
+		root := r.frameRoot()
+		w.WriteByte(FrameTxType)
+		w.Write(root[:])
 		return
 	}
 	data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, r.Bloom, r.Logs}

@@ -4217,6 +4217,7 @@ func frameTestTx(t *testing.T, frames []types.Frame, feeCap, tip uint64) *types.
 		ChainID: uint256.MustFromBig(cfg8037.ChainID), Sender: senderAddr,
 		Frames: append([]types.Frame{proof}, frames...),
 	}
+	targetSender(ftx)
 	maxGas, err := types.FrameTxMaxGas(ftx.Frames, ftx.Sender)
 	if err != nil {
 		t.Fatal(err)
@@ -4231,6 +4232,16 @@ func frameTestTx(t *testing.T, frames []types.Frame, feeCap, tip uint64) *types.
 	data[len(data)-65] = sig[64]
 	copy(data[len(data)-64:], sig[:64])
 	return types.NewTx(ftx)
+}
+
+// targetSender points the frames of tx built without a target at its sender.
+func targetSender(tx *types.FrameTx) {
+	for i := range tx.Frames {
+		if tx.Frames[i].Target == nil {
+			sender := tx.Sender
+			tx.Frames[i].Target = &sender
+		}
+	}
 }
 
 func frameTestMessage(t *testing.T, evm *vm.EVM, tx *types.Transaction) *Message {
