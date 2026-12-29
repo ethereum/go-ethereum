@@ -226,17 +226,20 @@ func (tx *FrameTx) sigHash(chainID *big.Int) common.Hash {
 	return common.Hash(h[:common.HashLength])
 }
 
-// sigHash40 returns the 40-byte signature hash of the frame transaction, the
-// EIP-6493 signing hash of its payload root. The payload holds the length of
-// each proof but not its bytes, so a proof over the hash can commit to its own
-// size without containing itself.
+// sigHash40 returns the first 40 bytes of the SHAKE256 output for the
+// 81-byte EIP-6493 signing input below. The payload root covers each claim
+// and proof length but excludes the proof bytes. A nil chainID uses tx.ChainID.
+//
+//	[0x81] [40-byte payload root] [4-byte domain type] [36 zero bytes]
+//
+// The frame transaction domain type is 0x06000008.
 func (tx *FrameTx) sigHash40(chainID *big.Int) (h [40]byte) {
 	id := tx.ChainID
 	if chainID != nil {
 		id, _ = uint256.FromBig(chainID)
 	}
 	root := tx.payloadRoot(id)
-	var preimage [1 + 2*len(chunk{})]byte
+	var preimage [1 + 2*chunkSize]byte
 	preimage[0] = 0x81 // the SHAKE256-320 signing prefix
 	copy(preimage[1:], root[:])
 	copy(preimage[1+len(root):], domainFrameTx[:])

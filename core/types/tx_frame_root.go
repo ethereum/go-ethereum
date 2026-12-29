@@ -20,24 +20,27 @@ import (
 	"crypto/sha3"
 	"encoding/binary"
 	"math/bits"
-	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/uint256"
 )
 
-// EIP-8141 hashes frame transactions and their receipts as SSZ trees of
-// 40-byte chunks, with SHAKE256 as the node hash (EIP-6493). Only the roots
-// are SSZ: the transactions are still encoded in RLP.
+// EIP-8141 keeps RLP for transaction and receipt encoding on the wire.
+// The SSZ types below describe how to compute their Merkle roots.
+//
+// Each field contributes one 40-byte chunk, either a padded value or
+// the root of a nested object.
+
+const chunkSize = 40
 
 // chunk is a 40-byte tree node.
-type chunk [40]byte
+type chunk [chunkSize]byte
 
 // domainFrameTx is the EIP-6493 domain type of the frame signature hash.
 var domainFrameTx = [4]byte{0x06, 0x00, 0x00, 0x08}
 
-// zeroChunks[i] is the root of a tree of 2^i zero chunks.
+// zeroChunks[i] is the root of a subtree with 2^i all-zero leaves.
 var zeroChunks [64]chunk
 
 func init() {
@@ -46,16 +49,26 @@ func init() {
 	}
 }
 
+// hashChunks returns the first 40 bytes of the SHAKE256 output for the
+// 80-byte input formed by the left child a followed by the right child b.
 func hashChunks(a, b chunk) (c chunk) {
-	var buf [2 * len(chunk{})]byte
+	var buf [2 * chunkSize]byte
 	copy(buf[:], a[:])
 	copy(buf[len(a):], b[:])
 	copy(c[:], sha3.SumSHAKE256(buf[:], len(c)))
 	return c
 }
 
-// merkleize is the root of the chunks padded with zero chunks to limit, a
-// power of two.
+// merkleize returns the root of a binary Merkle tree with limit leaves.
+// The limit must be a power of two and at least len(chunks). Missing leaves
+// on the right are filled with zero chunks.
+//
+// For example, merkleize([]chunk{a, b, c}, 4) uses chunk{} (40 zero bytes)
+// as the fourth leaf.
+//
+//	left  := hashChunks(a, b)
+//	right := hashChunks(c, chunk{})
+//	root  := hashChunks(left, right)
 func merkleize(chunks []chunk, limit int) chunk {
 	depth := bits.Len(uint(limit - 1))
 	if len(chunks) == 0 {
@@ -74,9 +87,17 @@ func merkleize(chunks []chunk, limit int) chunk {
 	return layer[0]
 }
 
-// merkleizeProgressive is merkleize_progressive of EIP-7916: a subtree of n
-// chunks on the left, the remaining chunks in subtrees four times larger on
-// the right.
+// merkleizeProgressive returns the EIP-7916 root. The left subtree holds
+// the first n chunks, padded if needed. The right subtree repeats the split
+// with four times the capacity. Empty input returns chunk{} (40 zero bytes),
+// terminating the right branch.
+//
+// For example, starting with n = 1, six chunks a through f occupy subtrees
+// of capacity 1, 4 and 16. Only the last subtree needs padding.
+//
+//	middle := merkleize([]chunk{b, c, d, e}, 4)
+//	last   := merkleize([]chunk{f}, 16)
+//	root   := hashChunks(a, hashChunks(middle, hashChunks(last, chunk{})))
 func merkleizeProgressive(chunks []chunk, n int) chunk {
 	if len(chunks) == 0 {
 		return chunk{}
@@ -85,39 +106,71 @@ func merkleizeProgressive(chunks []chunk, n int) chunk {
 	return hashChunks(merkleize(chunks[:k], n), merkleizeProgressive(chunks[k:], 4*n))
 }
 
-// listRoot is the root of a ProgressiveList of elements with the given roots.
+// listRoot returns the SSZ ProgressiveList root. It hashes the progressive
+// root of the elements in list order with the element count encoded as a
+// little-endian integer in a 40-byte chunk.
+//
+// For example, an empty list has two all-zero children, so its root is
+// hashChunks(chunk{}, chunk{}).
 func listRoot(roots []chunk) chunk {
 	return hashChunks(merkleizeProgressive(roots, 1), uint64Chunk(uint64(len(roots))))
 }
 
-// bytesRoot is the root of a ProgressiveByteList.
-func bytesRoot(b []byte) chunk {
-	chunks := make([]chunk, (len(b)+len(chunk{})-1)/len(chunk{}))
-	for i := range chunks {
-		copy(chunks[i][:], b[len(chunk{})*i:])
+// bytesRoot returns the SSZ ProgressiveByteList root of the concatenated
+// parts. It packs them directly into 40-byte chunks, padding only the last
+// chunk with zeros. The right child encodes the total byte count.
+//
+// For example, a 79-byte claim leaves one byte in the second chunk. The
+// four-byte proof length starts there and continues in the third chunk.
+func bytesRoot(parts ...[]byte) chunk {
+	var size int
+	for _, part := range parts {
+		size += len(part)
 	}
-	return hashChunks(merkleizeProgressive(chunks, 1), uint64Chunk(uint64(len(b))))
+	var (
+		chunks = make([]chunk, (size+chunkSize-1)/chunkSize)
+		offset int
+	)
+	for _, part := range parts {
+		for len(part) > 0 {
+			n := copy(chunks[offset/chunkSize][offset%chunkSize:], part)
+			offset += n
+			part = part[n:]
+		}
+	}
+	return hashChunks(merkleizeProgressive(chunks, 1), uint64Chunk(uint64(size)))
 }
 
-// containerRoot is the root of an EIP-7495 ProgressiveContainer whose fields
-// are all active.
+// containerRoot returns the EIP-7495 ProgressiveContainer root for a container
+// with all fields active. The left child is the progressive root of the fields
+// in declaration order. The right child is a 40-byte bitmap with room for 320
+// fields, starting at the least significant bit of the first byte.
+//
+// For example, nine active fields give 0xff, 0x01 followed by 38 zero bytes.
 func containerRoot(fields ...chunk) chunk {
-	return hashChunks(merkleizeProgressive(fields, 1), chunk{byte(1)<<len(fields) - 1})
+	var activeFields chunk
+	for i := range fields {
+		activeFields[i/8] |= 1 << (i % 8)
+	}
+	return hashChunks(merkleizeProgressive(fields, 1), activeFields)
 }
 
-// unionRoot is the root of an EIP-8016 CompatibleUnion holding its first
-// variant.
+// unionRoot returns the EIP-8016 CompatibleUnion root. The left child is the
+// selected value's root. All frame types here use selector 0x01, so the
+// right child is 0x01 followed by 39 zero bytes.
 func unionRoot(root chunk) chunk {
 	return hashChunks(root, chunk{1})
 }
 
+// uint64Chunk encodes v as little-endian uint64 followed by 32 zero bytes.
 func uint64Chunk(v uint64) (c chunk) {
 	binary.LittleEndian.PutUint64(c[:], v)
 	return c
 }
 
-// uint256Chunk also serves the uint128 fees: a fee that fits is the same chunk,
-// and one that doesn't makes the transaction invalid.
+// uint256Chunk encodes v as little-endian uint256 followed by 8 zero bytes.
+// A nil value yields 40 zero bytes. Valid uint128 fees have the same padded
+// representation as their uint256 equivalents.
 func uint256Chunk(v *uint256.Int) (c chunk) {
 	if v != nil {
 		for i, w := range v {
@@ -127,27 +180,51 @@ func uint256Chunk(v *uint256.Int) (c chunk) {
 	return c
 }
 
+// bytesChunk copies a fixed-size byte string into a 40-byte chunk in its
+// original order. For example, a 20-byte address gets 20 trailing zero
+// bytes and a 32-byte hash gets eight.
 func bytesChunk(b []byte) (c chunk) {
 	copy(c[:], b)
 	return c
 }
 
+// gasChunk returns the FrameGasAmounts root shared by [Limits] and [FrameReceipt].
+//
+//	FrameGasAmounts (ProgressiveContainer, active_fields=0x03)
+//	├── execution  uint64
+//	└── state      uint64
 func gasChunk(execution, state uint64) chunk {
 	return containerRoot(uint64Chunk(execution), uint64Chunk(state))
 }
 
-// proofPayload returns the data a proof frame contributes to the payload, its
-// claim followed by its proof length in four big-endian bytes.
-func proofPayload(data []byte) []byte {
-	claim, proof := splitProofData(data)
-	return binary.BigEndian.AppendUint32(slices.Clip(claim), uint32(len(proof)))
+// dataRoot returns the root of the frame data used for signing. For a PROOF
+// frame, the original claim is followed by the byte length of the proof.
+//
+//	Frame data    [claim] [proof bytes]
+//	Signed data   [claim] [proof length, 4 bytes, big-endian]
+func (f *Frame) dataRoot() chunk {
+	if f.Mode != ModeProof {
+		return bytesRoot(f.Data)
+	}
+	var (
+		claim, proof = splitProofData(f.Data)
+		proofLen     [4]byte
+	)
+	binary.BigEndian.PutUint32(proofLen[:], uint32(len(proof)))
+	return bytesRoot(claim, proofLen[:])
 }
 
+// root returns the SSZ root of a [Frame] in the signing payload.
+//
+//	Frame (CompatibleUnion, selector=0x01)
+//	└── BasicFrame (ProgressiveContainer, active_fields=0x3f)
+//	    ├── mode    uint8
+//	    ├── flags   uint8
+//	    ├── target  Bytes20
+//	    ├── limits  FrameGasAmounts
+//	    ├── value   uint256
+//	    └── data    ProgressiveByteList
 func (f *Frame) root() chunk {
-	data := f.Data
-	if f.Mode == ModeProof {
-		data = proofPayload(data)
-	}
 	var target common.Address
 	if f.Target != nil {
 		target = *f.Target // a frame without one is invalid
@@ -158,15 +235,26 @@ func (f *Frame) root() chunk {
 		bytesChunk(target[:]),
 		gasChunk(f.GasLimits.Execution, f.GasLimits.State),
 		uint256Chunk(f.Value),
-		bytesRoot(data),
+		f.dataRoot(),
 	))
 }
 
-// payloadRoot is the root of the transaction without its proofs.
+// payloadRoot returns the SSZ root of the signing payload in [FrameTx].
+// The proof bytes are hashed separately in the full transaction root.
+//
+//	FrameTransactionPayload (CompatibleUnion, selector=0x01)
+//	└── BasicFrameTransactionPayload (ProgressiveContainer, active_fields=0x7f)
+//	    ├── chain_id               uint256
+//	    ├── nonce_keys             ProgressiveList[uint256]
+//	    ├── nonce                  uint64
+//	    ├── sender                 Bytes20
+//	    ├── frames                 ProgressiveList[Frame]
+//	    ├── fees                   FrameTxFees
+//	    └── blob_versioned_hashes  ProgressiveList[Bytes32]
 func (tx *FrameTx) payloadRoot(chainID *uint256.Int) chunk {
 	var keys []*uint256.Int
 	if len(tx.NonceKeys) > 0 {
-		rlp.DecodeBytes(tx.NonceKeys, &keys) // keys are only valid empty
+		rlp.DecodeBytes(tx.NonceKeys, &keys) // ValidateStatic rejects nonempty nonce key lists.
 	}
 	keyRoots := make([]chunk, len(keys))
 	for i := range keys {
@@ -186,13 +274,21 @@ func (tx *FrameTx) payloadRoot(chainID *uint256.Int) chunk {
 		uint64Chunk(tx.Nonce),
 		bytesChunk(tx.Sender[:]),
 		listRoot(frames),
+
+		// FrameTxFees (ProgressiveContainer, active_fields=0x03)
+		// ├── max_fee                   uint128
+		// └── max_priority_fee_per_gas  uint128
 		containerRoot(uint256Chunk(tx.Fees.MaxFee), uint256Chunk(tx.Fees.MaxPriorityFeePerGas)),
 		listRoot(blobs),
 	))
 }
 
-// root is the root of the transaction, proofs included, which the
-// transactions trie holds.
+// root returns the SSZ root of the full [FrameTx], including proofs.
+// The transaction trie stores the type byte 0x06 followed by this 40-byte root.
+//
+//	Transaction (Container)
+//	├── payload  FrameTransactionPayload
+//	└── proofs   ProgressiveList[ProgressiveByteList]
 func (tx *FrameTx) root() chunk {
 	var proofs []chunk
 	for i := range tx.Frames {
@@ -204,6 +300,14 @@ func (tx *FrameTx) root() chunk {
 	return hashChunks(tx.payloadRoot(tx.ChainID), listRoot(proofs))
 }
 
+// root returns the SSZ root of a [Log] in a frame receipt. The three fields
+// occupy a four-leaf tree with a zero fourth leaf. Topics use a separate
+// four-leaf tree hashed with the actual topic count.
+//
+//	Log (Container)
+//	├── address  Bytes20
+//	├── topics   List[Bytes32, 4]
+//	└── data     ProgressiveByteList
 func (l *Log) root() chunk {
 	topics := make([]chunk, len(l.Topics))
 	for i, t := range l.Topics {
@@ -216,8 +320,14 @@ func (l *Log) root() chunk {
 	}, 4)
 }
 
-// frameRoot is the root of a frame transaction receipt, which the receipts
-// trie holds.
+// frameRoot returns the SSZ root of a frame transaction's [Receipt].
+// The receipt trie stores the type byte 0x06 followed by this 40-byte root.
+//
+//	Receipt (CompatibleUnion, selector=0x01)
+//	└── FrameTransactionReceipt (ProgressiveContainer, active_fields=0x07)
+//	    ├── cumulative_gas_used  uint64
+//	    ├── payer                Bytes20
+//	    └── frame_receipts       ProgressiveList[FrameReceipt]
 func (r *Receipt) frameRoot() chunk {
 	frames := make([]chunk, len(r.FrameReceipts))
 	for i, fr := range r.FrameReceipts {
@@ -225,6 +335,11 @@ func (r *Receipt) frameRoot() chunk {
 		for j, l := range fr.Logs {
 			logs[j] = l.root()
 		}
+		// FrameReceipt (CompatibleUnion, selector=0x01)
+		// └── BasicFrameReceipt (ProgressiveContainer, active_fields=0x07)
+		//     ├── status    uint8
+		//     ├── gas_used  FrameGasAmounts
+		//     └── logs      ProgressiveList[Log]
 		frames[i] = unionRoot(containerRoot(
 			uint64Chunk(fr.Status),
 			gasChunk(fr.GasUsed, fr.StateGasUsed),
