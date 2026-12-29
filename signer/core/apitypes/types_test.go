@@ -473,3 +473,22 @@ func TestValidateTxSidecar(t *testing.T) {
 		})
 	}
 }
+
+func TestEncodeArrayValueNilElement(t *testing.T) {
+	raw := `{
+		"types": {
+			"EIP712Domain": [{"name": "name", "type": "string"}],
+			"Batch": [{"name": "items", "type": "uint256[]"}]
+		},
+		"primaryType": "Batch",
+		"domain": {"name": "Test"},
+		"message": {"items": [null]}
+	}`
+	var td TypedData
+	if err := json.Unmarshal([]byte(raw), &td); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if _, _, err := TypedDataAndHash(td); err == nil {
+		t.Fatalf("expected error for nil array element, got nil")
+	}
+}

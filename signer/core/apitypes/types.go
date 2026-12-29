@@ -550,6 +550,9 @@ func (typedData *TypedData) encodeArrayValue(encValue interface{}, encType strin
 	arrayBuffer := new(bytes.Buffer)
 	parsedType := strings.Split(encType, "[")[0]
 	for _, item := range arrayValue {
+		if item == nil {
+			return nil, dataMismatchError(parsedType, item)
+		}
 		if reflect.TypeOf(item).Kind() == reflect.Slice ||
 			reflect.TypeOf(item).Kind() == reflect.Array {
 			var (
