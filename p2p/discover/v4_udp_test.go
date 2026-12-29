@@ -39,6 +39,7 @@ import (
 	"github.com/ethereum/go-ethereum/p2p/discover/v4wire"
 	"github.com/ethereum/go-ethereum/p2p/enode"
 	"github.com/ethereum/go-ethereum/p2p/enr"
+	"github.com/ethereum/go-ethereum/p2p/netutil"
 )
 
 // shared test variables
@@ -503,6 +504,50 @@ func TestUDPv4_pingEndpointStatementRequiresBond(t *testing.T) {
 	}
 	if ip := test.udp.localNode.Node().IPAddr(); ip != netip.AddrFrom4([4]byte{6, 6, 6, 6}) {
 		t.Fatalf("local endpoint not updated by bonded pings: %v", ip)
+	}
+}
+
+// This test checks that the endpoint of a record returned by an ENR request is
+// subject to the same checks as the endpoint of a record in a NEIGHBORS response.
+func TestUDPv4_requestENREndpointChecks(t *testing.T) {
+	test := newUDPTest(t)
+	defer test.close()
+
+	test.udp.netrestrict = new(netutil.Netlist)
+	test.udp.netrestrict.Add("10.0.0.0/8")
+
+	// Bond the remote node so that RequestENR does not ping it first.
+	remoteID := enode.PubkeyToIDV4(&test.remotekey.PublicKey)
+	test.db.UpdateLastPingReceived(remoteID, test.remoteaddr.Addr(), time.Now())
+	node := enode.NewV4(&test.remotekey.PublicKey, test.remoteaddr.Addr().AsSlice(), 30303, int(test.remoteaddr.Port()))
+
+	for _, tt := range []struct {
+		endpoint netip.AddrPort
+		wantErr  bool
+	}{
+		{netip.MustParseAddrPort("10.0.1.99:1000"), true},   // low port
+		{netip.MustParseAddrPort("33.44.1.2:30303"), true},  // outside netrestrict
+		{netip.MustParseAddrPort("10.0.1.99:30303"), false}, // acceptable
+	} {
+		var record enr.Record
+		record.SetSeq(1)
+		record.Set(enr.IPv4Addr(tt.endpoint.Addr()))
+		record.Set(enr.UDP(tt.endpoint.Port()))
+		if err := enode.SignV4(&record, test.remotekey); err != nil {
+			t.Fatal(err)
+		}
+
+		errc := make(chan error, 1)
+		go func() {
+			_, err := test.udp.RequestENR(node)
+			errc <- err
+		}()
+		test.waitPacketOut(func(p *v4wire.ENRRequest, to netip.AddrPort, hash []byte) {
+			test.packetIn(nil, &v4wire.ENRResponse{ReplyTok: hash, Record: record})
+		})
+		if err := <-errc; (err != nil) != tt.wantErr {
+			t.Errorf("record with endpoint %v: err = %v, wantErr = %v", tt.endpoint, err, tt.wantErr)
+		}
 	}
 }
 

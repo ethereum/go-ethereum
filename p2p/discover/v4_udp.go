@@ -391,10 +391,25 @@ func (t *UDPv4) RequestENR(n *enode.Node) (*enode.Node, error) {
 	if respN.Seq() < n.Seq() {
 		return n, nil // response record is older
 	}
-	if err := netutil.CheckRelayAddr(addr.Addr(), respN.IPAddr()); err != nil {
-		return nil, fmt.Errorf("invalid IP in response record: %v", err)
+	if err := t.checkNodeEndpoint(addr.Addr(), respN.IPAddr(), respN.UDP()); err != nil {
+		return nil, fmt.Errorf("invalid endpoint in response record: %v", err)
 	}
 	return respN, nil
+}
+
+// checkNodeEndpoint checks that an endpoint announced by sender is acceptable for
+// use in the table.
+func (t *UDPv4) checkNodeEndpoint(sender, addr netip.Addr, udpPort int) error {
+	if err := netutil.CheckRelayAddr(sender, addr); err != nil {
+		return err
+	}
+	if t.netrestrict != nil && !t.netrestrict.ContainsAddr(addr) {
+		return errors.New("not contained in netrestrict list")
+	}
+	if udpPort <= 1024 {
+		return errLowPort
+	}
+	return nil
 }
 
 func (t *UDPv4) TableBuckets() [][]BucketNode {
@@ -609,14 +624,8 @@ func (t *UDPv4) ensureBond(toid enode.ID, toaddr netip.AddrPort) {
 }
 
 func (t *UDPv4) nodeFromRPC(sender netip.AddrPort, rn v4wire.Node) (*enode.Node, error) {
-	if rn.UDP <= 1024 {
-		return nil, errLowPort
-	}
-	if err := netutil.CheckRelayIP(sender.Addr().AsSlice(), rn.IP); err != nil {
+	if err := t.checkNodeEndpoint(sender.Addr(), netutil.IPToAddr(rn.IP), int(rn.UDP)); err != nil {
 		return nil, err
-	}
-	if t.netrestrict != nil && !t.netrestrict.Contains(rn.IP) {
-		return nil, errors.New("not contained in netrestrict list")
 	}
 	key, err := v4wire.DecodePubkey(crypto.S256(), rn.ID)
 	if err != nil {
