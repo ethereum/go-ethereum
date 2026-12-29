@@ -109,12 +109,24 @@ var engineForks = []engineFork{
 		},
 		newPayload: newPayloadV4,
 	},
-	{
-		name: "amsterdam",
-		activate: func(cfg *params.ChainConfig, at uint64) {
-			cfg.ShanghaiTime, cfg.CancunTime, cfg.PragueTime = &at, &at, &at
-			cfg.OsakaTime, cfg.AmsterdamTime = &at, &at
-		},
+	engineForkWithPayloadV4("amsterdam", activateAmsterdam),
+	engineForkWithPayloadV4("bangkok", activateBangkok),
+}
+
+func activateAmsterdam(cfg *params.ChainConfig, at uint64) {
+	cfg.ShanghaiTime, cfg.CancunTime, cfg.PragueTime = &at, &at, &at
+	cfg.OsakaTime, cfg.AmsterdamTime = &at, &at
+}
+
+func activateBangkok(cfg *params.ChainConfig, at uint64) {
+	activateAmsterdam(cfg, at)
+	cfg.BogotaTime, cfg.BangkokTime = &at, &at
+}
+
+func engineForkWithPayloadV4(name string, activate func(*params.ChainConfig, uint64)) engineFork {
+	return engineFork{
+		name:       name,
+		activate:   activate,
 		beaconRoot: true,
 		slotAndGas: true,
 		fcu: func(api *ConsensusAPI, state engine.ForkchoiceStateV1, attrs *engine.PayloadAttributes) (engine.ForkChoiceResponse, error) {
@@ -126,7 +138,7 @@ var engineForks = []engineFork{
 		newPayload: func(api *ConsensusAPI, e *engine.ExecutionPayloadEnvelope) (engine.PayloadStatusV1, error) {
 			return api.NewPayloadV5(context.Background(), *e.ExecutionPayload, []common.Hash{}, &witnessBeaconRoot, requestsOf(e))
 		},
-	},
+	}
 }
 
 // TestEngineAPIAcrossForks drives every fork through the block lifecycle the

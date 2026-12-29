@@ -214,7 +214,8 @@ func TestCallRejectionFallback(t *testing.T) {
 
 	// A transaction type not active at the selected fork.
 	config := *params.AllDevChainProtocolChanges
-	config.PragueTime, config.OsakaTime, config.AmsterdamTime, config.BogotaTime = nil, nil, nil, nil
+	config.PragueTime, config.OsakaTime = nil, nil
+	config.AmsterdamTime, config.BogotaTime, config.BangkokTime = nil, nil, nil
 	backend := newTestBackend(t, 0, &core.Genesis{Config: &config, GasLimit: 30_000_000, Difficulty: big.NewInt(0), BaseFee: big.NewInt(params.InitialBaseFee), Alloc: types.GenesisAlloc{
 		testSender: {Balance: big.NewInt(1e18)},
 	}}, nil)

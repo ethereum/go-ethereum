@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/params/forks"
 	"github.com/stretchr/testify/require"
 )
 
@@ -111,6 +112,18 @@ func TestCheckCompatible(t *testing.T) {
 			},
 		},
 		{
+			// Rescheduling Bangkok at activation requires rewinding to the preceding second.
+			stored:        &ChainConfig{BangkokTime: newUint64(10)},
+			new:           &ChainConfig{BangkokTime: newUint64(20)},
+			headTimestamp: 10,
+			wantErr: &ConfigCompatError{
+				What:         "Bangkok fork timestamp",
+				StoredTime:   newUint64(10),
+				NewTime:      newUint64(20),
+				RewindToTime: 9,
+			},
+		},
+		{
 			// Configs persisted before eip170Block existed activate EIP-170
 			// with EIP-158, so scheduling it explicitly at the same block is
 			// not a change.
@@ -159,6 +172,30 @@ func TestConfigRules(t *testing.T) {
 	}
 }
 
+func TestBangkokActivation(t *testing.T) {
+	var (
+		config = *AllDevChainProtocolChanges
+		num    = new(big.Int)
+	)
+	// Without a schedule, Bogota remains the latest fork.
+	config.BangkokTime = nil
+	require.Equal(t, forks.Bogota, config.LatestFork(math.MaxUint64))
+	require.Nil(t, config.Timestamp(forks.Bangkok))
+
+	// Bangkok activates at the configured timestamp and keeps Bogota active.
+	config.BangkokTime = newUint64(10)
+	require.Equal(t, config.BangkokTime, config.Timestamp(forks.Bangkok))
+	require.Equal(t, forks.Bogota, config.LatestFork(9))
+	require.False(t, config.Rules(num, true, 9).IsBangkok)
+	require.Equal(t, forks.Bangkok, config.LatestFork(10))
+	rules := config.Rules(num, true, 10)
+	require.True(t, rules.IsBangkok)
+	require.True(t, rules.IsBogota)
+
+	// Pre-merge blocks cannot use Bangkok rules.
+	require.False(t, config.Rules(num, false, 10).IsBangkok)
+}
+
 func TestTimestampCompatError(t *testing.T) {
 	require.Equal(t, new(ConfigCompatError).Error(), "")
 
@@ -178,18 +215,38 @@ func TestTimestampCompatError(t *testing.T) {
 
 func TestCheckConfigForkOrderBPO(t *testing.T) {
 	tests := []struct {
-		name                     string
-		osaka, amsterdam, bogota *uint64
-		bpo1, bpo2, bpo3, bpo4   *uint64
-		wantErr                  bool
+		name                              string
+		osaka, amsterdam, bogota, bangkok *uint64
+		bpo1, bpo2                        *uint64
+		wantErr                           bool
 	}{
-		{name: "bpo3 before amsterdam", osaka: newUint64(0), bpo1: newUint64(0), bpo2: newUint64(0), bpo3: newUint64(10), amsterdam: newUint64(20), wantErr: true},
 		{name: "bpo2 before amsterdam", osaka: newUint64(0), bpo1: newUint64(0), bpo2: newUint64(10), amsterdam: newUint64(20)},
-		{name: "bpo after amsterdam", osaka: newUint64(0), bpo1: newUint64(0), bpo2: newUint64(0), amsterdam: newUint64(0), bpo3: newUint64(15000)},
-		{name: "bpo transition after amsterdam", osaka: newUint64(0), amsterdam: newUint64(0), bpo3: newUint64(0), bpo4: newUint64(15000)},
-		{name: "bpo with bogota", osaka: newUint64(0), bpo1: newUint64(0), bpo2: newUint64(0), amsterdam: newUint64(0), bogota: newUint64(100), bpo3: newUint64(100)},
+		{
+			// Bangkok can coincide with Bogota.
+			name:      "bangkok with bogota",
+			osaka:     newUint64(0),
+			amsterdam: newUint64(0),
+			bogota:    newUint64(100),
+			bangkok:   newUint64(100),
+		},
+		{
+			// Bangkok cannot precede Bogota.
+			name:      "bangkok before bogota",
+			osaka:     newUint64(0),
+			amsterdam: newUint64(0),
+			bogota:    newUint64(100),
+			bangkok:   newUint64(99),
+			wantErr:   true,
+		},
 		{name: "bpo before osaka", osaka: newUint64(10), bpo1: newUint64(5), wantErr: true},
-		{name: "bpo out of order", osaka: newUint64(0), bpo3: newUint64(20), bpo4: newUint64(10), wantErr: true},
+		{
+			// BPO2 cannot precede BPO1.
+			name:    "bpo out of order",
+			osaka:   newUint64(0),
+			bpo1:    newUint64(20),
+			bpo2:    newUint64(10),
+			wantErr: true,
+		},
 		{name: "amsterdam before osaka", osaka: newUint64(10), amsterdam: newUint64(5), wantErr: true},
 	}
 	for _, tt := range tests {
@@ -198,14 +255,13 @@ func TestCheckConfigForkOrderBPO(t *testing.T) {
 			config.OsakaTime = tt.osaka
 			config.AmsterdamTime = tt.amsterdam
 			config.BogotaTime = tt.bogota
-			config.BPO1Time, config.BPO2Time, config.BPO3Time, config.BPO4Time = tt.bpo1, tt.bpo2, tt.bpo3, tt.bpo4
+			config.BangkokTime = tt.bangkok
+			config.BPO1Time, config.BPO2Time = tt.bpo1, tt.bpo2
 			config.BlobScheduleConfig = &BlobScheduleConfig{
 				Cancun: DefaultCancunBlobConfig,
 				Prague: DefaultPragueBlobConfig,
 				BPO1:   DefaultBPO1BlobConfig,
 				BPO2:   DefaultBPO2BlobConfig,
-				BPO3:   DefaultBPO3BlobConfig,
-				BPO4:   DefaultBPO4BlobConfig,
 			}
 			err := config.CheckConfigForkOrder()
 			if tt.wantErr {

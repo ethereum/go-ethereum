@@ -207,6 +207,9 @@ type Config struct {
 	// OverrideBogota (TODO: remove after the fork)
 	OverrideBogota *uint64 `toml:",omitempty"`
 
+	// OverrideBangkok (TODO: remove after the fork)
+	OverrideBangkok *uint64 `toml:",omitempty"`
+
 	// EIP-7966: eth_sendRawTransactionSync timeouts
 	TxSyncDefaultTimeout time.Duration `toml:",omitempty"`
 	TxSyncMaxTimeout     time.Duration `toml:",omitempty"`

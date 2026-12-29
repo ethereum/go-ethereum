@@ -24,6 +24,8 @@ import (
 // the rules.
 func LookupInstructionSet(rules params.Rules) (JumpTable, error) {
 	switch {
+	case rules.IsBangkok:
+		return newBangkokInstructionSet(), nil
 	case rules.IsBogota:
 		return newBogotaInstructionSet(), nil
 	case rules.IsAmsterdam:

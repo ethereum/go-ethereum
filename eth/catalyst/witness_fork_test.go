@@ -18,6 +18,7 @@ package catalyst
 
 import (
 	"context"
+	"maps"
 	"math/big"
 	"testing"
 
@@ -120,12 +121,14 @@ var witnessForks = []witnessFork{
 			return api.ExecuteStatelessPayloadV4(*e.ExecutionPayload, []common.Hash{}, &witnessBeaconRoot, requestsOf(e), w)
 		},
 	},
-	{
-		name: "amsterdam",
-		activate: func(cfg *params.ChainConfig, at uint64) {
-			cfg.ShanghaiTime, cfg.CancunTime, cfg.PragueTime = &at, &at, &at
-			cfg.OsakaTime, cfg.AmsterdamTime = &at, &at
-		},
+	witnessForkWithPayloadV4("amsterdam", activateAmsterdam),
+	witnessForkWithPayloadV4("bangkok", activateBangkok),
+}
+
+func witnessForkWithPayloadV4(name string, activate func(*params.ChainConfig, uint64)) witnessFork {
+	return witnessFork{
+		name:       name,
+		activate:   activate,
 		version:    engine.PayloadV4,
 		beaconRoot: true,
 		slotAndGas: true,
@@ -138,7 +141,7 @@ var witnessForks = []witnessFork{
 		stateless: func(api *ConsensusAPI, e *engine.ExecutionPayloadEnvelope, w hexutil.Bytes) (engine.StatelessPayloadStatusV1, error) {
 			return api.ExecuteStatelessPayloadV5(*e.ExecutionPayload, []common.Hash{}, &witnessBeaconRoot, requestsOf(e), w)
 		},
-	},
+	}
 }
 
 // TestWitnessAPIsAcrossForks drives every fork through the full witness path:
@@ -253,13 +256,16 @@ func assertStatelessRoots(t *testing.T, api *ConsensusAPI, fork witnessFork, env
 }
 
 // forkTestChain builds a merged chain of n blocks, each carrying one transaction
-// so that the payloads under test are not empty. The genesis comes from
-// generateMergeChain, which pre-deploys the system contracts every post-shanghai
-// fork calls into.
+// so that the payloads under test are not empty.
 func forkTestChain(t *testing.T, n int) (*core.Genesis, []*types.Block) {
 	t.Helper()
 
 	genesis, _ := generateMergeChain(0, true)
+	// Include the Bogota registration queues while preserving the test accounts.
+	alloc := core.SystemContractAllocs()
+	maps.Copy(alloc, genesis.Alloc)
+	genesis.Alloc = alloc
+
 	var nonce uint64
 	_, blocks, _ := core.GenerateChainWithGenesis(genesis, beacon.New(ethash.NewFaker()), n, func(i int, g *core.BlockGen) {
 		g.OffsetTime(5)

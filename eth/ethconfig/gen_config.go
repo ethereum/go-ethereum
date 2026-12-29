@@ -65,6 +65,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		EngineMaxReorgDepth     uint64
 		OverrideAmsterdam       *uint64       `toml:",omitempty"`
 		OverrideBogota          *uint64       `toml:",omitempty"`
+		OverrideBangkok         *uint64       `toml:",omitempty"`
 		TxSyncDefaultTimeout    time.Duration `toml:",omitempty"`
 		TxSyncMaxTimeout        time.Duration `toml:",omitempty"`
 		RangeLimit              uint64        `toml:",omitempty"`
@@ -118,6 +119,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.EngineMaxReorgDepth = c.EngineMaxReorgDepth
 	enc.OverrideAmsterdam = c.OverrideAmsterdam
 	enc.OverrideBogota = c.OverrideBogota
+	enc.OverrideBangkok = c.OverrideBangkok
 	enc.TxSyncDefaultTimeout = c.TxSyncDefaultTimeout
 	enc.TxSyncMaxTimeout = c.TxSyncMaxTimeout
 	enc.RangeLimit = c.RangeLimit
@@ -175,6 +177,7 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		EngineMaxReorgDepth     *uint64
 		OverrideAmsterdam       *uint64        `toml:",omitempty"`
 		OverrideBogota          *uint64        `toml:",omitempty"`
+		OverrideBangkok         *uint64        `toml:",omitempty"`
 		TxSyncDefaultTimeout    *time.Duration `toml:",omitempty"`
 		TxSyncMaxTimeout        *time.Duration `toml:",omitempty"`
 		RangeLimit              *uint64        `toml:",omitempty"`
@@ -326,6 +329,9 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	}
 	if dec.OverrideBogota != nil {
 		c.OverrideBogota = dec.OverrideBogota
+	}
+	if dec.OverrideBangkok != nil {
+		c.OverrideBangkok = dec.OverrideBangkok
 	}
 	if dec.TxSyncDefaultTimeout != nil {
 		c.TxSyncDefaultTimeout = *dec.TxSyncDefaultTimeout

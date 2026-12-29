@@ -259,6 +259,11 @@ var (
 		Usage:    "Manually specify the Bogota fork timestamp, overriding the bundled setting",
 		Category: flags.EthCategory,
 	}
+	OverrideBangkok = &cli.Uint64Flag{
+		Name:     "override.bangkok",
+		Usage:    "Manually specify the Bangkok fork timestamp, overriding the bundled setting",
+		Category: flags.EthCategory,
+	}
 	OverrideGenesisFlag = &cli.StringFlag{
 		Name:     "override.genesis",
 		Usage:    "Load genesis block and configuration from file at this path",
