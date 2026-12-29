@@ -96,16 +96,18 @@ func (fm *FilterMapsMatcherBackend) GetBlockLvPointer(ctx context.Context, block
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	if fm.f.indexedRange.blocks.IsEmpty() {
+		return 0, nil
+	}
 	if blockNumber >= fm.f.indexedRange.blocks.AfterLast() {
 		if fm.f.indexedRange.headIndexed {
 			// return index after head block
 			return fm.f.indexedRange.headDelimiter + 1, nil
 		}
-		if fm.f.indexedRange.blocks.Count() > 0 {
-			// return index at the beginning of the last, partially indexed
-			// block (after the last fully indexed one)
-			blockNumber = fm.f.indexedRange.blocks.Last()
-		}
+		// return index at the beginning of the partially indexed block right
+		// after the last fully indexed one; indexedRange.blocks excludes that
+		// block, so its number is AfterLast() rather than Last().
+		blockNumber = fm.f.indexedRange.blocks.AfterLast()
 	}
 	return fm.f.getBlockLvPointer(blockNumber)
 }
