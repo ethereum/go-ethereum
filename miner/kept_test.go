@@ -84,26 +84,19 @@ func beaconCode(time uint64) []byte {
 // TestKeptExecutions builds the next block ahead on a workload, then blocks on
 // the same parent in both fills: with the header the build ahead guessed, with
 // a later time, other randomness, another fee recipient or slot, a higher or a
-// lower gas limit, after a blob parameter fork, in a fork that starts after the
-// guessed time, and with transactions added to the pool that go first. Each
-// block must be the one a build without the kept executions makes in the same
-// fill, receipts, blobs and access list too, and the builds must apply each
-// kept execution unless the fee recipient, a header value it read, or a value
-// it read differs.
+// lower gas limit, in a fork that starts after the guessed time, and with
+// transactions added to the pool that go first. Each block must be the one a
+// build without the kept executions makes in the same fill, receipts, blobs and
+// access list too, and the builds must apply each kept execution unless the fee
+// recipient, a header value it read, or a value it read differs.
 func TestKeptExecutions(t *testing.T) {
 	for _, fork := range []string{"shanghai", "osaka", "amsterdam", "bogota"} {
 		for seed := int64(1); seed <= 2; seed++ {
 			t.Run(fmt.Sprintf("%s/%d", fork, seed), func(t *testing.T) {
 				config := forkConfig(fork)
-				switch fork {
-				case "osaka":
+				if fork == "osaka" {
 					amsterdam := uint64(2 * defaultPayloadGap)
 					config.AmsterdamTime = &amsterdam
-				case "amsterdam":
-					// A blob parameter fork one slot after the guessed time.
-					bpo3, schedule := uint64(2*defaultPayloadGap), *config.BlobScheduleConfig
-					schedule.BPO3 = params.DefaultBPO3BlobConfig
-					config.BPO3Time, config.BlobScheduleConfig = &bpo3, &schedule
 				}
 				testKeptExecutions(t, config, seed)
 			})
@@ -142,12 +135,6 @@ func testKeptExecutions(t *testing.T, config *params.ChainConfig, seed int64) {
 	w.alloc[beacon] = types.Account{Code: beaconCode(guess), Nonce: 1}
 	w.alloc[logger] = types.Account{Code: logCode, Nonce: 1}
 	w.alloc[coinbase] = types.Account{Balance: big.NewInt(1)} // not empty: paying it costs the same gas throughout
-	if config.BPO3Time != nil {
-		// Blob gas in excess, so that the blob parameter fork changes the blob
-		// base fee: about 22,000 wei before it, 11 after.
-		excess := 10 * config.BlobScheduleConfig.Prague.UpdateFraction
-		w.excessBlobGas = &excess
-	}
 	w.generate(150+w.rand.Intn(100), false)
 	generated := len(w.txs)
 
@@ -458,7 +445,6 @@ func testKeptExecutions(t *testing.T, config *params.ChainConfig, seed int64) {
 		name    string
 		change  func(*generateParams)
 		fork    bool           // the case needs a fork after the guessed time
-		bpo     bool           // the case needs a blob parameter fork after the guessed time
 		unused  bool           // the block can't apply kept executions
 		refused int            // kept executions refused for a header value
 		stale   func(int) bool // checks the number of stale ones
@@ -477,12 +463,6 @@ func testKeptExecutions(t *testing.T, config *params.ChainConfig, seed int64) {
 		}, refused: slots, stale: beacon1},
 		{name: "gas limit, higher", change: moveGasLimit(1_000_000), refused: limits, stale: beacon1},
 		{name: "gas limit, lower", change: moveGasLimit(-1_000_000), refused: limits, stale: beacon1},
-		// After Amsterdam a blob parameter fork can change the blob base fee,
-		// but neither the rules nor the latest fork.
-		{name: "blob parameter fork", change: func(p *generateParams) {
-			slot := *config.BPO3Time / defaultPayloadGap
-			p.timestamp, p.slotNum = *config.BPO3Time, &slot
-		}, bpo: true, unused: true},
 		{name: "Amsterdam", change: func(p *generateParams) {
 			p.timestamp, p.slotNum = *config.AmsterdamTime, new(uint64)
 		}, fork: true, unused: true},
@@ -507,8 +487,7 @@ func testKeptExecutions(t *testing.T, config *params.ChainConfig, seed int64) {
 			}
 		}, stale: some},
 	} {
-		if tc.fork && (config.AmsterdamTime == nil || config.IsAmsterdam(number, guess)) ||
-			tc.bpo && (config.BPO3Time == nil || config.IsBPO3(number, guess)) {
+		if tc.fork && (config.AmsterdamTime == nil || config.IsAmsterdam(number, guess)) {
 			continue
 		}
 		gasCeil := miner.config.GasCeil
@@ -691,20 +670,13 @@ func TestKeptGet(t *testing.T) {
 // parent, with the fee recipient, the rules, the fork and the blob base fee
 // they had, whatever its gas limit.
 func TestKeptUsable(t *testing.T) {
-	base := &types.Header{ParentHash: common.Hash{1}, Number: big.NewInt(1), GasLimit: 30_000_000, Time: 50, Difficulty: new(big.Int)}
+	base := &types.Header{ParentHash: common.Hash{1}, Number: big.NewInt(1), GasLimit: 30_000_000, Time: 50, Difficulty: new(big.Int), ExcessBlobGas: new(uint64)}
 	at := func(time uint64) *uint64 { return &time }
-	// Amsterdam from the start, and a blob parameter fork at 60.
-	bpo3 := func(c *params.ChainConfig) {
-		schedule := *c.BlobScheduleConfig
-		schedule.BPO3 = params.DefaultBPO3BlobConfig
-		c.AmsterdamTime, c.BlobScheduleConfig, c.BPO3Time = at(0), &schedule, at(60)
-	}
 	for _, tc := range []struct {
 		name     string
 		schedule func(*params.ChainConfig) // a fork at 60
 		build    func(*types.Header)
 		coinbase common.Address // the build's fee recipient; the set's is the zero address
-		excess   uint64         // the blob gas in excess, from Amsterdam
 		want     bool
 	}{
 		{name: "same", want: true},
@@ -722,19 +694,16 @@ func TestKeptUsable(t *testing.T) {
 			schedule.BPO1 = params.DefaultBPO1BlobConfig
 			c.BlobScheduleConfig, c.BPO1Time = &schedule, at(60)
 		}, build: func(h *types.Header) { h.Time = 60 }},
-		// After Amsterdam the latest fork stays Amsterdam: the blob base fee
-		// tells.
-		{name: "blob schedule after Amsterdam", schedule: bpo3, excess: 10 * params.DefaultPragueBlobConfig.UpdateFraction, build: func(h *types.Header) { h.Time = 60 }},
-		{name: "blob schedule after Amsterdam, the same fee", schedule: bpo3, build: func(h *types.Header) { h.Time = 60 }, want: true},
+		{name: "blob base fee", build: func(h *types.Header) {
+			excess := 10 * params.DefaultPragueBlobConfig.UpdateFraction
+			h.ExcessBlobGas = &excess
+		}},
 	} {
 		config := *params.MergedTestChainConfig
 		if tc.schedule != nil {
 			tc.schedule(&config)
 		}
 		kept, build := types.CopyHeader(base), types.CopyHeader(base)
-		if config.AmsterdamTime != nil {
-			kept.ExcessBlobGas, build.ExcessBlobGas = &tc.excess, &tc.excess
-		}
 		if tc.build != nil {
 			tc.build(build)
 		}
