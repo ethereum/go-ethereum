@@ -69,12 +69,11 @@ func (k *keptSet) add(hash common.Hash, res *speculative.Result, reads parallel.
 
 // usable reports whether a build of header paying coinbase can apply the
 // set's executions. It needs their parent (which fixes the number, the
-// ancestors and the base fee), their rules, and their fork, which before
-// Amsterdam also tells the blob parameter forks apart. It needs their blob
-// base fee, which a blob parameter fork after Amsterdam can change while the
-// rules and LatestFork stay the same. It needs their fee recipient, which is
-// warm from a transaction's start (EIP-3651), so that an access to it costs
-// less gas, also one that runs out of gas before it reads the account.
+// ancestors and the base fee), their rules, and their fork, which also tells
+// the blob parameter forks apart. It needs their blob base fee, which the blob
+// schedule sets. It needs their fee recipient, which is warm from a
+// transaction's start (EIP-3651), so that an access to it costs less gas, also
+// one that runs out of gas before it reads the account.
 // HeaderReads tracks the other header values an execution can read. The cost
 // per state byte (EIP-8037) is a constant.
 func (k *keptSet) usable(config *params.ChainConfig, header *types.Header, coinbase common.Address) bool {

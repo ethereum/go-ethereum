@@ -133,8 +133,6 @@ type parallelWorkload struct {
 	blobKeys   []*ecdsa.PrivateKey
 	blobNonces []uint64
 	blobTxs    []*blobpool.BlobTxForPool
-
-	excessBlobGas *uint64 // the genesis's, if not none
 }
 
 func newParallelWorkload(config *params.ChainConfig, seed int64) *parallelWorkload {
@@ -386,12 +384,11 @@ func (w *parallelWorkload) generate(n int, tight bool) {
 // genesis returns the genesis of the workload's chain.
 func (w *parallelWorkload) genesis(gasLimit uint64) *core.Genesis {
 	return &core.Genesis{
-		Config:        w.config,
-		Alloc:         w.alloc,
-		GasLimit:      gasLimit,
-		BaseFee:       big.NewInt(params.InitialBaseFee),
-		Difficulty:    common.Big0,
-		ExcessBlobGas: w.excessBlobGas,
+		Config:     w.config,
+		Alloc:      w.alloc,
+		GasLimit:   gasLimit,
+		BaseFee:    big.NewInt(params.InitialBaseFee),
+		Difficulty: common.Big0,
 	}
 }
 
