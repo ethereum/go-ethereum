@@ -195,7 +195,28 @@ func TestCheckConfigForkOrderBPO(t *testing.T) {
 		bpo1, bpo2                     *uint64
 		wantErr                        bool
 	}{
-		{name: "bpo2 before amsterdam", osaka: newUint64(0), bpo1: newUint64(0), bpo2: newUint64(10), amsterdam: newUint64(20)},
+		{
+			name:      "bpo2 before amsterdam",
+			osaka:     newUint64(0),
+			bpo1:      newUint64(0),
+			bpo2:      newUint64(10),
+			amsterdam: newUint64(20),
+		},
+		{
+			// Heze can coincide with Amsterdam.
+			name:      "heze with amsterdam",
+			osaka:     newUint64(0),
+			amsterdam: newUint64(100),
+			heze:      newUint64(100),
+		},
+		{
+			// Heze cannot precede Amsterdam.
+			name:      "heze before amsterdam",
+			osaka:     newUint64(0),
+			amsterdam: newUint64(100),
+			heze:      newUint64(99),
+			wantErr:   true,
+		},
 		{
 			// Bogota can coincide with Heze.
 			name:      "bogota with heze",
@@ -213,7 +234,12 @@ func TestCheckConfigForkOrderBPO(t *testing.T) {
 			bogota:    newUint64(99),
 			wantErr:   true,
 		},
-		{name: "bpo before osaka", osaka: newUint64(10), bpo1: newUint64(5), wantErr: true},
+		{
+			name:    "bpo before osaka",
+			osaka:   newUint64(10),
+			bpo1:    newUint64(5),
+			wantErr: true,
+		},
 		{
 			// BPO2 cannot precede BPO1.
 			name:    "bpo out of order",
@@ -222,7 +248,12 @@ func TestCheckConfigForkOrderBPO(t *testing.T) {
 			bpo2:    newUint64(10),
 			wantErr: true,
 		},
-		{name: "amsterdam before osaka", osaka: newUint64(10), amsterdam: newUint64(5), wantErr: true},
+		{
+			name:      "amsterdam before osaka",
+			osaka:     newUint64(10),
+			amsterdam: newUint64(5),
+			wantErr:   true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
