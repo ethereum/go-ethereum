@@ -1492,6 +1492,43 @@ func TestBlobCountLimit(t *testing.T) {
 	pool.Close()
 }
 
+// Tests that the pending blob transactions carry the time each was first seen,
+// which orders equally priced transactions across accounts.
+func TestPendingFirstSeen(t *testing.T) {
+	key, _ := crypto.GenerateKey()
+	addr := crypto.PubkeyToAddress(key.PublicKey)
+
+	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	statedb.AddBalance(addr, uint256.NewInt(1_000_000_000), tracing.BalanceChangeUnspecified)
+	statedb.Commit(params.Rules{IsEIP158: true}, 0)
+
+	chain := &testBlockChain{
+		config:  params.MainnetChainConfig,
+		basefee: uint256.NewInt(1050),
+		blobfee: uint256.NewInt(105),
+		statedb: statedb,
+	}
+	pool := New(Config{Datadir: t.TempDir()}, chain, nil)
+	if err := pool.Init(1, chain.CurrentBlock(), newReserver()); err != nil {
+		t.Fatalf("failed to create blob pool: %v", err)
+	}
+	defer pool.Close()
+
+	want := time.Unix(0, 1)
+	tx := makeTx(0, 1, 1100, 110, key)
+	tx.SetTime(want)
+	if err := pool.Add([]*types.Transaction{tx}, true)[0]; err != nil {
+		t.Fatalf("failed to add transaction: %v", err)
+	}
+	pending, _ := pool.Pending(txpool.PendingFilter{BlobTxs: true, BlobVersion: types.BlobSidecarVersion1})
+	if len(pending[addr]) != 1 {
+		t.Fatalf("pending transactions: have %d, want 1", len(pending[addr]))
+	}
+	if have := pending[addr][0].Time; !have.Equal(want) {
+		t.Errorf("pending transaction's time: have %v, want the first-seen %v", have, want)
+	}
+}
+
 // Tests that adding transaction will correctly store it in the persistent store
 // and update all the indices.
 //
@@ -2319,6 +2356,74 @@ func TestGetBlobs(t *testing.T) {
 		}
 	}
 	pool.Close()
+}
+
+type blobReadStore struct {
+	billy.Database
+	data  [][]byte
+	reads []uint64
+}
+
+func (s *blobReadStore) Get(id uint64) ([]byte, error) {
+	s.reads = append(s.reads, id)
+	return s.data[id], nil
+}
+
+// TestGetBlobsPartialCustody checks that full blob requests skip sparse
+// transactions, even when another transaction contains the same blob.
+func TestGetBlobsPartialCustody(t *testing.T) {
+	store := new(blobReadStore)
+	pool := &BlobPool{lookup: newLookup(), store: store}
+	key, _ := crypto.GenerateKey()
+
+	add := func(offset, count, cells int) {
+		t.Helper()
+
+		id := uint64(len(store.data))
+		tx := makeMultiBlobTx(id, 1, 1, 1, count, offset, key)
+		indices := types.CustodyBitmapData.Indices()[:cells]
+		ptx := &BlobTxForPool{
+			Tx: tx.WithoutBlobTxSidecar(),
+			CellSidecar: &types.BlobTxCellSidecar{
+				Version:     types.BlobSidecarVersion1,
+				Commitments: tx.BlobTxSidecar().Commitments,
+				Proofs:      tx.BlobTxSidecar().Proofs,
+				Custody:     types.NewCustodyBitmap(indices),
+				Cells:       makePeerDelivery(t, offset, count, indices).Cells,
+			},
+		}
+		data, err := rlp.EncodeToBytes(ptx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.data = append(store.data, data)
+		pool.lookup.track(newBlobTxMeta(id, uint32(len(data)), ptx))
+	}
+	// Both blobs are sparse in the first transaction. Only the second
+	// blob has a recoverable copy, with exactly the required cell count.
+	add(0, 2, kzg4844.DataPerBlob-1)
+	add(1, 1, kzg4844.DataPerBlob)
+	hashes := []common.Hash{testBlobVHashes[0], testBlobVHashes[1]}
+	blobs, _, proofs, err := pool.getBlobs(hashes, types.BlobSidecarVersion1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(store.reads, []uint64{1}) {
+		t.Errorf("read transactions %v, want only the recoverable transaction [1]", store.reads)
+	}
+	if blobs[0] != nil || proofs[0] != nil {
+		t.Error("expected a miss for the sparse blob")
+	}
+	if blobs[1] == nil || *blobs[1] != *testBlobs[1] || !slices.Equal(proofs[1], testBlobCellProofs[1]) {
+		t.Error("wrong blob or proofs at the recovery threshold")
+	}
+	cells, _, err := pool.GetBlobCells(hashes[:1], types.NewCustodyBitmap([]uint64{0}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cells[0]) != 1 || cells[0][0] == nil {
+		t.Fatal("missing cell from sparse transaction")
+	}
 }
 
 // TestEncodeForNetwork verifies that encodeForNetwork produces the correct wire

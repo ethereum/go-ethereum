@@ -170,6 +170,7 @@ func TestSelfDestructForkRules(t *testing.T) {
 			config.PragueTime = nil
 			config.OsakaTime = nil
 			config.AmsterdamTime = nil
+			config.HezeTime = nil
 			config.BogotaTime = nil
 		}
 		backend := newTestBackend(t, 0, &core.Genesis{Config: &config, GasLimit: 30_000_000, Difficulty: big.NewInt(0), BaseFee: big.NewInt(params.InitialBaseFee), Alloc: types.GenesisAlloc{

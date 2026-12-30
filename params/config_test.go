@@ -111,6 +111,18 @@ func TestCheckCompatible(t *testing.T) {
 			},
 		},
 		{
+			// Rescheduling Heze at activation requires rewinding to the preceding second.
+			stored:        &ChainConfig{HezeTime: newUint64(10)},
+			new:           &ChainConfig{HezeTime: newUint64(20)},
+			headTimestamp: 10,
+			wantErr: &ConfigCompatError{
+				What:         "Heze fork timestamp",
+				StoredTime:   newUint64(10),
+				NewTime:      newUint64(20),
+				RewindToTime: 9,
+			},
+		},
+		{
 			// Configs persisted before eip170Block existed activate EIP-170
 			// with EIP-158, so scheduling it explicitly at the same block is
 			// not a change.
@@ -178,34 +190,84 @@ func TestTimestampCompatError(t *testing.T) {
 
 func TestCheckConfigForkOrderBPO(t *testing.T) {
 	tests := []struct {
-		name                     string
-		osaka, amsterdam, bogota *uint64
-		bpo1, bpo2, bpo3, bpo4   *uint64
-		wantErr                  bool
+		name                           string
+		osaka, amsterdam, heze, bogota *uint64
+		bpo1, bpo2                     *uint64
+		wantErr                        bool
 	}{
-		{name: "bpo3 before amsterdam", osaka: newUint64(0), bpo1: newUint64(0), bpo2: newUint64(0), bpo3: newUint64(10), amsterdam: newUint64(20), wantErr: true},
-		{name: "bpo2 before amsterdam", osaka: newUint64(0), bpo1: newUint64(0), bpo2: newUint64(10), amsterdam: newUint64(20)},
-		{name: "bpo after amsterdam", osaka: newUint64(0), bpo1: newUint64(0), bpo2: newUint64(0), amsterdam: newUint64(0), bpo3: newUint64(15000)},
-		{name: "bpo transition after amsterdam", osaka: newUint64(0), amsterdam: newUint64(0), bpo3: newUint64(0), bpo4: newUint64(15000)},
-		{name: "bpo with bogota", osaka: newUint64(0), bpo1: newUint64(0), bpo2: newUint64(0), amsterdam: newUint64(0), bogota: newUint64(100), bpo3: newUint64(100)},
-		{name: "bpo before osaka", osaka: newUint64(10), bpo1: newUint64(5), wantErr: true},
-		{name: "bpo out of order", osaka: newUint64(0), bpo3: newUint64(20), bpo4: newUint64(10), wantErr: true},
-		{name: "amsterdam before osaka", osaka: newUint64(10), amsterdam: newUint64(5), wantErr: true},
+		{
+			name:      "bpo2 before amsterdam",
+			osaka:     newUint64(0),
+			bpo1:      newUint64(0),
+			bpo2:      newUint64(10),
+			amsterdam: newUint64(20),
+		},
+		{
+			// Heze can coincide with Amsterdam.
+			name:      "heze with amsterdam",
+			osaka:     newUint64(0),
+			amsterdam: newUint64(100),
+			heze:      newUint64(100),
+		},
+		{
+			// Heze cannot precede Amsterdam.
+			name:      "heze before amsterdam",
+			osaka:     newUint64(0),
+			amsterdam: newUint64(100),
+			heze:      newUint64(99),
+			wantErr:   true,
+		},
+		{
+			// Bogota can coincide with Heze.
+			name:      "bogota with heze",
+			osaka:     newUint64(0),
+			amsterdam: newUint64(0),
+			heze:      newUint64(100),
+			bogota:    newUint64(100),
+		},
+		{
+			// Bogota cannot precede Heze.
+			name:      "bogota before heze",
+			osaka:     newUint64(0),
+			amsterdam: newUint64(0),
+			heze:      newUint64(100),
+			bogota:    newUint64(99),
+			wantErr:   true,
+		},
+		{
+			name:    "bpo before osaka",
+			osaka:   newUint64(10),
+			bpo1:    newUint64(5),
+			wantErr: true,
+		},
+		{
+			// BPO2 cannot precede BPO1.
+			name:    "bpo out of order",
+			osaka:   newUint64(0),
+			bpo1:    newUint64(20),
+			bpo2:    newUint64(10),
+			wantErr: true,
+		},
+		{
+			name:      "amsterdam before osaka",
+			osaka:     newUint64(10),
+			amsterdam: newUint64(5),
+			wantErr:   true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			config := *MergedTestChainConfig
 			config.OsakaTime = tt.osaka
 			config.AmsterdamTime = tt.amsterdam
+			config.HezeTime = tt.heze
 			config.BogotaTime = tt.bogota
-			config.BPO1Time, config.BPO2Time, config.BPO3Time, config.BPO4Time = tt.bpo1, tt.bpo2, tt.bpo3, tt.bpo4
+			config.BPO1Time, config.BPO2Time = tt.bpo1, tt.bpo2
 			config.BlobScheduleConfig = &BlobScheduleConfig{
 				Cancun: DefaultCancunBlobConfig,
 				Prague: DefaultPragueBlobConfig,
 				BPO1:   DefaultBPO1BlobConfig,
 				BPO2:   DefaultBPO2BlobConfig,
-				BPO3:   DefaultBPO3BlobConfig,
-				BPO4:   DefaultBPO4BlobConfig,
 			}
 			err := config.CheckConfigForkOrder()
 			if tt.wantErr {

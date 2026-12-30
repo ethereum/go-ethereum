@@ -349,6 +349,10 @@ var ecRecoverVouchPrefix = crypto.Keccak256Hash([]byte("EIP-8151 vouch"))
 // recovered account's code and vouch in the current state.
 type ecrecover8151 struct{ ecrecover }
 
+func (c *ecrecover8151) RequiredGas(input []byte) uint64 {
+	return params.EcrecoverGasEIP8151
+}
+
 func (c *ecrecover8151) runWithState(stateDB StateDB, input, recovered []byte, gas GasBudget, logger *tracing.Hooks) ([]byte, GasBudget, error) {
 	if len(recovered) == 0 {
 		return nil, gas, nil

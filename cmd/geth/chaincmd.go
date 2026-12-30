@@ -61,10 +61,9 @@ var (
 		ArgsUsage: "<genesisPath>",
 		Flags: slices.Concat([]cli.Flag{
 			utils.CachePreimagesFlag,
-			utils.OverrideOsaka,
 			utils.OverrideAmsterdam,
-			utils.OverrideBPO1,
-			utils.OverrideBPO2,
+			utils.OverrideHeze,
+			utils.OverrideBogota,
 		}, utils.DatabaseFlags),
 		Description: `
 The init command initializes a new genesis block and definition for the network.
@@ -285,21 +284,17 @@ func initGenesis(ctx *cli.Context) error {
 	defer stack.Close()
 
 	var overrides core.ChainOverrides
-	if ctx.IsSet(utils.OverrideOsaka.Name) {
-		v := ctx.Uint64(utils.OverrideOsaka.Name)
-		overrides.OverrideOsaka = &v
-	}
 	if ctx.IsSet(utils.OverrideAmsterdam.Name) {
 		v := ctx.Uint64(utils.OverrideAmsterdam.Name)
 		overrides.OverrideAmsterdam = &v
 	}
-	if ctx.IsSet(utils.OverrideBPO1.Name) {
-		v := ctx.Uint64(utils.OverrideBPO1.Name)
-		overrides.OverrideBPO1 = &v
+	if ctx.IsSet(utils.OverrideHeze.Name) {
+		v := ctx.Uint64(utils.OverrideHeze.Name)
+		overrides.OverrideHeze = &v
 	}
-	if ctx.IsSet(utils.OverrideBPO2.Name) {
-		v := ctx.Uint64(utils.OverrideBPO2.Name)
-		overrides.OverrideBPO2 = &v
+	if ctx.IsSet(utils.OverrideBogota.Name) {
+		v := ctx.Uint64(utils.OverrideBogota.Name)
+		overrides.OverrideBogota = &v
 	}
 
 	chaindb := utils.MakeChainDatabase(ctx, stack, false)

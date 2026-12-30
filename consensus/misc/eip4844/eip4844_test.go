@@ -92,10 +92,11 @@ func TestCalcBlobFee(t *testing.T) {
 }
 
 func TestCalcBlobFeePostOsaka(t *testing.T) {
-	zero := uint64(0)
-	bpo1 := uint64(1754836608)
-	bpo2 := uint64(1754934912)
-	bpo3 := uint64(1755033216)
+	var (
+		zero = uint64(0)
+		bpo1 = uint64(1754836608)
+		bpo2 = uint64(1754934912)
+	)
 
 	tests := []struct {
 		excessBlobGas uint64
@@ -105,8 +106,24 @@ func TestCalcBlobFeePostOsaka(t *testing.T) {
 		parenttime    uint64
 		headertime    uint64
 	}{
-		{5149252, 1310720, 5617366, 30, 1754904516, 1754904528},
-		{19251039, 2490368, 20107103, 50, 1755033204, 1755033216},
+		// Both blocks use the BPO1 schedule.
+		{
+			excessBlobGas: 5_149_252,
+			blobGasUsed:   10 * params.BlobTxBlobGasPerBlob,
+			blobfee:       5_617_366,
+			basefee:       30,
+			parenttime:    1754904516,
+			headertime:    1754904528,
+		},
+		// Only the new BPO2 update fraction puts the blob price below the reserve.
+		{
+			excessBlobGas: 12_000_000,
+			blobGasUsed:   12 * params.BlobTxBlobGasPerBlob,
+			blobfee:       12_000_000 + 4*params.BlobTxBlobGasPerBlob,
+			basefee:       40,
+			parenttime:    bpo2 - 12,
+			headertime:    bpo2,
+		},
 	}
 	for i, tt := range tests {
 		config := &params.ChainConfig{
@@ -116,7 +133,6 @@ func TestCalcBlobFeePostOsaka(t *testing.T) {
 			OsakaTime:   &zero,
 			BPO1Time:    &bpo1,
 			BPO2Time:    &bpo2,
-			BPO3Time:    &bpo3,
 			BlobScheduleConfig: &params.BlobScheduleConfig{
 				Cancun: params.DefaultCancunBlobConfig,
 				Prague: params.DefaultPragueBlobConfig,
@@ -129,11 +145,6 @@ func TestCalcBlobFeePostOsaka(t *testing.T) {
 					Target:         14,
 					Max:            21,
 					UpdateFraction: 13739630,
-				},
-				BPO3: &params.BlobConfig{
-					Target:         21,
-					Max:            32,
-					UpdateFraction: 20609697,
 				},
 			}}
 		parent := &types.Header{

@@ -148,6 +148,7 @@ type ConsensusAPI struct {
 
 	forkchoiceLock sync.Mutex // Lock for the forkChoiceUpdated method
 	newPayloadLock sync.Mutex // Lock for the NewPayload method
+	custodyLock    sync.Mutex // Orders custody updates to the fetcher and cache.
 }
 
 // NewConsensusAPI creates a new consensus api for the given backend.
@@ -224,10 +225,20 @@ func (api *ConsensusAPI) ForkchoiceUpdatedV3(ctx context.Context, update engine.
 // ForkchoiceUpdatedV4 is equivalent to V3 with the addition of slot number
 // in the payload attributes. It supports only PayloadAttributesV4.
 func (api *ConsensusAPI) ForkchoiceUpdatedV4(ctx context.Context, update engine.ForkchoiceStateV1, params *engine.PayloadAttributes, custodyColumns *types.CustodyBitmap) (engine.ForkChoiceResponse, error) {
-	if custodyColumns != nil {
-		api.eth.BlobFetcher().UpdateCustody(*custodyColumns)
-	}
+	api.updateBlobCustody(custodyColumns)
 	return api.forkchoiceUpdated(ctx, update, params, api.verifyAttributesV4, engine.PayloadV4, false)
+}
+
+// updateBlobCustody applies the FCU custody set. Nil leaves the last set in place.
+func (api *ConsensusAPI) updateBlobCustody(custodyColumns *types.CustodyBitmap) {
+	if custodyColumns == nil {
+		return
+	}
+	api.custodyLock.Lock()
+	defer api.custodyLock.Unlock()
+
+	api.eth.BlobFetcher().UpdateCustody(*custodyColumns)
+	api.eth.BlobCache().SetCustody(*custodyColumns)
 }
 
 // verifyAttributesV2 checks the payload attributes given to forkchoiceUpdatedV2.
@@ -278,7 +289,7 @@ func (api *ConsensusAPI) verifyAttributesV4(params *engine.PayloadAttributes) er
 		return attributesErr("missing slot number")
 	case params.TargetGasLimit == nil:
 		return attributesErr("missing target gas limit")
-	case !api.checkFork(params.Timestamp, forks.Amsterdam, forks.BPO3, forks.BPO4, forks.BPO5, forks.Bogota):
+	case !api.checkFork(params.Timestamp, forks.Amsterdam, forks.Heze, forks.Bogota):
 		return unsupportedForkErr("fcuV4 must only be called for amsterdam payloads")
 	}
 	return nil
@@ -614,9 +625,7 @@ func (api *ConsensusAPI) GetPayloadV6(payloadID engine.PayloadID) (*engine.Execu
 		[]engine.PayloadVersion{engine.PayloadV4},
 		[]forks.Fork{
 			forks.Amsterdam,
-			forks.BPO3,
-			forks.BPO4,
-			forks.BPO5,
+			forks.Heze,
 			forks.Bogota,
 		})
 }
@@ -991,7 +1000,7 @@ func (api *ConsensusAPI) NewPayloadV5(ctx context.Context, params engine.Executa
 		// is present but does not decode (including the empty byte string) is
 		// not a params error, the payload is rejected as INVALID further down.
 		return invalidStatus, paramsErr("missing block access list post-amsterdam")
-	case !api.checkFork(params.Timestamp, forks.Amsterdam, forks.BPO3, forks.BPO4, forks.BPO5, forks.Bogota):
+	case !api.checkFork(params.Timestamp, forks.Amsterdam, forks.Heze, forks.Bogota):
 		return invalidStatus, unsupportedForkErr("newPayloadV5 must only be called for amsterdam payloads")
 	}
 	requests := convertRequests(executionRequests)

@@ -24,9 +24,9 @@ import (
 )
 
 // n is the byte length of a hash value, a Merkle node and the public seed P.
-const n = 18
+const n = 20
 
-// node is an 18-byte hash value.
+// node is a 20-byte hash value.
 type node = [n]byte
 
 // Address types (domain separators placed in the 1-byte type field of the
@@ -40,34 +40,34 @@ type node = [n]byte
 //     used only off-chain during GenerateKey / Sign): types 5, 6, 8, 9.
 const (
 	addressChain     byte = 0 // WOTS+C hash chain step (word2 = chainIdx, word3 = pos)
-	addressWotsPk    byte = 1 // WOTS+C leaf public key compressed from 36 chain ends
+	addressWotsPk    byte = 1 // WOTS+C leaf public key compressed from 40 chain ends
 	addressTree      byte = 2 // Hypertree Merkle internal node (word2 = height, word3 = index)
 	addressForsTree  byte = 3 // FORS leaf (height=0) or Merkle internal node (height=1..10)
-	addressForsRoots byte = 4 // FORS public key compressed from its 16 tree roots
-	addressWotsPrf   byte = 5 // PRF: derives 36 secret WOTS+C chain starts from seed
+	addressForsRoots byte = 4 // FORS public key compressed from its 17 tree roots
+	addressWotsPrf   byte = 5 // PRF: derives 40 secret WOTS+C chain starts from seed
 	addressForsPrf   byte = 6 // PRF: derives 1024 secret FORS leaves of one tree from seed
-	addressEncoding  byte = 7 // WOTS+C message+counter hashing into 36 4-bit digits
+	addressEncoding  byte = 7 // WOTS+C message+counter hashing into 40 4-bit digits
 	addressSurrogate byte = 8 // PRF: derives top-tree surrogate sibling nodes from seed
 	addressKeys      byte = 9 // PRF: derives public seed P and message PRF key from seed
 )
 
 // hasher.buf is the reusable input buffer for tweakable Keccak-256 hashes.
-// Its 40-byte header holds P (18B) and ADRSc (22B, FIPS 205 Section 11.2).
+// Its 42-byte header holds P (20B) and ADRSc (22B, FIPS 205 Section 11.2).
 //
 //	+---------+--------------------------------------------------------------+---------------+
-//	| P (18B) |                   address (22B, big-endian)                  | payload (var) |
-//	| [0..18) | layer(1) | tree(8) | type(1) | keyPair(4) | word2(4)|word3(4)| [40..40+len)  |
+//	| P (20B) |                   address (22B, big-endian)                  | payload (var) |
+//	| [0..20) | layer(1) | tree(8) | type(1) | keyPair(4) | word2(4)|word3(4)| [42..42+len)  |
 //	+---------+----------+---------+---------+------------+---------+--------+---------------+
-//	0         18         19        27        28           32        36       40
+//	0         20         21        29        30           34        38       42
 //
 // The payload starts at offPayload and depends on the address type.
 //
-//	addressChain     (0)  1 chain node (18B)
-//	addressWotsPk    (1)  36 WOTS+C chain ends (648B, max payload)
-//	addressTree      (2)  left and right Merkle child hashes (36B)
-//	addressForsTree  (3)  FORS leaf secret (18B) or left and right child hashes (36B)
-//	addressForsRoots (4)  16 FORS tree roots (288B)
-//	addressEncoding  (7)  msgNode (18B) followed by counter (4B)
+//	addressChain     (0)  1 chain node (20B)
+//	addressWotsPk    (1)  40 WOTS+C chain ends (800B, max payload)
+//	addressTree      (2)  left and right Merkle child hashes (40B)
+//	addressForsTree  (3)  FORS leaf secret (20B) or left and right child hashes (40B)
+//	addressForsRoots (4)  17 FORS tree roots (340B)
+//	addressEncoding  (7)  msgNode (20B) followed by counter (4B)
 const (
 	offLayer   = n
 	offTree    = n + 1
@@ -79,7 +79,7 @@ const (
 )
 
 // hasher owns one Keccak state and the input buffer of the tweakable hash, so
-// that verification does not allocate. The largest payload is the 36 chain
+// that verification does not allocate. The largest payload is the 40 chain
 // ends of a one-time key.
 type hasher struct {
 	kh  crypto.KeccakState
@@ -93,7 +93,7 @@ func newHasher(pubSeed []byte) *hasher {
 	return h
 }
 
-// setAddress writes the 22-byte compressed address into h.buf[18:40] as specified by
+// setAddress writes the 22-byte compressed address into h.buf[20:42] as specified by
 // adrs layer tree typ keypair word2 word3 in Scheme/Spec.lean. The fields are
 // big-endian and occupy 1, 8, 1, 4, 4 and 4 bytes respectively. Lean defaults
 // omitted keypair, word2 and word3 arguments to zero.
@@ -113,7 +113,7 @@ func (h *hasher) setAddress(layer byte, tree uint64, typ byte, keyPair, word2, w
 	binary.BigEndian.PutUint32(h.buf[offWord3:], word3)
 }
 
-// keccak computes Keccak-256 over the 40-byte header plus payloadLen bytes at
+// keccak computes Keccak-256 over the 42-byte header plus payloadLen bytes at
 // buf[offPayload:], writing the 32-byte digest into h.out.
 func (h *hasher) keccak(payloadLen int) {
 	h.kh.Reset()
@@ -128,13 +128,13 @@ func (h *hasher) th(payloadLen int) (out node) {
 	return out
 }
 
-// thNode hashes a single 18-byte node under the current address.
+// thNode hashes a single 20-byte node under the current address.
 func (h *hasher) thNode(val *node) node {
 	copy(h.buf[offPayload:], val[:])
 	return h.th(n)
 }
 
-// thPair hashes the concatenation of two 18-byte sibling nodes under the current address.
+// thPair hashes the concatenation of two 20-byte sibling nodes under the current address.
 func (h *hasher) thPair(left, right []byte) node {
 	copy(h.buf[offPayload:], left)
 	copy(h.buf[offPayload+n:], right)
@@ -142,8 +142,8 @@ func (h *hasher) thPair(left, right []byte) node {
 }
 
 // secrets is the core off-chain secret derivation PRF: it squeezes len(out)
-// pseudorandom bytes from SHAKE256(buf[:40] || seed), where buf[:40] holds
-// P (18B) || address (22B). By varying address (type + layer/tree/leaf
+// pseudorandom bytes from SHAKE256(buf[:42] || seed), where buf[:42] holds
+// P (20B) || address (22B). By varying address (type + layer/tree/leaf
 // coordinates), a single 32-byte seed deterministically expands into all
 // account keys, top-tree surrogates, WOTS+C chain starts, and FORS leaf secrets
 // on demand. On-chain verification never calls secrets.

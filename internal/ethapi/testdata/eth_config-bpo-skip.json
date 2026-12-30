@@ -1,13 +1,13 @@
 {
   "current": {
-    "activationTime": 1743002832,
+    "activationTime": 1743001832,
     "blobSchedule": {
-      "target": 14,
-      "max": 21,
-      "baseFeeUpdateFraction": 11684671
+      "target": 10,
+      "max": 15,
+      "baseFeeUpdateFraction": 8346193
     },
     "chainId": "0x88bb0",
-    "forkId": "0x903f5b4c",
+    "forkId": "0x8cae9866",
     "precompiles": {
       "BLAKE2F": "0x0000000000000000000000000000000000000009",
       "BLS12_G1ADD": "0x000000000000000000000000000000000000000b",
@@ -39,12 +39,12 @@
   "next": {
     "activationTime": 1743003832,
     "blobSchedule": {
-      "target": 14,
-      "max": 21,
-      "baseFeeUpdateFraction": 11684671
+      "target": 10,
+      "max": 15,
+      "baseFeeUpdateFraction": 8346193
     },
     "chainId": "0x88bb0",
-    "forkId": "0x46cc8f34",
+    "forkId": "0xa0a5cbd9",
     "precompiles": {
       "BLAKE2F": "0x0000000000000000000000000000000000000009",
       "BLS12_G1ADD": "0x000000000000000000000000000000000000000b",
@@ -78,12 +78,12 @@
   "last": {
     "activationTime": 1743003832,
     "blobSchedule": {
-      "target": 14,
-      "max": 21,
-      "baseFeeUpdateFraction": 11684671
+      "target": 10,
+      "max": 15,
+      "baseFeeUpdateFraction": 8346193
     },
     "chainId": "0x88bb0",
-    "forkId": "0x46cc8f34",
+    "forkId": "0xa0a5cbd9",
     "precompiles": {
       "BLAKE2F": "0x0000000000000000000000000000000000000009",
       "BLS12_G1ADD": "0x000000000000000000000000000000000000000b",

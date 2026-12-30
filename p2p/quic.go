@@ -21,44 +21,56 @@ import (
 	"crypto/tls"
 	"errors"
 	"net"
-	"net/http"
-	"strconv"
-	"strings"
+	"net/netip"
+	"sync"
+	"sync/atomic"
 
-	"github.com/dunglas/httpsfv"
 	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
-	"github.com/quic-go/webtransport-go"
+	"golang.org/x/time/rate"
 
+	"github.com/ethereum/go-ethereum/p2p/netutil"
 	p2pquic "github.com/ethereum/go-ethereum/p2p/quic"
 )
 
-// quicWTPath is the HTTP path browsers and nodes use to open a WebTransport
-// session to a devp2p node.
-const quicWTPath = "/devp2p"
-
-// quicConfig is the QUIC config shared by the listener and dialer.
-// Both are required by WebTransport.
-var quicConfig = &quic.Config{
-	EnableDatagrams:                  true,
-	EnableStreamResetPartialDelivery: true,
-}
-
-// quicListener is a QUIC listener which implements net.Listener
+// quicListener implements an acceptor for QUIC connections.
 type quicListener struct {
-	conn    *net.UDPConn
-	tr      *quic.Transport
-	ln      *quic.Listener
-	wt      *webtransport.Server
-	tlsConf *tls.Config
+	conn *net.UDPConn
+	tr   *quic.Transport
+	ln   *quic.Listener
 
-	sem    chan struct{} // bounds concurrently served connections
-	conns  chan *p2pquic.Conn
 	ctx    context.Context
 	cancel context.CancelFunc
+
+	conns atomic.Int32 // number of connections including in handshake
+
+	ipLock  sync.Mutex
+	ipConns map[netip.Addr]int // number of connections per verified address
 }
 
-func newQUICListener(addr string, tlsConf *tls.Config, maxConns int) (*quicListener, error) {
+type quicListenerLimits struct {
+	check             func(netip.Addr) error // IP address validation function
+	maxPeers          int                    // limit number of active peers
+	maxPending        int                    // limit number of peers in handshake
+	maxPerIP          int                    // limit connections from a single IP
+	maxUnverifiedRate int                    // limit new unverified connections per second
+}
+
+func (l quicListenerLimits) withDefaults() quicListenerLimits {
+	if l.check == nil {
+		l.check = func(netip.Addr) error { return nil }
+	}
+	if l.maxUnverifiedRate == 0 {
+		l.maxUnverifiedRate = 10
+	}
+	return l
+}
+
+func (l quicListenerLimits) maxTotalConns() int {
+	return l.maxPeers + l.maxPending
+}
+
+func newQUICListener(addr string, tlsConf *tls.Config, limit quicListenerLimits) (*quicListener, error) {
+	limit = limit.withDefaults()
 	udpAddr, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return nil, err
@@ -67,124 +79,88 @@ func newQUICListener(addr string, tlsConf *tls.Config, maxConns int) (*quicListe
 	if err != nil {
 		return nil, err
 	}
-	tr := &quic.Transport{Conn: udp}
-	ln, err := tr.Listen(tlsConf, quicConfig)
+
+	l := &quicListener{conn: udp, ipConns: make(map[netip.Addr]int)}
+	l.ctx, l.cancel = context.WithCancel(context.Background())
+	unverified := rate.NewLimiter(rate.Limit(limit.maxUnverifiedRate), limit.maxUnverifiedRate)
+	l.tr = &quic.Transport{
+		Conn: udp,
+		// Source addresses are verified when all peer slots are in use,
+		// or when connection requests arrive faster than the rate limit.
+		VerifySourceAddress: func(net.Addr) bool {
+			return int(l.conns.Load()) >= limit.maxPeers || !unverified.Allow()
+		},
+		ConnContext: func(ctx context.Context, info *quic.ClientInfo) (context.Context, error) {
+			// address check
+			ip := netutil.AddrAddr(info.RemoteAddr)
+			if err := limit.check(ip); err != nil {
+				return nil, err
+			}
+			// maximum connections, including the ones which
+			// are in handshake step
+			if int(l.conns.Add(1)) > limit.maxTotalConns() {
+				l.conns.Add(-1)
+				return nil, errors.New("too many connections")
+			}
+			// maximum connections per address (only for verified conns)
+			// Without this, a single address can reach the connection
+			// limit by starting handshakes and never finishing them.
+			// With this logic, one address can occupy at most `maxPeers`
+			// unverified plus `maxPerIP` verified connections,
+			// and the rest slots can be used for honest peers.
+			perIP := info.AddrVerified && !netutil.AddrIsLAN(ip)
+			if perIP && !l.addIP(ip, limit.maxPerIP) {
+				l.conns.Add(-1)
+				return nil, errors.New("too many connections from address")
+			}
+			context.AfterFunc(ctx, func() {
+				l.conns.Add(-1)
+				if perIP {
+					l.removeIP(ip)
+				}
+			})
+			return ctx, nil
+		},
+	}
+
+	quicconfig := p2pquic.BaseConfig()
+	l.ln, err = l.tr.Listen(tlsConf, &quicconfig)
 	if err != nil {
-		tr.Close()
+		l.tr.Close()
 		udp.Close()
 		return nil, err
 	}
-	l := &quicListener{conn: udp, tr: tr, ln: ln, tlsConf: tlsConf, conns: make(chan *p2pquic.Conn), sem: make(chan struct{}, maxConns)}
-	l.ctx, l.cancel = context.WithCancel(context.Background())
-
-	mux := http.NewServeMux()
-	mux.HandleFunc(quicWTPath, l.handleSession)
-	h3 := &http3.Server{TLSConfig: tlsConf, QUICConfig: quicConfig, Handler: mux}
-
-	webtransport.ConfigureHTTP3Server(h3)
-	l.wt = &webtransport.Server{
-		H3:          h3,
-		CheckOrigin: func(*http.Request) bool { return true },
-	}
-
-	go l.acceptLoop()
 	return l, nil
 }
 
-func (l *quicListener) acceptLoop() {
-	for {
-		// Acquire a slot before accepting so the number of connections we serve
-		// is bounded. When full, we stop accepting and QUIC refuses new
-		// connections, throttling handshakes before they reach the peer checks.
-		select {
-		case l.sem <- struct{}{}:
-		case <-l.ctx.Done():
-			return
-		}
-		qc, err := l.ln.Accept(l.ctx)
-		if err != nil {
-			<-l.sem
-			return
-		}
-		go func() {
-			defer func() { <-l.sem }()
-			l.wt.ServeQUICConn(qc)
-		}()
+// addIP counts connection from an ip. Returns false if it already has
+// reached the limit.
+func (l *quicListener) addIP(ip netip.Addr, limit int) bool {
+	l.ipLock.Lock()
+	defer l.ipLock.Unlock()
+	if l.ipConns[ip] >= limit {
+		return false
 	}
+	l.ipConns[ip]++
+	return true
 }
 
-// handleSession upgrades an HTTP/3 request to a WebTransport session and opens
-// the message stream.
-func (l *quicListener) handleSession(w http.ResponseWriter, r *http.Request) {
-	caps, err := readConnect(r)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
+func (l *quicListener) removeIP(ip netip.Addr) {
+	l.ipLock.Lock()
+	defer l.ipLock.Unlock()
+	l.ipConns[ip] -= 1
+	if l.ipConns[ip] == 0 {
+		delete(l.ipConns, ip)
 	}
-	sess, err := l.wt.Upgrade(w, r)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	ctx, cancel := context.WithTimeout(l.ctx, handshakeTimeout)
-	defer cancel()
-	str, err := sess.OpenStreamSync(ctx)
-	if err != nil {
-		sess.CloseWithError(0, "")
-		return
-	}
-	select {
-	case l.conns <- p2pquic.NewConn(sess, str, caps):
-	case <-ctx.Done():
-		sess.CloseWithError(0, "")
-	}
-}
-
-// readConnect parses the WT-Available-Protocols header of the CONNECT request.
-// A browser lists its advertised capabilities.
-func readConnect(r *http.Request) (caps []string, err error) {
-	hdr := r.Header.Values("WT-Available-Protocols")
-	if len(hdr) == 0 {
-		return nil, errors.New("quic: missing WT-Available-Protocols")
-	}
-	list, err := httpsfv.UnmarshalList(hdr)
-	if err != nil {
-		return nil, errors.New("quic: invalid WT-Available-Protocols")
-	}
-	for _, member := range list {
-		item, ok := member.(httpsfv.Item)
-		if !ok {
-			return nil, errors.New("quic: invalid WT-Available-Protocols")
-		}
-		s, ok := item.Value.(string)
-		if !ok {
-			return nil, errors.New("quic: invalid WT-Available-Protocols")
-		}
-		caps = append(caps, s)
-	}
-	return caps, nil
-}
-
-// parseCap parses a "name/version" capability entry, e.g. "eth/70".
-func parseCap(s string) (Cap, bool) {
-	i := strings.LastIndexByte(s, '/')
-	if i <= 0 {
-		return Cap{}, false
-	}
-	version, err := strconv.ParseUint(s[i+1:], 10, 0)
-	if err != nil {
-		return Cap{}, false
-	}
-	return Cap{Name: s[:i], Version: uint(version)}, true
 }
 
 func (l *quicListener) Accept() (net.Conn, error) {
-	select {
-	case c := <-l.conns:
-		return c, nil
-	case <-l.ctx.Done():
+	qc, err := l.ln.Accept(l.ctx)
+	if err != nil {
 		return nil, net.ErrClosed
 	}
+	c := p2pquic.ServeWebTransport(l.ctx, qc)
+	return c, nil
 }
 
 func (l *quicListener) Addr() net.Addr {
@@ -193,7 +169,6 @@ func (l *quicListener) Addr() net.Addr {
 
 func (l *quicListener) Close() error {
 	l.cancel()
-	l.wt.Close()
 	l.ln.Close()
 	l.tr.Close()
 	return l.conn.Close()

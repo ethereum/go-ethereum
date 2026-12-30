@@ -123,6 +123,7 @@ func TestEIP7851DelegationFork(t *testing.T) {
 				account: {Code: tc.code},
 				target:  {Code: []byte{byte(vm.STOP)}},
 			})
+			env.cfg.HezeTime = new(uint64)
 			env.cfg.BogotaTime = new(uint64)
 			*env.cfg.BogotaTime = forkTime
 

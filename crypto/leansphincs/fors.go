@@ -18,37 +18,37 @@ package leansphincs
 
 // FORS (Forest of Random Subsets) few-time signature parameters.
 // Each leaf (htTree, htLeaf) of hypertree layer 0 owns an independent FORS
-// instance consisting of 16 Merkle trees (forsTreeIdx = 0..15), each of height
+// instance consisting of 17 Merkle trees (forsTreeIdx = 0..16), each of height
 // 10 (1024 secret leaves).
 //
-// Serialized FORS signature layout (forsSigSize = 16 * 11 * 18 = 3,168 bytes):
+// Serialized FORS signature layout (forsSigSize = 17 * 11 * 20 = 3,740 bytes):
 //
 //	+-----------------------------------+-----+------------------------------------+
-//	| opening[0]: secret (18B)          | ... | opening[15]: secret (18B)          |
-//	|           + 10-node path (180B)   |     |            + 10-node path (180B)   |
+//	| opening[0]: secret (20B)          | ... | opening[16]: secret (20B)          |
+//	|           + 10-node path (200B)   |     |            + 10-node path (200B)   |
 //	+-----------------------------------+-----+------------------------------------+
 const (
-	forsTrees  = 16
+	forsTrees  = 17
 	forsHeight = 10
 
-	forsOpeningSize = (forsHeight + 1) * n // 198B: 1 revealed secret + 10 sibling hashes
+	forsOpeningSize = (forsHeight + 1) * n // 220B: 1 revealed secret + 10 sibling hashes
 	forsSigSize     = forsTrees * forsOpeningSize
 )
 
 // setForsAddress sets the tweakable hash address for nodeIdx at Merkle height
-// (0 = leaf, 10 = root) inside forsTreeIdx (0..15) of the FORS instance owned
+// (0 = leaf, 10 = root) inside forsTreeIdx (0..16) of the FORS instance owned
 // by hypertree bottom-layer position (layer=0, htTree, htLeaf).
 //
 // Why flatNodeIdx? The 22-byte address only has two remaining 4-byte slots
 // (word2 and word3) after storing (layer=0, htTree, type, htLeaf): word2 holds
 // height, while word3 packs (forsTreeIdx, nodeIdx) into one continuous
-// left-to-right index across all 16 trees at that height (where each tree has
+// left-to-right index across all 17 trees at that height (where each tree has
 // width 2^(10 - height)):
 //
 //	height 0  (1024 nodes/tree): tree 0 -> [0..1023], tree 1 -> [1024..2047], ...
 //	height 1  ( 512 nodes/tree): tree 0 -> [0..511],  tree 1 -> [512..1023],  ...
 //	...
-//	height 10 (   1 root/tree ): tree 0 -> [0],       tree 1 -> [1], ..., tree 15 -> [15]
+//	height 10 (   1 root/tree ): tree 0 -> [0],       tree 1 -> [1], ..., tree 16 -> [16]
 func (h *hasher) setForsAddress(htTree uint64, htLeaf, forsTreeIdx, height, nodeIdx uint32) {
 	flatNodeIdx := forsTreeIdx<<(forsHeight-height) + nodeIdx
 
@@ -57,8 +57,8 @@ func (h *hasher) setForsAddress(htTree uint64, htLeaf, forsTreeIdx, height, node
 	h.setAddress(0, htTree, addressForsTree, htLeaf, height, flatNodeIdx)
 }
 
-// forsPkFromRoots compresses the 16 FORS Merkle tree roots (288 bytes) into
-// the single 18-byte FORS public key signed by layer-0 WOTS+C.
+// forsPkFromRoots compresses the 17 FORS Merkle tree roots (340 bytes) into
+// the single 20-byte FORS public key signed by layer-0 WOTS+C.
 func (h *hasher) forsPkFromRoots(htTree uint64, htLeaf uint32, roots *[forsTrees * n]byte) node {
 	// layer=0, tree=htTree, typ=FORS_ROOTS,
 	// keypair=htLeaf, word2=0, word3=0.
@@ -67,17 +67,17 @@ func (h *hasher) forsPkFromRoots(htTree uint64, htLeaf uint32, roots *[forsTrees
 	return h.th(forsTrees * n)
 }
 
-// forsPkFromSig verifies a 3,168-byte FORS signature against the 16 10-bit
+// forsPkFromSig verifies a 3,740-byte FORS signature against the 17 10-bit
 // message leafIndices by hashing each revealed secret into a leaf, climbing its
 // 10-level authentication path to recover that tree's root, and compressing all
-// 16 roots into the candidate 18-byte FORS public key.
+// 17 roots into the candidate 20-byte FORS public key.
 func (h *hasher) forsPkFromSig(htTree uint64, htLeaf uint32, leafIndices *[forsTrees]uint32, sig []byte) node {
 	var roots [forsTrees * n]byte
 	for forsTreeIdx := range uint32(forsTrees) {
 		opening := sig[forsTreeIdx*forsOpeningSize : (forsTreeIdx+1)*forsOpeningSize]
 		chosenLeafIdx := leafIndices[forsTreeIdx]
 
-		// Hash the revealed 18-byte secret into its leaf at height 0.
+		// Hash the revealed 20-byte secret into its leaf at height 0.
 		h.setForsAddress(htTree, htLeaf, forsTreeIdx, 0, chosenLeafIdx)
 		revealedSecret := node(opening[:n])
 		leafNode := h.thNode(&revealedSecret)
@@ -92,16 +92,16 @@ func (h *hasher) forsPkFromSig(htTree uint64, htLeaf uint32, leafIndices *[forsT
 	return h.forsPkFromRoots(htTree, htLeaf, &roots)
 }
 
-// forsSign derives all 16 FORS trees at bottom-layer position (htTree, htLeaf)
-// from seed on the fly, appends the 16 openings for leafIndices[0..15] to dst,
-// and returns the 18-byte FORS public key (to be signed by layer-0 WOTS+C).
+// forsSign derives all 17 FORS trees at bottom-layer position (htTree, htLeaf)
+// from seed on the fly, appends the 17 openings for leafIndices[0..16] to dst,
+// and returns the 20-byte FORS public key (to be signed by layer-0 WOTS+C).
 func (h *hasher) forsSign(dst, seed []byte, htTree uint64, htLeaf uint32, leafIndices *[forsTrees]uint32) ([]byte, node) {
 	var (
 		roots       [forsTrees * n]byte
-		treeSecrets [(1 << forsHeight) * n]byte // 1024 * 18 = 18,432B buffer for one tree's secrets
+		treeSecrets [(1 << forsHeight) * n]byte // 1024 * 20 = 20,480B buffer for one tree's secrets
 	)
 	for forsTreeIdx := range uint32(forsTrees) {
-		// 1. Derive all 1024 raw 18-byte secrets of FORS tree forsTreeIdx in one
+		// 1. Derive all 1024 raw 20-byte secrets of FORS tree forsTreeIdx in one
 		//    SHAKE256 stream, keyed by the flat index of this tree's 0th leaf
 		//    (forsTreeIdx * 2^10 = 0, 1024, 2048, ...).
 		firstLeafFlatIdx := forsTreeIdx << forsHeight

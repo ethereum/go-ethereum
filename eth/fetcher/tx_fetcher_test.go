@@ -22,6 +22,7 @@ import (
 	"math/big"
 	"math/rand"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -111,6 +112,7 @@ func newTestTxFetcher() *TxFetcher {
 			return make([]error, len(txs))
 		},
 		func(string, []common.Hash) error { return nil },
+		nil,
 		nil,
 		nil,
 		newTestBlobBuffer(),
@@ -2260,6 +2262,7 @@ func TestTransactionForgotten(t *testing.T) {
 		func(string, []common.Hash) error { return nil },
 		func(string) {},
 		nil,
+		nil,
 		newTestBlobBuffer(),
 		mockClock,
 		mockTime,
@@ -2340,4 +2343,176 @@ func TestTransactionForgotten(t *testing.T) {
 	if size := fetcher.underpriced.Len(); size != 1 {
 		t.Errorf("wrong final underpriced cache size: got %d, want 1", size)
 	}
+}
+
+// resultRecorder records the onRequestResult callbacks.
+type resultRecorder struct {
+	mu      sync.Mutex
+	samples []resultSample
+}
+
+type resultSample struct {
+	peer    string
+	latency time.Duration
+	timeout bool
+}
+
+func (r *resultRecorder) record(peer string, latency time.Duration, timeout bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.samples = append(r.samples, resultSample{peer, latency, timeout})
+}
+
+func (r *resultRecorder) snapshot() []resultSample {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.samples)
+}
+
+// TestTransactionFetcherRequestResultOnDelivery checks that a reply in time
+// reports the latency until it reached Enqueue, without our processing time.
+func TestTransactionFetcherRequestResultOnDelivery(t *testing.T) {
+	rec := &resultRecorder{}
+	testTransactionFetcherParallel(t, txFetcherTest{
+		init: func() *TxFetcher {
+			var f *TxFetcher
+			f = NewTxFetcher(
+				nil,
+				func(common.Hash, byte) error { return nil },
+				func(txs []*types.Transaction) []error {
+					// Model slow local processing of the reply.
+					f.clock.(*mclock.Simulated).Run(time.Second)
+					return make([]error, len(txs))
+				},
+				func(string, []common.Hash) error { return nil },
+				nil, nil, rec.record,
+				newTestBlobBuffer(),
+			)
+			return f
+		},
+		steps: []interface{}{
+			doTxNotify{peer: "A", hashes: []common.Hash{testTxsHashes[0]}, types: []byte{testTxs[0].Type()}, sizes: []uint32{uint32(testTxs[0].Size())}},
+			doWait{time: txArriveTimeout, step: true},
+			doWait{time: 200 * time.Millisecond, step: false},
+			doTxEnqueue{peer: "A", txs: []*types.Transaction{testTxs[0]}, direct: true},
+			doFunc(func() {
+				samples := rec.snapshot()
+				if len(samples) != 1 {
+					t.Fatalf("expected 1 sample, got %d (%v)", len(samples), samples)
+				}
+				if samples[0].peer != "A" {
+					t.Errorf("peer mismatch: got %q, want A", samples[0].peer)
+				}
+				if samples[0].latency != 200*time.Millisecond {
+					t.Errorf("latency mismatch: got %v, want 200ms", samples[0].latency)
+				}
+				if samples[0].timeout {
+					t.Error("expected timeout=false for delivery")
+				}
+			}),
+		},
+	})
+}
+
+// TestTransactionFetcherRequestResultOnTimeout checks that a request that
+// times out is reported once, as a timeout: not again on later timeout ticks,
+// and not when the reply arrives late.
+func TestTransactionFetcherRequestResultOnTimeout(t *testing.T) {
+	rec := &resultRecorder{}
+	testTransactionFetcherParallel(t, txFetcherTest{
+		init: func() *TxFetcher {
+			f := newTestTxFetcher()
+			f.onRequestResult = rec.record
+			return f
+		},
+		steps: []interface{}{
+			doTxNotify{peer: "A", hashes: []common.Hash{testTxsHashes[0]}, types: []byte{testTxs[0].Type()}, sizes: []uint32{uint32(testTxs[0].Size())}},
+			doWait{time: txArriveTimeout, step: true},
+			doWait{time: txFetchTimeout, step: true},
+			doFunc(func() {
+				samples := rec.snapshot()
+				if len(samples) != 1 {
+					t.Fatalf("expected 1 timeout sample, got %d (%v)", len(samples), samples)
+				}
+				if samples[0].peer != "A" {
+					t.Errorf("peer mismatch: got %q, want A", samples[0].peer)
+				}
+				if samples[0].latency != txFetchTimeout {
+					t.Errorf("latency mismatch: got %v, want %v", samples[0].latency, txFetchTimeout)
+				}
+				if !samples[0].timeout {
+					t.Error("expected timeout=true for timed-out request")
+				}
+			}),
+			// The dangling request re-arms the timer; another timeout window
+			// elapses. The sample count must not grow.
+			doWait{time: txFetchTimeout, step: true},
+			doFunc(func() {
+				if n := len(rec.snapshot()); n != 1 {
+					t.Fatalf("dangling request re-fired timeout sample: got %d, want 1", n)
+				}
+			}),
+			doTxEnqueue{peer: "A", txs: []*types.Transaction{testTxs[0]}, direct: true},
+			doFunc(func() {
+				if len(rec.snapshot()) != 1 {
+					t.Fatalf("late delivery double-counted: got %d samples, want 1", len(rec.snapshot()))
+				}
+			}),
+		},
+	})
+}
+
+// TestTransactionFetcherRequestResultRequiresAcceptedRequest checks that a
+// reply counts only if the pool accepts a tx we requested: here one requested
+// tx is a duplicate, the other is replaced by an unrequested one the pool
+// accepts, and an eth/72 blob tx only enters the blob buffer.
+func TestTransactionFetcherRequestResultRequiresAcceptedRequest(t *testing.T) {
+	rec := &resultRecorder{}
+	buffer := newTestBlobBuffer()
+
+	// eth/72 delivers blob txs without the blob payload.
+	blobTx := makeBlobTx(true)
+	sidecar := blobTx.BlobTxSidecar().Copy()
+	sidecar.Blobs = nil
+	blobTx = blobTx.WithBlobTxSidecar(sidecar)
+	testTransactionFetcherParallel(t, txFetcherTest{
+		init: func() *TxFetcher {
+			return NewTxFetcher(
+				nil,
+				func(common.Hash, byte) error { return nil },
+				func(txs []*types.Transaction) []error {
+					// Reject the requested hash as a duplicate; accept the rest.
+					errs := make([]error, len(txs))
+					for i, tx := range txs {
+						if tx.Hash() == testTxsHashes[0] {
+							errs[i] = txpool.ErrAlreadyKnown
+						}
+					}
+					return errs
+				},
+				func(string, []common.Hash) error { return nil },
+				nil, nil, rec.record,
+				buffer,
+			)
+		},
+		steps: []interface{}{
+			// A request goes out for tx[0] and tx[1]...
+			doTxNotify{peer: "A", hashes: []common.Hash{testTxsHashes[0], testTxsHashes[1]}, types: []byte{testTxs[0].Type(), testTxs[1].Type()}, sizes: []uint32{uint32(testTxs[0].Size()), uint32(testTxs[1].Size())}},
+			doTxNotify{peer: "B", version: eth.ETH72, hashes: []common.Hash{blobTx.Hash()}, types: []byte{types.BlobTxType}, sizes: []uint32{uint32(blobTx.Size())}},
+			doWait{time: txArriveTimeout, step: true},
+			doWait{time: 200 * time.Millisecond, step: false},
+			// ...the peer replies with tx[0] (a duplicate) and an unrequested
+			// tx[2] (accepted). No requested tx was accepted.
+			doTxEnqueue{peer: "A", txs: []*types.Transaction{testTxs[0], testTxs[2]}, direct: true},
+			doTxEnqueue{peer: "B", version: eth.ETH72, txs: []*types.Transaction{blobTx}, direct: true},
+			doFunc(func() {
+				if !buffer.HasTx(blobTx.Hash()) {
+					t.Fatal("blob tx not buffered")
+				}
+				if samples := rec.snapshot(); len(samples) != 0 {
+					t.Fatalf("expected no samples, got %d (%v)", len(samples), samples)
+				}
+			}),
+		},
+	})
 }

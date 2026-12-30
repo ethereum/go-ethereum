@@ -60,7 +60,8 @@ func inspect(name string, order map[string]freezerTableConfig, reader ethdb.Anci
 	// Resolve per-group tails so each table can report its own item count.
 	groupTails := make(map[string]uint64)
 	for _, cfg := range order {
-		if cfg.tailGroup == "" {
+		// An empty read-only freezer may have no group tails yet.
+		if ancients == 0 || cfg.tailGroup == "" {
 			continue
 		}
 		if _, ok := groupTails[cfg.tailGroup]; ok {

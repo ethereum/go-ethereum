@@ -223,9 +223,10 @@ func TestBadBlockStorage(t *testing.T) {
 		t.Fatalf("Failed to load all bad blocks")
 	}
 
-	// Write a bunch of bad blocks, all the blocks are should sorted
-	// in reverse order. The extra blocks should be truncated.
-	for _, n := range rand.Perm(100) {
+	// Write enough bad blocks to exceed the capacity. Only the highest block
+	// numbers should be retained, in descending order.
+	const blockCount = badBlockToKeep + 16
+	for _, n := range rand.Perm(blockCount) {
 		block := types.NewBlockWithHeader(&types.Header{
 			Number:      big.NewInt(int64(n)),
 			Extra:       []byte("bad block"),
@@ -237,12 +238,15 @@ func TestBadBlockStorage(t *testing.T) {
 	}
 	badBlocks = ReadAllBadBlocks(db)
 	if len(badBlocks) != badBlockToKeep {
-		t.Fatalf("The number of persised bad blocks in incorrect %d", len(badBlocks))
+		t.Fatalf("stored %d bad blocks, want %d", len(badBlocks), badBlockToKeep)
 	}
-	for i := 0; i < len(badBlocks)-1; i++ {
-		if badBlocks[i].NumberU64() < badBlocks[i+1].NumberU64() {
-			t.Fatalf("The bad blocks are not sorted #[%d](%d) < #[%d](%d)", i, badBlocks[i].NumberU64(), i+1, badBlocks[i+1].NumberU64())
+	for i, block := range badBlocks {
+		if want := uint64(blockCount - 1 - i); block.NumberU64() != want {
+			t.Fatalf("block at index %d has number %d, want %d", i, block.NumberU64(), want)
 		}
+	}
+	if entry := ReadBadBlock(db, block.Hash()); entry != nil {
+		t.Fatalf("evicted block %s is still readable", block.Hash())
 	}
 }
 

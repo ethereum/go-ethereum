@@ -277,17 +277,14 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	}
 	// Override the chain config with provided settings.
 	var overrides core.ChainOverrides
-	if config.OverrideOsaka != nil {
-		overrides.OverrideOsaka = config.OverrideOsaka
-	}
 	if config.OverrideAmsterdam != nil {
 		overrides.OverrideAmsterdam = config.OverrideAmsterdam
 	}
-	if config.OverrideBPO1 != nil {
-		overrides.OverrideBPO1 = config.OverrideBPO1
+	if config.OverrideHeze != nil {
+		overrides.OverrideHeze = config.OverrideHeze
 	}
-	if config.OverrideBPO2 != nil {
-		overrides.OverrideBPO2 = config.OverrideBPO2
+	if config.OverrideBogota != nil {
+		overrides.OverrideBogota = config.OverrideBogota
 	}
 	options.Overrides = &overrides
 
@@ -482,7 +479,7 @@ func (s *Ethereum) Start() error {
 	s.handler.Start(s.p2pServer.MaxPeers)
 
 	// Start the connection manager with inclusion-based peer protection.
-	s.dropper.Start(s.p2pServer, func() bool { return !s.Synced() }, s.handler.txTracker.GetAllPeerStats)
+	s.dropper.Start(s.p2pServer, func() bool { return !s.Synced() }, s.handler.peerStats.GetAllPeerStats)
 
 	// Subscribe to chain events for the filterMaps head updater.
 	s.fmHeadSub = s.blockchain.SubscribeChainEvent(s.fmHeadEventCh)
