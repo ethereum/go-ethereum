@@ -58,6 +58,7 @@ var (
 		utils.USBFlag,
 		utils.SmartCardDaemonPathFlag,
 		utils.OverrideAmsterdam,
+		utils.OverrideHeze,
 		utils.OverrideBogota,
 		utils.OverrideGenesisFlag,
 		utils.TxPoolLocalsFlag,

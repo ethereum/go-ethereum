@@ -5024,20 +5024,15 @@ func TestEIP7910Config(t *testing.T) {
 			},
 		}
 	)
-	// bpoConfig schedules the optional BPO forks only partially: Osaka, BPO1 and
-	// BPO2 are configured, BPO3-BPO5 are not, and Amsterdam is scheduled after.
-	// The next fork after BPO2 must skip the unconfigured BPO forks and report
-	// Amsterdam.
+	// The next fork after BPO1 must skip the unscheduled BPO2 and report Amsterdam.
 	bpoConfig := *config
 	bpoConfig.OsakaTime = newUint64(1743000832)
 	bpoConfig.BPO1Time = newUint64(1743001832)
-	bpoConfig.BPO2Time = newUint64(1743002832)
 	bpoConfig.AmsterdamTime = newUint64(1743003832)
 	bpoConfig.BlobScheduleConfig = &params.BlobScheduleConfig{
 		Cancun: params.DefaultCancunBlobConfig,
 		Prague: params.DefaultPragueBlobConfig,
 		BPO1:   params.DefaultBPO1BlobConfig,
-		BPO2:   params.DefaultBPO2BlobConfig,
 	}
 
 	var testSuite = []struct {
@@ -5057,7 +5052,7 @@ func TestEIP7910Config(t *testing.T) {
 		},
 		{
 			config: &bpoConfig,
-			time:   *bpoConfig.BPO2Time,
+			time:   *bpoConfig.BPO1Time,
 			file:   "bpo-skip",
 		},
 	}

@@ -276,6 +276,7 @@ func (e *GenesisMismatchError) Error() string {
 // ChainOverrides contains the changes to chain config.
 type ChainOverrides struct {
 	OverrideAmsterdam *uint64
+	OverrideHeze      *uint64
 	OverrideBogota    *uint64
 }
 
@@ -286,6 +287,9 @@ func (o *ChainOverrides) apply(cfg *params.ChainConfig) error {
 	}
 	if o.OverrideAmsterdam != nil {
 		cfg.AmsterdamTime = o.OverrideAmsterdam
+	}
+	if o.OverrideHeze != nil {
+		cfg.HezeTime = o.OverrideHeze
 	}
 	if o.OverrideBogota != nil {
 		cfg.BogotaTime = o.OverrideBogota

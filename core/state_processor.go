@@ -240,7 +240,7 @@ func PostExecution(ctx context.Context, config *params.ChainConfig, number *big.
 		}
 	}
 
-	if rules.IsBogota {
+	if rules.IsHeze {
 		// EIP-8483. Two full dequeues read 9,216 payload storage slots. These
 		// reads count toward the BAL without consuming block gas, so they can
 		// push the combined BAL over EIP-7928's gasLimit / BALItemCost limit

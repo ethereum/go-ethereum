@@ -280,6 +280,9 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	if config.OverrideAmsterdam != nil {
 		overrides.OverrideAmsterdam = config.OverrideAmsterdam
 	}
+	if config.OverrideHeze != nil {
+		overrides.OverrideHeze = config.OverrideHeze
+	}
 	if config.OverrideBogota != nil {
 		overrides.OverrideBogota = config.OverrideBogota
 	}

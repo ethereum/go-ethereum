@@ -62,6 +62,7 @@ var (
 		Flags: slices.Concat([]cli.Flag{
 			utils.CachePreimagesFlag,
 			utils.OverrideAmsterdam,
+			utils.OverrideHeze,
 			utils.OverrideBogota,
 		}, utils.DatabaseFlags),
 		Description: `
@@ -286,6 +287,10 @@ func initGenesis(ctx *cli.Context) error {
 	if ctx.IsSet(utils.OverrideAmsterdam.Name) {
 		v := ctx.Uint64(utils.OverrideAmsterdam.Name)
 		overrides.OverrideAmsterdam = &v
+	}
+	if ctx.IsSet(utils.OverrideHeze.Name) {
+		v := ctx.Uint64(utils.OverrideHeze.Name)
+		overrides.OverrideHeze = &v
 	}
 	if ctx.IsSet(utils.OverrideBogota.Name) {
 		v := ctx.Uint64(utils.OverrideBogota.Name)
