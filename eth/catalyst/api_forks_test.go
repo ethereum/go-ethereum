@@ -110,7 +110,8 @@ var engineForks = []engineFork{
 		newPayload: newPayloadV4,
 	},
 	engineForkWithPayloadV4("amsterdam", activateAmsterdam),
-	engineForkWithPayloadV4("bangkok", activateBangkok),
+	engineForkWithPayloadV4("heze", activateHeze),
+	engineForkWithPayloadV4("bogota", activateBogota),
 }
 
 func activateAmsterdam(cfg *params.ChainConfig, at uint64) {
@@ -118,9 +119,14 @@ func activateAmsterdam(cfg *params.ChainConfig, at uint64) {
 	cfg.OsakaTime, cfg.AmsterdamTime = &at, &at
 }
 
-func activateBangkok(cfg *params.ChainConfig, at uint64) {
+func activateHeze(cfg *params.ChainConfig, at uint64) {
 	activateAmsterdam(cfg, at)
-	cfg.BogotaTime, cfg.BangkokTime = &at, &at
+	cfg.HezeTime = &at
+}
+
+func activateBogota(cfg *params.ChainConfig, at uint64) {
+	activateHeze(cfg, at)
+	cfg.BogotaTime = &at
 }
 
 func engineForkWithPayloadV4(name string, activate func(*params.ChainConfig, uint64)) engineFork {

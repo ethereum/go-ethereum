@@ -18,7 +18,6 @@ package catalyst
 
 import (
 	"context"
-	"maps"
 	"math/big"
 	"testing"
 
@@ -122,7 +121,8 @@ var witnessForks = []witnessFork{
 		},
 	},
 	witnessForkWithPayloadV4("amsterdam", activateAmsterdam),
-	witnessForkWithPayloadV4("bangkok", activateBangkok),
+	witnessForkWithPayloadV4("heze", activateHeze),
+	witnessForkWithPayloadV4("bogota", activateBogota),
 }
 
 func witnessForkWithPayloadV4(name string, activate func(*params.ChainConfig, uint64)) witnessFork {
@@ -261,11 +261,6 @@ func forkTestChain(t *testing.T, n int) (*core.Genesis, []*types.Block) {
 	t.Helper()
 
 	genesis, _ := generateMergeChain(0, true)
-	// Include the Bogota registration queues while preserving the test accounts.
-	alloc := core.SystemContractAllocs()
-	maps.Copy(alloc, genesis.Alloc)
-	genesis.Alloc = alloc
-
 	var nonce uint64
 	_, blocks, _ := core.GenerateChainWithGenesis(genesis, beacon.New(ethash.NewFaker()), n, func(i int, g *core.BlockGen) {
 		g.OffsetTime(5)

@@ -62,8 +62,8 @@ var (
 		Flags: slices.Concat([]cli.Flag{
 			utils.CachePreimagesFlag,
 			utils.OverrideAmsterdam,
+			utils.OverrideHeze,
 			utils.OverrideBogota,
-			utils.OverrideBangkok,
 		}, utils.DatabaseFlags),
 		Description: `
 The init command initializes a new genesis block and definition for the network.
@@ -288,13 +288,13 @@ func initGenesis(ctx *cli.Context) error {
 		v := ctx.Uint64(utils.OverrideAmsterdam.Name)
 		overrides.OverrideAmsterdam = &v
 	}
+	if ctx.IsSet(utils.OverrideHeze.Name) {
+		v := ctx.Uint64(utils.OverrideHeze.Name)
+		overrides.OverrideHeze = &v
+	}
 	if ctx.IsSet(utils.OverrideBogota.Name) {
 		v := ctx.Uint64(utils.OverrideBogota.Name)
 		overrides.OverrideBogota = &v
-	}
-	if ctx.IsSet(utils.OverrideBangkok.Name) {
-		v := ctx.Uint64(utils.OverrideBangkok.Name)
-		overrides.OverrideBangkok = &v
 	}
 
 	chaindb := utils.MakeChainDatabase(ctx, stack, false)

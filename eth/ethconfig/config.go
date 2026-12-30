@@ -204,11 +204,11 @@ type Config struct {
 	// OverrideAmsterdam (TODO: remove after the fork)
 	OverrideAmsterdam *uint64 `toml:",omitempty"`
 
+	// OverrideHeze (TODO: remove after the fork)
+	OverrideHeze *uint64 `toml:",omitempty"`
+
 	// OverrideBogota (TODO: remove after the fork)
 	OverrideBogota *uint64 `toml:",omitempty"`
-
-	// OverrideBangkok (TODO: remove after the fork)
-	OverrideBangkok *uint64 `toml:",omitempty"`
 
 	// EIP-7966: eth_sendRawTransactionSync timeouts
 	TxSyncDefaultTimeout time.Duration `toml:",omitempty"`

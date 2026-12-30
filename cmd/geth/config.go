@@ -241,13 +241,13 @@ func makeFullNode(ctx *cli.Context) *node.Node {
 		v := ctx.Uint64(utils.OverrideAmsterdam.Name)
 		cfg.Eth.OverrideAmsterdam = &v
 	}
+	if ctx.IsSet(utils.OverrideHeze.Name) {
+		v := ctx.Uint64(utils.OverrideHeze.Name)
+		cfg.Eth.OverrideHeze = &v
+	}
 	if ctx.IsSet(utils.OverrideBogota.Name) {
 		v := ctx.Uint64(utils.OverrideBogota.Name)
 		cfg.Eth.OverrideBogota = &v
-	}
-	if ctx.IsSet(utils.OverrideBangkok.Name) {
-		v := ctx.Uint64(utils.OverrideBangkok.Name)
-		cfg.Eth.OverrideBangkok = &v
 	}
 
 	// Start metrics export if enabled.

@@ -74,8 +74,8 @@ var (
 		CancunTime:              nil,
 		PragueTime:              nil,
 		OsakaTime:               nil,
+		HezeTime:                nil,
 		BogotaTime:              nil,
-		BangkokTime:             nil,
 		Ethash:                  new(EthashConfig),
 		Clique:                  nil,
 	}
@@ -102,8 +102,8 @@ var (
 		PragueTime:              newUint64(0),
 		OsakaTime:               newUint64(0),
 		AmsterdamTime:           newUint64(0),
+		HezeTime:                newUint64(0),
 		BogotaTime:              newUint64(0),
-		BangkokTime:             newUint64(0),
 		BlobScheduleConfig: &BlobScheduleConfig{
 			Cancun: DefaultCancunBlobConfig,
 			Prague: DefaultPragueBlobConfig,
@@ -135,8 +135,8 @@ var (
 		CancunTime:              nil,
 		PragueTime:              nil,
 		OsakaTime:               nil,
+		HezeTime:                nil,
 		BogotaTime:              nil,
-		BangkokTime:             nil,
 		TerminalTotalDifficulty: big.NewInt(math.MaxInt64),
 		Ethash:                  nil,
 		Clique:                  &CliqueConfig{Period: 0, Epoch: 30000},
@@ -167,8 +167,8 @@ var (
 		CancunTime:              nil,
 		PragueTime:              nil,
 		OsakaTime:               nil,
+		HezeTime:                nil,
 		BogotaTime:              nil,
-		BangkokTime:             nil,
 		TerminalTotalDifficulty: big.NewInt(math.MaxInt64),
 		Ethash:                  new(EthashConfig),
 		Clique:                  nil,
@@ -199,8 +199,8 @@ var (
 		CancunTime:              newUint64(0),
 		PragueTime:              newUint64(0),
 		OsakaTime:               newUint64(0),
+		HezeTime:                nil,
 		BogotaTime:              nil,
-		BangkokTime:             nil,
 		TerminalTotalDifficulty: big.NewInt(0),
 		Ethash:                  new(EthashConfig),
 		Clique:                  nil,
@@ -235,8 +235,8 @@ var (
 		CancunTime:              nil,
 		PragueTime:              nil,
 		OsakaTime:               nil,
+		HezeTime:                nil,
 		BogotaTime:              nil,
-		BangkokTime:             nil,
 		TerminalTotalDifficulty: big.NewInt(math.MaxInt64),
 		Ethash:                  new(EthashConfig),
 		Clique:                  nil,
@@ -328,8 +328,8 @@ type ChainConfig struct {
 	BPO1Time      *uint64 `json:"bpo1Time,omitempty"`      // BPO1 switch time (nil = no fork, 0 = already on bpo1)
 	BPO2Time      *uint64 `json:"bpo2Time,omitempty"`      // BPO2 switch time (nil = no fork, 0 = already on bpo2)
 	AmsterdamTime *uint64 `json:"amsterdamTime,omitempty"` // Amsterdam switch time (nil = no fork, 0 = already on amsterdam)
+	HezeTime      *uint64 `json:"hezeTime,omitempty"`      // Heze switch time (nil = no fork, 0 = already on heze)
 	BogotaTime    *uint64 `json:"bogotaTime,omitempty"`    // Bogota switch time (nil = no fork, 0 = already on bogota)
-	BangkokTime   *uint64 `json:"bangkokTime,omitempty"`   // Bangkok switch time (nil = no fork, 0 = already on bangkok)
 
 	PBTTime *uint64 `json:"binaryTrieTime,omitempty"` // EIP-8297 partitioned binary tree switch time (nil = no fork, 0 = already on the tree)
 
@@ -452,11 +452,11 @@ func (c *ChainConfig) String() string {
 	if c.AmsterdamTime != nil {
 		result += fmt.Sprintf(", AmsterdamTime: %v", *c.AmsterdamTime)
 	}
+	if c.HezeTime != nil {
+		result += fmt.Sprintf(", HezeTime: %v", *c.HezeTime)
+	}
 	if c.BogotaTime != nil {
 		result += fmt.Sprintf(", BogotaTime: %v", *c.BogotaTime)
-	}
-	if c.BangkokTime != nil {
-		result += fmt.Sprintf(", BangkokTime: %v", *c.BangkokTime)
 	}
 	if c.PBTTime != nil {
 		result += fmt.Sprintf(", PBTTime: %v", *c.PBTTime)
@@ -544,11 +544,11 @@ func (c *ChainConfig) Description() string {
 	if c.AmsterdamTime != nil {
 		banner += fmt.Sprintf(" - Amsterdam:                   @%-10v\n", *c.AmsterdamTime)
 	}
+	if c.HezeTime != nil {
+		banner += fmt.Sprintf(" - Heze:                        @%-10v\n", *c.HezeTime)
+	}
 	if c.BogotaTime != nil {
 		banner += fmt.Sprintf(" - Bogota:                      @%-10v\n", *c.BogotaTime)
-	}
-	if c.BangkokTime != nil {
-		banner += fmt.Sprintf(" - Bangkok:                     @%-10v\n", *c.BangkokTime)
 	}
 	if c.PBTTime != nil {
 		banner += fmt.Sprintf(" - PBT:                         @%-10v\n", *c.PBTTime)
@@ -729,14 +729,14 @@ func (c *ChainConfig) IsAmsterdam(num *big.Int, time uint64) bool {
 	return c.IsLondon(num) && isTimestampForked(c.AmsterdamTime, time)
 }
 
+// IsHeze returns whether time is either equal to the Heze fork time or greater.
+func (c *ChainConfig) IsHeze(num *big.Int, time uint64) bool {
+	return c.IsLondon(num) && isTimestampForked(c.HezeTime, time)
+}
+
 // IsBogota returns whether time is either equal to the Bogota fork time or greater.
 func (c *ChainConfig) IsBogota(num *big.Int, time uint64) bool {
 	return c.IsLondon(num) && isTimestampForked(c.BogotaTime, time)
-}
-
-// IsBangkok returns whether the Bangkok fork is active at the given time.
-func (c *ChainConfig) IsBangkok(num *big.Int, time uint64) bool {
-	return c.IsLondon(num) && isTimestampForked(c.BangkokTime, time)
 }
 
 // IsPBT returns whether time is either equal to the EIP-8297 partitioned binary
@@ -804,8 +804,8 @@ func (c *ChainConfig) CheckConfigForkOrder() error {
 		{name: "bpo1", timestamp: c.BPO1Time, optional: true},
 		{name: "bpo2", timestamp: c.BPO2Time, optional: true},
 		{name: "amsterdam", timestamp: c.AmsterdamTime, optional: true},
+		{name: "heze", timestamp: c.HezeTime, optional: true},
 		{name: "bogota", timestamp: c.BogotaTime, optional: true},
-		{name: "bangkok", timestamp: c.BangkokTime, optional: true},
 	} {
 		if lastFork.name != "" {
 			switch {
@@ -976,11 +976,11 @@ func (c *ChainConfig) checkCompatible(newcfg *ChainConfig, headNumber *big.Int, 
 	if isForkTimestampIncompatible(c.AmsterdamTime, newcfg.AmsterdamTime, headTimestamp) {
 		return newTimestampCompatError("Amsterdam fork timestamp", c.AmsterdamTime, newcfg.AmsterdamTime)
 	}
+	if isForkTimestampIncompatible(c.HezeTime, newcfg.HezeTime, headTimestamp) {
+		return newTimestampCompatError("Heze fork timestamp", c.HezeTime, newcfg.HezeTime)
+	}
 	if isForkTimestampIncompatible(c.BogotaTime, newcfg.BogotaTime, headTimestamp) {
 		return newTimestampCompatError("Bogota fork timestamp", c.BogotaTime, newcfg.BogotaTime)
-	}
-	if isForkTimestampIncompatible(c.BangkokTime, newcfg.BangkokTime, headTimestamp) {
-		return newTimestampCompatError("Bangkok fork timestamp", c.BangkokTime, newcfg.BangkokTime)
 	}
 	return nil
 }
@@ -1001,10 +1001,10 @@ func (c *ChainConfig) LatestFork(time uint64) forks.Fork {
 	london := c.LondonBlock
 
 	switch {
-	case c.IsBangkok(london, time):
-		return forks.Bangkok
 	case c.IsBogota(london, time):
 		return forks.Bogota
+	case c.IsHeze(london, time):
+		return forks.Heze
 	case c.IsAmsterdam(london, time):
 		return forks.Amsterdam
 	case c.IsBPO2(london, time):
@@ -1055,7 +1055,7 @@ func (c *ChainConfig) BlobConfig(fork forks.Fork) *BlobConfig {
 func (c *ChainConfig) ActiveSystemContracts(time uint64) map[string]common.Address {
 	fork := c.LatestFork(time)
 	active := make(map[string]common.Address)
-	if fork >= forks.Bogota {
+	if fork >= forks.Heze {
 		// EIP-8483 - Post-quantum material registration
 		active["BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"] = BuilderPQRegistrationAddress
 		active["VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"] = ValidatorPQRegistrationAddress
@@ -1084,10 +1084,10 @@ func (c *ChainConfig) ActiveSystemContracts(time uint64) map[string]common.Addre
 // the fork isn't defined or isn't a time-based fork.
 func (c *ChainConfig) Timestamp(fork forks.Fork) *uint64 {
 	switch {
-	case fork == forks.Bangkok:
-		return c.BangkokTime
 	case fork == forks.Bogota:
 		return c.BogotaTime
+	case fork == forks.Heze:
+		return c.HezeTime
 	case fork == forks.Amsterdam:
 		return c.AmsterdamTime
 	case fork == forks.BPO2:
@@ -1247,7 +1247,7 @@ type Rules struct {
 	IsByzantium, IsConstantinople, IsPetersburg, IsIstanbul bool
 	IsBerlin, IsLondon                                      bool
 	IsMerge, IsShanghai, IsCancun, IsPrague, IsOsaka        bool
-	IsAmsterdam, IsBogota, IsBangkok                        bool
+	IsAmsterdam, IsHeze, IsBogota                           bool
 }
 
 // Rules ensures c's ChainID is not nil.
@@ -1273,7 +1273,7 @@ func (c *ChainConfig) Rules(num *big.Int, isMerge bool, timestamp uint64) Rules 
 		IsPrague:         isMerge && c.IsPrague(num, timestamp),
 		IsOsaka:          isMerge && c.IsOsaka(num, timestamp),
 		IsAmsterdam:      isMerge && c.IsAmsterdam(num, timestamp),
+		IsHeze:           isMerge && c.IsHeze(num, timestamp),
 		IsBogota:         isMerge && c.IsBogota(num, timestamp),
-		IsBangkok:        isMerge && c.IsBangkok(num, timestamp),
 	}
 }

@@ -42,6 +42,7 @@ func eip8151Input() []byte {
 
 func newEIP8151EVM(db StateDB, active bool) *EVM {
 	cfg := amsterdam8037Config()
+	cfg.HezeTime = new(uint64)
 	if active {
 		cfg.BogotaTime = new(uint64)
 	}

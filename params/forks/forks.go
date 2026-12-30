@@ -43,8 +43,8 @@ const (
 	BPO1
 	BPO2
 	Amsterdam
+	Heze
 	Bogota
-	Bangkok
 )
 
 // String implements fmt.Stringer.
@@ -80,6 +80,6 @@ var forkToString = map[Fork]string{
 	BPO1:             "BPO1",
 	BPO2:             "BPO2",
 	Amsterdam:        "Amsterdam",
+	Heze:             "Heze",
 	Bogota:           "Bogota",
-	Bangkok:          "Bangkok",
 }

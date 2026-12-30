@@ -246,7 +246,7 @@ func init() {
 // precompile result cache, forks reusing a set share its cache entries.
 func activePrecompiledContracts(rules params.Rules) *PrecompiledContracts {
 	switch {
-	case rules.IsBangkok, rules.IsBogota:
+	case rules.IsBogota:
 		return &precompiledContractsBogota
 	case rules.IsOsaka:
 		return &PrecompiledContractsOsaka
@@ -273,7 +273,7 @@ func ActivePrecompiledContracts(rules params.Rules) PrecompiledContracts {
 // ActivePrecompiles returns the precompile addresses enabled with the current configuration.
 func ActivePrecompiles(rules params.Rules) []common.Address {
 	switch {
-	case rules.IsBangkok, rules.IsBogota:
+	case rules.IsBogota:
 		return precompiledAddressesBogota
 	case rules.IsOsaka:
 		return PrecompiledAddressesOsaka

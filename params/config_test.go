@@ -23,7 +23,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ethereum/go-ethereum/params/forks"
 	"github.com/stretchr/testify/require"
 )
 
@@ -112,12 +111,12 @@ func TestCheckCompatible(t *testing.T) {
 			},
 		},
 		{
-			// Rescheduling Bangkok at activation requires rewinding to the preceding second.
-			stored:        &ChainConfig{BangkokTime: newUint64(10)},
-			new:           &ChainConfig{BangkokTime: newUint64(20)},
+			// Rescheduling Heze at activation requires rewinding to the preceding second.
+			stored:        &ChainConfig{HezeTime: newUint64(10)},
+			new:           &ChainConfig{HezeTime: newUint64(20)},
 			headTimestamp: 10,
 			wantErr: &ConfigCompatError{
-				What:         "Bangkok fork timestamp",
+				What:         "Heze fork timestamp",
 				StoredTime:   newUint64(10),
 				NewTime:      newUint64(20),
 				RewindToTime: 9,
@@ -172,30 +171,6 @@ func TestConfigRules(t *testing.T) {
 	}
 }
 
-func TestBangkokActivation(t *testing.T) {
-	var (
-		config = *AllDevChainProtocolChanges
-		num    = new(big.Int)
-	)
-	// Without a schedule, Bogota remains the latest fork.
-	config.BangkokTime = nil
-	require.Equal(t, forks.Bogota, config.LatestFork(math.MaxUint64))
-	require.Nil(t, config.Timestamp(forks.Bangkok))
-
-	// Bangkok activates at the configured timestamp and keeps Bogota active.
-	config.BangkokTime = newUint64(10)
-	require.Equal(t, config.BangkokTime, config.Timestamp(forks.Bangkok))
-	require.Equal(t, forks.Bogota, config.LatestFork(9))
-	require.False(t, config.Rules(num, true, 9).IsBangkok)
-	require.Equal(t, forks.Bangkok, config.LatestFork(10))
-	rules := config.Rules(num, true, 10)
-	require.True(t, rules.IsBangkok)
-	require.True(t, rules.IsBogota)
-
-	// Pre-merge blocks cannot use Bangkok rules.
-	require.False(t, config.Rules(num, false, 10).IsBangkok)
-}
-
 func TestTimestampCompatError(t *testing.T) {
 	require.Equal(t, new(ConfigCompatError).Error(), "")
 
@@ -215,27 +190,27 @@ func TestTimestampCompatError(t *testing.T) {
 
 func TestCheckConfigForkOrderBPO(t *testing.T) {
 	tests := []struct {
-		name                              string
-		osaka, amsterdam, bogota, bangkok *uint64
-		bpo1, bpo2                        *uint64
-		wantErr                           bool
+		name                           string
+		osaka, amsterdam, heze, bogota *uint64
+		bpo1, bpo2                     *uint64
+		wantErr                        bool
 	}{
 		{name: "bpo2 before amsterdam", osaka: newUint64(0), bpo1: newUint64(0), bpo2: newUint64(10), amsterdam: newUint64(20)},
 		{
-			// Bangkok can coincide with Bogota.
-			name:      "bangkok with bogota",
+			// Bogota can coincide with Heze.
+			name:      "bogota with heze",
 			osaka:     newUint64(0),
 			amsterdam: newUint64(0),
+			heze:      newUint64(100),
 			bogota:    newUint64(100),
-			bangkok:   newUint64(100),
 		},
 		{
-			// Bangkok cannot precede Bogota.
-			name:      "bangkok before bogota",
+			// Bogota cannot precede Heze.
+			name:      "bogota before heze",
 			osaka:     newUint64(0),
 			amsterdam: newUint64(0),
-			bogota:    newUint64(100),
-			bangkok:   newUint64(99),
+			heze:      newUint64(100),
+			bogota:    newUint64(99),
 			wantErr:   true,
 		},
 		{name: "bpo before osaka", osaka: newUint64(10), bpo1: newUint64(5), wantErr: true},
@@ -254,8 +229,8 @@ func TestCheckConfigForkOrderBPO(t *testing.T) {
 			config := *MergedTestChainConfig
 			config.OsakaTime = tt.osaka
 			config.AmsterdamTime = tt.amsterdam
+			config.HezeTime = tt.heze
 			config.BogotaTime = tt.bogota
-			config.BangkokTime = tt.bangkok
 			config.BPO1Time, config.BPO2Time = tt.bpo1, tt.bpo2
 			config.BlobScheduleConfig = &BlobScheduleConfig{
 				Cancun: DefaultCancunBlobConfig,
