@@ -258,11 +258,18 @@ func (h *runtimeHistogramSnapshot) Min() int64 {
 	return h.min
 }
 
-// Sum returns the sum of all sample values.
+// Sum returns an approximation of the sum of all sample values.
 func (h *runtimeHistogramSnapshot) Sum() int64 {
 	var sum float64
-	for i := range h.internal.Counts {
-		sum += h.internal.Buckets[i] * float64(h.internal.Counts[i])
+	for i, count := range h.internal.Counts {
+		if count == 0 {
+			continue
+		}
+		edge := h.internal.Buckets[i]
+		if math.IsInf(edge, -1) {
+			edge = h.internal.Buckets[i+1]
+		}
+		sum += edge * float64(count)
 	}
 	return int64(math.Ceil(sum))
 }

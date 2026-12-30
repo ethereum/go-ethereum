@@ -121,6 +121,28 @@ func approxEqual(x, y, ε float64) bool {
 	return math.Abs(x-y) < ε
 }
 
+func TestRuntimeHistogramSumWithUnboundedFirstBucket(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		counts []uint64
+		want   int64
+	}{
+		{"empty histogram", []uint64{0, 0, 0}, 0},
+		{"empty first bucket", []uint64{0, 2, 1}, 8},
+		{"occupied first bucket", []uint64{3, 2, 1}, 14},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := RuntimeHistogramFromData(1, &metrics.Float64Histogram{
+				Counts:  test.counts,
+				Buckets: []float64{math.Inf(-1), 2, 4, math.Inf(1)},
+			}).Snapshot()
+			if got := s.Sum(); got != test.want {
+				t.Errorf("Sum() = %d, want %d", got, test.want)
+			}
+		})
+	}
+}
+
 // This test verifies that requesting Percentiles in unsorted order
 // returns them in the requested order.
 func TestRuntimeHistogramStatsPercentileOrder(t *testing.T) {
