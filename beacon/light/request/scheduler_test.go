@@ -13,13 +13,13 @@ func TestEventFilter(t *testing.T) {
 	s.RegisterModule(module2, "module2")
 	s.Start()
 	// startup process round without events
-	s.testWaitCh <- struct{}{}
+	s.testWait()
 	module1.expProcess(t, nil)
 	module2.expProcess(t, nil)
 	srv := &testServer{}
 	// register server; both modules should receive server event
 	s.RegisterServer(srv)
-	s.testWaitCh <- struct{}{}
+	s.testWait()
 	module1.expProcess(t, []Event{
 		{Type: EvRegistered, Server: srv},
 	})
@@ -31,19 +31,19 @@ func TestEventFilter(t *testing.T) {
 	module1.sendReq = testRequest
 	s.Trigger()
 	// in first triggered round module1 sends the request, no events yet
-	s.testWaitCh <- struct{}{}
+	s.testWait()
 	module1.expProcess(t, nil)
 	module2.expProcess(t, nil)
 	// server emits EvTimeout; only module1 should receive it
 	srv.eventCb(Event{Type: EvTimeout, Data: RequestResponse{ID: 1, Request: testRequest}})
-	s.testWaitCh <- struct{}{}
+	s.testWait()
 	module1.expProcess(t, []Event{
 		{Type: EvTimeout, Server: srv, Data: RequestResponse{ID: 1, Request: testRequest}},
 	})
 	module2.expProcess(t, nil)
 	// unregister server; both modules should receive server event
 	s.UnregisterServer(srv)
-	s.testWaitCh <- struct{}{}
+	s.testWait()
 	module1.expProcess(t, []Event{
 		// module1 should also receive EvFail on its pending request
 		{Type: EvFail, Server: srv, Data: RequestResponse{ID: 1, Request: testRequest}},
@@ -54,11 +54,11 @@ func TestEventFilter(t *testing.T) {
 	})
 	// response after server unregistered; should be discarded
 	srv.eventCb(Event{Type: EvResponse, Data: RequestResponse{ID: 1, Request: testRequest, Response: testResponse}})
-	s.testWaitCh <- struct{}{}
+	s.testWait()
 	module1.expProcess(t, nil)
 	module2.expProcess(t, nil)
 	// no more process rounds expected; shut down
-	s.testWaitCh <- struct{}{}
+	s.testWait()
 	module1.expNoMoreProcess(t)
 	module2.expNoMoreProcess(t)
 	s.Stop()

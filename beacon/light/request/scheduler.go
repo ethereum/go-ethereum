@@ -82,9 +82,10 @@ type Scheduler struct {
 	stopCh    chan chan struct{}
 
 	triggerCh chan struct{} // restarts waiting sync loop
-	// if trigger has already been fired then send to testWaitCh blocks until
-	// the triggered processing round is finished
-	testWaitCh chan struct{}
+	// testWaitCh is used by tests to wait until the scheduler is idle. The
+	// sent channel is closed once any processing round triggered before the
+	// send has finished.
+	testWaitCh chan chan struct{}
 }
 
 type (
@@ -126,11 +127,9 @@ func NewScheduler() *Scheduler {
 		pending: make(map[ServerAndID]pendingRequest),
 		targets: make(map[targetData]uint64),
 		stopCh:  make(chan chan struct{}),
-		// Note: testWaitCh should not have capacity in order to ensure
-		// that after a trigger happens testWaitCh will block until the resulting
-		// processing round has been finished
+		// see testWait for how testWaitCh is used
 		triggerCh:  make(chan struct{}, 1),
-		testWaitCh: make(chan struct{}),
+		testWaitCh: make(chan chan struct{}),
 	}
 	return s
 }
@@ -201,10 +200,15 @@ func (s *Scheduler) Stop() {
 // A round of processing starts whenever the global trigger is fired. Triggers
 // fired during a processing round ensure that there is going to be a next round.
 func (s *Scheduler) syncLoop() {
+	var testWait chan struct{}
 	for {
 		s.lock.Lock()
 		s.processRound()
 		s.lock.Unlock()
+		if testWait != nil {
+			close(testWait)
+			testWait = nil
+		}
 	loop:
 		for {
 			select {
@@ -213,10 +217,27 @@ func (s *Scheduler) syncLoop() {
 				return
 			case <-s.triggerCh:
 				break loop
-			case <-s.testWaitCh:
+			case done := <-s.testWaitCh:
+				// select may pick testWaitCh even if a trigger is also pending.
+				// Run that round before releasing the waiting test.
+				select {
+				case <-s.triggerCh:
+					testWait = done
+					break loop
+				default:
+					close(done)
+				}
 			}
 		}
 	}
+}
+
+// testWait blocks until any processing round triggered before the call has
+// finished. It is only used in tests.
+func (s *Scheduler) testWait() {
+	done := make(chan struct{})
+	s.testWaitCh <- done
+	<-done
 }
 
 // targetChanged returns true if a registered target data structure has been
