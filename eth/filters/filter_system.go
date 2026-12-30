@@ -20,6 +20,7 @@ package filters
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"sync"
@@ -335,6 +336,23 @@ func (es *EventSystem) SubscribeLogs(crit ethereum.FilterQuery, logs chan []*typ
 		to = rpc.BlockNumber(es.backend.HistoryPruningCutoff())
 		crit.ToBlock = big.NewInt(int64(to))
 	}
+	// Resolve the safe and finalized tags to the current block numbers.
+	if from == rpc.SafeBlockNumber || from == rpc.FinalizedBlockNumber {
+		number, err := es.resolveSafeOrFinalized(from)
+		if err != nil {
+			return nil, err
+		}
+		from = number
+		crit.FromBlock = big.NewInt(int64(from))
+	}
+	if to == rpc.SafeBlockNumber || to == rpc.FinalizedBlockNumber {
+		number, err := es.resolveSafeOrFinalized(to)
+		if err != nil {
+			return nil, err
+		}
+		to = number
+		crit.ToBlock = big.NewInt(int64(to))
+	}
 	// Queries beyond the pruning cutoff are not supported.
 	if uint64(from) < es.backend.HistoryPruningCutoff() {
 		return nil, &history.PrunedHistoryError{}
@@ -353,6 +371,18 @@ func (es *EventSystem) SubscribeLogs(crit ethereum.FilterQuery, logs chan []*typ
 		return es.subscribeLogs(crit, logs), nil
 	}
 	return nil, errInvalidBlockRange
+}
+
+// resolveSafeOrFinalized returns the number of the current safe or finalized block.
+func (es *EventSystem) resolveSafeOrFinalized(number rpc.BlockNumber) (rpc.BlockNumber, error) {
+	header, _ := es.backend.HeaderByNumber(context.Background(), number)
+	if header == nil {
+		if number == rpc.SafeBlockNumber {
+			return 0, errors.New("safe header not found")
+		}
+		return 0, errors.New("finalized header not found")
+	}
+	return rpc.BlockNumber(header.Number.Int64()), nil
 }
 
 // subscribeLogs creates a subscription that will write all logs matching the
