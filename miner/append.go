@@ -31,6 +31,8 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/internal/telemetry"
 	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum/go-ethereum/params"
+	"github.com/holiman/uint256"
 )
 
 // copy returns a copy of env that can take transactions or be sealed without
@@ -55,6 +57,7 @@ func (env *environment) copy(miner *Miner) *environment {
 		revertedTxs: slices.Clone(env.revertedTxs),
 		revertedIdx: slices.Clone(env.revertedIdx),
 		witness:     statedb.Witness(),
+		incomplete:  env.incomplete,
 	}
 }
 
@@ -76,13 +79,27 @@ func copyReceipts(txs []*types.Transaction, receipts []*types.Receipt, statedb *
 // dropIncluded trims the pending lists of the senders whose transactions env's
 // block holds or tried: it drops the nonces below the sender's nonce in the
 // block's state, and stops at the lowest nonce at or above it that failed in
-// the block. So the block tries no transaction, nor a replacement of it, twice;
-// a failed one and those after it wait for the next re-creation.
-func (env *environment) dropIncluded(lists ...map[common.Address][]*txpool.LazyTransaction) {
-	type nonces struct{ next, failed uint64 } // the sender's nonces the block can take: [next, failed)
-	senders := make(map[common.Address]*nonces)
+// the block after the sender's last transaction there. So the block tries no
+// transaction, nor a replacement of it, twice for the same nonce of its sender.
+// It returns the replacements it drops.
+func (env *environment) dropIncluded(lists ...map[common.Address][]*txpool.LazyTransaction) []common.Hash {
+	type (
+		nonces struct {
+			next, failed uint64 // the block can take the sender's nonces [next, failed)
+			after        int    // the position after the sender's last transaction
+		}
+		slot struct {
+			from  common.Address
+			nonce uint64
+		}
+	)
+	var (
+		senders = make(map[common.Address]*nonces)
+		tried   = make(map[slot]common.Hash, len(env.txs)+len(env.revertedTxs))
+	)
 	sender := func(tx *types.Transaction) *nonces {
 		from, _ := types.Sender(env.signer, tx) // cached since the block took or tried it
+		tried[slot{from, tx.Nonce()}] = tx.Hash()
 		s := senders[from]
 		if s == nil {
 			s = &nonces{next: env.state.GetNonce(from), failed: math.MaxUint64}
@@ -90,14 +107,15 @@ func (env *environment) dropIncluded(lists ...map[common.Address][]*txpool.LazyT
 		}
 		return s
 	}
-	for _, tx := range env.txs {
-		sender(tx)
+	for i, tx := range env.txs {
+		sender(tx).after = i + 1
 	}
-	for _, tx := range env.revertedTxs {
-		if s := sender(tx); tx.Nonce() >= s.next {
+	for i, tx := range env.revertedTxs {
+		if s := sender(tx); tx.Nonce() >= s.next && int(env.revertedIdx[i]) >= s.after {
 			s.failed = min(s.failed, tx.Nonce())
 		}
 	}
+	var replacements []common.Hash
 	for _, pending := range lists {
 		for from, list := range pending {
 			s := senders[from]
@@ -112,6 +130,11 @@ func (env *environment) dropIncluded(lists ...map[common.Address][]*txpool.LazyT
 			for last < len(list) && list[last].Nonce < s.failed {
 				last++
 			}
+			for _, ltx := range slices.Concat(list[:first], list[last:]) {
+				if hash, ok := tried[slot{from, ltx.Nonce}]; ok && hash != ltx.Hash {
+					replacements = append(replacements, ltx.Hash)
+				}
+			}
 			if first == last {
 				delete(pending, from)
 			} else {
@@ -119,6 +142,66 @@ func (env *environment) dropIncluded(lists ...map[common.Address][]*txpool.LazyT
 			}
 		}
 	}
+	return replacements
+}
+
+// leftOut returns those of candidates that env's block has no room for, though
+// they pay a higher tip than a transaction it holds: than one with blobs, if
+// they lack room for theirs. The candidates are the first transactions of their
+// senders before a fill, which took or tried those after the block's first txs
+// and revertedTxs.
+func (miner *Miner) leftOut(env *environment, candidates []*txpool.LazyTransaction, txs, revertedTxs int) (left []common.Hash) {
+	var (
+		gas     = env.gasPool.Available(miner.chainConfig.IsAmsterdam(env.header.Number, env.header.Time))
+		blobGas uint64
+		out     []*txpool.LazyTransaction
+	)
+	if miner.chainConfig.IsCancun(env.header.Number, env.header.Time) {
+		blobGas = uint64(max(0, miner.maxBlobsPerBlock(env.header.Time)-env.blobs)) * params.BlobTxBlobGasPerBlob
+	}
+	for _, ltx := range candidates {
+		if ltx.Gas <= gas && ltx.BlobGas <= blobGas {
+			if ltx.BlobGas > 0 {
+				continue // the pool would have to read it for its size
+			}
+			if tx := ltx.Resolve(); tx == nil || env.txFitsSize(tx) {
+				continue
+			}
+		}
+		out = append(out, ltx)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	tried := make(map[common.Hash]struct{})
+	for _, tx := range slices.Concat(env.txs[txs:], env.revertedTxs[revertedTxs:]) {
+		tried[tx.Hash()] = struct{}{}
+	}
+	var lowest, lowestBlob *uint256.Int // tips in the block
+	for _, tx := range env.txs {
+		tip := uint256.MustFromBig(tx.EffectiveGasTipValue(env.header.BaseFee))
+		if lowest == nil || tip.Lt(lowest) {
+			lowest = tip
+		}
+		if tx.Type() == types.BlobTxType && (lowestBlob == nil || tip.Lt(lowestBlob)) {
+			lowestBlob = tip
+		}
+	}
+	for _, ltx := range out {
+		tip, than := ltx.GasTipCap, lowest
+		if env.header.BaseFee != nil {
+			if most := new(uint256.Int).Sub(ltx.GasFeeCap, uint256.MustFromBig(env.header.BaseFee)); most.Lt(tip) {
+				tip = most
+			}
+		}
+		if ltx.BlobGas > blobGas {
+			than = lowestBlob
+		}
+		if _, ok := tried[ltx.Hash]; !ok && than != nil && tip.Gt(than) {
+			left = append(left, ltx.Hash)
+		}
+	}
+	return left
 }
 
 // generateOpenWork is generateWork that also returns a copy of the environment
@@ -140,12 +223,15 @@ func (miner *Miner) generateOpenWork(ctx context.Context, genParam *generatePara
 }
 
 // appendWork adds the pool's new transactions to the open environment env for
-// at most budget, and seals a copy of env, which stays open. It returns nil if
-// it added none, or if the payload was delivered (stop closed).
-func (miner *Miner) appendWork(ctx context.Context, env *environment, genParam *generateParams, budget time.Duration, stop <-chan struct{}) *newPayloadResult {
-	isAmsterdam := miner.chainConfig.IsAmsterdam(env.header.Number, env.header.Time)
-	if delivered(stop) || env.gasPool.Available(isAmsterdam) < minTxGas(isAmsterdam) {
-		return nil
+// at most budget, and seals a copy of env, which stays open. It returns a nil
+// result if it added none, or if the payload was delivered (stop closed).
+//
+// It also returns the pending transactions that only a re-creation of the block
+// can take: those that replace one the block holds or tried, and those that
+// don't fit but pay more than one the block holds.
+func (miner *Miner) appendWork(ctx context.Context, env *environment, genParam *generateParams, budget time.Duration, stop <-chan struct{}) (*newPayloadResult, []common.Hash) {
+	if delivered(stop) {
+		return nil, nil
 	}
 	interrupt := new(atomic.Int32)
 	timer := time.AfterFunc(budget, func() {
@@ -153,16 +239,24 @@ func (miner *Miner) appendWork(ctx context.Context, env *environment, genParam *
 	})
 	defer timer.Stop()
 
-	before := env.tcount
-	if err := miner.fillTransactions(ctx, interrupt, env); err != nil && !errors.Is(err, errBlockInterruptedByTimeout) {
-		return &newPayloadResult{err: err}
+	before, reverted := env.tcount, len(env.revertedTxs)
+	if err := miner.fillTransactions(ctx, interrupt, env); errors.Is(err, errBlockInterruptedByTimeout) {
+		env.incomplete = true
+	} else if err != nil {
+		return &newPayloadResult{err: err}, nil
 	}
+	if delivered(stop) {
+		return nil, nil
+	}
+	missed := append(env.replacements, miner.leftOut(env, env.candidates, before, reverted)...)
+	env.replacements, env.candidates = nil, nil
+
 	// A read error sticks to the open state, even if the fill took nothing.
 	if err := env.state.Error(); err != nil {
-		return &newPayloadResult{err: fmt.Errorf("%w: %v", errStateReadFailure, err)}
+		return &newPayloadResult{err: fmt.Errorf("%w: %v", errStateReadFailure, err)}, nil
 	}
-	if env.tcount == before || delivered(stop) {
-		return nil
+	if env.tcount == before {
+		return nil, missed
 	}
 	// Hash the open state before copying it, so that each seal hashes only
 	// what changed since the last one. Not on a partitioned binary tree, whose
@@ -173,7 +267,7 @@ func (miner *Miner) appendWork(ctx context.Context, env *environment, genParam *
 	}
 	work := env.copy(miner)
 	defer work.discard()
-	return miner.finishWork(ctx, work, genParam)
+	return miner.finishWork(ctx, work, genParam), missed
 }
 
 // delivered reports whether the payload's stop channel is closed.
@@ -199,11 +293,17 @@ func (miner *Miner) runOpenBuildIteration(ctx context.Context, start time.Time, 
 	r, env := miner.generateOpenWork(ctx, params)
 	if err = r.err; err != nil {
 		log.Info("Error while generating work", "id", payload.id, "err", err)
+		if open != nil {
+			open.incomplete = true
+		}
 		return open
 	}
 	accepted := payload.update(r, time.Since(start))
 	span.SetAttributes(telemetry.BoolAttribute("update.accepted", accepted))
 	if !accepted {
+		if open != nil {
+			open.incomplete = env.incomplete
+		}
 		env.discard()
 		return open
 	}
@@ -216,26 +316,33 @@ func (miner *Miner) runOpenBuildIteration(ctx context.Context, start time.Time, 
 // runAppendIteration adds the pool's new transactions to the open environment
 // for at most budget, and offers the sealed block to the payload. It returns
 // the environment to add to from then on: open, or nil if adding failed.
-func (miner *Miner) runAppendIteration(ctx context.Context, start time.Time, budget time.Duration, payload *Payload, params *generateParams, open *environment) *environment {
-	if open == nil {
-		return nil
-	}
+//
+// It also reports whether to re-create the block, for a transaction that only a
+// re-creation can take and that isn't in missed. It adds those it finds to
+// missed, so that each causes one re-creation, whether that takes it or not.
+func (miner *Miner) runAppendIteration(ctx context.Context, start time.Time, budget time.Duration, payload *Payload, params *generateParams, open *environment, missed map[common.Hash]struct{}) (*environment, bool) {
 	ctx, span, spanEnd := telemetry.StartSpan(ctx, "miner.appendIteration")
 	var err error
 	defer spanEnd(&err)
 
-	r := miner.appendWork(ctx, open, params, budget, payload.stop)
+	r, hashes := miner.appendWork(ctx, open, params, budget, payload.stop)
+	known := len(missed)
+	for _, hash := range hashes {
+		missed[hash] = struct{}{}
+	}
+	recreate := len(missed) > known
+	span.SetAttributes(telemetry.BoolAttribute("recreate", recreate))
 	if r == nil {
-		return open
+		return open, recreate
 	}
 	if err = r.err; err != nil {
 		// Drop open, which may hold transactions no sealed block has, or a
 		// read error: add again after the next re-creation the payload takes.
 		log.Info("Error while appending work", "id", payload.id, "err", err)
 		open.discard()
-		return nil
+		return nil, false
 	}
 	accepted := payload.update(r, time.Since(start))
 	span.SetAttributes(telemetry.BoolAttribute("update.accepted", accepted))
-	return open
+	return open, recreate
 }

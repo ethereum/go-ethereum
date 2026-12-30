@@ -317,15 +317,20 @@ func (miner *Miner) buildPayload(ctx context.Context, args *BuildPayloadArgs, wi
 
 		// With an append interval, the payload keeps the environment of the
 		// last re-creation it took open, and adds the pool's new transactions
-		// to it every interval, until the next re-creation is due.
+		// to it every interval. It re-creates the block for a transaction that
+		// can't be added, and at the recommit interval while there is no
+		// environment to add to, or that is incomplete.
 		var (
 			open        *environment
 			appendTimer *time.Timer
 			appendC     <-chan time.Time
 			recreateAt  time.Time
+			recreate    bool
+			missed      = make(map[common.Hash]struct{})
 		)
 		if miner.config.AppendInterval > 0 && !witness {
 			appendTimer = time.NewTimer(miner.config.AppendInterval)
+			appendTimer.Stop() // until the first block
 			appendC = appendTimer.C
 			defer func() {
 				appendTimer.Stop()
@@ -366,18 +371,12 @@ func (miner *Miner) buildPayload(ctx context.Context, args *BuildPayloadArgs, wi
 				iteration++
 				if appendC != nil {
 					open = miner.runOpenBuildIteration(bCtx, start, iteration, payload, fullParams, open)
-					appendTimer.Reset(miner.config.AppendInterval)
-					recreateAt = start.Add(miner.config.Recommit)
 				} else {
 					miner.runBuildIteration(bCtx, start, iteration, payload, fullParams, witness)
 				}
-				timer.Reset(max(0, miner.config.Recommit-time.Since(start)))
+				recreateAt, recreate = start.Add(miner.config.Recommit), false
 			case <-appendC:
-				start := time.Now()
-				if budget := min(miner.config.AppendInterval, recreateAt.Sub(start)); budget > 0 {
-					open = miner.runAppendIteration(bCtx, start, budget, payload, fullParams, open)
-				}
-				appendTimer.Reset(miner.config.AppendInterval)
+				open, recreate = miner.runAppendIteration(bCtx, time.Now(), miner.config.AppendInterval, payload, fullParams, open, missed)
 			case <-payload.stop:
 				payload.updateSpanForDelivery(bSpan)
 				log.Info("Stopping work on payload", "id", payload.id, "reason", "delivery")
@@ -386,6 +385,16 @@ func (miner *Miner) buildPayload(ctx context.Context, args *BuildPayloadArgs, wi
 				bSpan.SetAttributes(telemetry.StringAttribute("exit.reason", "timeout"))
 				log.Info("Stopping work on payload", "id", payload.id, "reason", "timeout")
 				return
+			}
+			if recreate {
+				timer.Reset(0)
+				continue
+			}
+			if open == nil || open.incomplete {
+				timer.Reset(max(0, time.Until(recreateAt)))
+			}
+			if open != nil {
+				appendTimer.Reset(miner.config.AppendInterval)
 			}
 		}
 	}()

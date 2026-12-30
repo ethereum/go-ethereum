@@ -598,7 +598,7 @@ var (
 	}
 	MinerAppendIntervalFlag = &cli.DurationFlag{
 		Name:     "miner.appendinterval",
-		Usage:    "Time interval to add new transactions to the block being built, between re-creations (0 = off)",
+		Usage:    "Time interval to add new transactions to the block being built, which is then re-created only when needed (0 = off)",
 		Value:    ethconfig.Defaults.Miner.AppendInterval,
 		Category: flags.MinerCategory,
 	}

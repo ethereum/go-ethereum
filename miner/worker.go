@@ -83,6 +83,16 @@ type environment struct {
 	revertedIdx []uint32
 
 	witness *stateless.Witness
+
+	// replacements and candidates are what the latest fill of a block that was
+	// filled before found pending: the transactions that replace one the block
+	// holds or tried, and the first one of each sender that the block can take.
+	replacements []common.Hash
+	candidates   []*txpool.LazyTransaction
+
+	// incomplete is set if the pool may have more for the block than it was
+	// tried for: a fill was interrupted, or re-creating the block failed.
+	incomplete bool
 }
 
 // txFitsSize reports whether the transaction fits into the block size limit.
@@ -210,6 +220,7 @@ func (miner *Miner) fillWork(ctx context.Context, genParam *generateParams, witn
 
 			err := miner.fillTransactions(ctx, interrupt, work)
 			if errors.Is(err, errBlockInterruptedByTimeout) {
+				work.incomplete = true
 				log.Warn("Block building is interrupted", "allowance", common.PrettyDuration(miner.config.Recommit))
 			}
 		}
@@ -652,7 +663,13 @@ func (miner *Miner) fillTransactions(ctx context.Context, interrupt *atomic.Int3
 	)
 	// A block filled before takes only what can follow its transactions.
 	if len(env.txs) > 0 || len(env.revertedTxs) > 0 {
-		env.dropIncluded(pendingPlainTxs, pendingBlobTxs)
+		env.replacements = env.dropIncluded(pendingPlainTxs, pendingBlobTxs)
+		env.candidates = make([]*txpool.LazyTransaction, 0, len(pendingPlainTxs)+len(pendingBlobTxs))
+		for _, pending := range []map[common.Address][]*txpool.LazyTransaction{pendingPlainTxs, pendingBlobTxs} {
+			for _, txs := range pending {
+				env.candidates = append(env.candidates, txs[0])
+			}
+		}
 	}
 
 	// Split the pending transactions into locals and remotes.
