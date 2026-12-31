@@ -640,8 +640,8 @@ func TestLogFilter(t *testing.T) {
 		// posted twice, once as regular logs and once as pending logs.
 		allLogs = []*types.Log{
 			{Address: firstAddr},
-			{Address: firstAddr, Topics: []common.Hash{firstTopic}, BlockNumber: 1},
-			{Address: secondAddr, Topics: []common.Hash{firstTopic}, BlockNumber: 1},
+			{Address: firstAddr, Topics: []common.Hash{firstTopic}, BlockNumber: 1, BlockHash: common.Hash{1}},
+			{Address: secondAddr, Topics: []common.Hash{firstTopic}, BlockNumber: 1, BlockHash: common.Hash{1}},
 			{Address: thirdAddress, Topics: []common.Hash{secondTopic}, BlockNumber: 2},
 			{Address: thirdAddress, Topics: []common.Hash{secondTopic}, BlockNumber: 3},
 		}
@@ -673,6 +673,10 @@ func TestLogFilter(t *testing.T) {
 			9: {FilterCriteria{Topics: [][]common.Hash{nil}}, allLogs[1:], ""},
 			// "mined" logs in the earliest..earliest range, same as 0x0..0x0
 			10: {FilterCriteria{FromBlock: big.NewInt(rpc.EarliestBlockNumber.Int64()), ToBlock: big.NewInt(rpc.EarliestBlockNumber.Int64())}, allLogs[:1], ""},
+			// match only logs from the requested block
+			11: {FilterCriteria{BlockHash: &allLogs[1].BlockHash}, allLogs[1:3], ""},
+			// apply the address restriction within that block
+			12: {FilterCriteria{BlockHash: &allLogs[1].BlockHash, Addresses: []common.Address{firstAddr}}, allLogs[1:2], ""},
 		}
 	)
 
