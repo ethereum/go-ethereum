@@ -31,7 +31,9 @@ import (
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/eth/tracers"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/tests"
 	"github.com/stretchr/testify/require"
 )
@@ -139,6 +141,152 @@ func TestErc7562Tracer(t *testing.T) {
 				t.Fatalf("failed to marshal test: %v", err)
 			}
 			require.JSONEq(t, string(res), string(want))
+		})
+	}
+}
+
+// TestErc7562GasBeforeReturnRevert checks OP-012: GAS is counted unless the next
+// opcode is CALL-family. RETURN and REVERT do not exempt a preceding GAS.
+func TestErc7562GasBeforeReturnRevert(t *testing.T) {
+	config := *params.MergedTestChainConfig
+
+	var (
+		key, _  = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		origin  = crypto.PubkeyToAddress(key.PublicKey)
+		target  = common.HexToAddress("0x0000000000000000000000000000000000007562")
+		callee  = common.HexToAddress("0x00000000000000000000000000000000000000aa")
+		signer  = types.LatestSigner(&config)
+		context = vm.BlockContext{
+			CanTransfer: core.CanTransfer,
+			Transfer:    core.Transfer,
+			BlockNumber: big.NewInt(1),
+			Time:        1,
+			Random:      &common.Hash{},
+			GasLimit:    30_000_000,
+			BaseFee:     big.NewInt(1),
+			BlobBaseFee: big.NewInt(1),
+		}
+	)
+
+	push20 := func(addr common.Address) []byte {
+		return append([]byte{byte(vm.PUSH20)}, addr.Bytes()...)
+	}
+	gasCall := append([]byte{
+		byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0),
+	}, push20(callee)...)
+	gasCall = append(gasCall, byte(vm.GAS), byte(vm.CALL), byte(vm.POP), byte(vm.STOP))
+
+	extReturn := append([]byte{byte(vm.PUSH0), byte(vm.PUSH0)}, push20(callee)...)
+	extReturn = append(extReturn, byte(vm.EXTCODESIZE), byte(vm.RETURN))
+
+	// CALL forwards 1 gas: child reaches GAS (cost 2) and OOGs; parent resumes at RETURN.
+	oogParent := []byte{
+		byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0),
+	}
+	oogParent = append(oogParent, push20(callee)...)
+	oogParent = append(oogParent, byte(vm.PUSH1), 0x01, byte(vm.CALL), byte(vm.RETURN))
+
+	for _, tc := range []struct {
+		name      string
+		code      []byte
+		callee    []byte
+		wantGas   uint64
+		wantChild bool
+		wantOOG   bool
+		checkExt  bool
+		wantErr   error
+	}{
+		{
+			name:    "gas-return",
+			code:    []byte{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.GAS), byte(vm.RETURN)},
+			wantGas: 1,
+		},
+		{
+			name:    "gas-revert",
+			code:    []byte{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.GAS), byte(vm.REVERT)},
+			wantGas: 1,
+			wantErr: vm.ErrExecutionReverted,
+		},
+		{
+			name:    "gas-call",
+			code:    gasCall,
+			callee:  []byte{byte(vm.STOP)},
+			wantGas: 0,
+		},
+		{
+			name:    "gas-stop",
+			code:    []byte{byte(vm.GAS), byte(vm.STOP)},
+			wantGas: 1,
+		},
+		{
+			name:      "nested-gas-return",
+			code:      gasCall,
+			callee:    []byte{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.GAS), byte(vm.RETURN)},
+			wantGas:   0,
+			wantChild: true,
+		},
+		{
+			name:     "extcodesize-return",
+			code:     extReturn,
+			callee:   []byte{byte(vm.PUSH1), 0x00},
+			checkExt: true,
+		},
+		{
+			name:    "nested-oog-gas-return",
+			code:    oogParent,
+			callee:  []byte{byte(vm.GAS)},
+			wantGas: 0,
+			wantOOG: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			alloc := types.GenesisAlloc{
+				origin: {Balance: big.NewInt(params.Ether)},
+				target: {Code: tc.code},
+			}
+			if tc.callee != nil {
+				alloc[callee] = types.Account{Code: tc.callee}
+			}
+			st := tests.MakePreState(rawdb.NewMemoryDatabase(), alloc, false, rawdb.HashScheme)
+			defer st.Close()
+
+			tracer, err := tracers.DefaultDirectory.New("erc7562Tracer", new(tracers.Context), nil, &config)
+			require.NoError(t, err)
+
+			tx, err := types.SignNewTx(key, signer, &types.LegacyTx{
+				To:       &target,
+				Gas:      1_000_000,
+				GasPrice: big.NewInt(1),
+			})
+			require.NoError(t, err)
+
+			msg, err := core.TransactionToMessage(tx, signer, context.BaseFee)
+			require.NoError(t, err)
+
+			evm := vm.NewEVM(context, state.NewHookedState(st.StateDB, tracer.Hooks), &config, vm.Config{Tracer: tracer.Hooks})
+			tracer.OnTxStart(evm.GetVMContext(), tx, msg.From)
+			vmRet, err := core.ApplyMessage(evm, msg, nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantErr, vmRet.Err)
+			tracer.OnTxEnd(&types.Receipt{GasUsed: vmRet.UsedGas}, nil)
+
+			res, err := tracer.GetResult()
+			require.NoError(t, err)
+			var trace erc7562Trace
+			require.NoError(t, json.Unmarshal(res, &trace))
+
+			require.Equal(t, tc.wantGas, trace.UsedOpcodes[hexutil.Uint64(vm.GAS)])
+			if tc.wantChild {
+				require.Len(t, trace.Calls, 1)
+				require.Equal(t, uint64(1), trace.Calls[0].UsedOpcodes[hexutil.Uint64(vm.GAS)])
+			}
+			if tc.wantOOG {
+				require.Len(t, trace.Calls, 1)
+				require.True(t, trace.Calls[0].OutOfGas)
+			}
+			if tc.checkExt {
+				require.Empty(t, trace.ExtCodeAccessInfo)
+			}
 		})
 	}
 }
