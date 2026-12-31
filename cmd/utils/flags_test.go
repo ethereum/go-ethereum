@@ -96,7 +96,6 @@ func TestIsNetworkPresetUsesFlagValue(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
 			ctx := newTestContext(t, tt.args, NetworkFlags...)
 			if got := IsNetworkPreset(ctx); got != tt.want {
 				t.Fatalf("IsNetworkPreset() = %v, want %v", got, tt.want)
