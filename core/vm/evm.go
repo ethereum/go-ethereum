@@ -265,15 +265,20 @@ func (evm *EVM) Cancelled() bool {
 	return evm.abort.Load()
 }
 
-func isSystemCall(caller common.Address) bool {
-	return caller == params.SystemAddress
+// Call executes the contract at addr and transfers value from caller.
+// It reverts the state on execution error or failed value transfer.
+func (evm *EVM) Call(caller common.Address, addr common.Address, input []byte, gas GasBudget, value *uint256.Int) ([]byte, GasBudget, error) {
+	return evm.call(caller, addr, input, gas, value, false)
 }
 
-// Call executes the contract associated with the addr with the given input as
-// parameters. It also handles any necessary value transfer required and takse
-// the necessary steps to create accounts and reverses the state in case of an
-// execution error or failed value transfer.
-func (evm *EVM) Call(caller common.Address, addr common.Address, input []byte, gas GasBudget, value *uint256.Int) (ret []byte, result GasBudget, err error) {
+// SystemCall executes a protocol-initiated call without touching the system
+// account for a zero-value transfer (EIP-7928). CALL opcodes issued by code
+// at the system address still use the regular transfer rules.
+func (evm *EVM) SystemCall(addr common.Address, input []byte, gas GasBudget) ([]byte, GasBudget, error) {
+	return evm.call(params.SystemAddress, addr, input, gas, common.U2560, true)
+}
+
+func (evm *EVM) call(caller common.Address, addr common.Address, input []byte, gas GasBudget, value *uint256.Int, syscall bool) (ret []byte, result GasBudget, err error) {
 	// Capture the tracer start/end events in debug mode
 	if evm.Config.Tracer != nil {
 		evm.captureBegin(evm.depth, CALL, caller, addr, input, gas, value.ToBig())
@@ -285,10 +290,9 @@ func (evm *EVM) Call(caller common.Address, addr common.Address, input []byte, g
 	if evm.depth > int(params.CallCreateDepth) {
 		return nil, gas, ErrDepth
 	}
-	syscall := isSystemCall(caller)
 
 	// Fail if we're trying to transfer more than the available balance.
-	if !syscall && !value.IsZero() && !evm.Context.CanTransfer(evm.StateDB, caller, value) {
+	if !value.IsZero() && !evm.Context.CanTransfer(evm.StateDB, caller, value) {
 		return nil, gas, ErrInsufficientBalance
 	}
 	snapshot := evm.StateDB.Snapshot()
@@ -317,7 +321,7 @@ func (evm *EVM) Call(caller common.Address, addr common.Address, input []byte, g
 		} else {
 			// The contract is a scoped environment for this execution context only.
 			contract := NewContract(caller, addr, value, gas, evm.jumpDests)
-			contract.IsSystemCall = isSystemCall(caller)
+			contract.IsSystemCall = syscall
 			contract.SetCallCode(evm.resolveCodeHash(addr), code)
 			ret, err = evm.Run(contract, input, false)
 			gas = contract.Gas

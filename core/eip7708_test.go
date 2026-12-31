@@ -181,6 +181,34 @@ func TestEIP7708Special(t *testing.T) {
 	}
 }
 
+// A call from the system address still follows the usual transfer rules
+// unless the protocol explicitly invokes SystemCall.
+func TestEIP7708SystemAddressCaller(t *testing.T) {
+	caller := params.SystemAddress
+	recipient := common.HexToAddress("0x7708")
+	sdb := mkState(types.GenesisAlloc{caller: {Balance: big.NewInt(1)}})
+	evm := amsterdamCoreEVM(sdb)
+	defer evm.Release()
+
+	gas := vm.NewGasBudget(100_000, 0)
+	value := uint256.NewInt(1)
+	if _, _, err := evm.Call(caller, recipient, nil, gas, value); err != nil {
+		t.Fatal(err)
+	}
+	if from, to := sdb.GetBalance(caller), sdb.GetBalance(recipient); !from.IsZero() || !to.Eq(value) {
+		t.Errorf("balances = (%v, %v), want (0, 1)", from, to)
+	}
+	logs := transferLogs7708(sdb)
+	if len(logs) != 1 {
+		t.Fatalf("got %d transfer logs, want 1", len(logs))
+	}
+	assertTransfer7708(t, logs[0], caller, recipient, 1)
+
+	if _, _, err := evm.Call(caller, recipient, nil, gas, value); err != vm.ErrInsufficientBalance {
+		t.Fatalf("second call returned %v, want %v", err, vm.ErrInsufficientBalance)
+	}
+}
+
 // TestEIP7708Calls checks ordering, attribution, and rollback for value CALLs.
 func TestEIP7708Calls(t *testing.T) {
 	caller := common.HexToAddress("0x7708000000000000000000000000000000000010")
