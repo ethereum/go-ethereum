@@ -32,6 +32,13 @@ var (
 	typeSummaryTpl         = "# TYPE %s summary\n"
 	keyValueTpl            = "%s %v\n\n"
 	keyQuantileTagValueTpl = "%s {quantile=\"%s\"} %v\n"
+	// labelValueEscaper escapes the characters that the Prometheus text format
+	// requires to be escaped in label values.
+	labelValueEscaper = strings.NewReplacer(
+		"\\", "\\\\",
+		"\"", "\\\"",
+		"\n", "\\n",
+	)
 )
 
 // collector is a collection of byte buffers that aggregate Prometheus reports
@@ -142,7 +149,7 @@ func (c *collector) writeGaugeInfo(name string, value metrics.GaugeInfoValue) {
 	c.buff.WriteString(" ")
 	var kvs []string
 	for k, v := range value {
-		kvs = append(kvs, fmt.Sprintf("%v=%q", k, v))
+		kvs = append(kvs, fmt.Sprintf("%v=\"%s\"", k, labelValueEscaper.Replace(v)))
 	}
 	sort.Strings(kvs)
 	c.buff.WriteString(fmt.Sprintf("{%v} 1\n\n", strings.Join(kvs, ", ")))

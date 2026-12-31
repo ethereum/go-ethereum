@@ -51,6 +51,24 @@ func TestCollector(t *testing.T) {
 	}
 }
 
+func TestGaugeInfoLabelEscaping(t *testing.T) {
+	c := newCollector()
+	gauge := metrics.NewGaugeInfo()
+	gauge.Update(metrics.GaugeInfoValue{
+		"backslash": "a\\b",
+		"label":     "a\tb",
+		"newline":   "a\nb",
+		"quote":     "a\"b",
+	})
+	if err := c.Add("info", gauge); err != nil {
+		t.Fatal(err)
+	}
+	want := "# TYPE info gauge\ninfo {backslash=\"a\\\\b\", label=\"a\tb\", newline=\"a\\nb\", quote=\"a\\\"b\"} 1\n\n"
+	if have := c.buff.String(); have != want {
+		t.Fatalf("unexpected collector output\nhave: %q\nwant: %q", have, want)
+	}
+}
+
 func findFirstDiffPos(a, b string) string {
 	yy := strings.Split(b, "\n")
 	for i, x := range strings.Split(a, "\n") {
