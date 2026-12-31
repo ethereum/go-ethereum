@@ -19,8 +19,10 @@ package ethapi
 import (
 	"context"
 
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/history"
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/rpc"
 )
@@ -38,19 +40,11 @@ import (
 // access list remains retrievable even when the block's body and receipts have
 // been pruned.
 func (api *BlockChainAPI) GetBlockAccessList(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (*bal.BlockAccessList, error) {
-	if number, ok := blockNrOrHash.Number(); ok && number == rpc.PendingBlockNumber {
-		return nil, nil // the pending block's access list is not durable
-	}
-	header, err := api.b.HeaderByNumberOrHash(ctx, blockNrOrHash)
+	header, found, err := blockAccessListHeader(ctx, api.b, blockNrOrHash)
 	if err != nil {
-		// The header lookup reports unknown hashes as an error; those surface
-		// as null per the RPC spec. All other failures pass through.
-		if _, byHash := blockNrOrHash.Hash(); byHash && !blockNrOrHash.RequireCanonical {
-			return nil, nil
-		}
 		return nil, err
 	}
-	if header == nil {
+	if !found {
 		return nil, nil
 	}
 	if header.BlockAccessListHash == nil {
@@ -61,4 +55,48 @@ func (api *BlockChainAPI) GetBlockAccessList(ctx context.Context, blockNrOrHash 
 		return nil, &history.PrunedHistoryError{}
 	}
 	return accessList, nil
+}
+
+// GetRawBlockAccessList returns the RLP-encoded block access list for the
+// given block.
+//
+// Unknown blocks, the pending block and blocks predating the fork carrying the
+// block access list return -32001, and blocks whose access list has been
+// pruned return 4444. The access list remains retrievable even when the
+// block's body and receipts have been pruned.
+func (api *DebugAPI) GetRawBlockAccessList(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
+	header, found, err := blockAccessListHeader(ctx, api.b, blockNrOrHash)
+	if err != nil {
+		return nil, err
+	}
+	if !found || header.BlockAccessListHash == nil {
+		return nil, &resourceNotFoundError{"block access list not found"}
+	}
+	accessList := rawdb.ReadAccessListRLP(api.b.ChainDb(), header.Hash(), header.Number.Uint64())
+	if len(accessList) == 0 {
+		return nil, &history.PrunedHistoryError{}
+	}
+	return hexutil.Bytes(accessList), nil
+}
+
+// blockAccessListHeader resolves the block referenced by blockNrOrHash.
+// The boolean result is false for unknown blocks and the pending tag. Backend
+// lookup failures other than unknown hashes are returned as errors.
+func blockAccessListHeader(ctx context.Context, b Backend, blockNrOrHash rpc.BlockNumberOrHash) (*types.Header, bool, error) {
+	if number, ok := blockNrOrHash.Number(); ok && number == rpc.PendingBlockNumber {
+		return nil, false, nil
+	}
+	header, err := b.HeaderByNumberOrHash(ctx, blockNrOrHash)
+	if err != nil {
+		// The header lookup reports unknown hashes as an error; those surface
+		// as not found per the RPC spec. All other failures pass through.
+		if _, byHash := blockNrOrHash.Hash(); byHash && !blockNrOrHash.RequireCanonical {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if header == nil {
+		return nil, false, nil
+	}
+	return header, true, nil
 }

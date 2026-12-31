@@ -25,13 +25,17 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/consensus/beacon"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/history"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/types/bal"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
@@ -195,6 +199,313 @@ func TestGetBlockAccessListPreFork(t *testing.T) {
 		b.SetPoS()
 	}))
 	_, err := api.GetBlockAccessList(context.Background(), rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	var rpcErr rpc.Error
+	if !errors.As(err, &rpcErr) || rpcErr.ErrorCode() != ErrCodeResourceNotFound {
+		t.Fatalf("expected error %d, got %v", ErrCodeResourceNotFound, err)
+	}
+}
+
+// TestGetRawBlockAccessList exercises debug_getRawBlockAccessList against a
+// chain with the Amsterdam fork active, asserting that the stored RLP matches
+// the header's block access list hash for number and hash lookups, and that
+// unknown, pending and pruned blocks return the specified errors.
+func TestGetRawBlockAccessList(t *testing.T) {
+	t.Parallel()
+	accounts := newAccounts(2)
+
+	cfg := *params.MergedTestChainConfig
+	cfg.AmsterdamTime = uint64Ptr(0) // activate the block access list fork
+
+	genBlocks := 3
+	backend := newTestBackend(t, genBlocks, &core.Genesis{
+		Config: &cfg,
+		Alloc:  types.GenesisAlloc{accounts[0].addr: {Balance: big.NewInt(params.Ether)}},
+	}, beacon.New(ethash.NewFaker()), func(i int, b *core.BlockGen) {
+		tx, _ := types.SignTx(types.NewTx(&types.LegacyTx{
+			Nonce:    uint64(i),
+			To:       &accounts[1].addr,
+			Value:    big.NewInt(1000),
+			Gas:      params.TxGas,
+			GasPrice: b.BaseFee(),
+		}), types.HomesteadSigner{}, accounts[0].key)
+		b.AddTx(tx)
+		b.SetPoS()
+	})
+	api := NewDebugAPI(backend)
+
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	block, err := backend.BlockByNumberOrHash(context.Background(), latest)
+	if err != nil {
+		t.Fatalf("failed to resolve latest block: %v", err)
+	}
+	if block.BlockAccessListHash() == nil {
+		t.Fatal("latest block has no access list hash")
+	}
+
+	var testSuite = []struct {
+		name string
+		ref  rpc.BlockNumberOrHash
+	}{
+		{"by-number", latest},
+		{"by-hash", rpc.BlockNumberOrHashWithHash(block.Hash(), false)},
+	}
+	for _, tc := range testSuite {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := api.GetRawBlockAccessList(context.Background(), tc.ref)
+			if err != nil {
+				t.Fatalf("GetRawBlockAccessList error: %v", err)
+			}
+			if len(raw) == 0 {
+				t.Fatal("expected non-empty access list RLP")
+			}
+			if got := crypto.Keccak256Hash(raw); got != *block.BlockAccessListHash() {
+				t.Fatalf("access list hash mismatch: got %s, want %s", got, *block.BlockAccessListHash())
+			}
+			var accessList bal.BlockAccessList
+			if err := rlp.DecodeBytes(raw, &accessList); err != nil {
+				t.Fatalf("failed to decode access list RLP: %v", err)
+			}
+			if len(accessList) == 0 {
+				t.Fatal("expected a non-empty access list for a block with transactions")
+			}
+		})
+	}
+
+	assertNotFound := func(t *testing.T, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("expected a resource-not-found error, got nil")
+		}
+		var rpcErr rpc.Error
+		if !errors.As(err, &rpcErr) || rpcErr.ErrorCode() != ErrCodeResourceNotFound {
+			t.Fatalf("expected error %d, got %v", ErrCodeResourceNotFound, err)
+		}
+	}
+
+	// The pending block and unknown blocks must return -32001.
+	_, err = api.GetRawBlockAccessList(context.Background(), rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber))
+	assertNotFound(t, err)
+	_, err = api.GetRawBlockAccessList(context.Background(), rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(genBlocks+100)))
+	assertNotFound(t, err)
+	_, err = api.GetRawBlockAccessList(context.Background(), rpc.BlockNumberOrHashWithHash(common.Hash{0xaa}, false))
+	assertNotFound(t, err)
+
+	// Header lookup failures pass through, except the unknown-hash case which
+	// the RPC spec requires to be -32001.
+	errAPI := NewDebugAPI(errHeaderBackend{backend})
+	_, err = errAPI.GetRawBlockAccessList(context.Background(), rpc.BlockNumberOrHashWithHash(block.Hash(), false))
+	assertNotFound(t, err)
+	if _, err := errAPI.GetRawBlockAccessList(context.Background(), rpc.BlockNumberOrHashWithHash(block.Hash(), true)); err == nil {
+		t.Fatal("expected requireCanonical to propagate the header error")
+	}
+	if _, err := errAPI.GetRawBlockAccessList(context.Background(), rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(1))); err == nil {
+		t.Fatal("expected number-path error to propagate")
+	}
+
+	// A pruned access list must return 4444.
+	rawdb.DeleteAccessList(api.b.ChainDb(), block.Hash(), block.NumberU64())
+	if _, err := api.GetRawBlockAccessList(context.Background(), latest); !errors.As(err, new(*history.PrunedHistoryError)) {
+		t.Fatalf("expected pruned history error, got %v", err)
+	}
+}
+
+// TestGetRawBlockAccessListStorage checks that the raw getter answers for
+// every block in the chain, agrees with eth_getBlockAccessList, and keeps
+// working after the block bodies and receipts are pruned.
+func TestGetRawBlockAccessListStorage(t *testing.T) {
+	t.Parallel()
+	accounts := newAccounts(2)
+	cfg := *params.MergedTestChainConfig
+	cfg.AmsterdamTime = uint64Ptr(0)
+
+	genBlocks := 3
+	backend := newTestBackend(t, genBlocks, &core.Genesis{
+		Config: &cfg,
+		Alloc:  types.GenesisAlloc{accounts[0].addr: {Balance: big.NewInt(params.Ether)}},
+	}, beacon.New(ethash.NewFaker()), func(i int, b *core.BlockGen) {
+		tx, _ := types.SignTx(types.NewTx(&types.LegacyTx{
+			Nonce:    uint64(i),
+			To:       &accounts[1].addr,
+			Value:    big.NewInt(1000),
+			Gas:      params.TxGas,
+			GasPrice: b.BaseFee(),
+		}), types.HomesteadSigner{}, accounts[0].key)
+		b.AddTx(tx)
+		b.SetPoS()
+	})
+	var (
+		ctx   = context.Background()
+		debug = NewDebugAPI(backend)
+		chain = NewBlockChainAPI(backend)
+	)
+
+	// Every block must answer, and the raw bytes must be the encoding of the
+	// decoded access list.
+	for i := 1; i <= genBlocks; i++ {
+		ref := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(i))
+		raw, err := debug.GetRawBlockAccessList(ctx, ref)
+		if err != nil {
+			t.Fatalf("block %d: GetRawBlockAccessList error: %v", i, err)
+		}
+		al, err := chain.GetBlockAccessList(ctx, ref)
+		if err != nil {
+			t.Fatalf("block %d: GetBlockAccessList error: %v", i, err)
+		}
+		want, err := rlp.EncodeToBytes(al)
+		if err != nil {
+			t.Fatalf("block %d: failed to encode access list: %v", i, err)
+		}
+		if !bytes.Equal(raw, want) {
+			t.Fatalf("block %d: raw access list mismatch: got %x, want %x", i, raw, want)
+		}
+	}
+
+	// The access list must stay retrievable after the body and receipts are
+	// pruned.
+	block, err := backend.BlockByNumberOrHash(ctx, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	if err != nil {
+		t.Fatalf("failed to resolve latest block: %v", err)
+	}
+	rawdb.DeleteBody(backend.ChainDb(), block.Hash(), block.NumberU64())
+	rawdb.DeleteReceipts(backend.ChainDb(), block.Hash(), block.NumberU64())
+	raw, err := debug.GetRawBlockAccessList(ctx, rpc.BlockNumberOrHashWithHash(block.Hash(), false))
+	if err != nil {
+		t.Fatalf("GetRawBlockAccessList after body/receipt pruning: %v", err)
+	}
+	if got := crypto.Keccak256Hash(raw); got != *block.BlockAccessListHash() {
+		t.Fatalf("access list hash mismatch after pruning: got %s, want %s", got, *block.BlockAccessListHash())
+	}
+}
+
+// TestGetRawBlockAccessListEmpty checks that an empty access list is returned
+// as the empty RLP list rather than being mistaken for missing data.
+func TestGetRawBlockAccessListEmpty(t *testing.T) {
+	t.Parallel()
+	cfg := *params.MergedTestChainConfig
+	cfg.AmsterdamTime = uint64Ptr(0)
+
+	backend := newTestBackend(t, 1, &core.Genesis{
+		Config: &cfg,
+	}, beacon.New(ethash.NewFaker()), func(i int, b *core.BlockGen) {
+		b.SetPoS()
+	})
+	var (
+		ctx   = context.Background()
+		debug = NewDebugAPI(backend)
+		chain = NewBlockChainAPI(backend)
+		ref   = rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	)
+	block, err := backend.BlockByNumberOrHash(ctx, ref)
+	if err != nil {
+		t.Fatalf("failed to resolve latest block: %v", err)
+	}
+	empty, err := rlp.EncodeToBytes(bal.BlockAccessList{})
+	if err != nil {
+		t.Fatalf("failed to encode empty access list: %v", err)
+	}
+	rawdb.WriteAccessListRLP(backend.ChainDb(), block.Hash(), block.NumberU64(), empty)
+
+	raw, err := debug.GetRawBlockAccessList(ctx, ref)
+	if err != nil {
+		t.Fatalf("GetRawBlockAccessList error: %v", err)
+	}
+	if !bytes.Equal(raw, empty) {
+		t.Fatalf("empty access list RLP mismatch: got %x, want %x", raw, empty)
+	}
+	al, err := chain.GetBlockAccessList(ctx, ref)
+	if err != nil {
+		t.Fatalf("GetBlockAccessList error: %v", err)
+	}
+	if al == nil || len(*al) != 0 {
+		t.Fatalf("expected empty decoded access list, got %v", al)
+	}
+}
+
+// TestGetRawBlockAccessListRPC checks that debug_getRawBlockAccessList is
+// exposed over JSON-RPC, accepts tags, numbers and block hash objects, and
+// returns the error codes required by the specification.
+func TestGetRawBlockAccessListRPC(t *testing.T) {
+	t.Parallel()
+	accounts := newAccounts(2)
+	cfg := *params.MergedTestChainConfig
+	cfg.AmsterdamTime = uint64Ptr(0)
+
+	backend := newTestBackend(t, 2, &core.Genesis{
+		Config: &cfg,
+		Alloc:  types.GenesisAlloc{accounts[0].addr: {Balance: big.NewInt(params.Ether)}},
+	}, beacon.New(ethash.NewFaker()), func(i int, b *core.BlockGen) {
+		tx, _ := types.SignTx(types.NewTx(&types.LegacyTx{
+			Nonce:    uint64(i),
+			To:       &accounts[1].addr,
+			Value:    big.NewInt(1000),
+			Gas:      params.TxGas,
+			GasPrice: b.BaseFee(),
+		}), types.HomesteadSigner{}, accounts[0].key)
+		b.AddTx(tx)
+		b.SetPoS()
+	})
+	var (
+		ctx = context.Background()
+		srv = rpc.NewServer()
+	)
+	if err := srv.RegisterName("debug", NewDebugAPI(backend)); err != nil {
+		t.Fatal(err)
+	}
+	client := rpc.DialInProc(srv)
+	defer client.Close()
+
+	block, err := backend.BlockByNumberOrHash(ctx, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	if err != nil {
+		t.Fatalf("failed to resolve latest block: %v", err)
+	}
+
+	// Tags, numbers and hash objects must all resolve to the same bytes.
+	refs := []any{
+		"latest",
+		hexutil.Uint64(block.NumberU64()),
+		map[string]any{"blockHash": block.Hash()},
+	}
+	for _, ref := range refs {
+		var raw hexutil.Bytes
+		if err := client.CallContext(ctx, &raw, "debug_getRawBlockAccessList", ref); err != nil {
+			t.Fatalf("debug_getRawBlockAccessList(%v) error: %v", ref, err)
+		}
+		if got := crypto.Keccak256Hash(raw); got != *block.BlockAccessListHash() {
+			t.Fatalf("debug_getRawBlockAccessList(%v): hash mismatch: got %s, want %s", ref, got, *block.BlockAccessListHash())
+		}
+	}
+
+	codeOf := func(err error) int {
+		var rpcErr rpc.Error
+		if errors.As(err, &rpcErr) {
+			return rpcErr.ErrorCode()
+		}
+		return 0
+	}
+	var raw hexutil.Bytes
+	if err := client.CallContext(ctx, &raw, "debug_getRawBlockAccessList", "pending"); codeOf(err) != ErrCodeResourceNotFound {
+		t.Fatalf("pending block: expected error %d, got %v", ErrCodeResourceNotFound, err)
+	}
+	if err := client.CallContext(ctx, &raw, "debug_getRawBlockAccessList", map[string]any{"blockHash": common.Hash{0xaa}}); codeOf(err) != ErrCodeResourceNotFound {
+		t.Fatalf("unknown hash: expected error %d, got %v", ErrCodeResourceNotFound, err)
+	}
+	rawdb.DeleteAccessList(backend.ChainDb(), block.Hash(), block.NumberU64())
+	if err := client.CallContext(ctx, &raw, "debug_getRawBlockAccessList", "latest"); codeOf(err) != 4444 {
+		t.Fatalf("pruned access list: expected error 4444, got %v", err)
+	}
+}
+
+// TestGetRawBlockAccessListPreFork checks that blocks before Amsterdam return
+// -32001.
+func TestGetRawBlockAccessListPreFork(t *testing.T) {
+	t.Parallel()
+
+	backend := newTestBackend(t, 1, &core.Genesis{
+		Config: params.MergedTestChainConfig,
+	}, beacon.New(ethash.NewFaker()), func(i int, b *core.BlockGen) {
+		b.SetPoS()
+	})
+	_, err := NewDebugAPI(backend).GetRawBlockAccessList(context.Background(), rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
 	var rpcErr rpc.Error
 	if !errors.As(err, &rpcErr) || rpcErr.ErrorCode() != ErrCodeResourceNotFound {
 		t.Fatalf("expected error %d, got %v", ErrCodeResourceNotFound, err)
