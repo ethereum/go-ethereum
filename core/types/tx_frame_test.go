@@ -17,12 +17,14 @@
 package types
 
 import (
+	"bytes"
 	"errors"
 	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/uint256"
@@ -105,5 +107,132 @@ func TestFrameTxFloorGas(t *testing.T) {
 	// the handle of the pooled encoder buffer.
 	if allocs := testing.AllocsPerRun(100, func() { FrameTxFloorGas(frames) }); allocs > 1 {
 		t.Fatalf("floor computation allocates %v times, want at most 1", allocs)
+	}
+}
+
+// TestFrameTxBlobNetworkWrapper checks that a blob-carrying frame transaction
+// in its EIP-7594 network wrapper rlp([payload, wrapper_version, blobs,
+// commitments, cell_proofs]) decodes into a FrameTx with its sidecar and
+// round-trips back to the same bytes, while the canonical payload stays
+// sidecar-less.
+func TestFrameTxBlobNetworkWrapper(t *testing.T) {
+	ftx := testFrameTx(nil)
+	ftx.BlobVersionedHashes = []common.Hash{{0x01}}
+	payload, err := rlp.EncodeToBytes(ftx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := &BlobTxSidecar{
+		Version:     BlobSidecarVersion1,
+		Blobs:       []kzg4844.Blob{{0x01}},
+		Commitments: []kzg4844.Commitment{{0x02}},
+		Proofs:      make([]kzg4844.Proof, kzg4844.CellProofsPerBlob),
+	}
+	for i := range sc.Proofs {
+		sc.Proofs[i][0] = byte(i)
+	}
+	wrapped, err := rlp.EncodeToBytes(&frameTxWithBlobsV1{
+		FrameTx:     ftx,
+		Version:     sc.Version,
+		Blobs:       sc.Blobs,
+		Commitments: sc.Commitments,
+		Proofs:      sc.Proofs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrappedTx := append([]byte{FrameTxType}, wrapped...)
+	canonicalTx := append([]byte{FrameTxType}, payload...)
+
+	// Network-wrapped decode.
+	tx := new(Transaction)
+	if err := tx.UnmarshalBinary(wrappedTx); err != nil {
+		t.Fatalf("network-wrapped frame tx: %v", err)
+	}
+	if tx.Type() != FrameTxType {
+		t.Fatalf("type %d, want %d", tx.Type(), FrameTxType)
+	}
+	got := tx.BlobTxSidecar()
+	if got == nil {
+		t.Fatal("sidecar lost in decode")
+	}
+	if got.Version != BlobSidecarVersion1 || len(got.Blobs) != 1 || len(got.Proofs) != kzg4844.CellProofsPerBlob {
+		t.Fatalf("sidecar not preserved: version %d blobs %d proofs %d", got.Version, len(got.Blobs), len(got.Proofs))
+	}
+	if len(tx.BlobHashes()) != 1 || tx.BlobHashes()[0] != ftx.BlobVersionedHashes[0] {
+		t.Fatalf("blob hashes %v, want %v", tx.BlobHashes(), ftx.BlobVersionedHashes)
+	}
+	if tx.Size() != uint64(len(wrappedTx)) {
+		t.Fatalf("size %d, want %d", tx.Size(), len(wrappedTx))
+	}
+	enc, err := tx.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(enc, wrappedTx) {
+		t.Fatalf("round trip mismatch: got %d bytes, want %d", len(enc), len(wrappedTx))
+	}
+
+	// Stripping the sidecar yields the canonical payload.
+	stripped := tx.WithoutBlobTxSidecar()
+	if stripped.BlobTxSidecar() != nil {
+		t.Fatal("sidecar survived WithoutBlobTxSidecar")
+	}
+	if stripped.Size() != uint64(len(canonicalTx)) {
+		t.Fatalf("stripped size %d, want %d", stripped.Size(), len(canonicalTx))
+	}
+	enc, err = stripped.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(enc, canonicalTx) {
+		t.Fatal("WithoutBlobTxSidecar did not produce the canonical payload")
+	}
+
+	// Attaching it again reproduces the network wrapper.
+	restored, err := tx.WithBlobTxSidecar(sc).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(restored, wrappedTx) {
+		t.Fatal("WithBlobTxSidecar did not reproduce the network wrapper")
+	}
+
+	// The canonical payload decodes without a sidecar.
+	plain := new(Transaction)
+	if err := plain.UnmarshalBinary(canonicalTx); err != nil {
+		t.Fatalf("canonical frame tx: %v", err)
+	}
+	if plain.BlobTxSidecar() != nil {
+		t.Fatal("canonical payload decoded with a sidecar")
+	}
+	if plain.WithoutBlobTxSidecar() != plain {
+		t.Fatal("WithoutBlobTxSidecar copied a sidecar-less transaction")
+	}
+	if _, ok := plain.WithBlobTxSidecar(sc).inner.(*FrameTx); !ok {
+		t.Fatal("WithBlobTxSidecar lost the frame transaction type")
+	}
+
+	// The sidecar is deep-copied.
+	if cpy := ftx.copy().(*FrameTx); cpy.Sidecar != nil {
+		t.Fatal("copy of sidecar-less frame tx has a sidecar")
+	}
+	withSC := ftx.withSidecar(sc)
+	cpy := withSC.copy().(*FrameTx)
+	if cpy.Sidecar == withSC.Sidecar || cpy.Sidecar.Version != sc.Version {
+		t.Fatal("copy shares the sidecar")
+	}
+
+	// Wrapper versions other than 1 are rejected.
+	for _, version := range []byte{0, 2} {
+		bad, err := rlp.EncodeToBytes([]any{rlp.RawValue(payload), version, sc.Blobs, sc.Commitments, sc.Proofs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		badTx := append([]byte{FrameTxType}, bad...)
+		err = new(Transaction).UnmarshalBinary(badTx)
+		if !errors.Is(err, ErrFrameTxInvalidFormat) || !strings.Contains(err.Error(), "unsupported wrapper version") {
+			t.Fatalf("wrapper version %d: error %v, want unsupported wrapper version", version, err)
+		}
 	}
 }
