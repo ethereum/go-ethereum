@@ -1085,7 +1085,7 @@ func TestTracedCreateAccessList(t *testing.T) {
 func TestSetSelfDelegate(t *testing.T) {
 	config := *params.MergedTestChainConfig
 	config.AmsterdamTime = new(uint64)
-	config.BogotaTime = new(uint64)
+	config.Bogota2Time = new(uint64)
 
 	var (
 		x           = common.HexToAddress("0xc0de")
@@ -1123,7 +1123,7 @@ func TestSetSelfDelegateGas(t *testing.T) {
 	)
 	config := *params.MergedTestChainConfig
 	config.AmsterdamTime = new(uint64)
-	config.BogotaTime = new(uint64)
+	config.Bogota2Time = new(uint64)
 
 	var (
 		account  = common.HexToAddress("0x1001")

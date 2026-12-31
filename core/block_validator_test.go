@@ -36,15 +36,15 @@ import (
 )
 
 // TestEIP8483BALItemLimit checks that attached and locally computed access
-// lists get the same item limit across the Heze fork.
+// lists get the same item limit across the Bogota fork.
 func TestEIP8483BALItemLimit(t *testing.T) {
 	var (
-		hezeTime   = uint64(12)
-		bogotaTime = uint64(24)
-		config     = balChainConfig()
+		bogotaTime  = uint64(12)
+		bogota2Time = uint64(24)
+		config      = balChainConfig()
 	)
-	config.HezeTime = &hezeTime
 	config.BogotaTime = &bogotaTime
+	config.Bogota2Time = &bogota2Time
 
 	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), &Genesis{Config: config}, beacon.New(ethash.NewFaker()), nil)
 	require.NoError(t, err)
@@ -91,14 +91,14 @@ func TestEIP8483BALItemLimit(t *testing.T) {
 		})
 	}
 
-	// Before Heze, 60,000 gas allows exactly 30 items.
-	checkLimit("amsterdam", hezeTime-1, 30)
+	// Before Bogota, 60,000 gas allows exactly 30 items.
+	checkLimit("amsterdam", bogotaTime-1, 30)
 
-	// The first Heze block gets the full 12,000-item allowance.
-	checkLimit("heze", hezeTime, 12_030)
-
-	// Bogota keeps the same allowance.
+	// The first Bogota block gets the full 12,000-item allowance.
 	checkLimit("bogota", bogotaTime, 12_030)
+
+	// Bogota2 keeps the same allowance.
+	checkLimit("bogota2", bogota2Time, 12_030)
 }
 
 // Tests that simple header verification works, for both good and bad blocks.

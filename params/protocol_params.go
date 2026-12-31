@@ -223,7 +223,7 @@ const (
 	// don't consume block gas.
 	BALItemCost uint64 = 2000
 
-	// BALSystemItems is the extra allowance per block from Heze for
+	// BALSystemItems is the extra allowance per block from Bogota for
 	// system accesses that consume no block gas (EIP-8483).
 	BALSystemItems uint64 = 12_000
 

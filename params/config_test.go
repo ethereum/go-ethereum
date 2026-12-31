@@ -111,12 +111,12 @@ func TestCheckCompatible(t *testing.T) {
 			},
 		},
 		{
-			// Rescheduling Heze at activation requires rewinding to the preceding second.
-			stored:        &ChainConfig{HezeTime: newUint64(10)},
-			new:           &ChainConfig{HezeTime: newUint64(20)},
+			// Rescheduling Bogota at activation requires rewinding to the preceding second.
+			stored:        &ChainConfig{BogotaTime: newUint64(10)},
+			new:           &ChainConfig{BogotaTime: newUint64(20)},
 			headTimestamp: 10,
 			wantErr: &ConfigCompatError{
-				What:         "Heze fork timestamp",
+				What:         "Bogota fork timestamp",
 				StoredTime:   newUint64(10),
 				NewTime:      newUint64(20),
 				RewindToTime: 9,
@@ -190,10 +190,10 @@ func TestTimestampCompatError(t *testing.T) {
 
 func TestCheckConfigForkOrderBPO(t *testing.T) {
 	tests := []struct {
-		name                           string
-		osaka, amsterdam, heze, bogota *uint64
-		bpo1, bpo2                     *uint64
-		wantErr                        bool
+		name                              string
+		osaka, amsterdam, bogota, bogota2 *uint64
+		bpo1, bpo2                        *uint64
+		wantErr                           bool
 	}{
 		{
 			name:      "bpo2 before amsterdam",
@@ -203,35 +203,35 @@ func TestCheckConfigForkOrderBPO(t *testing.T) {
 			amsterdam: newUint64(20),
 		},
 		{
-			// Heze can coincide with Amsterdam.
-			name:      "heze with amsterdam",
+			// Bogota can coincide with Amsterdam.
+			name:      "bogota with amsterdam",
 			osaka:     newUint64(0),
 			amsterdam: newUint64(100),
-			heze:      newUint64(100),
-		},
-		{
-			// Heze cannot precede Amsterdam.
-			name:      "heze before amsterdam",
-			osaka:     newUint64(0),
-			amsterdam: newUint64(100),
-			heze:      newUint64(99),
-			wantErr:   true,
-		},
-		{
-			// Bogota can coincide with Heze.
-			name:      "bogota with heze",
-			osaka:     newUint64(0),
-			amsterdam: newUint64(0),
-			heze:      newUint64(100),
 			bogota:    newUint64(100),
 		},
 		{
-			// Bogota cannot precede Heze.
-			name:      "bogota before heze",
+			// Bogota cannot precede Amsterdam.
+			name:      "bogota before amsterdam",
+			osaka:     newUint64(0),
+			amsterdam: newUint64(100),
+			bogota:    newUint64(99),
+			wantErr:   true,
+		},
+		{
+			// Bogota2 can coincide with Bogota.
+			name:      "bogota2 with bogota",
 			osaka:     newUint64(0),
 			amsterdam: newUint64(0),
-			heze:      newUint64(100),
-			bogota:    newUint64(99),
+			bogota:    newUint64(100),
+			bogota2:   newUint64(100),
+		},
+		{
+			// Bogota2 cannot precede Bogota.
+			name:      "bogota2 before bogota",
+			osaka:     newUint64(0),
+			amsterdam: newUint64(0),
+			bogota:    newUint64(100),
+			bogota2:   newUint64(99),
 			wantErr:   true,
 		},
 		{
@@ -260,8 +260,8 @@ func TestCheckConfigForkOrderBPO(t *testing.T) {
 			config := *MergedTestChainConfig
 			config.OsakaTime = tt.osaka
 			config.AmsterdamTime = tt.amsterdam
-			config.HezeTime = tt.heze
 			config.BogotaTime = tt.bogota
+			config.Bogota2Time = tt.bogota2
 			config.BPO1Time, config.BPO2Time = tt.bpo1, tt.bpo2
 			config.BlobScheduleConfig = &BlobScheduleConfig{
 				Cancun: DefaultCancunBlobConfig,

@@ -254,14 +254,14 @@ var (
 		Usage:    "Manually specify the Amsterdam fork timestamp, overriding the bundled setting",
 		Category: flags.EthCategory,
 	}
-	OverrideHeze = &cli.Uint64Flag{
-		Name:     "override.heze",
-		Usage:    "Manually specify the Heze fork timestamp, overriding the bundled setting",
-		Category: flags.EthCategory,
-	}
 	OverrideBogota = &cli.Uint64Flag{
 		Name:     "override.bogota",
 		Usage:    "Manually specify the Bogota fork timestamp, overriding the bundled setting",
+		Category: flags.EthCategory,
+	}
+	OverrideBogota2 = &cli.Uint64Flag{
+		Name:     "override.bogota2",
+		Usage:    "Manually specify the Bogota2 fork timestamp, overriding the bundled setting",
 		Category: flags.EthCategory,
 	}
 	OverrideGenesisFlag = &cli.StringFlag{

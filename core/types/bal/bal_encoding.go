@@ -116,7 +116,7 @@ func (e *BlockAccessList) MarshalJSON() ([]byte, error) {
 
 // Validate checks the ordering, access indices, code sizes and item count
 // of the block access list.
-func (e *BlockAccessList) Validate(blockGasLimit uint64, blockTxCount int, isHeze bool) error {
+func (e *BlockAccessList) Validate(blockGasLimit uint64, blockTxCount int, isBogota bool) error {
 	if !isStrictlySortedFunc(*e, func(a, b AccountAccess) int {
 		return bytes.Compare(a.Address[:], b.Address[:])
 	}) {
@@ -127,7 +127,7 @@ func (e *BlockAccessList) Validate(blockGasLimit uint64, blockTxCount int, isHez
 			return err
 		}
 	}
-	return e.ValidateSize(blockGasLimit, isHeze)
+	return e.ValidateSize(blockGasLimit, isBogota)
 }
 
 // itemCount returns the number of items in the BAL for EIP-7928 size-constraint
@@ -142,14 +142,14 @@ func (e *BlockAccessList) itemCount() uint64 {
 	return count
 }
 
-// ValidateSize checks the EIP-7928 item limit. From Heze, EIP-8483 adds
+// ValidateSize checks the EIP-7928 item limit. From Bogota, EIP-8483 adds
 // a fixed allowance regardless of how many system accesses the block makes.
-func (e *BlockAccessList) ValidateSize(blockGasLimit uint64, isHeze bool) error {
+func (e *BlockAccessList) ValidateSize(blockGasLimit uint64, isBogota bool) error {
 	var (
 		items = e.itemCount()
 		limit = blockGasLimit / params.BALItemCost
 	)
-	if isHeze {
+	if isBogota {
 		limit += params.BALSystemItems
 	}
 	if items > limit {

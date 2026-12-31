@@ -240,7 +240,7 @@ func PostExecution(ctx context.Context, config *params.ChainConfig, number *big.
 		}
 	}
 
-	if rules.IsHeze {
+	if rules.IsBogota {
 		// EIP-8483. Two full queues read 9,216 payload slots without consuming
 		// block gas. The BAL item limit includes an allowance for these reads.
 		if err := ProcessValidatorPQRegistrationQueue(&requests, rules, evm, blockAccessIndex, blockAccessList); err != nil {

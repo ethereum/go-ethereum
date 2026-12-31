@@ -46,7 +46,7 @@ var (
 func amsterdam8037Config() *params.ChainConfig {
 	cfg := *params.MergedTestChainConfig
 	cfg.AmsterdamTime = new(uint64)
-	cfg.HezeTime = new(uint64)
+	cfg.BogotaTime = new(uint64)
 	return &cfg
 }
 

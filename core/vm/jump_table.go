@@ -67,7 +67,7 @@ var (
 	pragueInstructionSet           = newPragueInstructionSet()
 	osakaInstructionSet            = newOsakaInstructionSet()
 	amsterdamInstructionSet        = newAmsterdamInstructionSet()
-	bogotaInstructionSet           = newBogotaInstructionSet()
+	bogota2InstructionSet          = newBogota2InstructionSet()
 )
 
 // JumpTable contains the EVM opcodes supported at a given fork.
@@ -91,7 +91,7 @@ func validate(jt JumpTable) JumpTable {
 	return jt
 }
 
-func newBogotaInstructionSet() JumpTable {
+func newBogota2InstructionSet() JumpTable {
 	instructionSet := newAmsterdamInstructionSet()
 	enable7851(&instructionSet) // EIP-7851 (SETSELFDELEGATE opcode)
 	return validate(instructionSet)

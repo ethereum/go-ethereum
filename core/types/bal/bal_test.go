@@ -360,7 +360,7 @@ func TestBlockAccessListValidateSize(t *testing.T) {
 		t.Fatalf("setup: item count = %d, want 30", got)
 	}
 
-	// Before Heze, 30 items require a gas limit of at least 60,000.
+	// Before Bogota, 30 items require a gas limit of at least 60,000.
 	tests := []struct {
 		name        string
 		gasLimit    uint64
@@ -378,7 +378,7 @@ func TestBlockAccessListValidateSize(t *testing.T) {
 		}
 	}
 
-	// From Heze, the system allowance alone covers all 30 items.
+	// From Bogota, the system allowance alone covers all 30 items.
 	if err := bal.ValidateSize(0, true); err != nil {
 		t.Fatalf("BAL within the system allowance: %v", err)
 	}
