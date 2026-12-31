@@ -400,6 +400,78 @@ func TestGraphQLConcurrentResolvers(t *testing.T) {
 	}
 }
 
+func TestGraphQLLogTransactionUnindexed(t *testing.T) {
+	var (
+		key, _  = crypto.GenerateKey()
+		addr    = crypto.PubkeyToAddress(key.PublicKey)
+		emitter = common.HexToAddress("0x0000000000000000000000000000000000000dad")
+		genesis = &core.Genesis{
+			Config:     params.AllEthashProtocolChanges,
+			GasLimit:   11500000,
+			Difficulty: big.NewInt(1048576),
+			Alloc: types.GenesisAlloc{
+				addr:    {Balance: big.NewInt(params.Ether)},
+				emitter: {Code: common.Hex2Bytes("60006000a060006000f3")},
+			},
+		}
+		signer = types.LatestSigner(genesis.Config)
+		stack  = createNode(t)
+	)
+	defer stack.Close()
+
+	handler, chain := newGQLService(t, stack, false, genesis, 2, func(i int, gen *core.BlockGen) {
+		for j := 0; j < 2; j++ {
+			tx, _ := types.SignNewTx(key, signer, &types.LegacyTx{To: &emitter, Nonce: uint64(2*i + j), Gas: 100000, GasPrice: big.NewInt(params.InitialBaseFee)})
+			gen.AddTx(tx)
+		}
+	}, func(backend *eth.Ethereum) {
+		for i := 0; !backend.BlockChain().TxIndexDone(); i++ {
+			if i == 1000 {
+				t.Fatal("transaction indexing did not finish")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		rawdb.DeleteAllTxLookupEntries(backend.ChainDb(), nil)
+	})
+	if err := stack.Start(); err != nil {
+		t.Fatalf("could not start node: %v", err)
+	}
+	var logs [][]string
+	for i, block := range chain {
+		logs = append(logs, nil)
+		for j, tx := range block.Transactions() {
+			logs[i] = append(logs[i], fmt.Sprintf(`{"transaction":{"hash":"%s","nonce":"%#x","gas":"0x186a0","index":"%#x","status":"0x1","from":{"address":"%s"},"block":{"hash":"%s"}}}`,
+				tx.Hash(), 2*i+j, j, strings.ToLower(addr.Hex()), block.Hash()))
+		}
+	}
+	const fields = "{ transaction { hash nonce gas index status from { address } block { hash } } }"
+	for i, tt := range []struct {
+		body string
+		want string
+	}{
+		{
+			body: "{ block(number: 1) { logs(filter: {}) " + fields + " } }",
+			want: fmt.Sprintf(`{"block":{"logs":[%s]}}`, strings.Join(logs[0], ",")),
+		},
+		{
+			body: "{ logs(filter: {fromBlock: 1, toBlock: 2}) " + fields + " }",
+			want: fmt.Sprintf(`{"logs":[%s]}`, strings.Join(append(logs[0], logs[1]...), ",")),
+		},
+	} {
+		res := handler.Schema.Exec(context.Background(), tt.body, "", map[string]interface{}{})
+		if res.Errors != nil {
+			t.Fatalf("failed to execute query for testcase #%d: %v", i, res.Errors)
+		}
+		have, err := json.Marshal(res.Data)
+		if err != nil {
+			t.Fatalf("failed to encode graphql response for testcase #%d: %s", i, err)
+		}
+		if string(have) != tt.want {
+			t.Errorf("response unmatch for testcase #%d.\nExpected:\n%s\nGot:\n%s\n", i, tt.want, have)
+		}
+	}
+}
+
 func TestWithdrawals(t *testing.T) {
 	var (
 		key, _ = crypto.GenerateKey()
@@ -508,7 +580,7 @@ func createNode(t *testing.T) *node.Node {
 	return stack
 }
 
-func newGQLService(t *testing.T, stack *node.Node, shanghai bool, gspec *core.Genesis, genBlocks int, genfunc func(i int, gen *core.BlockGen)) (*handler, []*types.Block) {
+func newGQLService(t *testing.T, stack *node.Node, shanghai bool, gspec *core.Genesis, genBlocks int, genfunc func(i int, gen *core.BlockGen), prepare ...func(*eth.Ethereum)) (*handler, []*types.Block) {
 	ethConf := &ethconfig.Config{
 		Genesis:        gspec,
 		NetworkId:      1337,
@@ -539,6 +611,9 @@ func newGQLService(t *testing.T, stack *node.Node, shanghai bool, gspec *core.Ge
 	_, err = ethBackend.BlockChain().InsertChain(chain)
 	if err != nil {
 		t.Fatalf("could not create import blocks: %v", err)
+	}
+	for _, fn := range prepare {
+		fn(ethBackend)
 	}
 	// Set up handler
 	filterSystem := filters.NewFilterSystem(ethBackend.APIBackend, filters.Config{})

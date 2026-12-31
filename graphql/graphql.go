@@ -228,6 +228,13 @@ func (t *Transaction) resolve(ctx context.Context) (*types.Transaction, *Block) 
 	if t.tx != nil {
 		return t.tx, t.block
 	}
+	if t.block != nil {
+		block, _ := t.block.resolve(ctx)
+		if block != nil && t.index < uint64(len(block.Transactions())) {
+			t.tx = block.Transactions()[t.index]
+			return t.tx, t.block
+		}
+	}
 	// Try to return an already finalized transaction
 	found, tx, blockHash, _, index := t.r.backend.GetCanonicalTransaction(t.hash)
 	if found {
@@ -1142,11 +1149,22 @@ func runFilter(ctx context.Context, r *Resolver, filter *filters.Filter) ([]*Log
 	if err != nil || logs == nil {
 		return nil, err
 	}
-	ret := make([]*Log, 0, len(logs))
+	var (
+		ret   = make([]*Log, 0, len(logs))
+		block *Block
+	)
 	for _, log := range logs {
+		if block == nil || block.hash != log.BlockHash {
+			blockNrOrHash := rpc.BlockNumberOrHashWithHash(log.BlockHash, false)
+			block = &Block{
+				r:            r,
+				numberOrHash: &blockNrOrHash,
+				hash:         log.BlockHash,
+			}
+		}
 		ret = append(ret, &Log{
 			r:           r,
-			transaction: &Transaction{r: r, hash: log.TxHash},
+			transaction: &Transaction{r: r, hash: log.TxHash, block: block, index: uint64(log.TxIndex)},
 			log:         log,
 		})
 	}
