@@ -167,6 +167,51 @@ func TestTracer(t *testing.T) {
 	}
 }
 
+func TestGasPrice(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		tx      types.TxData
+		baseFee *big.Int
+		want    string
+	}{
+		{
+			name: "legacy without base fee",
+			tx:   &types.LegacyTx{GasPrice: big.NewInt(100)},
+			want: `"100"`,
+		}, {
+			name:    "legacy",
+			tx:      &types.LegacyTx{GasPrice: big.NewInt(100)},
+			baseFee: big.NewInt(70),
+			want:    `"100"`,
+		}, {
+			name:    "dynamic fee limited by tip cap",
+			tx:      &types.DynamicFeeTx{GasTipCap: big.NewInt(10), GasFeeCap: big.NewInt(100)},
+			baseFee: big.NewInt(70),
+			want:    `"80"`,
+		}, {
+			name:    "dynamic fee limited by fee cap",
+			tx:      &types.DynamicFeeTx{GasTipCap: big.NewInt(50), GasFeeCap: big.NewInt(100)},
+			baseFee: big.NewInt(70),
+			want:    `"100"`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tracer, err := newJsTracer("{fault: function() {}, result: function(ctx) { return ctx.gasPrice.toString(); }}", nil, nil, params.TestChainConfig)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tracer.OnTxStart(&tracing.VMContext{BlockNumber: big.NewInt(1), BaseFee: tt.baseFee}, types.NewTx(tt.tx), common.Address{})
+			have, err := tracer.GetResult()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(have) != tt.want {
+				t.Errorf("gasPrice = %s, want %s", have, tt.want)
+			}
+		})
+	}
+}
+
 func TestHalt(t *testing.T) {
 	timeout := errors.New("stahp")
 	chainConfig := params.TestChainConfig
