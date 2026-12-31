@@ -45,6 +45,25 @@ type FrameTx struct {
 	Frames              []Frame
 	Fees                Fees
 	BlobVersionedHashes []common.Hash
+
+	// Sidecar holds the EIP-7594 blob sidecar when the transaction is in its
+	// network wrapper (see frameTxWithBlobsV1). It is nil for the canonical
+	// payload carried in blocks.
+	Sidecar *BlobTxSidecar `rlp:"-"`
+}
+
+// frameTxWithBlobsV1 is the EIP-7594 network wrapper of a blob-carrying frame
+// transaction:
+//
+//	[tx_payload_body, wrapper_version, blobs, commitments, cell_proofs]
+//
+// It mirrors blobTxWithBlobsV1, which wraps blob transactions the same way.
+type frameTxWithBlobsV1 struct {
+	FrameTx     *FrameTx
+	Version     byte
+	Blobs       []kzg4844.Blob
+	Commitments []kzg4844.Commitment
+	Proofs      []kzg4844.Proof
 }
 
 // FrameNonceKeys is the reserved nonce key list of a frame transaction.
@@ -303,6 +322,23 @@ func (tx *FrameTx) copy() TxData {
 		}
 	}
 	cpy.BlobVersionedHashes = append([]common.Hash{}, tx.BlobVersionedHashes...)
+	if tx.Sidecar != nil {
+		cpy.Sidecar = tx.Sidecar.Copy()
+	}
+	return &cpy
+}
+
+// withoutSidecar returns a copy of the transaction without its blob sidecar.
+func (tx *FrameTx) withoutSidecar() *FrameTx {
+	cpy := *tx
+	cpy.Sidecar = nil
+	return &cpy
+}
+
+// withSidecar returns a copy of the transaction with the given blob sidecar.
+func (tx *FrameTx) withSidecar(sidecar *BlobTxSidecar) *FrameTx {
+	cpy := *tx
+	cpy.Sidecar = sidecar
 	return &cpy
 }
 
@@ -367,12 +403,59 @@ func (tx *FrameTx) rawSignatureValues() (v, r, s *big.Int) {
 func (tx *FrameTx) setSignatureValues(chainID, v, r, s *big.Int) {}
 
 func (tx *FrameTx) encode(b *bytes.Buffer) error {
-	return rlp.Encode(b, tx)
+	if tx.Sidecar == nil {
+		return rlp.Encode(b, tx)
+	}
+	if tx.Sidecar.Version != BlobSidecarVersion1 {
+		return errors.New("unsupported sidecar version")
+	}
+	return rlp.Encode(b, &frameTxWithBlobsV1{
+		FrameTx:     tx,
+		Version:     tx.Sidecar.Version,
+		Blobs:       tx.Sidecar.Blobs,
+		Commitments: tx.Sidecar.Commitments,
+		Proofs:      tx.Sidecar.Proofs,
+	})
 }
 
 func (tx *FrameTx) decode(input []byte) error {
-	if err := rlp.DecodeBytes(input, tx); err != nil {
+	// A frame transaction has two outer encodings, like a blob transaction:
+	//
+	//   canonical:  [chainID, nonceKeys, nonce, sender, frames, fees, blobVersionedHashes]
+	//   network:    [tx_payload_body, wrapper_version, blobs, commitments, cell_proofs]
+	//
+	// The canonical payload starts with the chain ID, a number; the network
+	// wrapper starts with the payload body, a list.
+	firstElem, _, err := rlp.SplitList(input)
+	if err != nil {
 		return fmt.Errorf("%w: %v", ErrFrameTxInvalidFormat, err)
+	}
+	firstElemKind, _, _, err := rlp.Split(firstElem)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrFrameTxInvalidFormat, err)
+	}
+	if firstElemKind != rlp.List {
+		// Canonical payload without blobs.
+		if err := rlp.DecodeBytes(input, tx); err != nil {
+			return fmt.Errorf("%w: %v", ErrFrameTxInvalidFormat, err)
+		}
+		return nil
+	}
+	// EIP-7594 network wrapper. Frame transactions currently only define
+	// wrapper version 1, which carries cell proofs.
+	var payload frameTxWithBlobsV1
+	if err := rlp.DecodeBytes(input, &payload); err != nil {
+		return fmt.Errorf("%w: %v", ErrFrameTxInvalidFormat, err)
+	}
+	if payload.Version != BlobSidecarVersion1 {
+		return fmt.Errorf("%w: unsupported wrapper version %d", ErrFrameTxInvalidFormat, payload.Version)
+	}
+	*tx = *payload.FrameTx
+	tx.Sidecar = &BlobTxSidecar{
+		Version:     payload.Version,
+		Blobs:       payload.Blobs,
+		Commitments: payload.Commitments,
+		Proofs:      payload.Proofs,
 	}
 	return nil
 }

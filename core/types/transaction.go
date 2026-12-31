@@ -531,10 +531,14 @@ func (tx *Transaction) BlobHashes() []common.Hash {
 	return nil
 }
 
-// BlobTxSidecar returns the sidecar of a blob transaction, nil otherwise.
+// BlobTxSidecar returns the blob sidecar of a blob transaction or of a
+// network-wrapped blob-carrying frame transaction, nil otherwise.
 func (tx *Transaction) BlobTxSidecar() *BlobTxSidecar {
-	if blobtx, ok := tx.inner.(*BlobTx); ok {
-		return blobtx.Sidecar
+	switch inner := tx.inner.(type) {
+	case *BlobTx:
+		return inner.Sidecar
+	case *FrameTx:
+		return inner.Sidecar
 	}
 	return nil
 }
@@ -551,17 +555,32 @@ func (tx *Transaction) BlobGasFeeCapIntCmp(other *big.Int) int {
 
 // WithoutBlobTxSidecar returns a copy of tx with the blob sidecar removed.
 func (tx *Transaction) WithoutBlobTxSidecar() *Transaction {
-	blobtx, ok := tx.inner.(*BlobTx)
-	if !ok || blobtx.Sidecar == nil {
+	var (
+		inner  TxData
+		scSize uint64
+	)
+	switch itx := tx.inner.(type) {
+	case *BlobTx:
+		if itx.Sidecar == nil {
+			return tx
+		}
+		inner = itx.withoutSidecar()
+		scSize = rlp.ListSize(itx.Sidecar.encodedSize())
+	case *FrameTx:
+		if itx.Sidecar == nil {
+			return tx
+		}
+		inner = itx.withoutSidecar()
+		scSize = rlp.ListSize(itx.Sidecar.encodedSize())
+	default:
 		return tx
 	}
 	cpy := &Transaction{
-		inner: blobtx.withoutSidecar(),
+		inner: inner,
 		time:  tx.time,
 	}
 	if size := tx.size.Load(); size != 0 {
 		// The tx had a sidecar before, so we need to subtract it from the size.
-		scSize := rlp.ListSize(blobtx.Sidecar.encodedSize())
 		cpy.size.Store(size - scSize)
 	}
 	if h := tx.hash.Load(); h != nil {
@@ -575,12 +594,17 @@ func (tx *Transaction) WithoutBlobTxSidecar() *Transaction {
 
 // WithBlobTxSidecar returns a copy of tx with the blob sidecar added.
 func (tx *Transaction) WithBlobTxSidecar(sideCar *BlobTxSidecar) *Transaction {
-	blobtx, ok := tx.inner.(*BlobTx)
-	if !ok {
+	var inner TxData
+	switch itx := tx.inner.(type) {
+	case *BlobTx:
+		inner = itx.withSidecar(sideCar)
+	case *FrameTx:
+		inner = itx.withSidecar(sideCar)
+	default:
 		return tx
 	}
 	cpy := &Transaction{
-		inner: blobtx.withSidecar(sideCar),
+		inner: inner,
 		time:  tx.time,
 	}
 	// Note: tx.size cache not carried over because the sidecar is included in size!
