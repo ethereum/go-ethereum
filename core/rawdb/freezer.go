@@ -464,8 +464,8 @@ func (f *Freezer) repair() error {
 		hasNonEmpty bool
 		head        uint64 = math.MaxUint64
 	)
-	for _, table := range f.tables {
-		if table.items.Load() == 0 {
+	for kind, table := range f.tables {
+		if table.items.Load() == 0 && kind == ChainFreezerBALTable {
 			continue
 		}
 		if items := table.items.Load(); items < head {
