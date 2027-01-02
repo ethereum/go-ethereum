@@ -3179,6 +3179,52 @@ func TestSimulateV1NonceLimit(t *testing.T) {
 	}
 }
 
+// TestSimulateV1FloorDataGas checks that a call whose gas covers the intrinsic
+// gas but not the EIP-7623 calldata floor gets the intrinsic gas error code.
+func TestSimulateV1FloorDataGas(t *testing.T) {
+	t.Parallel()
+
+	var (
+		accounts  = newAccounts(2)
+		sender    = accounts[0].addr
+		recipient = accounts[1].addr
+		data      = bytes.Repeat([]byte{0xff}, 1000)
+	)
+	gspec := &core.Genesis{
+		Config: params.MergedTestChainConfig,
+		Alloc:  types.GenesisAlloc{sender: {Balance: big.NewInt(params.Ether)}},
+	}
+	backend := newTestBackend(t, 1, gspec, beacon.New(ethash.NewFaker()), func(i int, b *core.BlockGen) {})
+	stateDB, baseHeader, err := backend.StateAndHeaderByNumberOrHash(context.Background(), rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	if err != nil {
+		t.Fatalf("failed to get state and header: %v", err)
+	}
+	rules := backend.ChainConfig().Rules(new(big.Int).Add(baseHeader.Number, common.Big1), true, baseHeader.Time+1)
+	intrinsic, err := core.IntrinsicGas(data, nil, nil, sender, &recipient, new(uint256.Int), rules)
+	require.NoError(t, err)
+	floor, err := core.FloorDataGas(rules, sender, &recipient, new(uint256.Int), data, nil)
+	require.NoError(t, err)
+	require.Less(t, intrinsic, floor)
+
+	sim := &simulator{
+		b:           backend,
+		state:       stateDB,
+		base:        baseHeader,
+		chainConfig: backend.ChainConfig(),
+		budget:      newGasBudget(0),
+		validate:    false,
+	}
+	gas := hexutil.Uint64(intrinsic)
+	input := hexutil.Bytes(data)
+	_, err = sim.execute(context.Background(), []simBlock{{
+		Calls: []TransactionArgs{{From: &sender, To: &recipient, Gas: &gas, Input: &input}},
+	}})
+	require.ErrorContains(t, err, core.ErrFloorDataGas.Error())
+	var rpcErr rpc.Error
+	require.ErrorAs(t, err, &rpcErr)
+	require.Equal(t, ErrCodeIntrinsicGas, rpcErr.ErrorCode())
+}
+
 func TestSignTransaction(t *testing.T) {
 	t.Parallel()
 	// Initialize test accounts

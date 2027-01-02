@@ -138,7 +138,7 @@ func txValidationError(err error) *invalidTxError {
 		return &invalidTxError{Message: err.Error(), Code: ErrCodeBaseFeeTooLow}
 	case errors.Is(err, core.ErrInsufficientFunds):
 		return &invalidTxError{Message: err.Error(), Code: ErrCodeInsufficientFunds}
-	case errors.Is(err, core.ErrIntrinsicGas):
+	case errors.Is(err, core.ErrIntrinsicGas), errors.Is(err, core.ErrFloorDataGas):
 		return &invalidTxError{Message: err.Error(), Code: ErrCodeIntrinsicGas}
 	case errors.Is(err, core.ErrInsufficientFundsForTransfer):
 		return &invalidTxError{Message: err.Error(), Code: ErrCodeInsufficientFunds}
