@@ -654,13 +654,16 @@ func (c *Client) dispatch(codec ServerCodec) {
 		lastOp      *requestOp  // tracks last send operation
 		reqInitLock = c.reqInit // nil while the send lock is held
 		conn        = c.newClientConn(codec)
-		reading     = true
+		readErr     error // non-nil when the current read loop has stopped
 	)
 	defer func() {
 		close(c.closing)
-		if reading {
+		if readErr == nil {
 			conn.close(ErrClientQuit, nil)
 			c.drainRead()
+		} else {
+			// Close may race with the final write completion.
+			conn.handler.cancelAllRequests(readErr, nil)
 		}
 		close(c.didClose)
 	}()
@@ -684,26 +687,27 @@ func (c *Client) dispatch(codec ServerCodec) {
 		case err := <-c.readErr:
 			conn.handler.log.Debug("RPC connection read error", "err", err)
 			conn.close(err, lastOp)
-			reading = false
+			readErr = err
 
 		// Reconnect:
 		case newcodec := <-c.reconnected:
-			log.Debug("RPC client reconnected", "reading", reading, "conn", newcodec.remoteAddr())
-			if reading {
+			log.Debug("RPC client reconnected", "reading", readErr == nil, "conn", newcodec.remoteAddr())
+			if readErr == nil {
 				// Wait for the previous read loop to exit. This is a rare case which
 				// happens if this loop isn't notified in time after the connection breaks.
 				// In those cases the caller will notice first and reconnect. Closing the
-				// handler terminates all waiting requests (closing op.resp) except for
-				// lastOp, which will be transferred to the new handler.
+				// handler terminates all waiting requests except the in-flight write.
 				conn.close(errClientReconnected, lastOp)
 				c.drainRead()
 			}
 			go c.read(newcodec)
-			reading = true
+			readErr = nil
 			conn = c.newClientConn(newcodec)
-			// Re-register the in-flight request on the new handler
-			// because that's where it will be sent.
-			conn.handler.addRequestOp(lastOp)
+			// The old peer may have replied before the write reported an
+			// error. Only transfer requests still waiting for a response.
+			if !lastOp.hadResponse {
+				conn.handler.addRequestOp(lastOp)
+			}
 
 		// Send path:
 		case op := <-reqInitLock:
@@ -717,6 +721,10 @@ func (c *Client) dispatch(codec ServerCodec) {
 				// Remove response handlers for the last send. When the read loop
 				// goes down, it will signal all other current operations.
 				conn.handler.removeRequestOp(lastOp)
+			} else if readErr != nil {
+				// A successful write won't be retried. Fail the request that
+				// close kept pending for a possible reconnect, if any.
+				conn.handler.cancelAllRequests(readErr, nil)
 			}
 			// Let the next request in.
 			reqInitLock = c.reqInit
