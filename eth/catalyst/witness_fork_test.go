@@ -121,8 +121,8 @@ var witnessForks = []witnessFork{
 		},
 	},
 	witnessForkWithPayloadV4("amsterdam", activateAmsterdam),
-	witnessForkWithPayloadV4("heze", activateHeze),
 	witnessForkWithPayloadV4("bogota", activateBogota),
+	witnessForkWithPayloadV4("bogota2", activateBogota2),
 }
 
 func witnessForkWithPayloadV4(name string, activate func(*params.ChainConfig, uint64)) witnessFork {

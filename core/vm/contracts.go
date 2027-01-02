@@ -175,7 +175,7 @@ var PrecompiledContractsOsaka = PrecompiledContracts{
 	common.BytesToAddress([]byte{0x1, 0x00}): &p256Verify{},
 }
 
-var precompiledContractsBogota = PrecompiledContracts{
+var precompiledContractsBogota2 = PrecompiledContracts{
 	common.BytesToAddress([]byte{0x01}): &ecrecover8151{},
 	common.BytesToAddress([]byte{0x02}): &sha256hash{},
 	common.BytesToAddress([]byte{0x03}): &ripemd160hash{},
@@ -204,7 +204,7 @@ var PrecompiledContractsP256Verify = PrecompiledContracts{
 }
 
 var (
-	precompiledAddressesBogota    []common.Address
+	precompiledAddressesBogota2   []common.Address
 	PrecompiledAddressesOsaka     []common.Address
 	PrecompiledAddressesPrague    []common.Address
 	PrecompiledAddressesCancun    []common.Address
@@ -236,8 +236,8 @@ func init() {
 	for k := range PrecompiledContractsOsaka {
 		PrecompiledAddressesOsaka = append(PrecompiledAddressesOsaka, k)
 	}
-	for k := range precompiledContractsBogota {
-		precompiledAddressesBogota = append(precompiledAddressesBogota, k)
+	for k := range precompiledContractsBogota2 {
+		precompiledAddressesBogota2 = append(precompiledAddressesBogota2, k)
 	}
 }
 
@@ -246,8 +246,8 @@ func init() {
 // precompile result cache, forks reusing a set share its cache entries.
 func activePrecompiledContracts(rules params.Rules) *PrecompiledContracts {
 	switch {
-	case rules.IsBogota:
-		return &precompiledContractsBogota
+	case rules.IsBogota2:
+		return &precompiledContractsBogota2
 	case rules.IsOsaka:
 		return &PrecompiledContractsOsaka
 	case rules.IsPrague:
@@ -273,8 +273,8 @@ func ActivePrecompiledContracts(rules params.Rules) PrecompiledContracts {
 // ActivePrecompiles returns the precompile addresses enabled with the current configuration.
 func ActivePrecompiles(rules params.Rules) []common.Address {
 	switch {
-	case rules.IsBogota:
-		return precompiledAddressesBogota
+	case rules.IsBogota2:
+		return precompiledAddressesBogota2
 	case rules.IsOsaka:
 		return PrecompiledAddressesOsaka
 	case rules.IsPrague:

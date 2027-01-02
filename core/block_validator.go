@@ -127,8 +127,8 @@ func (v *BlockValidator) ValidateBody(block *types.Block) error {
 			if *header.BlockAccessListHash != computed {
 				return fmt.Errorf("access list hash mismatch, computed: %x, remote: %x", computed, *header.BlockAccessListHash)
 			}
-			isHeze := v.config.IsHeze(header.Number, header.Time)
-			if err := block.AccessList().Validate(header.GasLimit, len(block.Transactions()), isHeze); err != nil {
+			isBogota := v.config.IsBogota(header.Number, header.Time)
+			if err := block.AccessList().Validate(header.GasLimit, len(block.Transactions()), isBogota); err != nil {
 				return fmt.Errorf("invalid block access list: %v", err)
 			}
 		}
@@ -194,8 +194,8 @@ func (v *BlockValidator) ValidateState(block *types.Block, statedb *state.StateD
 		if remote := *header.BlockAccessListHash; local != remote {
 			return fmt.Errorf("access list hash mismatch, local: %x, remote: %x", local, remote)
 		}
-		isHeze := v.config.IsHeze(header.Number, header.Time)
-		if err := enc.Validate(header.GasLimit, len(block.Transactions()), isHeze); err != nil {
+		isBogota := v.config.IsBogota(header.Number, header.Time)
+		if err := enc.Validate(header.GasLimit, len(block.Transactions()), isBogota); err != nil {
 			return fmt.Errorf("invalid block access list: %v", err)
 		}
 	}

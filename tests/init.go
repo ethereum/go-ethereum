@@ -653,27 +653,27 @@ func init() {
 	binaryTree.PBTTime = u64(0)
 	Forks["BinaryTree"] = &binaryTree
 
-	// Heze enables EIP-8483 on top of Amsterdam.
+	// Bogota enables EIP-8483 on top of Amsterdam.
 	var (
-		heze            = *Forks["Amsterdam"]
-		amsterdamToHeze = *Forks["Amsterdam"]
-	)
-	heze.HezeTime = u64(0)
-	Forks["Heze"] = &heze
-
-	amsterdamToHeze.HezeTime = u64(15_000)
-	Forks["AmsterdamToHezeAtTime15k"] = &amsterdamToHeze
-
-	// Bogota inherits Heze's registration queues.
-	var (
-		bogota       = heze
-		hezeToBogota = heze
+		bogota            = *Forks["Amsterdam"]
+		amsterdamToBogota = *Forks["Amsterdam"]
 	)
 	bogota.BogotaTime = u64(0)
 	Forks["Bogota"] = &bogota
 
-	hezeToBogota.BogotaTime = u64(15_000)
-	Forks["HezeToBogotaAtTime15k"] = &hezeToBogota
+	amsterdamToBogota.BogotaTime = u64(15_000)
+	Forks["AmsterdamToBogotaAtTime15k"] = &amsterdamToBogota
+
+	// Bogota2 inherits Bogota's registration queues.
+	var (
+		bogota2         = bogota
+		bogotaToBogota2 = bogota
+	)
+	bogota2.Bogota2Time = u64(0)
+	Forks["Bogota2"] = &bogota2
+
+	bogotaToBogota2.Bogota2Time = u64(15_000)
+	Forks["BogotaToBogota2AtTime15k"] = &bogotaToBogota2
 }
 
 // AvailableForks returns the set of defined fork names
