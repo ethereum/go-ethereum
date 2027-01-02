@@ -126,6 +126,9 @@ const (
 	// SetSelfDelegateWriteGas is the EIP-7851 charge for changing the delegation indicator.
 	SetSelfDelegateWriteGas uint64 = AccountWriteAmsterdam
 
+	// VouchGas is the cost of the VOUCH instruction (EIP-8565).
+	VouchGas uint64 = 100
+
 	// These have been changed during the course of the chain
 	CallGasFrontier              uint64 = 40  // Once per CALL operation & message call transaction.
 	CallGasEIP150                uint64 = 700 // Static portion of gas for CALL-derivates after EIP 150 (Tangerine)

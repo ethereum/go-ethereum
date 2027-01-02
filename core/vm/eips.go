@@ -45,6 +45,7 @@ var activators = map[int]func(*JumpTable){
 	8037: enable8037And8038,
 	8038: enable8037And8038,
 	7851: enable7851,
+	8565: enable8565,
 }
 
 // EnableEIP enables the given EIP on the config.
@@ -477,4 +478,24 @@ func enable7851(jt *JumpTable) {
 		minStack:    minStack(1, 0),
 		maxStack:    maxStack(1, 0),
 	}
+}
+
+// enable8565 enables the VOUCH instruction for ecRecover.
+func enable8565(jt *JumpTable) {
+	jt[VOUCH] = &operation{
+		execute:     opVouch,
+		constantGas: params.VouchGas,
+		minStack:    minStack(2, 0),
+		maxStack:    maxStack(2, 0),
+	}
+}
+
+// opVouch writes to the executing account's vouch storage (EIP-8565).
+func opVouch(_ *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+	if evm.readOnly {
+		return nil, ErrWriteProtection
+	}
+	key, value := scope.Stack.pop2()
+	evm.StateDB.SetVouchState(scope.Contract.Address(), key.Bytes32(), value.Bytes32())
+	return nil, nil
 }

@@ -137,6 +137,9 @@ type StateDB struct {
 	// Transient storage
 	transientStorage transientStorage
 
+	// EIP-8565 vouches are separate from transient storage and last across frames.
+	vouchStorage transientStorage
+
 	// EIP-7851 delegations recorded by SETSELFDELEGATE, keyed by account
 	pendingDelegations map[common.Address]common.Address
 
@@ -570,6 +573,29 @@ func (s *StateDB) GetTransientState(addr common.Address, key common.Hash) common
 	return s.transientStorage.Get(addr, key)
 }
 
+// GetVouchState returns the EIP-8565 vouch for addr and key, or zero if unset.
+func (s *StateDB) GetVouchState(addr common.Address, key common.Hash) common.Hash {
+	return s.vouchStorage.Get(addr, key)
+}
+
+// SetVouchState records an EIP-8565 vouch. A zero value clears it.
+func (s *StateDB) SetVouchState(addr common.Address, key, value common.Hash) {
+	prev := s.GetVouchState(addr, key)
+	if prev == value {
+		return
+	}
+	s.journal.vouchStateChange(addr, key, prev)
+	s.setVouchState(addr, key, value)
+}
+
+// setVouchState also handles journal reverts. Allocate only for transactions that vouch.
+func (s *StateDB) setVouchState(addr common.Address, key, value common.Hash) {
+	if s.vouchStorage == nil {
+		s.vouchStorage = newTransientStorage()
+	}
+	s.vouchStorage.Set(addr, key, value)
+}
+
 // GetPendingDelegation returns the pending EIP-7851 target, or zero if unset.
 func (s *StateDB) GetPendingDelegation(addr common.Address) common.Address {
 	return s.pendingDelegations[addr]
@@ -769,6 +795,7 @@ func (s *StateDB) Copy() *StateDB {
 		// in the middle of a transaction.
 		accessList:         s.accessList.Copy(),
 		transientStorage:   s.transientStorage.Copy(),
+		vouchStorage:       s.vouchStorage.Copy(),
 		pendingDelegations: maps.Clone(s.pendingDelegations),
 		journal:            s.journal.copy(),
 	}
@@ -1199,6 +1226,7 @@ func (s *StateDB) SetTxContext(thash common.Hash, ti int, blockAccessIndex uint3
 func (s *StateDB) clearInternal() {
 	s.journal.reset()
 	s.refund = 0
+	s.vouchStorage = nil
 	clear(s.pendingDelegations)
 
 	// The access list built during this scope has been handed off to the caller,
@@ -1565,6 +1593,7 @@ func (s *StateDB) CommitWithUpdate(rules params.Rules, block uint64) (common.Has
 // - Reset access list (Berlin)
 // - Add coinbase to access list (EIP-3651)
 // - Reset transient storage (EIP-1153)
+// - Reset vouch storage (EIP-8565)
 func (s *StateDB) Prepare(rules params.Rules, sender, coinbase common.Address, dst *common.Address, precompiles []common.Address, list types.AccessList) {
 	if rules.IsEIP2929 {
 		// Clear out any leftover from previous executions
@@ -1591,8 +1620,9 @@ func (s *StateDB) Prepare(rules params.Rules, sender, coinbase common.Address, d
 			al.AddAddress(coinbase)
 		}
 	}
-	// Reset transient storage at the beginning of transaction execution
+	// Each transaction or system call starts with empty transient storage and vouches.
 	s.transientStorage = newTransientStorage()
+	s.vouchStorage = nil
 
 	if rules.IsAmsterdam {
 		s.stateAccessList = bal.NewConstructionBlockAccessList()

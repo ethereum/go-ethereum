@@ -56,6 +56,12 @@ type StateDB interface {
 	GetTransientState(addr common.Address, key common.Hash) common.Hash
 	SetTransientState(addr common.Address, key, value common.Hash)
 
+	// GetVouchState returns the transaction-scoped EIP-8565 vouch, or zero if unset.
+	GetVouchState(addr common.Address, key common.Hash) common.Hash
+
+	// SetVouchState sets a vouch for addr. A zero value clears it.
+	SetVouchState(addr common.Address, key, value common.Hash)
+
 	// GetPendingDelegation returns the pending EIP-7851 target, or zero if unset.
 	GetPendingDelegation(addr common.Address) common.Address
 
