@@ -637,7 +637,8 @@ func (t *Tracer) fault(pc uint64, op byte, gas tracing.Gas, cost tracing.OpCost,
 			scope.vm.Ops = scope.vm.Ops[:len(scope.vm.Ops)-1]
 			scope.last = nil
 		} else {
-			// The operation began executing: keep its cost, without effects.
+			// A fault after metering reports zero cost, just like a metering failure.
+			scope.last.Cost = 0
 			scope.last.Ex = nil
 		}
 	}
