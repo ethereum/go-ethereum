@@ -356,6 +356,61 @@ func TestInitialTD(t *testing.T) {
 	}
 }
 
+// TestProofOfStakeGenesis checks that a network which started with proof of
+// stake, where only the genesis block has a difficulty, is written as a
+// post-merge epoch without total difficulties or accumulator.
+func TestProofOfStakeGenesis(t *testing.T) {
+	t.Parallel()
+
+	f, err := os.CreateTemp(t.TempDir(), "ere-pos-genesis-test")
+	if err != nil {
+		t.Fatalf("error creating temp file: %v", err)
+	}
+	defer f.Close()
+
+	var (
+		builder  = NewBuilder(f)
+		body     = mustEncode(&types.Body{})
+		receipts = mustEncode([]types.SlimReceipt{})
+	)
+	for i := int64(0); i < 4; i++ {
+		total, difficulty := (*big.Int)(nil), common.Big0
+		if i == 0 {
+			total, difficulty = big.NewInt(1), big.NewInt(1)
+		}
+		header := mustEncode(&types.Header{Number: big.NewInt(i), Difficulty: difficulty})
+		if err := builder.AddRLP(header, body, receipts, uint64(i), common.Hash{byte(i)}, total, difficulty); err != nil {
+			t.Fatalf("error adding block %d: %v", i, err)
+		}
+	}
+	if _, err := builder.Finalize(); err != nil {
+		t.Fatalf("error finalizing: %v", err)
+	}
+	if acc := builder.Accumulator(); acc != nil {
+		t.Fatalf("unexpected accumulator %s", acc)
+	}
+
+	e, err := Open(f.Name())
+	if err != nil {
+		t.Fatalf("failed to open era: %v", err)
+	}
+	defer e.Close()
+
+	if e.HasComponent(td) {
+		t.Fatal("unexpected total difficulty component")
+	}
+	if _, err := e.Accumulator(); err == nil {
+		t.Fatal("unexpected accumulator entry")
+	}
+	header, err := e.GetHeader(0)
+	if err != nil {
+		t.Fatalf("error reading genesis header: %v", err)
+	}
+	if header.Difficulty.Cmp(common.Big1) != 0 {
+		t.Fatalf("wrong genesis difficulty: want 1, got %s", header.Difficulty)
+	}
+}
+
 // TestDetectLayoutNoReceipts builds an Ere file with no receipts component and
 // checks that block data can still be read, while receipt access fails clearly.
 func TestDetectLayoutNoReceipts(t *testing.T) {
