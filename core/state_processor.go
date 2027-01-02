@@ -438,7 +438,7 @@ func ProcessBeaconBlockRoot(beaconRoot common.Hash, evm *vm.EVM, blockAccessList
 
 	// Apply pending delegations only on success. In theory, the system
 	// contracts are not expected to run SETSELFDELEGATE at all.
-	_, _, err := evm.Call(msg.From, *msg.To, msg.Data, gasBudget, common.U2560)
+	_, _, err := evm.SystemCall(*msg.To, msg.Data, gasBudget)
 	if err == nil {
 		evm.StateDB.ApplyPendingDelegations()
 	}
@@ -474,7 +474,7 @@ func ProcessParentBlockHash(prevHash common.Hash, evm *vm.EVM, blockAccessList *
 
 	// Apply pending delegations only on success. In theory, the system
 	// contracts are not expected to run SETSELFGELEGATE at all.
-	_, _, err := evm.Call(msg.From, *msg.To, msg.Data, gasBudget, common.U2560)
+	_, _, err := evm.SystemCall(*msg.To, msg.Data, gasBudget)
 	if err == nil {
 		evm.StateDB.ApplyPendingDelegations()
 	}
@@ -544,7 +544,7 @@ func processRequestsSystemCall(requests *[][]byte, rules params.Rules, evm *vm.E
 	evm.StateDB.Prepare(evm.GetRules(), common.Address{}, common.Address{}, nil, nil, nil)
 	evm.StateDB.SetTxContext(common.Hash{}, 0, blockAccessIndex)
 	evm.StateDB.AddAddressToAccessList(addr)
-	ret, _, err := evm.Call(msg.From, *msg.To, msg.Data, gasBudget, common.U2560)
+	ret, _, err := evm.SystemCall(*msg.To, msg.Data, gasBudget)
 
 	// Apply pending delegations only on success. In theory, the system
 	// contracts are not expected to run SETSELFGELEGATE at all.
