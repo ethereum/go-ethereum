@@ -18,15 +18,18 @@ package eth
 
 import (
 	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rlp"
+	"github.com/ethereum/go-ethereum/rpc"
 )
 
 // AdminAPI is the collection of Ethereum full node related APIs for node
@@ -140,4 +143,57 @@ func (api *AdminAPI) ImportChain(file string) (bool, error) {
 		blocks = blocks[:0]
 	}
 	return true, nil
+}
+
+// PauseForClone holds the chain writes and makes the database consistent on
+// disk at the current head, for a copy of the data directory to be taken in the
+// meantime. Other writers keep running, so the copy must capture all of the
+// database's stores at one instant, as a filesystem snapshot of the data
+// directory does. It then opens at the head reported, without the rewind that
+// follows an unclean shutdown.
+//
+// The timeout, a duration such as "30s" (20s by default, 2m at most), applies
+// to getting the pause ready: the wait for the chain writes to stop and making
+// the database consistent. A pause ready only after the timeout is given up;
+// writing the journal and the syncs aren't interrupted, so they can overrun it.
+// Once ready, the pause ends with ResumeAfterClone, or by itself when the
+// timeout passes again, so that a client that dies doesn't stall the node.
+// One pause is held at a time, and a resume ends whichever is held: with two
+// clients, one whose pause expired could end the other's, and be told it held.
+//
+// It's only served over IPC.
+func (api *AdminAPI) PauseForClone(ctx context.Context, timeout *string) (*ClonePauseResult, error) {
+	if err := ipcOnly(ctx); err != nil {
+		return nil, err
+	}
+	limit := defaultCloneTimeout
+	if timeout != nil {
+		var err error
+		if limit, err = time.ParseDuration(*timeout); err != nil {
+			return nil, err
+		}
+		if limit <= 0 || limit > maxCloneTimeout {
+			return nil, fmt.Errorf("timeout %v out of range, at most %v", limit, maxCloneTimeout)
+		}
+	}
+	return api.eth.clonePauser.pause(ctx, limit, limit)
+}
+
+// ResumeAfterClone ends the pause for a clone, and tells whether it was still
+// held: a copy taken during the pause is good only if so. It's only served over
+// IPC.
+func (api *AdminAPI) ResumeAfterClone(ctx context.Context) (bool, error) {
+	if err := ipcOnly(ctx); err != nil {
+		return false, err
+	}
+	return api.eth.clonePauser.resume(), nil
+}
+
+// ipcOnly refuses the calls that didn't come over IPC. In-process calls, the
+// console's say, are served by the codec IPC uses, and report IPC too.
+func ipcOnly(ctx context.Context) error {
+	if transport := rpc.PeerInfoFromContext(ctx).Transport; transport != "ipc" {
+		return fmt.Errorf("only served over IPC, not %s", transport)
+	}
+	return nil
 }
