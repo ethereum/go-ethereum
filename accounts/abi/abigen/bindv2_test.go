@@ -351,6 +351,25 @@ func TestConstructorArgNames(t *testing.T) {
 	}
 }
 
+// TestBindingV2InputNameClash checks that method inputs are renamed if they
+// would clash with the receiver or the local variables of the Pack methods.
+func TestBindingV2InputNameClash(t *testing.T) {
+	const abiJSON = `[{"type":"function","name":"foo","inputs":[{"name":"_token","type":"uint8"},{"name":"err","type":"uint8"},{"name":"_enc","type":"uint8"}],"outputs":[],"stateMutability":"nonpayable"}]`
+
+	code, err := BindV2([]string{"Token"}, []string{abiJSON}, []string{""}, "bindtest", nil, nil)
+	if err != nil {
+		t.Fatalf("BindV2 failed: %v", err)
+	}
+	for _, want := range []string{
+		"func (token *Token) PackFoo(token0 uint8, err0 uint8, enc0 uint8) []byte {",
+		`enc, err := token.abi.Pack("foo", token0, err0, enc0)`,
+	} {
+		if !strings.Contains(code, want) {
+			t.Errorf("generated code is missing %q", want)
+		}
+	}
+}
+
 // returns a "pretty diff" on two strings. Useful if the strings are large.
 func prettyDiff(have, want string) string {
 	if have == want {
