@@ -843,6 +843,35 @@ func TestDropping(t *testing.T) {
 	}
 }
 
+// Tests that demoting the transactions a new head included leaves the price heaps
+// to the reheap that follows, even when more than a quarter of them go.
+func TestDemotionNoReheap(t *testing.T) {
+	t.Parallel()
+
+	pool, key := setupPool()
+	defer pool.Close()
+
+	account := crypto.PubkeyToAddress(key.PublicKey)
+	testAddBalance(pool, account, big.NewInt(1000000))
+	for i := uint64(0); i < 8; i++ {
+		if err := pool.addRemoteSync(transaction(i, 100000, key)); err != nil {
+			t.Fatalf("failed to add transaction %d: %v", i, err)
+		}
+	}
+	// Include half of them in a block, and demote
+	testSetNonce(pool, account, 4)
+
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	pool.demoteUnexecutables()
+	if have := pool.all.Count(); have != 4 {
+		t.Fatalf("pool holds %d transactions, want 4", have)
+	}
+	if have := pool.priced.urgent.Len() + pool.priced.floating.Len(); have != 8 {
+		t.Fatalf("price heaps hold %d transactions, want 8: they were reheaped", have)
+	}
+}
+
 // Tests that if a transaction is dropped from the current pending pool (e.g. out
 // of fund), all consecutive (still valid, but not executable) transactions are
 // postponed back into the future queue to prevent broadcasting them.
