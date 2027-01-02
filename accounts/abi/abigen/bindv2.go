@@ -160,7 +160,7 @@ func (cb *contractBinder) bindMethod(original abi.Method) error {
 	}
 	normalized.Name = normalizedName
 
-	normalized.Inputs = normalizeArgs(original.Inputs)
+	normalized.Inputs = normalizeInputs(original.Inputs)
 	for _, input := range normalized.Inputs {
 		if hasStruct(input.Type) {
 			cb.binder.BindStructType(input.Type)
@@ -184,6 +184,31 @@ func (cb *contractBinder) bindMethod(original abi.Method) error {
 		Structured: isStructured,
 	}
 	return nil
+}
+
+// normalizeInputs is normalizeArgs for the inputs of a method. Method inputs
+// are emitted as lower-case Go parameter names, so a name that only turns into
+// a Go keyword once its underscores are stripped (such as "_type" or "_range")
+// is replaced by a generic one as well.
+func normalizeInputs(args abi.Arguments) abi.Arguments {
+	normalized := normalizeArgs(args)
+	used := make(map[string]bool)
+	for _, arg := range normalized {
+		used[arg.Name] = true
+	}
+	for i, arg := range normalized {
+		if !isKeyWord(arg.Name) {
+			continue
+		}
+		base := fmt.Sprintf("arg%d", i)
+		name := base
+		for index := 0; used[name]; index++ {
+			name = fmt.Sprintf("%s%d", base, index)
+		}
+		used[name] = true
+		normalized[i].Name = name
+	}
+	return normalized
 }
 
 // normalize a set of arguments by stripping underscores, giving a generic name
