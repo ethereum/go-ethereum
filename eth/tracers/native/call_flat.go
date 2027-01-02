@@ -182,7 +182,7 @@ func (t *flatCallTracer) OnExit(depth int, output []byte, gasLeft tracing.Gas, u
 	if depth == 0 {
 		return
 	}
-	// Parity traces don't include CALL/STATICCALLs to precompiles.
+	// Parity traces don't include zero-value CALL/STATICCALLs to precompiles.
 	// By default we remove them from the callstack.
 	if t.config.IncludePrecompiles {
 		return
@@ -195,7 +195,7 @@ func (t *flatCallTracer) OnExit(depth int, output []byte, gasLeft tracing.Gas, u
 		to     = call.To
 	)
 	if typ == vm.CALL || typ == vm.STATICCALL {
-		if t.isPrecompiled(*to) {
+		if t.isPrecompiled(*to) && (call.Value == nil || call.Value.Sign() == 0) {
 			t.tracer.callstack[len(t.tracer.callstack)-1].Calls = parent.Calls[:len(parent.Calls)-1]
 		}
 	}
