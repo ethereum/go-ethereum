@@ -26,6 +26,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/mclock"
 	"github.com/ethereum/go-ethereum/internal/testlog"
 	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum/go-ethereum/p2p/enr"
 )
 
 func TestServerPortMapping(t *testing.T) {
@@ -101,4 +102,78 @@ func (m *mockNAT) ExternalIP() (net.IP, error) {
 
 func (m *mockNAT) String() string {
 	return "mockNAT"
+}
+
+// quicMockNAT maps the discovery, QUIC and TCP listeners to distinct external ports.
+type quicMockNAT struct{ mapRequests atomic.Int32 }
+
+func (m *quicMockNAT) AddMapping(protocol string, extport, intport int, name string, lifetime time.Duration) (uint16, error) {
+	m.mapRequests.Add(1)
+	switch name {
+	case "ethereum peer discovery":
+		return 30001, nil
+	case "ethereum quic":
+		return 30002, nil
+	default:
+		return 30003, nil
+	}
+}
+
+func (m *quicMockNAT) DeleteMapping(protocol string, extport, intport int) error { return nil }
+
+func (m *quicMockNAT) ExternalIP() (net.IP, error) { return net.ParseIP("192.0.2.0"), nil }
+
+func (m *quicMockNAT) String() string { return "quicMockNAT" }
+
+// TestServerQUICPortMapping checks that the NAT-mapped QUIC port is published in
+// enr.QUIC and never replaces the discovery port in enr.UDP.
+func TestServerQUICPortMapping(t *testing.T) {
+	clock := new(mclock.Simulated)
+	mockNAT := new(quicMockNAT)
+	srv := Server{
+		Config: Config{
+			PrivateKey:     newkey(),
+			NoDial:         true,
+			ListenAddr:     ":0",
+			DiscAddr:       ":0",
+			ListenQUICAddr: ":0",
+			NAT:            mockNAT,
+			Logger:         testlog.Logger(t, log.LvlTrace),
+			clock:          clock,
+		},
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+
+	deadline := clock.Now().Add(portMapRefreshInterval)
+	for clock.Now() < deadline && mockNAT.mapRequests.Load() < 3 {
+		time.Sleep(10 * time.Millisecond)
+		clock.Run(1 * time.Second)
+	}
+	if reqCount := mockNAT.mapRequests.Load(); reqCount != 3 {
+		t.Fatalf("wrong request count: %d", reqCount)
+	}
+
+	// Refresh repeatedly: map iteration order is random, so a QUIC mapping that
+	// overwrites enr.UDP shows up once the mappings are refreshed.
+	for i := 0; i < 40; i++ {
+		node := srv.LocalNode().Node()
+		var quicPort enr.QUIC
+		if err := node.Load(&quicPort); err != nil {
+			t.Fatalf("round %d: enr.QUIC missing: %v", i, err)
+		}
+		if quicPort != 30002 {
+			t.Errorf("round %d: enr.QUIC=%d, want NAT-mapped QUIC port 30002", i, quicPort)
+		}
+		if node.UDP() != 30001 {
+			t.Errorf("round %d: enr.UDP=%d, want NAT-mapped discovery port 30001", i, node.UDP())
+		}
+		if t.Failed() {
+			return
+		}
+		clock.Run(portMapRefreshInterval)
+		time.Sleep(5 * time.Millisecond)
+	}
 }
