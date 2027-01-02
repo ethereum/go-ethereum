@@ -948,8 +948,14 @@ func (api *API) TraceCall(ctx context.Context, args ethapi.TransactionArgs, bloc
 	if err := args.CallDefaults(api.backend.RPCGasCap(), blockContext.BaseFee, api.backend.ChainConfig().ChainID); err != nil {
 		return nil, err
 	}
+	msg := args.ToMessage(blockContext.BaseFee, true).SkipExecutionGasCapCheck()
+	// A legacy gasPrice prices an authorization call as both fee caps, but as a
+	// legacy transaction it would drop the authorizations the tracer discovers
+	// from it.
+	if args.GasPrice != nil && args.AuthorizationList != nil {
+		args.MaxFeePerGas, args.MaxPriorityFeePerGas, args.GasPrice = args.GasPrice, args.GasPrice, nil
+	}
 	var (
-		msg         = args.ToMessage(blockContext.BaseFee, true).SkipExecutionGasCapCheck()
 		tx          = args.ToTransaction(types.DynamicFeeTxType)
 		traceConfig *TraceConfig
 	)
