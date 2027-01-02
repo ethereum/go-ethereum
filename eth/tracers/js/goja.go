@@ -82,6 +82,9 @@ func toBuf(vm *goja.Runtime, bufType goja.Value, val []byte) (goja.Value, error)
 }
 
 func fromBuf(vm *goja.Runtime, bufType goja.Value, buf goja.Value, allowString bool) ([]byte, error) {
+	if buf == nil || goja.IsUndefined(buf) || goja.IsNull(buf) {
+		return nil, errors.New("invalid buffer type")
+	}
 	obj := buf.ToObject(vm)
 	switch obj.ClassName() {
 	case "String":
@@ -98,10 +101,17 @@ func fromBuf(vm *goja.Runtime, bufType goja.Value, buf goja.Value, allowString b
 		return b, nil
 
 	case "Object":
-		if !obj.Get("constructor").SameAs(bufType) {
+		ctor, err := getPropSafe(obj, "constructor")
+		if err != nil {
+			return nil, err
+		}
+		if ctor == nil || !ctor.SameAs(bufType) {
 			break
 		}
-		b := obj.Export().([]byte)
+		b, ok := obj.Export().([]byte)
+		if !ok {
+			break
+		}
 		return b, nil
 	}
 	return nil, errors.New("invalid buffer type")
@@ -143,6 +153,31 @@ type jsTracer struct {
 	frameResultValue goja.Value
 }
 
+// getPropSafe reads a property from obj while converting any JS exception or
+// panic raised by getters or Proxy traps into a Go error.
+func getPropSafe(obj *goja.Object, name string) (val goja.Value, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if ex, ok := r.(error); ok {
+				err = ex
+			} else {
+				err = fmt.Errorf("%v", r)
+			}
+		}
+	}()
+	return obj.Get(name), nil
+}
+
+// getMethodSafe reads a named property from obj safely and checks whether it is callable.
+func getMethodSafe(obj *goja.Object, name string) (goja.Callable, bool, error) {
+	val, err := getPropSafe(obj, name)
+	if err != nil {
+		return nil, false, err
+	}
+	fn, ok := goja.AssertFunction(val)
+	return fn, ok, nil
+}
+
 // newJsTracer instantiates a new JS tracer instance. code is a
 // Javascript snippet which evaluates to an expression returning
 // an object with certain methods:
@@ -160,7 +195,9 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage, chainCo
 		chainConfig: chainConfig,
 	}
 
-	t.setTypeConverters()
+	if err := t.setTypeConverters(); err != nil {
+		return nil, err
+	}
 	t.setBuiltinFunctions()
 
 	if ctx == nil {
@@ -186,20 +223,38 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage, chainCo
 	if err != nil {
 		return nil, err
 	}
+	if ret == nil || goja.IsUndefined(ret) || goja.IsNull(ret) {
+		return nil, errors.New("trace object must not be null or undefined")
+	}
 	// Check tracer's interface for required and optional methods.
 	obj := ret.ToObject(vm)
-	result, ok := goja.AssertFunction(obj.Get("result"))
+	result, ok, err := getMethodSafe(obj, "result")
+	if err != nil {
+		return nil, err
+	}
 	if !ok {
 		return nil, errors.New("trace object must expose a function result()")
 	}
-	fault, ok := goja.AssertFunction(obj.Get("fault"))
+	fault, ok, err := getMethodSafe(obj, "fault")
+	if err != nil {
+		return nil, err
+	}
 	if !ok {
 		return nil, errors.New("trace object must expose a function fault()")
 	}
-	step, ok := goja.AssertFunction(obj.Get("step"))
+	step, ok, err := getMethodSafe(obj, "step")
+	if err != nil {
+		return nil, err
+	}
 	t.traceStep = ok
-	enter, hasEnter := goja.AssertFunction(obj.Get("enter"))
-	exit, hasExit := goja.AssertFunction(obj.Get("exit"))
+	enter, hasEnter, err := getMethodSafe(obj, "enter")
+	if err != nil {
+		return nil, err
+	}
+	exit, hasExit, err := getMethodSafe(obj, "exit")
+	if err != nil {
+		return nil, err
+	}
 	if hasEnter != hasExit {
 		return nil, errors.New("trace object must expose either both or none of enter() and exit()")
 	}
@@ -212,7 +267,11 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage, chainCo
 	t.fault = fault
 
 	// Pass in config
-	if setup, ok := goja.AssertFunction(obj.Get("setup")); ok {
+	setup, ok, err := getMethodSafe(obj, "setup")
+	if err != nil {
+		return nil, err
+	}
+	if ok {
 		cfgStr := "{}"
 		if cfg != nil {
 			cfgStr = string(cfg)
@@ -696,7 +755,7 @@ func (mo *memoryObj) GetUint(addr int64) goja.Value {
 
 // getUint returns the 32 bytes at the specified address interpreted as a uint.
 func (mo *memoryObj) getUint(addr int64) (*big.Int, error) {
-	if len(mo.memory) < int(addr)+32 || addr < 0 {
+	if addr < 0 || int64(len(mo.memory)) < 32 || addr > int64(len(mo.memory))-32 {
 		return nil, fmt.Errorf("tracer accessed out of bound memory: available %d, offset %d, size %d", len(mo.memory), addr, 32)
 	}
 	return new(big.Int).SetBytes(internal.MemoryPtr(mo.memory, addr, 32)), nil

@@ -178,7 +178,7 @@ func getFullConfiguration(partial erc7562TracerConfig) erc7562TracerConfig {
 	if config.IgnoredOpcodes == nil {
 		config.IgnoredOpcodes = defaultIgnoredOpcodes()
 	}
-	if config.StackTopItemsSize == 0 {
+	if config.StackTopItemsSize <= 0 {
 		config.StackTopItemsSize = 3
 	}
 
@@ -191,6 +191,9 @@ func newErc7562TracerObject(cfg json.RawMessage) (*erc7562Tracer, error) {
 		if err := json.Unmarshal(cfg, &config); err != nil {
 			return nil, err
 		}
+	}
+	if config.StackTopItemsSize < 0 {
+		return nil, errors.New("stackTopItemsSize must be non-negative")
 	}
 	fullConfig := getFullConfiguration(config)
 	// Create a map of ignored opcodes for fast lookup

@@ -34,11 +34,11 @@ func GetMemoryCopyPadded(m []byte, offset, size int64) ([]byte, error) {
 		return nil, errors.New("offset or size must not be negative")
 	}
 	length := int64(len(m))
-	if offset+size < length { // slice fully inside memory
+	if offset < length && size <= length-offset { // slice fully inside memory
 		return memoryCopy(m, offset, size), nil
 	}
-	paddingNeeded := offset + size - length
-	if paddingNeeded > memoryPadLimit {
+	paddingNeeded := uint64(offset) + uint64(size) - uint64(length)
+	if paddingNeeded > uint64(memoryPadLimit) {
 		return nil, fmt.Errorf("reached limit for padding memory slice: %d", paddingNeeded)
 	}
 	cpy := make([]byte, size)
