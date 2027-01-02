@@ -3,7 +3,7 @@
 package ethclient
 
 import (
-	"encoding/json"
+	json0 "encoding/json"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -23,6 +23,7 @@ func (s SimulateBlockResult) MarshalJSON() ([]byte, error) {
 		FeeRecipient  common.Address       `json:"miner"`
 		BaseFeePerGas *hexutil.Big         `json:"baseFeePerGas,omitempty"`
 		Calls         []SimulateCallResult `json:"calls"`
+		Transactions  []json0.RawMessage   `json:"transactions"`
 	}
 	var enc SimulateBlockResult
 	enc.Number = (*hexutil.Big)(s.Number)
@@ -33,7 +34,8 @@ func (s SimulateBlockResult) MarshalJSON() ([]byte, error) {
 	enc.FeeRecipient = s.FeeRecipient
 	enc.BaseFeePerGas = (*hexutil.Big)(s.BaseFeePerGas)
 	enc.Calls = s.Calls
-	return json.Marshal(&enc)
+	enc.Transactions = s.Transactions
+	return json0.Marshal(&enc)
 }
 
 // UnmarshalJSON unmarshals from JSON.
@@ -47,9 +49,10 @@ func (s *SimulateBlockResult) UnmarshalJSON(input []byte) error {
 		FeeRecipient  *common.Address      `json:"miner"`
 		BaseFeePerGas *hexutil.Big         `json:"baseFeePerGas,omitempty"`
 		Calls         []SimulateCallResult `json:"calls"`
+		Transactions  []json0.RawMessage   `json:"transactions"`
 	}
 	var dec SimulateBlockResult
-	if err := json.Unmarshal(input, &dec); err != nil {
+	if err := json0.Unmarshal(input, &dec); err != nil {
 		return err
 	}
 	if dec.Number != nil {
@@ -75,6 +78,9 @@ func (s *SimulateBlockResult) UnmarshalJSON(input []byte) error {
 	}
 	if dec.Calls != nil {
 		s.Calls = dec.Calls
+	}
+	if dec.Transactions != nil {
+		s.Transactions = dec.Transactions
 	}
 	return nil
 }

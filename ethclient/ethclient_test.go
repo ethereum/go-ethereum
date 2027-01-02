@@ -19,6 +19,7 @@ package ethclient_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -882,6 +883,35 @@ func TestSimulateV1(t *testing.T) {
 	}
 	if results[0].Calls[0].MaxUsedGas < results[0].Calls[0].GasUsed {
 		t.Errorf("expected maxUsedGas >= gasUsed, got %d < %d", results[0].Calls[0].MaxUsedGas, results[0].Calls[0].GasUsed)
+	}
+
+	// By default the block contains transaction hashes.
+	if len(results[0].Transactions) != 1 {
+		t.Fatalf("expected one transaction hash, got %d", len(results[0].Transactions))
+	}
+	var hash common.Hash
+	if err := json.Unmarshal(results[0].Transactions[0], &hash); err != nil {
+		t.Fatal(err)
+	}
+
+	// The full object also carries the sender of the unsigned transaction.
+	opts.ReturnFullTransactions = true
+	full, err := client.SimulateV1(ctx, opts, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(full) != 1 || len(full[0].Transactions) != 1 {
+		t.Fatal("expected one full transaction")
+	}
+	var tx struct {
+		Hash common.Hash
+		From common.Address
+	}
+	if err := json.Unmarshal(full[0].Transactions[0], &tx); err != nil {
+		t.Fatal(err)
+	}
+	if tx.Hash != hash || tx.From != from {
+		t.Fatalf("got hash %s from %s, want hash %s from %s", tx.Hash, tx.From, hash, from)
 	}
 }
 
