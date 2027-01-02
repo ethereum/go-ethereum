@@ -18,10 +18,12 @@ package onedb
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"math/big"
 	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -185,4 +187,17 @@ func getReceiptsByNumber(e *Era, number uint64) (types.Receipts, error) {
 		return nil, err
 	}
 	return receipts, nil
+}
+
+func TestOpenMalformedIndexCount(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "overflow.era1")
+	buf := make([]byte, 16)
+	binary.LittleEndian.PutUint64(buf[8:16], 1<<61) // count
+	if err := os.WriteFile(p, buf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e, err := Open(p)
+	if err == nil {
+		t.Fatalf("expected error opening malformed Era1 file, Count()=%d", e.Count())
+	}
 }
