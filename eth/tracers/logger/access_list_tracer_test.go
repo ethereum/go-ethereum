@@ -37,3 +37,29 @@ func TestNewAccessListTracerExcludedAddress(t *testing.T) {
 		t.Fatalf("excluded prelude address must not contribute tuples, got %+v", got)
 	}
 }
+
+func TestNewAccessListTracerFromPreviousKeepsExcludedSlots(t *testing.T) {
+	excluded := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	excludedNoSlots := common.HexToAddress("0x3333333333333333333333333333333333333333")
+	other := common.HexToAddress("0x4444444444444444444444444444444444444444")
+	slot := common.HexToHash("0x01")
+	prev := types.AccessList{
+		{Address: excluded, StorageKeys: []common.Hash{slot}},
+		{Address: excludedNoSlots, StorageKeys: []common.Hash{}},
+		{Address: other, StorageKeys: []common.Hash{slot}},
+	}
+	excl := map[common.Address]struct{}{excluded: {}, excludedNoSlots: {}}
+	got := NewAccessListTracerFromPrevious(prev, excl).AccessList()
+	want := types.AccessList{
+		{Address: excluded, StorageKeys: []common.Hash{slot}},
+		{Address: other, StorageKeys: []common.Hash{slot}},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i].Address != want[i].Address || len(got[i].StorageKeys) != len(want[i].StorageKeys) {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	}
+}

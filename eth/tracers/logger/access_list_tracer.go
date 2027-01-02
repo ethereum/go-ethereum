@@ -126,6 +126,30 @@ func NewAccessListTracer(acl types.AccessList, addressesToExclude map[common.Add
 	}
 }
 
+// NewAccessListTracerFromPrevious seeds a tracer from the access list recorded by
+// the previous eth_createAccessList iteration. Unlike NewAccessListTracer, it keeps
+// the storage keys of excluded addresses: those slots were recorded while the
+// address executed (SLOAD/SSTORE are not filtered by the exclusion set), and
+// dropping them makes the next run see them as cold again, which can flip whether
+// the call reads them and stop the iteration from converging. An excluded address
+// without storage keys is still left out.
+func NewAccessListTracerFromPrevious(acl types.AccessList, addressesToExclude map[common.Address]struct{}) *AccessListTracer {
+	list := newAccessList()
+	for _, al := range acl {
+		if _, ok := addressesToExclude[al.Address]; ok && len(al.StorageKeys) == 0 {
+			continue
+		}
+		list.addAddress(al.Address)
+		for _, slot := range al.StorageKeys {
+			list.addSlot(al.Address, slot)
+		}
+	}
+	return &AccessListTracer{
+		excl: addressesToExclude,
+		list: list,
+	}
+}
+
 func (a *AccessListTracer) Hooks() *tracing.Hooks {
 	return &tracing.Hooks{
 		OnOpcodeV2: a.OnOpcode,
