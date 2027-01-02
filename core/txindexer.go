@@ -257,11 +257,14 @@ func (indexer *txIndexer) loop(chain *BlockChain) {
 	for {
 		select {
 		case h := <-headCh:
-			indexer.head.Store(h.Header.Number.Uint64())
-			if done == nil {
+			head = h.Header.Number.Uint64()
+			indexer.head.Store(head)
+			// A no-op task for genesis can still be pending when block 1
+			// arrives, causing the indexer to skip its first real task.
+			if done == nil && head != 0 {
 				stop = make(chan struct{})
 				done = make(chan struct{})
-				go indexer.run(h.Header.Number.Uint64(), stop, done)
+				go indexer.run(head, stop, done)
 			}
 
 		case <-done:

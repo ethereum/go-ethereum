@@ -19,6 +19,7 @@ package core
 import (
 	"math/big"
 	"testing"
+	"testing/synctest"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
@@ -131,6 +132,42 @@ func TestTxIndexer(t *testing.T) {
 		}
 		db.Close()
 	}
+}
+
+// TestTxIndexerAfterGenesis checks that the first block is indexed even if
+// its head event arrives immediately after a notification for genesis.
+func TestTxIndexerAfterGenesis(t *testing.T) {
+	gspec := &Genesis{Config: params.TestChainConfig}
+	db, blocks, _ := GenerateChainWithGenesis(gspec, ethash.NewFaker(), 1, nil)
+	defer db.Close()
+	rawdb.WriteBlock(db, blocks[0])
+	rawdb.WriteCanonicalHash(db, blocks[0].Hash(), 1)
+
+	synctest.Test(t, func(t *testing.T) {
+		// Queue both heads before starting the scheduler so it can receive
+		// block 1 while a task for genesis is still outstanding.
+		indexer := &txIndexer{
+			db:     db,
+			term:   make(chan chan struct{}),
+			closed: make(chan struct{}),
+			headCh: make(chan ChainHeadEvent, 2),
+		}
+		chain := &BlockChain{db: db, txIndexer: indexer}
+		indexer.headSub = chain.SubscribeChainHeadEvent(indexer.headCh)
+		chain.chainHeadFeed.Send(ChainHeadEvent{Header: gspec.ToBlock().Header()})
+		chain.chainHeadFeed.Send(ChainHeadEvent{Header: blocks[0].Header()})
+		go indexer.loop(chain)
+		defer indexer.close()
+		synctest.Wait()
+
+		progress, err := chain.TxIndexProgress()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if progress.Indexed != 2 || progress.Remaining != 0 {
+			t.Fatalf("transaction index after block 1: %+v, want 2 indexed and 0 remaining", progress)
+		}
+	})
 }
 
 func TestTxIndexerRepair(t *testing.T) {
