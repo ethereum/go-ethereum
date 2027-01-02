@@ -21,6 +21,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"reflect"
 	"testing"
@@ -176,6 +177,9 @@ func TestBlobTxs(t *testing.T) {
 	blob := kzg4844.Blob{0x1}
 	commitment, err := kzg4844.BlobToCommitment(&blob)
 	if err != nil {
+		if errors.Is(err, kzg4844.ErrKZGUnavailable) {
+			t.Skip("KZG unavailable (built with nokzg)")
+		}
 		t.Fatal(err)
 	}
 	proof, err := kzg4844.ComputeBlobProof(&blob, commitment)
@@ -307,6 +311,9 @@ func TestValidateTxSidecar(t *testing.T) {
 		}
 		commitment, err := kzg4844.BlobToCommitment(&blob)
 		if err != nil {
+			if errors.Is(err, kzg4844.ErrKZGUnavailable) {
+				t.Skip("KZG unavailable (built with nokzg)")
+			}
 			t.Fatal(err)
 		}
 		proof, err := kzg4844.ComputeBlobProof(&blob, commitment)
