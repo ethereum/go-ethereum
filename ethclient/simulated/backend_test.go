@@ -315,8 +315,7 @@ func TestCommitReturnValue(t *testing.T) {
 	}
 }
 
-// TestAdjustTimeAfterFork ensures that after a fork, AdjustTime uses the pending fork
-// block's parent rather than the canonical head's parent.
+// TestAdjustTimeAfterFork checks that AdjustTime advances from the fork parent.
 func TestAdjustTimeAfterFork(t *testing.T) {
 	t.Parallel()
 	testAddr := crypto.PubkeyToAddress(testKey.PublicKey)
@@ -326,17 +325,29 @@ func TestAdjustTimeAfterFork(t *testing.T) {
 	client := sim.Client()
 	ctx := context.Background()
 
-	sim.Commit() // h1
-	h1, _ := client.HeaderByNumber(ctx, nil)
-
-	sim.Commit() // h2
-	sim.Fork(h1.Hash())
-	sim.AdjustTime(1 * time.Second)
-	sim.Commit()
-
-	head, _ := client.HeaderByNumber(ctx, nil)
-	if head.Number.Uint64() == 2 && head.ParentHash != h1.Hash() {
-		t.Errorf("failed to build block on fork")
+	parent, err := client.HeaderByHash(ctx, sim.Commit())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Advance the original chain past the timestamp requested on the fork.
+	if err := sim.AdjustTime(time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := sim.Fork(parent.Hash()); err != nil {
+		t.Fatal(err)
+	}
+	if err := sim.AdjustTime(time.Second); err != nil {
+		t.Fatal(err)
+	}
+	head, err := client.HeaderByNumber(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head.Number.Uint64() != 2 || head.ParentHash != parent.Hash() {
+		t.Fatal("failed to build block on fork")
+	}
+	if want := parent.Time + 1; head.Time != want {
+		t.Errorf("fork block timestamp = %d, want %d", head.Time, want)
 	}
 }
 

@@ -99,7 +99,6 @@ type SimulatedBeacon struct {
 
 	engineAPI          *ConsensusAPI
 	curForkchoiceState engine.ForkchoiceStateV1
-	lastBlockTime      uint64
 }
 
 func payloadVersion(config *params.ChainConfig, time uint64) engine.PayloadVersion {
@@ -140,7 +139,6 @@ func NewSimulatedBeacon(period uint64, feeRecipient common.Address, eth *eth.Eth
 		period:             min(period, maxPeriod),
 		shutdownCh:         make(chan struct{}),
 		engineAPI:          engineAPI,
-		lastBlockTime:      block.Time,
 		curForkchoiceState: current,
 		feeRecipient:       feeRecipient,
 	}, nil
@@ -173,13 +171,13 @@ func (c *SimulatedBeacon) Stop() error {
 // sealBlock initiates payload building for a new block and creates a new block
 // with the completed payload.
 func (c *SimulatedBeacon) sealBlock(withdrawals []*types.Withdrawal, timestamp uint64) error {
-	if timestamp <= c.lastBlockTime {
-		timestamp = c.lastBlockTime + 1
-	}
 	c.feeRecipientLock.Lock()
 	feeRecipient := c.feeRecipient
 	c.feeRecipientLock.Unlock()
 	header := c.eth.BlockChain().CurrentBlock()
+	if timestamp <= header.Time {
+		timestamp = header.Time + 1
+	}
 
 	// Reset to CurrentBlock in case of the chain was rewound
 	if c.curForkchoiceState.HeadBlockHash != header.Hash() {
@@ -314,7 +312,6 @@ func (c *SimulatedBeacon) sealBlock(withdrawals []*types.Withdrawal, timestamp u
 	if err != nil {
 		return err
 	}
-	c.lastBlockTime = payload.Timestamp
 	return nil
 }
 
