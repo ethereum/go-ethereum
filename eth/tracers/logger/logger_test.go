@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"reflect"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -27,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/core/vm/program"
 	"github.com/ethereum/go-ethereum/core/vm/runtime"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
@@ -324,6 +326,60 @@ func TestHaltedStoreCapture(t *testing.T) {
 	want := `{"0x0000000000000000000000000000000000000000000000000000000000000001":"0x0000000000000000000000000000000000000000000000000000000000000000"}`
 	if have := string(sload["storage"]); have != want {
 		t.Errorf("SLOAD storage mismatch\n\thave: %v\n\twant: %v", have, want)
+	}
+}
+
+// Tests that a slot written by a reverted or halted frame stays in the storage
+// of later steps, with the value it has after the rollback.
+func TestRevertedStoreCapture(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		child []byte
+	}{
+		{"revert", program.New().Sstore(0, 2).Push(0).Push(0).Op(vm.REVERT).Bytes()},
+		{"halt", program.New().Sstore(0, 2).Op(vm.INVALID).Bytes()},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				logger = NewStructLogger(nil)
+				addr   = common.HexToAddress("0xc0de")
+				child  = common.HexToAddress("0xc1d")
+				code   = program.New().
+					Sstore(0, 1).
+					DelegateCall(uint256.NewInt(100_000), child, 0, 0, 0, 0).Op(vm.POP).
+					Push(1).Op(vm.SLOAD, vm.POP, vm.STOP).Bytes()
+				statedb, _ = state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+			)
+			statedb.SetCode(addr, code, tracing.CodeChangeUnspecified)
+			statedb.SetCode(child, tt.child, tracing.CodeChangeUnspecified)
+			if _, _, err := runtime.Call(addr, nil, &runtime.Config{
+				State:     statedb,
+				GasLimit:  1_000_000,
+				EVMConfig: vm.Config{Tracer: logger.Hooks()},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var have []map[common.Hash]common.Hash
+			for _, entry := range logger.logs {
+				var step struct {
+					Storage map[common.Hash]common.Hash `json:"storage"`
+				}
+				if err := json.Unmarshal(entry, &step); err != nil {
+					t.Fatal(err)
+				}
+				if step.Storage != nil {
+					have = append(have, step.Storage)
+				}
+			}
+			want := []map[common.Hash]common.Hash{
+				{{}: {31: 1}},              // SSTORE in the parent
+				{{}: {31: 2}},              // SSTORE in the child
+				{{}: {31: 1}, {31: 1}: {}}, // SLOAD of slot 1 in the parent
+			}
+			if !reflect.DeepEqual(have, want) {
+				t.Errorf("storage mismatch\n\thave: %v\n\twant: %v", have, want)
+			}
+		})
 	}
 }
 

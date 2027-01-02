@@ -295,6 +295,7 @@ type StructLogger struct {
 	table *vm.JumpTable // instruction set of the fork, built on the first step
 
 	storage map[common.Address]Storage
+	synced  map[common.Address]struct{} // contracts whose storage was re-read since the last revert
 	output  []byte
 	err     error
 	usedGas uint64
@@ -323,6 +324,7 @@ func NewStreamingStructLogger(cfg *Config, writer io.Writer) *StructLogger {
 func NewStructLogger(cfg *Config) *StructLogger {
 	logger := &StructLogger{
 		storage: make(map[common.Address]Storage),
+		synced:  make(map[common.Address]struct{}),
 		logs:    make([]json.RawMessage, 0),
 	}
 	if cfg != nil {
@@ -400,6 +402,14 @@ func (l *StructLogger) OnOpcode(pc uint64, opcode byte, gas tracing.Gas, cost tr
 		// if not present.
 		if l.storage[contractAddr] == nil {
 			l.storage[contractAddr] = make(Storage)
+		}
+		// A reverted frame may have written the recorded slots, so read their
+		// values again on the first access after a revert.
+		if _, ok := l.synced[contractAddr]; !ok {
+			for slot := range l.storage[contractAddr] {
+				l.storage[contractAddr][slot] = l.env.StateDB.GetState(contractAddr, slot)
+			}
+			l.synced[contractAddr] = struct{}{}
 		}
 		// capture SLOAD opcodes and record the read entry in the local storage
 		if op == vm.SLOAD && stackLen >= 1 {
@@ -512,6 +522,9 @@ func (l *StructLogger) OnEnter(int, byte, common.Address, common.Address, []byte
 func (l *StructLogger) OnExit(depth int, output []byte, gasLeft tracing.Gas, _ tracing.FrameGasUsage, err error, reverted bool) {
 	l.finishOpcode()
 
+	if reverted {
+		clear(l.synced)
+	}
 	if depth != 0 {
 		return
 	}
