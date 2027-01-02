@@ -82,9 +82,9 @@ type Scheduler struct {
 	stopCh    chan chan struct{}
 
 	triggerCh chan struct{} // restarts waiting sync loop
-	// if trigger has already been fired then send to testWaitCh blocks until
-	// the triggered processing round is finished
-	testWaitCh chan struct{}
+	// testWaitCh is used by tests to wait until all previously triggered
+	// processing rounds have finished; syncLoop closes the sent channel once idle.
+	testWaitCh chan chan struct{}
 }
 
 type (
@@ -121,16 +121,13 @@ type pendingRequest struct {
 // NewScheduler creates a new Scheduler.
 func NewScheduler() *Scheduler {
 	s := &Scheduler{
-		servers: make(map[server]struct{}),
-		names:   make(map[Module]string),
-		pending: make(map[ServerAndID]pendingRequest),
-		targets: make(map[targetData]uint64),
-		stopCh:  make(chan chan struct{}),
-		// Note: testWaitCh should not have capacity in order to ensure
-		// that after a trigger happens testWaitCh will block until the resulting
-		// processing round has been finished
+		servers:    make(map[server]struct{}),
+		names:      make(map[Module]string),
+		pending:    make(map[ServerAndID]pendingRequest),
+		targets:    make(map[targetData]uint64),
+		stopCh:     make(chan chan struct{}),
 		triggerCh:  make(chan struct{}, 1),
-		testWaitCh: make(chan struct{}),
+		testWaitCh: make(chan chan struct{}),
 	}
 	return s
 }
@@ -201,19 +198,29 @@ func (s *Scheduler) Stop() {
 // A round of processing starts whenever the global trigger is fired. Triggers
 // fired during a processing round ensure that there is going to be a next round.
 func (s *Scheduler) syncLoop() {
+	var testWait chan struct{}
 	for {
 		s.lock.Lock()
 		s.processRound()
 		s.lock.Unlock()
 	loop:
 		for {
+			if testWait != nil {
+				select {
+				case <-s.triggerCh:
+					break loop
+				default:
+					close(testWait)
+					testWait = nil
+				}
+			}
 			select {
 			case stop := <-s.stopCh:
 				close(stop)
 				return
 			case <-s.triggerCh:
 				break loop
-			case <-s.testWaitCh:
+			case testWait = <-s.testWaitCh:
 			}
 		}
 	}
