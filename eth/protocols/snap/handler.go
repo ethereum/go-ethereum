@@ -35,6 +35,10 @@ const (
 	// there to limit the number of disk lookups.
 	maxCodeLookups = 1024
 
+	// maxStorageLookups is the maximum number of account storage tries to serve
+	// per request. This number is there to limit the number of disk lookups.
+	maxStorageLookups = 1024
+
 	// stateLookupSlack defines the ratio by how much a state response can exceed
 	// the requested limit in order to try and avoid breaking up contracts into
 	// multiple packages and proving them.
