@@ -17,6 +17,7 @@
 package downloader
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -33,11 +34,15 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/eth/protocols/eth"
 	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum/go-ethereum/p2p"
+	"github.com/ethereum/go-ethereum/p2p/enode"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/trie"
+	"github.com/holiman/uint256"
 )
 
 // makeChain creates a chain of n blocks starting at and including parent.
@@ -104,6 +109,118 @@ func dummyPeer(id string) *peerConnection {
 		lackingBAL: make(map[common.Hash]struct{}),
 	}
 	return p
+}
+
+func TestDeliverBlobBody(t *testing.T) {
+	var blob kzg4844.Blob
+	commitment, err := kzg4844.BlobToCommitment(&blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := kzg4844.ComputeBlobProof(&blob, commitment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v0 := types.NewBlobTxSidecar(types.BlobSidecarVersion0, []kzg4844.Blob{blob}, []kzg4844.Commitment{commitment}, []kzg4844.Proof{proof})
+	v1 := v0.Copy()
+	if err := v1.ToV1(); err != nil {
+		t.Fatal(err)
+	}
+	tx := types.MustSignNewTx(testKey, types.NewCancunSigner(big.NewInt(1)), &types.BlobTx{
+		ChainID:    uint256.NewInt(1),
+		Gas:        params.TxGas,
+		BlobHashes: v0.BlobHashes(),
+	})
+	canonical := &types.Body{
+		Transactions: []*types.Transaction{tx},
+		Withdrawals:  []*types.Withdrawal{},
+	}
+	block := types.NewBlock(&types.Header{Number: big.NewInt(1)}, canonical, nil, trie.NewStackTrie(nil))
+
+	for _, tc := range []struct {
+		name  string
+		tx    *types.Transaction
+		count int
+		err   error
+	}{
+		{"no-sidecar", tx, 1, nil},
+		{"v0-sidecar", tx.WithBlobTxSidecar(v0), 0, errInvalidBody},
+		{"v1-sidecar", tx.WithBlobTxSidecar(v1), 0, errInvalidBody},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &types.Body{
+				Transactions: []*types.Transaction{tc.tx},
+				Withdrawals:  canonical.Withdrawals,
+			}
+			encoded, err := rlp.EncodeToBytes(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			local, remote := p2p.MsgPipe()
+			defer local.Close()
+
+			peer := eth.NewPeer(eth.ETH69, p2p.NewPeer(enode.ID{}, "blob-body-test", nil), local, nil, nil, params.TestChainConfig)
+			defer peer.Close()
+
+			conn := newPeerConnection(peer.ID(), peer.Version(), peer, peer.Log())
+			q := newQueue(10, 10)
+			q.Prepare(1, SnapSync)
+			q.Schedule([]*types.Header{block.Header()}, []common.Hash{block.Hash()}, 1)
+			request, _, _ := q.ReserveBodies(conn, 1)
+			if request == nil {
+				t.Fatal("body request was not reserved")
+			}
+
+			// Use the protocol handler to compute the commitments for the response.
+			handlerErr := make(chan error, 1)
+			go func() { handlerErr <- eth.Handle(nil, peer) }()
+			serveErr := make(chan error, 1)
+			go func() {
+				message, err := remote.ReadMsg()
+				if err == nil {
+					var query eth.GetBlockBodiesPacket
+					err = message.Decode(&query)
+					message.Discard()
+					if err == nil {
+						err = p2p.Send(remote, eth.BlockBodiesMsg, &eth.BlockBodiesRLPPacket{
+							RequestId:              query.RequestId,
+							BlockBodiesRLPResponse: []rlp.RawValue{encoded},
+						})
+					}
+				}
+				if err != nil {
+					serveErr <- err
+				}
+			}()
+			sink := make(chan *eth.Response)
+			queue := &bodyQueue{queue: q}
+			req, err := queue.request(conn, request, sink)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer req.Close()
+
+			select {
+			case res := <-sink:
+				count, err := queue.deliver(conn, res)
+				res.Done <- err
+				if count != tc.count || !errors.Is(err, tc.err) {
+					t.Fatalf("delivered %d bodies, err %v, want %d, %v", count, err, tc.count, tc.err)
+				}
+			case err := <-handlerErr:
+				t.Fatalf("protocol handler failed before delivery: %v", err)
+			case err := <-serveErr:
+				t.Fatalf("failed to serve block body: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for a body response")
+			}
+			if results := q.Results(false); len(results) != tc.count {
+				t.Fatalf("result count %d, want %d", len(results), tc.count)
+			} else if tc.count == 1 && !bytes.Equal(results[0].Body, encoded) {
+				t.Fatal("canonical body was not retained as encoded")
+			}
+		})
+	}
 }
 
 func TestBasics(t *testing.T) {
@@ -286,6 +403,8 @@ func TestBlockAccessLists(t *testing.T) {
 		t.Fatal(err)
 	}
 	balHash := crypto.Keccak256Hash(enc)
+	malformed := rlp.RawValue{0xc1, 0xc0} // The account entry is missing its fields.
+	malformedHash := crypto.Keccak256Hash(malformed)
 
 	// Assemble a chain of empty-body headers committing to the access list
 	var (
@@ -302,6 +421,9 @@ func TestBlockAccessLists(t *testing.T) {
 			UncleHash:           types.EmptyUncleHash,
 			ReceiptHash:         types.EmptyReceiptsHash,
 			BlockAccessListHash: &balHash,
+		}
+		if i == 6 {
+			headers[i].BlockAccessListHash = &malformedHash
 		}
 		hashes[i] = headers[i].Hash()
 		parent = hashes[i]
@@ -362,6 +484,16 @@ func TestBlockAccessLists(t *testing.T) {
 	if got, exp := q.PendingBALs(), 4; got != exp {
 		t.Errorf("wrong pending access list count, got %d, exp %d", got, exp)
 	}
+	// The peer fulfills the request by serving the exact bytes committed by
+	// the header. Snap sync passes those bytes through for storage.
+	peer3 := dummyPeer("peer-3")
+	if req, _, _ = q.ReserveBALs(peer3, 1); req == nil || req.Headers[0] != headers[6] {
+		t.Fatal("expected block 7 access list fetch task")
+	}
+	accepted, err = q.DeliverBALs(peer3.id, []rlp.RawValue{malformed}, []common.Hash{malformedHash})
+	if accepted != 1 || err != nil {
+		t.Fatalf("unexpected delivery result, accepted %d, err %v", accepted, err)
+	}
 	// Retrieve the completed blocks: the delivered access list must be attached
 	// and all remaining tasks pruned as obsolete
 	results := q.Results(false)
@@ -369,9 +501,18 @@ func TestBlockAccessLists(t *testing.T) {
 		t.Fatalf("wrong result count, got %d, exp %d", got, exp)
 	}
 	for i, result := range results {
-		if list := result.BAL(); (list != nil) != (i == 5) {
-			t.Errorf("block %d: unexpected access list attachment: %v", i+1, list)
+		var want rlp.RawValue
+		if i == 5 {
+			want = enc
+		} else if i == 6 {
+			want = malformed
 		}
+		if got := result.BAL(); !bytes.Equal(got, want) {
+			t.Errorf("block %d: got access list %x, want %x", i+1, got, want)
+		}
+	}
+	if got := results[6].encodedBlock().AccessList; !bytes.Equal(got, malformed) {
+		t.Errorf("encoded block access list: got %x, want %x", got, malformed)
 	}
 	if got, exp := q.PendingBALs(), 0; got != exp {
 		t.Errorf("wrong pending access list count after delivery, got %d, exp %d", got, exp)

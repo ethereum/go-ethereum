@@ -24,6 +24,7 @@ import (
 	"math/rand"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -536,10 +537,72 @@ func TestHashBody(t *testing.T) {
 
 	// compute hash like protocol handler does
 	protocolBodies := []BlockBody{encodeBody(block1), encodeBody(block2)}
-	hashes := hashBodyParts(protocolBodies)
+	hashes, err := hashBodyParts(protocolBodies)
+	if err != nil {
+		t.Fatalf("failed to hash body parts: %v", err)
+	}
 	if !reflect.DeepEqual(hashes, expectedHashes) {
 		t.Errorf("wrong hashes: %s", spew.Sdump(hashes))
 		t.Logf("expected: %s", spew.Sdump(expectedHashes))
+	}
+}
+
+func TestBlockBodiesRejectsWrappedLegacyTransaction(t *testing.T) {
+	backend := newTestBackend(0)
+	defer backend.close()
+
+	peer, handlerErr := newTestPeer("peer", ETH69, backend)
+	defer peer.close()
+
+	// Consume the outgoing body request so the dispatcher can finish sending it.
+	readErr := make(chan error, 1)
+	go func() {
+		msg, err := peer.app.ReadMsg()
+		if err == nil {
+			err = msg.Discard()
+		}
+		readErr <- err
+	}()
+	sink := make(chan *Response)
+	req, err := peer.RequestBodies([]common.Hash{{1}}, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer req.Close()
+	if err := <-readErr; err != nil {
+		t.Fatal(err)
+	}
+
+	// Stripping the string wrapper leaves the trie value unchanged. The
+	// enclosed legacy list starts with a prefix outside the typed range.
+	legacy, err := types.NewTx(&types.LegacyTx{}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped, err := rlp.EncodeToBytes(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body BlockBody
+	if err := body.Transactions.AppendRaw(wrapped); err != nil {
+		t.Fatal(err)
+	}
+	if err := p2p.Send(peer.app, BlockBodiesMsg, &BlockBodiesPacket{
+		RequestId: req.id,
+		List:      encodeRL([]BlockBody{body}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-handlerErr:
+		if err == nil || !strings.Contains(err.Error(), "invalid typed transaction prefix") {
+			t.Fatalf("expected invalid typed transaction error, got %v", err)
+		}
+	case res := <-sink:
+		res.Done <- nil
+		t.Fatal("delivered block body with a string-wrapped legacy transaction")
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the block body response to be rejected")
 	}
 }
 
