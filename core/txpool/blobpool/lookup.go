@@ -23,9 +23,10 @@ import (
 )
 
 type txMetadata struct {
-	id              uint64 // the billy id of transaction
-	size            uint64 // the RLP encoded size of transaction (blobs are included)
-	sizeWithoutBlob uint64 // the RLP encoded size without blob data (for ETH/72 announcements)
+	sender          common.Address // the sender of the transaction
+	id              uint64         // the billy id of transaction
+	size            uint64         // the RLP encoded size of transaction (blobs are included)
+	sizeWithoutBlob uint64         // the RLP encoded size without blob data (for ETH/72 announcements)
 	custody         types.CustodyBitmap
 	vhashes         []common.Hash // blob versioned hashes for the transaction
 }
@@ -50,6 +51,15 @@ func newLookup() *lookup {
 func (l *lookup) exists(txhash common.Hash) bool {
 	_, exists := l.txIndex[txhash]
 	return exists
+}
+
+// senderOfTx returns the sender of a tracked transaction.
+func (l *lookup) senderOfTx(txhash common.Hash) (common.Address, bool) {
+	meta, ok := l.txIndex[txhash]
+	if !ok {
+		return common.Address{}, false
+	}
+	return meta.sender, true
 }
 
 // storeidOfTx returns the datastore storage item id of a transaction.
@@ -121,8 +131,8 @@ func (l *lookup) sizeOfTx(txhash common.Hash) (uint64, bool) {
 }
 
 // track inserts a new set of mappings from blob versioned hashes to transaction
-// hashes; and from transaction hashes to datastore storage item ids.
-func (l *lookup) track(tx *blobTxMeta) {
+// hashes; and from transaction hashes to datastore storage item ids and senders.
+func (l *lookup) track(tx *blobTxMeta, sender common.Address) {
 	// Map all the blobs to the transaction hash
 	for _, vhash := range tx.vhashes {
 		if _, ok := l.blobIndex[vhash]; !ok {
@@ -132,6 +142,7 @@ func (l *lookup) track(tx *blobTxMeta) {
 	}
 	// Map the transaction hash to the datastore id and RLP-encoded transaction size
 	l.txIndex[tx.hash] = &txMetadata{
+		sender:          sender,
 		id:              tx.id,
 		size:            tx.size,
 		sizeWithoutBlob: tx.sizeWithoutBlob,

@@ -397,6 +397,13 @@ func (b *EthAPIBackend) GetPoolTransaction(hash common.Hash) *types.Transaction 
 	return b.eth.txPool.Get(hash)
 }
 
+// GetPoolTransactionStatus returns whether the pool holds a transaction as
+// pending or queued, whether it is withheld from peers and why, and if its fee
+// caps are too low, the fees they must reach.
+func (b *EthAPIBackend) GetPoolTransactionStatus(hash common.Hash) (txpool.TxStatus, txpool.Withholding, []txpool.Fees) {
+	return b.eth.txPool.Withheld(hash)
+}
+
 // GetCanonicalTransaction retrieves the lookup along with the transaction itself
 // associate with the given transaction hash.
 //
