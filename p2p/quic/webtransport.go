@@ -142,7 +142,7 @@ func DialWebTransport(ctx context.Context, addr string, caps []string) (*Conn, e
 	}
 	quicconfig := BaseConfig()
 	var qc *quic.Conn
-	wd := &webtransport.Dialer{
+	wd := &webtransport.Transport{
 		TLSClientConfig: tlsconfig,
 		QUICConfig:      &quicconfig,
 		DialAddr: func(ctx context.Context, addr string, tlsConf *tls.Config, conf *quic.Config) (*quic.Conn, error) {
