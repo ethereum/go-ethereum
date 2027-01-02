@@ -26,7 +26,7 @@ import (
 // stackArena is an arena which actual evm stacks use for data storage
 type stackArena struct {
 	data []uint256.Int
-	top  int // first free slot
+	cur  *Stack // the innermost live stack, whose top is where the next one starts
 }
 
 func newArena() *stackArena {
@@ -47,24 +47,35 @@ var stackPool = sync.Pool{
 }
 
 func returnStack(arena *stackArena) {
-	arena.top = 0 // defensive, not strictly needed as s.inner.top = s.bottom in release()
+	arena.cur = nil // defensive, not strictly needed as release() pops back to nil
 	stackPool.Put(arena)
 }
 
 // stack returns an instance of a stack which uses the underlying arena. The instance
 // must be released by invoking the (*Stack).release() method
 func (sa *stackArena) stack() *Stack {
+	top := 0
+	if sa.cur != nil {
+		top = sa.cur.bottom + sa.cur.size
+	}
 	// make sure every substack has at least 1024 elements
-	if len(sa.data) <= sa.top+1024 {
+	if len(sa.data) <= top+1024 {
 		// we need to grow the arena
 		sa.data = slices.Grow(sa.data, 1024)
 		sa.data = sa.data[:cap(sa.data)]
+		// Move the live stacks onto the new array so the old one can be freed.
+		for s := sa.cur; s != nil; s = s.parent {
+			s.data = sa.data[s.bottom : s.bottom+1024 : s.bottom+1024]
+		}
 	}
-	return &Stack{
-		bottom: sa.top,
-		size:   0,
+	s := &Stack{
+		data:   sa.data[top : top+1024 : top+1024],
+		bottom: top,
+		parent: sa.cur,
 		inner:  sa,
 	}
+	sa.cur = s
+	return s
 }
 
 // newStackForTesting is meant to be used solely for testing. It creates a stack
@@ -80,21 +91,21 @@ func newStackForTesting() *Stack {
 // expected to be changed and modified. stack does not take care of adding newly
 // initialized objects.
 type Stack struct {
-	bottom int // bottom is the index of the first element of this stack
-	size   int // size is the number of elements in this stack
+	data   []uint256.Int // this stack's 1024 slots in the arena
+	size   int           // size is the number of elements in this stack
+	bottom int           // bottom is the index of the first element of this stack in the arena
+	parent *Stack        // the stack of the calling frame, nil for the outermost
 	inner  *stackArena
 }
 
 // release un-claims the area of the arena which was claimed by the stack.
 func (s *Stack) release() {
-	// When the stack is returned, need to notify the arena that the new 'top' is
-	// the returned stack's bottom.
-	s.inner.top = s.bottom
+	s.inner.cur = s.parent
 }
 
 // Data returns the underlying uint256.Int array.
 func (s *Stack) Data() []uint256.Int {
-	return s.inner.data[s.bottom : s.bottom+s.size]
+	return s.data[:s.size]
 }
 
 func (s *Stack) push(d *uint256.Int) {
@@ -105,16 +116,14 @@ func (s *Stack) push(d *uint256.Int) {
 // get returns a pointer to a newly created element
 // on top of the stack
 func (s *Stack) get() *uint256.Int {
-	elem := &s.inner.data[s.inner.top]
-	s.inner.top++
+	elem := &s.data[s.size]
 	s.size++
 	return elem
 }
 
 func (s *Stack) pop() uint256.Int {
-	s.inner.top--
 	s.size--
-	return s.inner.data[s.inner.top]
+	return s.data[s.size]
 }
 
 func (s *Stack) len() int {
@@ -123,127 +132,119 @@ func (s *Stack) len() int {
 
 // drop removes the top element without reading it.
 func (s *Stack) drop() {
-	s.inner.top--
 	s.size--
 }
 
 // pop1 removes the top element and returns a pointer to it. The pointer
 // stays valid only until the next push or sub call.
 func (s *Stack) pop1() *uint256.Int {
-	s.inner.top--
 	s.size--
-	return &s.inner.data[s.inner.top]
+	return &s.data[s.size]
 }
 
 // pop2 removes the top two elements and returns pointers to them. The
 // pointers stay valid only until the next push or sub call.
 func (s *Stack) pop2() (top, second *uint256.Int) {
-	s.inner.top -= 2
 	s.size -= 2
-	return &s.inner.data[s.inner.top+1], &s.inner.data[s.inner.top]
+	return &s.data[s.size+1], &s.data[s.size]
 }
 
 // pop3 removes the top three elements and returns pointers to them. The
 // pointers stay valid only until the next push or sub call.
 func (s *Stack) pop3() (top, second, third *uint256.Int) {
-	s.inner.top -= 3
 	s.size -= 3
-	return &s.inner.data[s.inner.top+2], &s.inner.data[s.inner.top+1], &s.inner.data[s.inner.top]
+	return &s.data[s.size+2], &s.data[s.size+1], &s.data[s.size]
 }
 
 // pop4 removes the top four elements and returns pointers to them. The
 // pointers stay valid only until the next push or sub call.
 func (s *Stack) pop4() (top, second, third, fourth *uint256.Int) {
-	s.inner.top -= 4
 	s.size -= 4
-	return &s.inner.data[s.inner.top+3], &s.inner.data[s.inner.top+2], &s.inner.data[s.inner.top+1], &s.inner.data[s.inner.top]
+	return &s.data[s.size+3], &s.data[s.size+2], &s.data[s.size+1], &s.data[s.size]
 }
 
 // pop1Peek1 removes the top element and returns pointers to it and to the new
 // top, the usual operand and write target of a binary operation. The first
 // pointer stays valid only until the next push or sub call.
 func (s *Stack) pop1Peek1() (top, rest *uint256.Int) {
-	s.inner.top--
 	s.size--
-	return &s.inner.data[s.inner.top], &s.inner.data[s.inner.top-1]
+	return &s.data[s.size], &s.data[s.size-1]
 }
 
 // pop2Peek1 removes the top two elements and returns pointers to them and to
 // the new top, for three operand operations. The first two pointers stay
 // valid only until the next push or sub call.
 func (s *Stack) pop2Peek1() (top, second, rest *uint256.Int) {
-	s.inner.top -= 2
 	s.size -= 2
-	return &s.inner.data[s.inner.top+1], &s.inner.data[s.inner.top], &s.inner.data[s.inner.top-1]
+	return &s.data[s.size+1], &s.data[s.size], &s.data[s.size-1]
 }
 
 func (s *Stack) swap1() {
-	s.inner.data[s.bottom+s.size-2], s.inner.data[s.bottom+s.size-1] = s.inner.data[s.bottom+s.size-1], s.inner.data[s.bottom+s.size-2]
+	s.data[s.size-2], s.data[s.size-1] = s.data[s.size-1], s.data[s.size-2]
 }
 func (s *Stack) swap2() {
-	s.inner.data[s.bottom+s.size-3], s.inner.data[s.bottom+s.size-1] = s.inner.data[s.bottom+s.size-1], s.inner.data[s.bottom+s.size-3]
+	s.data[s.size-3], s.data[s.size-1] = s.data[s.size-1], s.data[s.size-3]
 }
 func (s *Stack) swap3() {
-	s.inner.data[s.bottom+s.size-4], s.inner.data[s.bottom+s.size-1] = s.inner.data[s.bottom+s.size-1], s.inner.data[s.bottom+s.size-4]
+	s.data[s.size-4], s.data[s.size-1] = s.data[s.size-1], s.data[s.size-4]
 }
 func (s *Stack) swap4() {
-	s.inner.data[s.bottom+s.size-5], s.inner.data[s.bottom+s.size-1] = s.inner.data[s.bottom+s.size-1], s.inner.data[s.bottom+s.size-5]
+	s.data[s.size-5], s.data[s.size-1] = s.data[s.size-1], s.data[s.size-5]
 }
 func (s *Stack) swap5() {
-	s.inner.data[s.bottom+s.size-6], s.inner.data[s.bottom+s.size-1] = s.inner.data[s.bottom+s.size-1], s.inner.data[s.bottom+s.size-6]
+	s.data[s.size-6], s.data[s.size-1] = s.data[s.size-1], s.data[s.size-6]
 }
 func (s *Stack) swap6() {
-	s.inner.data[s.bottom+s.size-7], s.inner.data[s.bottom+s.size-1] = s.inner.data[s.bottom+s.size-1], s.inner.data[s.bottom+s.size-7]
+	s.data[s.size-7], s.data[s.size-1] = s.data[s.size-1], s.data[s.size-7]
 }
 func (s *Stack) swap7() {
-	s.inner.data[s.bottom+s.size-8], s.inner.data[s.bottom+s.size-1] = s.inner.data[s.bottom+s.size-1], s.inner.data[s.bottom+s.size-8]
+	s.data[s.size-8], s.data[s.size-1] = s.data[s.size-1], s.data[s.size-8]
 }
 func (s *Stack) swap8() {
-	s.inner.data[s.bottom+s.size-9], s.inner.data[s.bottom+s.size-1] = s.inner.data[s.bottom+s.size-1], s.inner.data[s.bottom+s.size-9]
+	s.data[s.size-9], s.data[s.size-1] = s.data[s.size-1], s.data[s.size-9]
 }
 func (s *Stack) swap9() {
-	s.inner.data[s.bottom+s.size-10], s.inner.data[s.bottom+s.size-1] = s.inner.data[s.bottom+s.size-1], s.inner.data[s.bottom+s.size-10]
+	s.data[s.size-10], s.data[s.size-1] = s.data[s.size-1], s.data[s.size-10]
 }
 func (s *Stack) swap10() {
-	s.inner.data[s.bottom+s.size-11], s.inner.data[s.bottom+s.size-1] = s.inner.data[s.bottom+s.size-1], s.inner.data[s.bottom+s.size-11]
+	s.data[s.size-11], s.data[s.size-1] = s.data[s.size-1], s.data[s.size-11]
 }
 func (s *Stack) swap11() {
-	s.inner.data[s.bottom+s.size-12], s.inner.data[s.bottom+s.size-1] = s.inner.data[s.bottom+s.size-1], s.inner.data[s.bottom+s.size-12]
+	s.data[s.size-12], s.data[s.size-1] = s.data[s.size-1], s.data[s.size-12]
 }
 func (s *Stack) swap12() {
-	s.inner.data[s.bottom+s.size-13], s.inner.data[s.bottom+s.size-1] = s.inner.data[s.bottom+s.size-1], s.inner.data[s.bottom+s.size-13]
+	s.data[s.size-13], s.data[s.size-1] = s.data[s.size-1], s.data[s.size-13]
 }
 func (s *Stack) swap13() {
-	s.inner.data[s.bottom+s.size-14], s.inner.data[s.bottom+s.size-1] = s.inner.data[s.bottom+s.size-1], s.inner.data[s.bottom+s.size-14]
+	s.data[s.size-14], s.data[s.size-1] = s.data[s.size-1], s.data[s.size-14]
 }
 func (s *Stack) swap14() {
-	s.inner.data[s.bottom+s.size-15], s.inner.data[s.bottom+s.size-1] = s.inner.data[s.bottom+s.size-1], s.inner.data[s.bottom+s.size-15]
+	s.data[s.size-15], s.data[s.size-1] = s.data[s.size-1], s.data[s.size-15]
 }
 func (s *Stack) swap15() {
-	s.inner.data[s.bottom+s.size-16], s.inner.data[s.bottom+s.size-1] = s.inner.data[s.bottom+s.size-1], s.inner.data[s.bottom+s.size-16]
+	s.data[s.size-16], s.data[s.size-1] = s.data[s.size-1], s.data[s.size-16]
 }
 func (s *Stack) swap16() {
-	s.inner.data[s.bottom+s.size-17], s.inner.data[s.bottom+s.size-1] = s.inner.data[s.bottom+s.size-1], s.inner.data[s.bottom+s.size-17]
+	s.data[s.size-17], s.data[s.size-1] = s.data[s.size-1], s.data[s.size-17]
 }
 
 // swap exchanges the top of the stack with the n'th item below it. The generated
 // dispatch calls this in place of swap1 through swap16, whose n is baked in.
 func (s *Stack) swap(n int) {
-	top := s.bottom + s.size - 1
-	s.inner.data[top-n], s.inner.data[top] = s.inner.data[top], s.inner.data[top-n]
+	top := s.size - 1
+	s.data[top-n], s.data[top] = s.data[top], s.data[top-n]
 }
 
 func (s *Stack) dup(n int) {
-	s.inner.data[s.bottom+s.size] = s.inner.data[s.bottom+s.size-n]
+	s.data[s.size] = s.data[s.size-n]
 	s.size++
-	s.inner.top++
 }
 
 func (s *Stack) peek() *uint256.Int {
-	return &s.inner.data[s.bottom+s.size-1]
+	return &s.data[s.size-1]
 }
 
 // back returns the n'th item in stack
 func (s *Stack) back(n int) *uint256.Int {
-	return &s.inner.data[s.bottom+s.size-n-1]
+	return &s.data[s.size-n-1]
 }
