@@ -266,6 +266,8 @@ func (t *erc7562Tracer) OnExit(depth int, output []byte, gasLeft tracing.Gas, _ 
 	if size <= 1 {
 		return
 	}
+	// Drop the child's pending opcode so it cannot be counted on the parent.
+	t.lastOpWithStack = nil
 	// Pop call.
 	call := t.callstackWithOpcodes[size-1]
 	t.callstackWithOpcodes = t.callstackWithOpcodes[:size-1]
@@ -384,16 +386,17 @@ func (t *erc7562Tracer) OnOpcode(pc uint64, op byte, gas tracing.Gas, cost traci
 		Opcode:        opcode,
 		StackTopItems: stackTopItems,
 	}
-	t.handleReturnRevert(opcode)
 	size := len(t.callstackWithOpcodes)
 	currentCallFrame := &t.callstackWithOpcodes[size-1]
+	// [OP-012] Count pending GAS before resetting the EXTCODE* window.
+	if t.lastOpWithStack != nil {
+		t.handleGasObserved(opcode, currentCallFrame)
+	}
+	t.handleReturnRevert(opcode)
 	if t.lastOpWithStack != nil {
 		t.handleExtOpcodes(opcode, currentCallFrame)
 	}
 	t.handleAccessedContractSize(opcode, scope, currentCallFrame)
-	if t.lastOpWithStack != nil {
-		t.handleGasObserved(opcode, currentCallFrame)
-	}
 	t.storeUsedOpcode(opcode, currentCallFrame)
 	t.handleStorageAccess(opcode, scope, currentCallFrame)
 	t.storeKeccak(opcode, scope)
