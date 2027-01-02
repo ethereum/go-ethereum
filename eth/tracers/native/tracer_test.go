@@ -23,8 +23,11 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/tracing"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/core/vm/runtime"
 	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/stretchr/testify/require"
@@ -76,6 +79,47 @@ func TestTracerStopRace(t *testing.T) {
 				_, _ = tr.GetResult()
 			}()
 			wg.Wait()
+		})
+	}
+}
+
+// TestErc7562TracerStackUnderflow checks that the erc7562Tracer does not panic
+// when an opcode whose operands it inspects fails on a stack underflow. The
+// opcode hook also runs for such a failing opcode.
+func TestErc7562TracerStackUnderflow(t *testing.T) {
+	var (
+		contract = common.HexToAddress("0xc0de")
+		callee   = common.HexToAddress("0xca11ee")
+	)
+	// Call the callee, then run one more opcode in the caller.
+	caller := []byte{
+		byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0),
+		byte(vm.PUSH3), 0xca, 0x11, 0xee, byte(vm.GAS), byte(vm.CALL), byte(vm.POP),
+	}
+	for _, code := range [][]byte{
+		{byte(vm.SLOAD)},
+		{byte(vm.PUSH0), byte(vm.KECCAK256)},
+		{byte(vm.EXTCODESIZE)}, // the caller's next opcode also reads the stack of this one
+		{byte(vm.PUSH0), byte(vm.CALL)},
+	} {
+		t.Run(common.Bytes2Hex(code), func(t *testing.T) {
+			tracer, err := tracers.DefaultDirectory.New("erc7562Tracer", &tracers.Context{}, nil, params.MergedTestChainConfig)
+			require.NoError(t, err)
+
+			statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+			statedb.SetCode(contract, caller, tracing.CodeChangeUnspecified)
+			statedb.SetCode(callee, code, tracing.CodeChangeUnspecified)
+			_, _, err = runtime.Call(contract, nil, &runtime.Config{
+				ChainConfig: params.MergedTestChainConfig,
+				GasLimit:    100000,
+				State:       statedb,
+				EVMConfig:   vm.Config{Tracer: tracer.Hooks},
+			})
+			require.NoError(t, err)
+
+			res, err := tracer.GetResult()
+			require.NoError(t, err)
+			require.Contains(t, string(res), "stack underflow")
 		})
 	}
 }
