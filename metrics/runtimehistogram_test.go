@@ -73,6 +73,14 @@ func TestRuntimeHistogramStats(t *testing.T) {
 			StdDev:      3.2096,
 			Percentiles: []float64{16, 18, 18, 24, 24},
 		},
+		3: {
+			// The runtime reports bucket boundaries even before the first sample.
+			h: metrics.Float64Histogram{
+				Counts:  []uint64{0, 0},
+				Buckets: []float64{0, 1, 2},
+			},
+			Percentiles: []float64{0, 0, 0, 0, 0},
+		},
 	}
 
 	for i, test := range tests {
