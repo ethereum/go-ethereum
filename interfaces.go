@@ -323,21 +323,27 @@ type OverrideAccount struct {
 
 	// StateDiff allows overriding individual storage slots.
 	StateDiff map[common.Hash]common.Hash
+
+	// MovePrecompileTo moves the precompile at this address to the given
+	// address. The override will be applied when it is non-nil.
+	MovePrecompileTo *common.Address
 }
 
 func (a OverrideAccount) MarshalJSON() ([]byte, error) {
 	type acc struct {
-		Nonce     hexutil.Uint64              `json:"nonce,omitempty"`
-		Code      string                      `json:"code,omitempty"`
-		Balance   *hexutil.Big                `json:"balance,omitempty"`
-		State     interface{}                 `json:"state,omitempty"`
-		StateDiff map[common.Hash]common.Hash `json:"stateDiff,omitempty"`
+		Nonce            hexutil.Uint64              `json:"nonce,omitempty"`
+		Code             string                      `json:"code,omitempty"`
+		Balance          *hexutil.Big                `json:"balance,omitempty"`
+		State            interface{}                 `json:"state,omitempty"`
+		StateDiff        map[common.Hash]common.Hash `json:"stateDiff,omitempty"`
+		MovePrecompileTo *common.Address             `json:"movePrecompileToAddress,omitempty"`
 	}
 
 	output := acc{
-		Nonce:     hexutil.Uint64(a.Nonce),
-		Balance:   (*hexutil.Big)(a.Balance),
-		StateDiff: a.StateDiff,
+		Nonce:            hexutil.Uint64(a.Nonce),
+		Balance:          (*hexutil.Big)(a.Balance),
+		StateDiff:        a.StateDiff,
+		MovePrecompileTo: a.MovePrecompileTo,
 	}
 	if a.Code != nil {
 		output.Code = hexutil.Encode(a.Code)
