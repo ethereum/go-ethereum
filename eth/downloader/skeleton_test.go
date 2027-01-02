@@ -208,12 +208,16 @@ func (p *skeletonTestPeer) RequestBodies([]common.Hash, chan *eth.Response) (*et
 	panic("skeleton sync must not request block bodies")
 }
 
-func (p *skeletonTestPeer) RequestReceipts([]common.Hash, []uint64, []uint64, chan *eth.Response) (*eth.Request, error) {
+func (p *skeletonTestPeer) RequestReceipts([]common.Hash, []uint64, []uint64, []uint64, chan *eth.Response) (*eth.Request, error) {
 	panic("skeleton sync must not request receipts")
 }
 
 func (p *skeletonTestPeer) RequestBALs([]common.Hash, chan *eth.Response) (*eth.Request, error) {
 	panic("skeleton sync must not request block access lists")
+}
+
+func (p *skeletonTestPeer) BlockRange() *eth.BlockRangeUpdatePacket {
+	return nil // Headers are served regardless of any announced range
 }
 
 // Tests various sync initializations based on previous leftovers in the database
@@ -926,7 +930,14 @@ func TestSkeletonSyncRetrievals(t *testing.T) {
 			endpeers = append(tt.peers, tt.newPeer)
 		}
 		if tt.newHead != nil {
-			skeleton.Sync(tt.newHead, nil, true)
+			// The head announcement is rejected if it arrives while the previous
+			// sync cycle is still tearing down (head events are dropped on the
+			// floor during teardown, see #27397). Retry until the syncer accepts
+			// the new head, otherwise the update is lost and the end state below
+			// is never reached.
+			for skeleton.Sync(tt.newHead, nil, true) != nil {
+				time.Sleep(10 * time.Millisecond)
+			}
 		}
 
 		// Wait a bit (bleah) for the second sync loop to go to idle. This might

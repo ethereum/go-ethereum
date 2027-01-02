@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
+	"sync"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
@@ -834,7 +835,18 @@ func DeleteBlockWithoutNumber(db ethdb.KeyValueWriter, hash common.Hash, number 
 	DeleteAccessList(db, hash, number)
 }
 
-const badBlockToKeep = 10
+const (
+	legacyBadBlockToKeep = 10
+	badBlockToKeep       = 64
+)
+
+// badBlockLock protects the index and its entries across multi-key operations.
+var badBlockLock sync.RWMutex
+
+type badBlockRef struct {
+	Hash   common.Hash
+	Number *big.Int
+}
 
 type badBlock struct {
 	Header *types.Header
@@ -884,26 +896,92 @@ func (b *badBlock) toBlock() *types.Block {
 	return block
 }
 
-// readBadBlocks decodes the stored list of bad blocks, returning nil if the list
-// is absent or cannot be decoded.
-func readBadBlocks(db ethdb.Reader) []*badBlock {
-	blob, err := db.Get(badBlockKey)
+// readBadBlockData distinguishes absent keys from read errors across backends.
+func readBadBlockData(db ethdb.KeyValueReader, key []byte) ([]byte, error) {
+	blob, err := db.Get(key)
 	if err != nil {
+		if exists, hasErr := db.Has(key); hasErr == nil && !exists {
+			return nil, nil
+		}
+	}
+	return blob, err
+}
+
+func readBadBlockIndex(db ethdb.KeyValueReader) ([]badBlockRef, error) {
+	blob, err := readBadBlockData(db, badBlockIndexKey)
+	if err != nil || blob == nil {
+		return nil, err
+	}
+	var refs []badBlockRef
+	if err := rlp.DecodeBytes(blob, &refs); err != nil {
+		return nil, err
+	}
+	return refs, nil
+}
+
+func readLegacyBadBlocks(db ethdb.KeyValueReader) ([]*badBlock, error) {
+	blob, err := readBadBlockData(db, legacyBadBlockKey)
+	if err != nil || blob == nil {
+		return nil, err
+	}
+	var blocks []*badBlock
+	if err := rlp.DecodeBytes(blob, &blocks); err != nil {
+		log.Warn("Discarding undecodable bad block history", "error", err)
+		return nil, nil
+	}
+	return blocks, nil
+}
+
+func readBadBlockEntry(db ethdb.KeyValueReader, hash common.Hash) *badBlock {
+	blob, err := db.Get(badBlockKey(hash))
+	if err != nil || len(blob) == 0 {
 		return nil
 	}
-	var badBlocks []*badBlock
-	if err := rlp.DecodeBytes(blob, &badBlocks); err != nil {
+	var bad badBlock
+	if err := rlp.DecodeBytes(blob, &bad); err != nil {
 		return nil
 	}
-	return badBlocks
+	return &bad
+}
+
+func readBadBlock(db ethdb.KeyValueReader, hash common.Hash) *badBlock {
+	badBlockLock.RLock()
+	defer badBlockLock.RUnlock()
+
+	if bad := readBadBlockEntry(db, hash); bad != nil {
+		return bad
+	}
+	legacy, _ := readLegacyBadBlocks(db)
+	for _, bad := range legacy {
+		if bad.Header.Hash() == hash {
+			return bad
+		}
+	}
+	return nil
+}
+
+func readBadBlocks(db ethdb.KeyValueReader) []*badBlock {
+	badBlockLock.RLock()
+	defer badBlockLock.RUnlock()
+
+	refs, err := readBadBlockIndex(db)
+	if err != nil || refs == nil {
+		legacy, _ := readLegacyBadBlocks(db)
+		return legacy
+	}
+	var blocks []*badBlock
+	for _, ref := range refs {
+		if bad := readBadBlockEntry(db, ref.Hash); bad != nil {
+			blocks = append(blocks, bad)
+		}
+	}
+	return blocks
 }
 
 // ReadBadBlock retrieves the bad block with the corresponding block hash.
 func ReadBadBlock(db ethdb.Reader, hash common.Hash) *types.Block {
-	for _, bad := range readBadBlocks(db) {
-		if bad.Header.Hash() == hash {
-			return bad.toBlock()
-		}
+	if bad := readBadBlock(db, hash); bad != nil {
+		return bad.toBlock()
 	}
 	return nil
 }
@@ -946,32 +1024,29 @@ type BadBlockDetails struct {
 // ReadBadBlockWithDetails retrieves a bad block along with the extra debugging
 // information recorded for build-vs-import mismatches. Returns nil if not found.
 func ReadBadBlockWithDetails(db ethdb.Reader, hash common.Hash) *BadBlockDetails {
-	for _, bad := range readBadBlocks(db) {
-		if bad.Header.Hash() == hash {
-			detail := bad.Detail
-			if detail == nil {
-				detail = new(ExecutionDetail)
-			}
-			var receipts types.Receipts
-			if len(detail.Receipts) > 0 {
-				receipts = make(types.Receipts, len(detail.Receipts))
-				for i, r := range detail.Receipts {
-					receipts[i] = (*types.Receipt)(r)
-				}
-			}
-			return &BadBlockDetails{
-				Block:    bad.toBlock(),
-				Receipts: receipts,
-				Reason:   detail.Reason,
-				Reverted: detail.Reverted,
+	bad := readBadBlock(db, hash)
+	if bad == nil {
+		return nil
+	}
+	details := &BadBlockDetails{
+		Block: bad.toBlock(),
+	}
+	if detail := bad.Detail; detail != nil {
+		details.Reason = detail.Reason
+		details.Reverted = detail.Reverted
+
+		if len(detail.Receipts) > 0 {
+			details.Receipts = make(types.Receipts, len(detail.Receipts))
+			for i, r := range detail.Receipts {
+				details.Receipts[i] = (*types.Receipt)(r)
 			}
 		}
 	}
-	return nil
+	return details
 }
 
-// WriteBadBlock serializes the bad block into the database. If the cumulated
-// bad blocks exceeds the limitation, the oldest will be dropped.
+// WriteBadBlock serializes the bad block into the database, retaining up to
+// badBlockToKeep bad blocks with the highest block numbers.
 func WriteBadBlock(db ethdb.KeyValueStore, block *types.Block) {
 	WriteBadBlockWithDetails(db, block, nil)
 }
@@ -980,49 +1055,100 @@ func WriteBadBlock(db ethdb.KeyValueStore, block *types.Block) {
 // the execution detail recorded for it, which may be nil for blocks that carry
 // none.
 func WriteBadBlockWithDetails(db ethdb.KeyValueStore, block *types.Block, detail *ExecutionDetail) {
-	blob, err := db.Get(badBlockKey)
+	badBlockLock.Lock()
+	defer badBlockLock.Unlock()
+
+	refs, err := readBadBlockIndex(db)
 	if err != nil {
-		log.Warn("Failed to load old bad blocks", "error", err)
+		log.Error("Failed to read bad block index", "err", err)
+		return
 	}
-	var badBlocks []*badBlock
-	if len(blob) > 0 {
-		if err := rlp.DecodeBytes(blob, &badBlocks); err != nil {
-			log.Warn("Discarding undecodable bad block history", "error", err)
-			badBlocks = nil
-		}
-	}
-	for _, b := range badBlocks {
-		if b.Header.Number.Uint64() == block.NumberU64() && b.Header.Hash() == block.Hash() {
-			log.Info("Skip duplicated bad block", "number", block.NumberU64(), "hash", block.Hash())
+	batch := db.NewBatch()
+	defer batch.Close()
+
+	migrating := refs == nil
+	if migrating {
+		refs, err = migrateLegacyBadBlocks(db, batch)
+		if err != nil {
+			log.Error("Failed to migrate bad blocks", "err", err)
 			return
 		}
 	}
-	// A block's access list is not part of its RLP encoding, so the
-	// detail is the only place it survives.
-	if detail == nil && block.AccessList() != nil {
-		detail = &ExecutionDetail{
-			AccessList: block.AccessList(),
+
+	hash, number := block.Hash(), block.Number()
+	duplicate := slices.ContainsFunc(refs, func(ref badBlockRef) bool { return ref.Hash == hash })
+	if duplicate {
+		log.Info("Skip duplicated bad block", "number", number, "hash", hash)
+	}
+	if !duplicate && (len(refs) < badBlockToKeep || number.Cmp(refs[len(refs)-1].Number) > 0) {
+		// A block's access list is not part of its RLP encoding, so the
+		// detail is the only place it survives.
+		if detail == nil && block.AccessList() != nil {
+			detail = &ExecutionDetail{AccessList: block.AccessList()}
 		}
+		bb := &badBlock{
+			Header: block.Header(),
+			Body:   block.Body(),
+			Detail: detail,
+		}
+		if err := writeBadBlockEntry(batch, hash, bb); err != nil {
+			log.Crit("Failed to store bad block", "err", err)
+		}
+		refs = append(refs, badBlockRef{Hash: hash, Number: number})
+
+		slices.SortStableFunc(refs, func(a, b badBlockRef) int { return b.Number.Cmp(a.Number) })
+		if len(refs) > badBlockToKeep {
+			if err := batch.Delete(badBlockKey(refs[badBlockToKeep].Hash)); err != nil {
+				log.Crit("Failed to evict bad block", "err", err)
+			}
+			refs = refs[:badBlockToKeep]
+		}
+	} else if !migrating {
+		return
 	}
-	badBlocks = append(badBlocks, &badBlock{
-		Header: block.Header(),
-		Body:   block.Body(),
-		Detail: detail,
-	})
-	slices.SortFunc(badBlocks, func(a, b *badBlock) int {
-		// Note: sorting in descending number order.
-		return -a.Header.Number.Cmp(b.Header.Number)
-	})
-	if len(badBlocks) > badBlockToKeep {
-		badBlocks = badBlocks[:badBlockToKeep]
-	}
-	data, err := rlp.EncodeToBytes(badBlocks)
+	data, err := rlp.EncodeToBytes(refs)
 	if err != nil {
-		log.Crit("Failed to encode bad blocks", "err", err)
+		log.Crit("Failed to encode bad block index", "err", err)
 	}
-	if err := db.Put(badBlockKey, data); err != nil {
+	if err := batch.Put(badBlockIndexKey, data); err != nil {
+		log.Crit("Failed to store bad block index", "err", err)
+	}
+	if err := batch.Write(); err != nil {
 		log.Crit("Failed to write bad blocks", "err", err)
 	}
+}
+
+func migrateLegacyBadBlocks(db ethdb.KeyValueReader, batch ethdb.Batch) ([]badBlockRef, error) {
+	legacy, err := readLegacyBadBlocks(db)
+	if err != nil {
+		return nil, err
+	}
+	// The legacy list is already sorted by descending block number.
+	legacy = legacy[:min(len(legacy), legacyBadBlockToKeep)]
+
+	refs := make([]badBlockRef, 0, len(legacy))
+	for _, bad := range legacy {
+		hash := bad.Header.Hash()
+		if err := writeBadBlockEntry(batch, hash, bad); err != nil {
+			return nil, err
+		}
+		refs = append(refs, badBlockRef{
+			Hash:   hash,
+			Number: bad.Header.Number,
+		})
+	}
+	if err := batch.Delete(legacyBadBlockKey); err != nil {
+		return nil, err
+	}
+	return refs, nil
+}
+
+func writeBadBlockEntry(db ethdb.KeyValueWriter, hash common.Hash, bad *badBlock) error {
+	data, err := rlp.EncodeToBytes(bad)
+	if err != nil {
+		return err
+	}
+	return db.Put(badBlockKey(hash), data)
 }
 
 // ReadHeadHeader returns the current canonical head header.

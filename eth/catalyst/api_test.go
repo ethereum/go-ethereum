@@ -28,6 +28,7 @@ import (
 	"math/big"
 	"math/rand"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -38,6 +39,7 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/beacon"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/txpool/blobpool"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/types/bal"
@@ -67,8 +69,11 @@ var (
 )
 
 func generateMergeChain(n int, merged bool) (*core.Genesis, []*types.Block) {
-	config := *params.AllEthashProtocolChanges
-	engine := beacon.New(ethash.NewFaker())
+	var (
+		config = *params.AllEthashProtocolChanges
+		engine = beacon.New(ethash.NewFaker())
+		alloc  = core.SystemContractAllocs()
+	)
 	if merged {
 		config.TerminalTotalDifficulty = common.Big0
 		config.MergeNetsplitBlock = common.Big0
@@ -77,18 +82,22 @@ func generateMergeChain(n int, merged bool) (*core.Genesis, []*types.Block) {
 		config.MergeNetsplitBlock = big.NewInt(int64(n + 1))
 	}
 
+	alloc[testAddr] = types.Account{Balance: testBalance}
+
+	// TestParentBeaconBlockRoot expects a history buffer of 98,304 entries.
+	alloc[params.BeaconRootsAddress] = types.Account{
+		Balance: common.Big0,
+		Code:    common.Hex2Bytes("3373fffffffffffffffffffffffffffffffffffffffe14604457602036146024575f5ffd5b620180005f350680545f35146037575f5ffd5b6201800001545f5260205ff35b6201800042064281555f359062018000015500"),
+	}
+	// Simple deposit generator, source: https://gist.github.com/lightclient/54abb2af2465d6969fa6d1920b9ad9d7
+	alloc[config.DepositContractAddress] = types.Account{
+		Code:    common.Hex2Bytes("6080604052366103aa575f603067ffffffffffffffff811115610025576100246103ae565b5b6040519080825280601f01601f1916602001820160405280156100575781602001600182028036833780820191505090505b5090505f8054906101000a900460ff1660f81b815f8151811061007d5761007c6103db565b5b60200101907effffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff191690815f1a9053505f602067ffffffffffffffff8111156100c7576100c66103ae565b5b6040519080825280601f01601f1916602001820160405280156100f95781602001600182028036833780820191505090505b5090505f8054906101000a900460ff1660f81b815f8151811061011f5761011e6103db565b5b60200101907effffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff191690815f1a9053505f600867ffffffffffffffff811115610169576101686103ae565b5b6040519080825280601f01601f19166020018201604052801561019b5781602001600182028036833780820191505090505b5090505f8054906101000a900460ff1660f81b815f815181106101c1576101c06103db565b5b60200101907effffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff191690815f1a9053505f606067ffffffffffffffff81111561020b5761020a6103ae565b5b6040519080825280601f01601f19166020018201604052801561023d5781602001600182028036833780820191505090505b5090505f8054906101000a900460ff1660f81b815f81518110610263576102626103db565b5b60200101907effffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff191690815f1a9053505f600867ffffffffffffffff8111156102ad576102ac6103ae565b5b6040519080825280601f01601f1916602001820160405280156102df5781602001600182028036833780820191505090505b5090505f8054906101000a900460ff1660f81b815f81518110610305576103046103db565b5b60200101907effffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff191690815f1a9053505f8081819054906101000a900460ff168092919061035090610441565b91906101000a81548160ff021916908360ff160217905550507f649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c585858585856040516103a09594939291906104d9565b60405180910390a1005b5f80fd5b7f4e487b71000000000000000000000000000000000000000000000000000000005f52604160045260245ffd5b7f4e487b71000000000000000000000000000000000000000000000000000000005f52603260045260245ffd5b7f4e487b71000000000000000000000000000000000000000000000000000000005f52601160045260245ffd5b5f60ff82169050919050565b5f61044b82610435565b915060ff820361045e5761045d610408565b5b600182019050919050565b5f81519050919050565b5f82825260208201905092915050565b8281835e5f83830152505050565b5f601f19601f8301169050919050565b5f6104ab82610469565b6104b58185610473565b93506104c5818560208601610483565b6104ce81610491565b840191505092915050565b5f60a0820190508181035f8301526104f181886104a1565b9050818103602083015261050581876104a1565b9050818103604083015261051981866104a1565b9050818103606083015261052d81856104a1565b9050818103608083015261054181846104a1565b9050969550505050505056fea26469706673582212208569967e58690162d7d6fe3513d07b393b4c15e70f41505cbbfd08f53eba739364736f6c63430008190033"),
+		Balance: big.NewInt(0),
+	}
+
 	genesis := &core.Genesis{
-		Config: &config,
-		Alloc: types.GenesisAlloc{
-			testAddr:                  {Balance: testBalance},
-			params.BeaconRootsAddress: {Balance: common.Big0, Code: common.Hex2Bytes("3373fffffffffffffffffffffffffffffffffffffffe14604457602036146024575f5ffd5b620180005f350680545f35146037575f5ffd5b6201800001545f5260205ff35b6201800042064281555f359062018000015500")},
-			config.DepositContractAddress: {
-				// Simple deposit generator, source: https://gist.github.com/lightclient/54abb2af2465d6969fa6d1920b9ad9d7
-				Code:    common.Hex2Bytes("6080604052366103aa575f603067ffffffffffffffff811115610025576100246103ae565b5b6040519080825280601f01601f1916602001820160405280156100575781602001600182028036833780820191505090505b5090505f8054906101000a900460ff1660f81b815f8151811061007d5761007c6103db565b5b60200101907effffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff191690815f1a9053505f602067ffffffffffffffff8111156100c7576100c66103ae565b5b6040519080825280601f01601f1916602001820160405280156100f95781602001600182028036833780820191505090505b5090505f8054906101000a900460ff1660f81b815f8151811061011f5761011e6103db565b5b60200101907effffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff191690815f1a9053505f600867ffffffffffffffff811115610169576101686103ae565b5b6040519080825280601f01601f19166020018201604052801561019b5781602001600182028036833780820191505090505b5090505f8054906101000a900460ff1660f81b815f815181106101c1576101c06103db565b5b60200101907effffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff191690815f1a9053505f606067ffffffffffffffff81111561020b5761020a6103ae565b5b6040519080825280601f01601f19166020018201604052801561023d5781602001600182028036833780820191505090505b5090505f8054906101000a900460ff1660f81b815f81518110610263576102626103db565b5b60200101907effffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff191690815f1a9053505f600867ffffffffffffffff8111156102ad576102ac6103ae565b5b6040519080825280601f01601f1916602001820160405280156102df5781602001600182028036833780820191505090505b5090505f8054906101000a900460ff1660f81b815f81518110610305576103046103db565b5b60200101907effffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff191690815f1a9053505f8081819054906101000a900460ff168092919061035090610441565b91906101000a81548160ff021916908360ff160217905550507f649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c585858585856040516103a09594939291906104d9565b60405180910390a1005b5f80fd5b7f4e487b71000000000000000000000000000000000000000000000000000000005f52604160045260245ffd5b7f4e487b71000000000000000000000000000000000000000000000000000000005f52603260045260245ffd5b7f4e487b71000000000000000000000000000000000000000000000000000000005f52601160045260245ffd5b5f60ff82169050919050565b5f61044b82610435565b915060ff820361045e5761045d610408565b5b600182019050919050565b5f81519050919050565b5f82825260208201905092915050565b8281835e5f83830152505050565b5f601f19601f8301169050919050565b5f6104ab82610469565b6104b58185610473565b93506104c5818560208601610483565b6104ce81610491565b840191505092915050565b5f60a0820190508181035f8301526104f181886104a1565b9050818103602083015261050581876104a1565b9050818103604083015261051981866104a1565b9050818103606083015261052d81856104a1565b9050818103608083015261054181846104a1565b9050969550505050505056fea26469706673582212208569967e58690162d7d6fe3513d07b393b4c15e70f41505cbbfd08f53eba739364736f6c63430008190033"),
-				Nonce:   0,
-				Balance: big.NewInt(0),
-			},
-		},
+		Config:     &config,
+		Alloc:      alloc,
 		ExtraData:  []byte("test genesis"),
 		Timestamp:  9000,
 		BaseFee:    big.NewInt(params.InitialBaseFee),
@@ -302,7 +311,7 @@ func TestEth2NewBlock(t *testing.T) {
 	ethservice.BlockChain().SubscribeRemovedLogsEvent(rmLogsCh)
 
 	for i := 0; i < 10; i++ {
-		statedb, _ := ethservice.BlockChain().StateAt(parent.Header())
+		statedb, _ := ethservice.BlockChain().StateAt(parent.Root(), parent.Number(), parent.Time())
 		nonce := statedb.GetNonce(testAddr)
 		tx, _ := types.SignTx(types.NewContractCreation(nonce, new(big.Int), 1000000, big.NewInt(2*params.InitialBaseFee), logCode), types.LatestSigner(ethservice.BlockChain().Config()), testKey)
 		ethservice.TxPool().Add([]*types.Transaction{tx}, true)
@@ -521,6 +530,106 @@ func TestForkchoiceUpdatedReorgDepthLimit(t *testing.T) {
 	})
 }
 
+// TestForkchoiceUpdatedCanonicalAboveHead tests that forkchoiceUpdated moves the
+// head forward onto a block that the canonical index already holds above the
+// current head, the state an unclean shutdown leaves behind when the unpersisted
+// state is dropped. Such a move is not a reorg and must not trip the depth limit.
+func TestForkchoiceUpdatedCanonicalAboveHead(t *testing.T) {
+	genesis, blocks := generateMergeChain(10, true)
+	n, ethservice := startEthService(t, genesis, blocks, func(cfg *ethconfig.Config) {
+		cfg.EngineMaxReorgDepth = 5
+	})
+	defer n.Close()
+
+	api := newConsensusAPIWithoutHeartbeat(ethservice)
+
+	// Rewind the head, then restore the canonical index above it.
+	rewind := engine.ForkchoiceStateV1{HeadBlockHash: blocks[6].Hash()}
+	if _, err := api.ForkchoiceUpdatedV1(context.Background(), rewind, nil); err != nil {
+		t.Fatalf("rewind failed: %v", err)
+	}
+	for _, block := range blocks[7:] {
+		rawdb.WriteCanonicalHash(ethservice.ChainDb(), block.Hash(), block.NumberU64())
+	}
+	update := engine.ForkchoiceStateV1{HeadBlockHash: blocks[9].Hash()}
+	if _, err := api.ForkchoiceUpdatedV1(context.Background(), update, nil); err != nil {
+		t.Fatalf("forward update onto the canonical index failed: %v", err)
+	}
+	if head := ethservice.BlockChain().CurrentBlock().Number.Uint64(); head != blocks[9].NumberU64() {
+		t.Fatalf("chain head not advanced: have %d, want %d", head, blocks[9].NumberU64())
+	}
+}
+
+func TestForkchoiceUpdatedAncestry(t *testing.T) {
+	genesis, blocks := generateMergeChain(4, true)
+	n, ethservice := startEthService(t, genesis, blocks)
+	defer n.Close()
+
+	api := newConsensusAPIWithoutHeartbeat(ethservice)
+	chain := ethservice.BlockChain()
+	initial := engine.ForkchoiceStateV1{
+		HeadBlockHash:      blocks[3].Hash(),
+		SafeBlockHash:      blocks[1].Hash(),
+		FinalizedBlockHash: chain.Genesis().Hash(),
+	}
+	if _, err := api.ForkchoiceUpdatedV1(t.Context(), initial, nil); err != nil {
+		t.Fatalf("set initial forkchoice state: %v", err)
+	}
+	_, side, _ := core.GenerateChainWithGenesis(genesis, beacon.New(ethash.NewFaker()), 3, func(_ int, b *core.BlockGen) {
+		b.SetExtra([]byte("side chain"))
+	})
+	for _, block := range side {
+		if _, err := chain.InsertBlockWithoutSetHead(t.Context(), block, false); err != nil {
+			t.Fatalf("insert side block %d: %v", block.NumberU64(), err)
+		}
+	}
+	checkState := func(want engine.ForkchoiceStateV1) {
+		t.Helper()
+		for _, entry := range []struct {
+			name string
+			have *types.Header
+			want common.Hash
+		}{
+			{"head", chain.CurrentBlock(), want.HeadBlockHash},
+			{"safe", chain.CurrentSafeBlock(), want.SafeBlockHash},
+			{"finalized", chain.CurrentFinalBlock(), want.FinalizedBlockHash},
+		} {
+			if entry.have == nil {
+				t.Fatalf("missing %s block, want %v", entry.name, entry.want)
+			}
+			if hash := entry.have.Hash(); hash != entry.want {
+				t.Fatalf("%s block: have %v, want %v", entry.name, hash, entry.want)
+			}
+		}
+	}
+	for _, update := range []engine.ForkchoiceStateV1{
+		// The head is on the side chain and finalized is on the original chain.
+		{HeadBlockHash: side[2].Hash(), FinalizedBlockHash: blocks[0].Hash()},
+
+		// Finalized is a descendant of the requested head on the canonical chain.
+		{HeadBlockHash: blocks[1].Hash(), FinalizedBlockHash: blocks[2].Hash()},
+
+		// Finalized is on the head's chain. Safe is on the original chain.
+		{HeadBlockHash: side[2].Hash(), SafeBlockHash: initial.SafeBlockHash, FinalizedBlockHash: side[0].Hash()},
+	} {
+		_, err := api.ForkchoiceUpdatedV1(t.Context(), update, nil)
+		var apiErr *engine.EngineAPIError
+		if !errors.As(err, &apiErr) || apiErr.ErrorCode() != engine.InvalidForkChoiceState.ErrorCode() {
+			t.Fatalf("unexpected forkchoice error: have %v, want %v", err, engine.InvalidForkChoiceState)
+		}
+		checkState(initial)
+	}
+	valid := engine.ForkchoiceStateV1{
+		HeadBlockHash:      side[2].Hash(),
+		SafeBlockHash:      side[1].Hash(),
+		FinalizedBlockHash: side[0].Hash(),
+	}
+	if resp, err := api.ForkchoiceUpdatedV1(t.Context(), valid, nil); err != nil || resp.PayloadStatus.Status != engine.VALID {
+		t.Fatalf("valid forkchoice update: status %s, error %v", resp.PayloadStatus.Status, err)
+	}
+	checkState(valid)
+}
+
 func TestFullAPI(t *testing.T) {
 	genesis, preMergeBlocks := generateMergeChain(10, false)
 	n, ethservice := startEthService(t, genesis, preMergeBlocks)
@@ -533,7 +642,7 @@ func TestFullAPI(t *testing.T) {
 	)
 
 	callback := func(parent *types.Header) {
-		statedb, _ := ethservice.BlockChain().StateAt(parent)
+		statedb, _ := ethservice.BlockChain().StateAt(parent.Root, parent.Number, parent.Time)
 		nonce := statedb.GetNonce(testAddr)
 		tx, _ := types.SignTx(types.NewContractCreation(nonce, new(big.Int), 1000000, big.NewInt(2*params.InitialBaseFee), logCode), types.LatestSigner(ethservice.BlockChain().Config()), testKey)
 		ethservice.TxPool().Add([]*types.Transaction{tx}, false)
@@ -659,7 +768,7 @@ func TestNewPayloadOnInvalidChain(t *testing.T) {
 		logCode = common.Hex2Bytes("60606040525b7f24ec1d3ff24c2f6ff210738839dbc339cd45a5294d85c79361016243157aae7b60405180905060405180910390a15b600a8060416000396000f360606040526008565b00")
 	)
 	for i := 0; i < 10; i++ {
-		statedb, _ := ethservice.BlockChain().StateAt(parent)
+		statedb, _ := ethservice.BlockChain().StateAt(parent.Root, parent.Number, parent.Time)
 		tx := types.MustSignNewTx(testKey, signer, &types.LegacyTx{
 			Nonce:    statedb.GetNonce(testAddr),
 			Value:    new(big.Int),
@@ -722,6 +831,73 @@ func TestNewPayloadOnInvalidChain(t *testing.T) {
 			t.Fatalf("Chain head should be updated")
 		}
 		parent = ethservice.BlockChain().CurrentBlock()
+	}
+}
+
+// TestNewPayloadNilWithdrawal checks that a payload whose withdrawals list has a
+// null entry is rejected with INVALID instead of panicking in block execution.
+func TestNewPayloadNilWithdrawal(t *testing.T) {
+	genesis, blocks := generateMergeChain(10, true)
+	shanghai := blocks[len(blocks)-1].Time() + 5
+	genesis.Config.ShanghaiTime = &shanghai
+	genesis.Config.CancunTime = &shanghai
+	genesis.Config.BlobScheduleConfig = params.DefaultBlobSchedule
+
+	n, ethservice := startEthService(t, genesis, blocks)
+	defer n.Close()
+	api := newConsensusAPIWithoutHeartbeat(ethservice)
+
+	var (
+		parent = ethservice.BlockChain().CurrentHeader()
+		attrs  = &engine.PayloadAttributes{
+			Timestamp:   parent.Time + 5,
+			Withdrawals: make([]*types.Withdrawal, 0),
+			BeaconRoot:  &common.Hash{42},
+		}
+		fcState = engine.ForkchoiceStateV1{HeadBlockHash: parent.Hash()}
+	)
+	if _, err := api.ForkchoiceUpdatedV3(context.Background(), fcState, attrs); err != nil {
+		t.Fatalf("failed to prepare payload: %v", err)
+	}
+	payloadID := (&miner.BuildPayloadArgs{
+		Parent:       fcState.HeadBlockHash,
+		Timestamp:    attrs.Timestamp,
+		FeeRecipient: attrs.SuggestedFeeRecipient,
+		Random:       attrs.Random,
+		Withdrawals:  attrs.Withdrawals,
+		BeaconRoot:   attrs.BeaconRoot,
+		Version:      engine.PayloadV3,
+	}).Id()
+	envelope, err := api.GetPayloadV3(payloadID)
+	if err != nil {
+		t.Fatalf("failed to get payload: %v", err)
+	}
+	block, err := engine.ExecutableDataToBlock(*envelope.ExecutionPayload, []common.Hash{}, attrs.BeaconRoot, nil)
+	if err != nil {
+		t.Fatalf("failed to convert payload: %v", err)
+	}
+	// Rebuild the block with a null withdrawal entry and update the payload's
+	// block hash, so the hash matches what executing the tampered block would
+	// produce and only the withdrawal entry itself is invalid.
+	withdrawals := []*types.Withdrawal{nil}
+	tampered := types.NewBlockFromBody(block.Header(), types.Body{
+		Transactions: block.Transactions(),
+		Withdrawals:  withdrawals,
+	}, trie.NewStackTrie(nil))
+
+	data := *envelope.ExecutionPayload
+	data.Withdrawals = withdrawals
+	data.BlockHash = tampered.Hash()
+
+	status, err := api.NewPayloadV3(context.Background(), data, []common.Hash{}, attrs.BeaconRoot)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if status.Status != engine.INVALID {
+		t.Fatalf("unexpected status %q, want %q", status.Status, engine.INVALID)
+	}
+	if status.ValidationError == nil || !strings.Contains(*status.ValidationError, "nil withdrawal") {
+		t.Fatalf("unexpected validation error: %v", status.ValidationError)
 	}
 }
 
@@ -1318,7 +1494,7 @@ func setupBodies(t *testing.T) (*node.Node, *eth.Ethereum, []*types.Block) {
 	// Each block, this callback will include two txs that generate body values like logs and requests.
 	callback := func(parent *types.Header) {
 		var (
-			statedb, _ = ethservice.BlockChain().StateAt(parent)
+			statedb, _ = ethservice.BlockChain().StateAt(parent.Root, parent.Number, parent.Time)
 			// Create tx to trigger log generator.
 			tx1, _ = types.SignTx(types.NewContractCreation(statedb.GetNonce(testAddr), new(big.Int), 1000000, big.NewInt(2*params.InitialBaseFee), logCode), types.LatestSigner(ethservice.BlockChain().Config()), testKey)
 			// Create tx to trigger deposit generator.

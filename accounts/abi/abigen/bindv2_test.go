@@ -263,6 +263,13 @@ var combinedJSONBindTestsV2 = []bindV2Test{
 		nil,
 		nil,
 	},
+	{
+		"OriginalErrorName",
+		[]string{`[{"inputs":[{"internalType":"uint256","name":"value","type":"uint256"}],"name":"bad_thing","type":"error"}]`},
+		[]string{""},
+		nil,
+		nil,
+	},
 }
 
 // TestBindingV2ConvertedV1Tests regenerates contracts from the v1 binding test
@@ -320,6 +327,27 @@ func TestNormalizeArgs(t *testing.T) {
 				t.Fatalf("mismatch for test index %d, arg index %d: expected %v. got %v", i, j, tc.expected[j], resArg.Name)
 			}
 		}
+	}
+}
+
+// TestConstructorArgNames checks that constructor parameters which are unnamed
+// or named after a Go keyword still produce valid bindings.
+func TestConstructorArgNames(t *testing.T) {
+	const abiJSON = `[{"type":"constructor","inputs":[{"name":"","type":"uint256"},{"name":"range","type":"address"},{"name":"owner","type":"address"}],"stateMutability":"nonpayable"}]`
+
+	code, err := BindV2([]string{"Test"}, []string{abiJSON}, []string{"0x00"}, "bindtest", nil, nil)
+	if err != nil {
+		t.Fatalf("BindV2 failed: %v", err)
+	}
+	if want := "PackConstructor(arg0 *big.Int, arg1 common.Address, owner common.Address)"; !strings.Contains(code, want) {
+		t.Fatalf("BindV2 output is missing %q", want)
+	}
+	code, err = Bind([]string{"Test"}, []string{abiJSON}, []string{"0x00"}, []map[string]string{nil}, "bindtest", nil, nil)
+	if err != nil {
+		t.Fatalf("Bind failed: %v", err)
+	}
+	if want := "backend bind.ContractBackend, arg0 *big.Int, arg1 common.Address, owner common.Address)"; !strings.Contains(code, want) {
+		t.Fatalf("Bind output is missing %q", want)
 	}
 }
 

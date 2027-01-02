@@ -50,7 +50,7 @@ func GenerateTestUpdate(config *params.ChainConfig, period uint64, committee, ne
 
 func GenerateTestSignedHeader(header types.Header, config *params.ChainConfig, committee *types.SerializedSyncCommittee, signatureSlot uint64, signerCount int) types.SignedHeader {
 	bitmask := makeBitmask(signerCount)
-	signingRoot, _ := config.Forks.SigningRoot(header.Epoch(), header.Hash())
+	signingRoot, _ := config.Forks.SigningRoot((max(signatureSlot, 1)-1)/params.EpochLength, header.Hash())
 	c, _ := dummyVerifier{}.deserializeSyncCommittee(committee)
 	return types.SignedHeader{
 		Header: header,

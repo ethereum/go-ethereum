@@ -144,7 +144,7 @@ func (api *DebugAPI) replayBuild(ctx context.Context, block *types.Block, stated
 		}
 		statedb.SetTxContext(tx.Hash(), tcount, uint32(tcount+1))
 		snap, gpSnap := statedb.Snapshot(), gp.Snapshot()
-		_, _, err = core.ApplyTransactionWithEVM(msg, gp, statedb, header.Number, blockHash, header.Time, tx, evm)
+		_, _, err = core.ApplyTransactionWithEVM(ctx, msg, gp, statedb, header.Number, blockHash, header.Time, tx, evm)
 		if err == nil {
 			txRLP, _ := rlp.EncodeToBytes(tx)
 			log.Warn("Expect the transaction to be failed", "index", tcount, "hash", tx.Hash(), "rlp", txRLP)
@@ -166,13 +166,13 @@ func (api *DebugAPI) replayBuild(ctx context.Context, block *types.Block, stated
 			return nil, nil, 0, common.Hash{}, fmt.Errorf("could not convert tx %d [%v]: %w", k, tx.Hash().Hex(), err)
 		}
 		statedb.SetTxContext(tx.Hash(), tcount, uint32(tcount+1))
-		receipt, txBal, err := core.ApplyTransactionWithEVM(msg, gp, statedb, header.Number, blockHash, header.Time, tx, evm)
+		receipt, txBal, err := core.ApplyTransactionWithEVM(ctx, msg, gp, statedb, header.Number, blockHash, header.Time, tx, evm)
 		if err != nil {
 			return nil, nil, 0, common.Hash{}, fmt.Errorf("could not apply committed tx %d [%v]: %w", k, tx.Hash().Hex(), err)
 		}
 		receipts = append(receipts, receipt)
 		if tx.Type() == types.BlobTxType && header.BlobGasUsed != nil {
-			*header.BlobGasUsed += receipt.BlobGasUsed
+			*header.BlobGasUsed += tx.BlobGas()
 		}
 		tcount++
 		blockAL.Merge(txBal)
@@ -183,7 +183,7 @@ func (api *DebugAPI) replayBuild(ctx context.Context, block *types.Block, stated
 	for _, r := range receipts {
 		allLogs = append(allLogs, r.Logs...)
 	}
-	_, postBal, err := core.PostExecution(ctx, config, header.Number, header.Time, allLogs, evm, uint32(tcount+1))
+	_, postBal, err := core.PostExecution(ctx, config, header.Number, header.Time, allLogs, block.Withdrawals(), evm, uint32(tcount+1))
 	if err != nil {
 		return nil, nil, 0, common.Hash{}, err
 	}
@@ -193,8 +193,11 @@ func (api *DebugAPI) replayBuild(ctx context.Context, block *types.Block, stated
 		Transactions: committed,
 		Withdrawals:  block.Withdrawals(),
 	}
-	bc.Engine().Finalize(bc, header, statedb, &body, uint32(tcount+1), blockAL)
+	bc.Engine().Finalize(bc, header, statedb, &body)
 	root := statedb.IntermediateRoot(evm.GetRules())
+	if err := receipts.DeriveFields(config, blockHash, block.NumberU64(), block.Time(), block.BaseFee(), evm.Context.BlobBaseFee, committed); err != nil {
+		return nil, nil, 0, common.Hash{}, fmt.Errorf("could not derive receipt fields: %w", err)
+	}
 
 	return blockAL.ToEncodingObj(), receipts, gp.Used(), root, nil
 }

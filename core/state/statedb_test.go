@@ -19,6 +19,7 @@ package state
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -42,6 +43,7 @@ import (
 	"github.com/ethereum/go-ethereum/trie"
 	"github.com/ethereum/go-ethereum/trie/trienode"
 	"github.com/ethereum/go-ethereum/triedb"
+	"github.com/ethereum/go-ethereum/triedb/database"
 	"github.com/ethereum/go-ethereum/triedb/hashdb"
 	"github.com/ethereum/go-ethereum/triedb/pathdb"
 	"github.com/holiman/uint256"
@@ -660,9 +662,17 @@ func (test *snapshotTest) checkEqual(state, checkstate *StateDB) error {
 		return fmt.Errorf("got GetRefund() == %d, want GetRefund() == %d",
 			state.GetRefund(), checkstate.GetRefund())
 	}
-	if !reflect.DeepEqual(state.GetLogs(common.Hash{}, 0, common.Hash{}, 0), checkstate.GetLogs(common.Hash{}, 0, common.Hash{}, 0)) {
+	if !reflect.DeepEqual(state.GetLogs(common.Hash{}), checkstate.GetLogs(common.Hash{})) {
 		return fmt.Errorf("got GetLogs(common.Hash{}) == %v, want GetLogs(common.Hash{}) == %v",
-			state.GetLogs(common.Hash{}, 0, common.Hash{}, 0), checkstate.GetLogs(common.Hash{}, 0, common.Hash{}, 0))
+			state.GetLogs(common.Hash{}), checkstate.GetLogs(common.Hash{}))
+	}
+	if state.LogCount() != checkstate.LogCount() {
+		return fmt.Errorf("got LogCount() == %d, want LogCount() == %d",
+			state.LogCount(), checkstate.LogCount())
+	}
+	if state.LogCount() != uint(len(state.Logs())) {
+		return fmt.Errorf("got LogCount() == %d, want len(Logs()) == %d",
+			state.LogCount(), len(state.Logs()))
 	}
 	if !equalMutationSets(state.journal.mutations, checkstate.journal.mutations) {
 		return fmt.Errorf("journal mutation set mismatch.\nhave:\n%v\nwant:\n%v\n", state.journal.mutations, checkstate.journal.mutations)
@@ -1120,7 +1130,7 @@ func TestStateDBAccessList(t *testing.T) {
 
 	db := NewDatabaseForTesting()
 	state, _ := New(types.EmptyRootHash, db)
-	state.accessList = newAccessList()
+	state.accessList = newAccessList(0)
 
 	verifyAddrs := func(astrings ...string) {
 		t.Helper()
@@ -1366,14 +1376,22 @@ func TestDeleteStorage(t *testing.T) {
 		addr     = common.HexToAddress("0x1")
 	)
 	// Initialize account and populate storage
-	state.SetBalance(addr, uint256.NewInt(1), tracing.BalanceChangeUnspecified)
 	state.CreateAccount(addr)
+	state.SetBalance(addr, uint256.NewInt(1), tracing.BalanceChangeUnspecified)
 	for i := 0; i < 1000; i++ {
 		slot := common.Hash(uint256.NewInt(uint64(i)).Bytes32())
 		value := common.Hash(uint256.NewInt(uint64(10 * i)).Bytes32())
 		state.SetState(addr, slot, value)
 	}
-	root, _ := state.Commit(params.Rules{IsEIP158: true}, 0)
+	root, update, err := state.CommitWithUpdate(params.Rules{IsEIP158: true}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := crypto.Keccak256Hash(addr[:])
+	original := update.Nodes.Sets[owner]
+	if original == nil || len(original.Nodes) < 2 {
+		t.Fatal("fixture needs multiple storage trie nodes")
+	}
 	// Init phase done, create two states, one with snap and one without
 	fastState, _ := New(root, NewMPTDatabase(tdb, nil).WithSnapshot(snaps))
 	slowState, _ := New(root, NewMPTDatabase(tdb, nil))
@@ -1381,17 +1399,20 @@ func TestDeleteStorage(t *testing.T) {
 	obj := fastState.getOrNewStateObject(addr)
 	storageRoot := obj.data.Root
 
-	_, _, fastNodes, err := fastState.deleteStorage(crypto.Keccak256Hash(addr[:]), storageRoot)
+	_, _, fastNodes, err := fastState.deleteStorage(owner, storageRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	_, _, slowNodes, err := slowState.deleteStorage(crypto.Keccak256Hash(addr[:]), storageRoot)
+	_, _, slowNodes, err := slowState.deleteStorage(owner, storageRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
-	check := func(set *trienode.NodeSet) string {
-		var a []string
+	// Both deletion paths must preserve the nodes produced by the initial commit.
+	check := func(name string, set *trienode.NodeSet) {
+		if len(set.Nodes) != len(original.Nodes) || len(set.Origins) != len(original.Nodes) {
+			t.Fatalf("%s node count mismatch: %d deletions, %d origins, want %d", name, len(set.Nodes), len(set.Origins), len(original.Nodes))
+		}
 		set.ForEachWithOrder(func(path string, n *trienode.Node) {
 			if n.Hash != (common.Hash{}) {
 				t.Fatal("delete should have empty hashes")
@@ -1399,15 +1420,17 @@ func TestDeleteStorage(t *testing.T) {
 			if len(n.Blob) != 0 {
 				t.Fatal("delete should have empty blobs")
 			}
-			a = append(a, fmt.Sprintf("%x", path))
+			want, ok := original.Nodes[path]
+			if !ok {
+				t.Fatalf("%s unexpected deleted node at %x", name, path)
+			}
+			if got := set.Origins[path]; !bytes.Equal(got, want.Blob) {
+				t.Fatalf("%s origin mismatch at %x: have %x, want %x", name, path, got, want.Blob)
+			}
 		})
-		return strings.Join(a, ",")
 	}
-	slowRes := check(slowNodes)
-	fastRes := check(fastNodes)
-	if slowRes != fastRes {
-		t.Fatalf("difference found:\nfast: %v\nslow: %v\n", fastRes, slowRes)
-	}
+	check("snapshot", fastNodes)
+	check("trie", slowNodes)
 }
 
 func TestStorageDirtiness(t *testing.T) {
@@ -1454,16 +1477,15 @@ func TestStorageDirtiness(t *testing.T) {
 	checkDirty(common.Hash{0x1}, common.Hash{0x1}, true)
 }
 
-// TestStateDBCopyUBT exercises StateDB.Copy on a UBT-backed state database.
-// Before the mustCopyTrie fix, this panicked with "unknown trie type
-// *bintrie.BinaryTrie" because the type switch in mustCopyTrie only covered
-// *trie.StateTrie and *transitiontrie.TransitionTrie.
-func TestStateDBCopyUBT(t *testing.T) {
+// TestStateDBCopyPBT exercises StateDB.Copy on a PBT-backed state database,
+// ensuring mustCopyTrie and stateObject.deepCopy handle the single shared
+// partitioned binary tree.
+func TestStateDBCopyPBT(t *testing.T) {
 	disk := rawdb.NewMemoryDatabase()
-	tdb := triedb.NewDatabase(disk, triedb.UBTDefaults)
+	tdb := triedb.NewDatabase(disk, &triedb.Config{PathDB: pathdb.Defaults, IsPBT: true})
 	sdb := NewDatabase(tdb, nil)
 
-	orig, err := New(types.EmptyRootHash, sdb)
+	orig, err := New(types.EmptyBinaryHash, sdb)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1486,5 +1508,31 @@ func TestStateDBCopyUBT(t *testing.T) {
 	}
 	if got, want := cpy.GetBalance(addr), uint256.NewInt(2_000); got.Cmp(want) != 0 {
 		t.Fatalf("copy balance did not update: got %s, want %s", got, want)
+	}
+}
+
+// Opening a state whose root is unknown reports ErrStateUnavailable, for live
+// state under both schemes and for historic state.
+func TestStateUnavailable(t *testing.T) {
+	for _, scheme := range []string{rawdb.HashScheme, rawdb.PathScheme} {
+		t.Run(scheme, func(t *testing.T) {
+			disk := rawdb.NewMemoryDatabase()
+			config := triedb.HashDefaults
+			if scheme == rawdb.PathScheme {
+				config = &triedb.Config{PathDB: pathdb.Defaults}
+			}
+			tdb := triedb.NewDatabase(disk, config)
+			defer tdb.Close()
+
+			root := common.Hash{1}
+			if _, err := New(root, NewDatabase(tdb, NewCodeDB(disk))); !errors.Is(err, database.ErrStateUnavailable) {
+				t.Errorf("live: have %v, want %v", err, database.ErrStateUnavailable)
+			}
+			if scheme == rawdb.PathScheme {
+				if _, err := New(root, NewHistoricDatabase(tdb, NewCodeDB(disk))); !errors.Is(err, database.ErrStateUnavailable) {
+					t.Errorf("historic: have %v, want %v", err, database.ErrStateUnavailable)
+				}
+			}
+		})
 	}
 }

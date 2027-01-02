@@ -1,0 +1,175 @@
+// Copyright 2026 The go-ethereum Authors
+// This file is part of the go-ethereum library.
+//
+// The go-ethereum library is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// The go-ethereum library is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with the go-ethereum library. If not, see <http://www.gnu.org/licenses/>.
+
+package p2p
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"net"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+
+	"github.com/quic-go/quic-go"
+	"golang.org/x/time/rate"
+
+	"github.com/ethereum/go-ethereum/p2p/netutil"
+	p2pquic "github.com/ethereum/go-ethereum/p2p/quic"
+)
+
+// quicListener implements an acceptor for QUIC connections.
+type quicListener struct {
+	conn *net.UDPConn
+	tr   *quic.Transport
+	ln   *quic.Listener
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	conns atomic.Int32 // number of connections including in handshake
+
+	ipLock  sync.Mutex
+	ipConns map[netip.Addr]int // number of connections per verified address
+}
+
+type quicListenerLimits struct {
+	check             func(netip.Addr) error // IP address validation function
+	maxPeers          int                    // limit number of active peers
+	maxPending        int                    // limit number of peers in handshake
+	maxPerIP          int                    // limit connections from a single IP
+	maxUnverifiedRate int                    // limit new unverified connections per second
+}
+
+func (l quicListenerLimits) withDefaults() quicListenerLimits {
+	if l.check == nil {
+		l.check = func(netip.Addr) error { return nil }
+	}
+	if l.maxUnverifiedRate == 0 {
+		l.maxUnverifiedRate = 10
+	}
+	return l
+}
+
+func (l quicListenerLimits) maxTotalConns() int {
+	return l.maxPeers + l.maxPending
+}
+
+func newQUICListener(addr string, tlsConf *tls.Config, limit quicListenerLimits) (*quicListener, error) {
+	limit = limit.withDefaults()
+	udpAddr, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	udp, err := net.ListenUDP("udp", udpAddr)
+	if err != nil {
+		return nil, err
+	}
+
+	l := &quicListener{conn: udp, ipConns: make(map[netip.Addr]int)}
+	l.ctx, l.cancel = context.WithCancel(context.Background())
+	unverified := rate.NewLimiter(rate.Limit(limit.maxUnverifiedRate), limit.maxUnverifiedRate)
+	l.tr = &quic.Transport{
+		Conn: udp,
+		// Source addresses are verified when all peer slots are in use,
+		// or when connection requests arrive faster than the rate limit.
+		VerifySourceAddress: func(net.Addr) bool {
+			return int(l.conns.Load()) >= limit.maxPeers || !unverified.Allow()
+		},
+		ConnContext: func(ctx context.Context, info *quic.ClientInfo) (context.Context, error) {
+			// address check
+			ip := netutil.AddrAddr(info.RemoteAddr)
+			if err := limit.check(ip); err != nil {
+				return nil, err
+			}
+			// maximum connections, including the ones which
+			// are in handshake step
+			if int(l.conns.Add(1)) > limit.maxTotalConns() {
+				l.conns.Add(-1)
+				return nil, errors.New("too many connections")
+			}
+			// maximum connections per address (only for verified conns)
+			// Without this, a single address can reach the connection
+			// limit by starting handshakes and never finishing them.
+			// With this logic, one address can occupy at most `maxPeers`
+			// unverified plus `maxPerIP` verified connections,
+			// and the rest slots can be used for honest peers.
+			perIP := info.AddrVerified && !netutil.AddrIsLAN(ip)
+			if perIP && !l.addIP(ip, limit.maxPerIP) {
+				l.conns.Add(-1)
+				return nil, errors.New("too many connections from address")
+			}
+			context.AfterFunc(ctx, func() {
+				l.conns.Add(-1)
+				if perIP {
+					l.removeIP(ip)
+				}
+			})
+			return ctx, nil
+		},
+	}
+
+	quicconfig := p2pquic.BaseConfig()
+	l.ln, err = l.tr.Listen(tlsConf, &quicconfig)
+	if err != nil {
+		l.tr.Close()
+		udp.Close()
+		return nil, err
+	}
+	return l, nil
+}
+
+// addIP counts connection from an ip. Returns false if it already has
+// reached the limit.
+func (l *quicListener) addIP(ip netip.Addr, limit int) bool {
+	l.ipLock.Lock()
+	defer l.ipLock.Unlock()
+	if l.ipConns[ip] >= limit {
+		return false
+	}
+	l.ipConns[ip]++
+	return true
+}
+
+func (l *quicListener) removeIP(ip netip.Addr) {
+	l.ipLock.Lock()
+	defer l.ipLock.Unlock()
+	l.ipConns[ip] -= 1
+	if l.ipConns[ip] == 0 {
+		delete(l.ipConns, ip)
+	}
+}
+
+func (l *quicListener) Accept() (net.Conn, error) {
+	qc, err := l.ln.Accept(l.ctx)
+	if err != nil {
+		return nil, net.ErrClosed
+	}
+	c := p2pquic.ServeWebTransport(l.ctx, qc)
+	return c, nil
+}
+
+func (l *quicListener) Addr() net.Addr {
+	return l.ln.Addr()
+}
+
+func (l *quicListener) Close() error {
+	l.cancel()
+	l.ln.Close()
+	l.tr.Close()
+	return l.conn.Close()
+}

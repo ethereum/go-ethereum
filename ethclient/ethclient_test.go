@@ -33,6 +33,7 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/eth"
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
@@ -40,6 +41,7 @@ import (
 	"github.com/ethereum/go-ethereum/node"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/holiman/uint256"
 )
 
 // Verify that Client implements the ethereum interfaces.
@@ -65,12 +67,15 @@ var (
 	revertCode         = common.FromHex("7f08c379a0000000000000000000000000000000000000000000000000000000006000526020600452600a6024527f75736572206572726f7200000000000000000000000000000000000000000000604452604e6000fd")
 )
 
+// newAccountTransferGas is the gas of a value transfer that creates its recipient,
+// the EIP-2780 intrinsic gas plus the EIP-8037 account creation.
+const newAccountTransferGas = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxValueCost2780 + params.AccountCreationSize*params.CostPerStateByte
+
 var genesis = &core.Genesis{
 	Config: params.AllDevChainProtocolChanges,
-	Alloc: types.GenesisAlloc{
-		testAddr:           {Balance: testBalance},
-		revertContractAddr: {Code: revertCode},
-	},
+	// The config activates every fork from genesis, so the system contracts it
+	// calls into have to be deployed for the chain to be valid.
+	Alloc:     genesisAlloc(),
 	ExtraData: []byte("test genesis"),
 	Timestamp: 9000,
 	BaseFee:   big.NewInt(params.InitialBaseFee),
@@ -447,16 +452,26 @@ func testStatusFunctions(t *testing.T, client *rpc.Client) {
 	if !reflect.DeepEqual(history, want) {
 		t.Fatalf("FeeHistory result doesn't match expected: (got: %v, want: %v)", history, want)
 	}
+
+	// FeeHistory without reward percentiles
+	history, err = ec.FeeHistory(context.Background(), 1, big.NewInt(2), nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(history.Reward) != 0 || len(history.BaseFee) != 2 {
+		t.Fatalf("unexpected fee history: %v", history)
+	}
 }
 
 func testCallContractAtHash(t *testing.T, client *rpc.Client) {
 	ec := ethclient.NewClient(client)
 
-	// EstimateGas
+	// EstimateGas. The zero address is the coinbase of block 2, so the estimate
+	// at the head doesn't create it but the call at block 1 does.
 	msg := ethereum.CallMsg{
 		From:  testAddr,
 		To:    &common.Address{},
-		Gas:   21000,
+		Gas:   newAccountTransferGas,
 		Value: big.NewInt(1),
 	}
 	gas, err := ec.EstimateGas(context.Background(), msg)
@@ -479,11 +494,12 @@ func testCallContractAtHash(t *testing.T, client *rpc.Client) {
 func testCallContract(t *testing.T, client *rpc.Client) {
 	ec := ethclient.NewClient(client)
 
-	// EstimateGas
+	// EstimateGas. The zero address is the coinbase of block 2, so the estimate
+	// at the head doesn't create it but the call at block 1 does.
 	msg := ethereum.CallMsg{
 		From:  testAddr,
 		To:    &common.Address{},
-		Gas:   21000,
+		Gas:   newAccountTransferGas,
 		Value: big.NewInt(1),
 	}
 	gas, err := ec.EstimateGas(context.Background(), msg)
@@ -820,7 +836,7 @@ func TestSimulateV1(t *testing.T) {
 	from := testAddr
 	to := common.HexToAddress("0x0000000000000000000000000000000000000001")
 	value := big.NewInt(100)
-	gas := uint64(100000)
+	gas := uint64(300000)
 	maxFeePerGas := new(big.Int).Mul(header.BaseFee, big.NewInt(2))
 
 	opts := ethclient.SimulateOptions{
@@ -890,7 +906,7 @@ func TestSimulateV1WithBlockOverrides(t *testing.T) {
 	from := testAddr
 	to := common.HexToAddress("0x0000000000000000000000000000000000000001")
 	value := big.NewInt(100)
-	gas := uint64(100000)
+	gas := uint64(300000)
 	maxFeePerGas := new(big.Int).Mul(header.BaseFee, big.NewInt(2))
 
 	// Override timestamp only
@@ -952,7 +968,7 @@ func TestSimulateV1WithStateOverrides(t *testing.T) {
 	from := testAddr
 	to := common.HexToAddress("0x0000000000000000000000000000000000000001")
 	value := big.NewInt(1000000000000000000) // 1 ETH
-	gas := uint64(100000)
+	gas := uint64(300000)
 	maxFeePerGas := new(big.Int).Mul(header.BaseFee, big.NewInt(2))
 
 	// Override the balance of the 'from' address
@@ -1019,7 +1035,7 @@ func TestSimulateV1WithBlockNumberOrHash(t *testing.T) {
 	from := testAddr
 	to := common.HexToAddress("0x0000000000000000000000000000000000000001")
 	value := big.NewInt(100)
-	gas := uint64(100000)
+	gas := uint64(300000)
 	maxFeePerGas := new(big.Int).Mul(header.BaseFee, big.NewInt(2))
 
 	opts := ethclient.SimulateOptions{
@@ -1048,5 +1064,104 @@ func TestSimulateV1WithBlockNumberOrHash(t *testing.T) {
 
 	if len(results) != 1 {
 		t.Fatalf("expected 1 block result, got %d", len(results))
+	}
+}
+
+// genesisAlloc funds the test accounts on top of the system contracts every
+// enabled fork calls into.
+func genesisAlloc() types.GenesisAlloc {
+	alloc := core.SystemContractAllocs()
+	alloc[testAddr] = types.Account{Balance: testBalance}
+	alloc[revertContractAddr] = types.Account{Code: revertCode}
+	return alloc
+}
+
+// blockAccessListTestService serves a core/types/bal block access list, the
+// exact type the real eth_getBlockAccessList endpoint marshals, so the
+// client's decoding is verified against the server-side JSON tags.
+type blockAccessListTestService struct {
+	response *bal.BlockAccessList
+}
+
+func (s *blockAccessListTestService) GetBlockAccessList(ctx context.Context, block rpc.BlockNumberOrHash) (*bal.BlockAccessList, error) {
+	return s.response, nil
+}
+
+// testBlockAccessList builds the fixture through the construction API the
+// block builder uses.
+func testBlockAccessList() *bal.BlockAccessList {
+	addr1 := common.HexToAddress("0x000f3df6d732807ef1319fb7b8bb8522d0beac02")
+	addr2 := common.HexToAddress("0x8943545177806ed17b9f23f0a21ee5948ecaa776")
+	b := bal.NewConstructionBlockAccessList()
+	b.StorageWrite(0, addr1, common.HexToHash("0x152f"), common.HexToHash("0x01"))
+	b.StorageRead(addr1, common.HexToHash("0x02"))
+	b.BalanceChange(1, addr2, uint256.NewInt(1000000000000000000))
+	b.NonceChange(addr2, 1, 1)
+	return b.ToEncodingObj()
+}
+
+func TestGetBlockAccessList(t *testing.T) {
+	srv := rpc.NewServer()
+	service := &blockAccessListTestService{
+		response: testBlockAccessList(),
+	}
+	if err := srv.RegisterName("eth", service); err != nil {
+		t.Fatalf("failed to register service: %v", err)
+	}
+	defer srv.Stop()
+
+	client := rpc.DialInProc(srv)
+	defer client.Close()
+
+	ec := ethclient.NewClient(client)
+	defer ec.Close()
+
+	hash := common.HexToHash("0x01")
+	ref := rpc.BlockNumberOrHashWithHash(hash, true)
+
+	entries, err := ec.GetBlockAccessList(context.Background(), ref)
+	if err != nil {
+		t.Fatalf("GetBlockAccessList returned error: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 entries, got %d", len(entries))
+	}
+	addr1 := common.HexToAddress("0x000f3df6d732807ef1319fb7b8bb8522d0beac02")
+	addr2 := common.HexToAddress("0x8943545177806ed17b9f23f0a21ee5948ecaa776")
+	if entries[0].Address != addr1 || entries[1].Address != addr2 {
+		t.Fatalf("unexpected entry addresses: %s, %s", entries[0].Address, entries[1].Address)
+	}
+	storage := entries[0].StorageChanges
+	if len(storage) != 1 || storage[0].Slot == nil || (*uint256.Int)(storage[0].Slot).CmpUint64(0x152f) != 0 {
+		t.Fatalf("unexpected storage changes: %+v", entries[0].StorageChanges)
+	}
+	if len(storage[0].SlotChanges) != 1 || storage[0].SlotChanges[0].BlockAccessIndex != 0 {
+		t.Fatalf("unexpected slot changes: %+v", storage[0].SlotChanges)
+	}
+	if pv := storage[0].SlotChanges[0].PostValue; pv == nil || (*uint256.Int)(pv).CmpUint64(1) != 0 {
+		t.Fatalf("unexpected post value: %v", storage[0].SlotChanges[0].PostValue)
+	}
+	if len(entries[0].StorageReads) != 1 || (*uint256.Int)(&entries[0].StorageReads[0]).CmpUint64(2) != 0 {
+		t.Fatalf("unexpected storage reads: %+v", entries[0].StorageReads)
+	}
+	balance := entries[1].BalanceChanges[0].PostBalance
+	if balance == nil || (*uint256.Int)(balance).CmpUint64(1000000000000000000) != 0 {
+		t.Fatalf("unexpected balance change: %v", entries[1].BalanceChanges[0].PostBalance)
+	}
+	if entries[1].NonceChanges[0].PostNonce != 1 {
+		t.Fatalf("unexpected nonce change: %+v", entries[1].NonceChanges)
+	}
+
+	// A null result maps to ethereum.NotFound, an empty result decodes to an
+	// empty list.
+	service.response = nil
+	if _, err := ec.GetBlockAccessList(context.Background(), ref); !errors.Is(err, ethereum.NotFound) {
+		t.Fatalf("expected ethereum.NotFound for null result, got %v", err)
+	}
+	var empty bal.BlockAccessList
+	service.response = &empty
+	got, err := ec.GetBlockAccessList(context.Background(), ref)
+	if err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("expected empty list, got %v err=%v", got, err)
 	}
 }

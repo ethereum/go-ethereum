@@ -71,9 +71,11 @@ type Config struct {
 
 // process generates the Go code.
 func (cfg *Config) process() (code []byte, err error) {
-	// Load packages.
+	// Load packages. With NeedDeps, types are checked from source rather than
+	// read from compiler export data, whose format the importer in x/tools
+	// only understands up to the Go version it was released for.
 	pcfg := &packages.Config{
-		Mode: packages.NeedName | packages.NeedTypes,
+		Mode: packages.NeedName | packages.NeedTypes | packages.NeedImports | packages.NeedDeps,
 		Dir:  cfg.Dir,
 	}
 	ps, err := packages.Load(pcfg, pathOfPackageRLP, ".")

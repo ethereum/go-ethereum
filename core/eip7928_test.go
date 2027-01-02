@@ -60,21 +60,14 @@ type balTestEnv struct {
 }
 
 // newBALTestEnv builds an Amsterdam chain config, funds a sender and pre-deploys
-// the EIP-7928 system contracts. Extra accounts can be merged into Alloc.
+// the system contracts. Extra accounts can override the default allocation.
 func newBALTestEnv(extra types.GenesisAlloc) *balTestEnv {
 	cfg := balChainConfig()
 	key, _ := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	from := crypto.PubkeyToAddress(key.PublicKey)
 
-	alloc := types.GenesisAlloc{
-		from:                             {Balance: newGwei(1_000_000_000)},
-		params.BeaconRootsAddress:        {Nonce: 1, Code: params.BeaconRootsCode, Balance: common.Big0},
-		params.HistoryStorageAddress:     {Nonce: 1, Code: params.HistoryStorageCode, Balance: common.Big0},
-		params.WithdrawalQueueAddress:    {Nonce: 1, Code: params.WithdrawalQueueCode, Balance: common.Big0},
-		params.ConsolidationQueueAddress: {Nonce: 1, Code: params.ConsolidationQueueCode, Balance: common.Big0},
-		params.BuilderDepositAddress:     {Nonce: 1, Code: params.BuilderDepositCode, Balance: common.Big0},
-		params.BuilderExitAddress:        {Nonce: 1, Code: params.BuilderExitCode, Balance: common.Big0},
-	}
+	alloc := SystemContractAllocs()
+	alloc[from] = types.Account{Balance: newGwei(1_000_000_000)}
 	maps.Copy(alloc, extra)
 	return &balTestEnv{
 		cfg:    cfg,
@@ -129,7 +122,7 @@ func assertParallelEquiv(t *testing.T, gspec *Genesis, engine consensus.Engine, 
 	if err != nil {
 		t.Fatalf("state: %v", err)
 	}
-	parRes, err := NewStateProcessor(bc).Process(context.Background(), block, parState, nil, nil, vm.Config{}, nil)
+	parRes, err := NewStateProcessor(bc).Process(context.Background(), block, parState, nil, nil, vm.Config{}, nil, nil)
 	if err != nil {
 		t.Fatalf("parallel process: %v", err)
 	}
@@ -140,7 +133,7 @@ func assertParallelEquiv(t *testing.T, gspec *Genesis, engine consensus.Engine, 
 	if err != nil {
 		t.Fatalf("state: %v", err)
 	}
-	seqRes, err := NewStateProcessor(bc).Process(context.Background(), block, seqState, nil, nil, vm.Config{DisableParallelExecution: true}, nil)
+	seqRes, err := NewStateProcessor(bc).Process(context.Background(), block, seqState, nil, nil, vm.Config{DisableParallelExecution: true}, nil, nil)
 	if err != nil {
 		t.Fatalf("sequential process: %v", err)
 	}
@@ -155,7 +148,8 @@ func assertParallelEquiv(t *testing.T, gspec *Genesis, engine consensus.Engine, 
 	if got := types.DeriveSha(parRes.Receipts, trie.NewStackTrie(nil)); got != block.ReceiptHash() {
 		t.Fatalf("parallel receipt root %x != committed %x", got, block.ReceiptHash())
 	}
-	if p, s := parRes.Bal.ToEncodingObj().Hash(), *block.BlockAccessListHash(); p != s {
+	_, parBalHash := parRes.encodedAccessList()
+	if p, s := parBalHash, *block.BlockAccessListHash(); p != s {
 		t.Fatalf("parallel access list hash %x != committed %x", p, s)
 	}
 	if parRes.Requests == nil {
@@ -166,7 +160,8 @@ func assertParallelEquiv(t *testing.T, gspec *Genesis, engine consensus.Engine, 
 	}
 
 	// Parallel and sequential must agree on every re-executed output.
-	if p, s := parRes.Bal.ToEncodingObj().Hash(), seqRes.Bal.ToEncodingObj().Hash(); p != s {
+	_, seqBalHash := seqRes.encodedAccessList()
+	if p, s := parBalHash, seqBalHash; p != s {
 		t.Fatalf("rebuilt access list hash: parallel %x != sequential %x", p, s)
 	}
 	if parRes.GasUsed != seqRes.GasUsed {
@@ -180,6 +175,24 @@ func assertParallelEquiv(t *testing.T, gspec *Genesis, engine consensus.Engine, 
 	}
 	if p, s := types.CalcRequestsHash(parRes.Requests), types.CalcRequestsHash(seqRes.Requests); p != s {
 		t.Fatalf("requests hash: parallel %x != sequential %x", p, s)
+	}
+
+	// Both processors digest their receipts alongside execution. What the
+	// validator is handed has to match the receipts that came out.
+	for _, res := range []*ProcessResult{parRes, seqRes} {
+		if res.pipeline == nil {
+			t.Fatalf("process result carries no digest pipeline")
+		}
+		digest := res.pipeline.joinReceipts()
+		if want := types.MergeBloom(res.Receipts); digest.bloom != want {
+			t.Fatalf("digested bloom %x != merged %x", digest.bloom, want)
+		}
+		if want := types.DeriveSha(res.Receipts, trie.NewStackTrie(nil)); digest.root != want {
+			t.Fatalf("digested receipt root %x != derived %x", digest.root, want)
+		}
+		if enc, hash := res.encodedAccessList(); enc == nil || enc.Hash() != hash {
+			t.Fatalf("digested access list hash %x != encoded", hash)
+		}
 	}
 }
 
@@ -689,7 +702,7 @@ func TestBALCallToDelegatedTargetBalanceFail(t *testing.T) {
 
 	env := newBALTestEnv(types.GenesisAlloc{
 		caller:    {Code: makeValueCaller(0xf1 /* CALL */, delegated), Balance: common.Big0},
-		delegated: {Code: types.AddressToDelegation(impl), Balance: common.Big0},
+		delegated: {Code: types.AddressToEIP7702Delegation(impl), Balance: common.Big0},
 		impl:      {Code: []byte{0x00}, Balance: common.Big0}, // STOP
 	})
 
@@ -714,7 +727,7 @@ func TestBALCallCodeToDelegatedTargetBalanceFail(t *testing.T) {
 
 	env := newBALTestEnv(types.GenesisAlloc{
 		caller:    {Code: makeValueCaller(0xf2 /* CALLCODE */, delegated), Balance: common.Big0},
-		delegated: {Code: types.AddressToDelegation(impl), Balance: common.Big0},
+		delegated: {Code: types.AddressToEIP7702Delegation(impl), Balance: common.Big0},
 		impl:      {Code: []byte{0x00}, Balance: common.Big0}, // STOP
 	})
 
@@ -772,7 +785,7 @@ func TestBALDelegationTargetOOG(t *testing.T) {
 	authority := common.HexToAddress("0xa7702")
 	implementation := common.HexToAddress("0x1a11")
 	env := newBALTestEnv(types.GenesisAlloc{
-		authority:      {Code: types.AddressToDelegation(implementation), Balance: common.Big0},
+		authority:      {Code: types.AddressToEIP7702Delegation(implementation), Balance: common.Big0},
 		implementation: {Code: []byte{0x00}, Balance: common.Big0},
 	})
 
@@ -1220,7 +1233,7 @@ func TestBALSelfDestructToSelfKeepsBalance(t *testing.T) {
 func TestBALSelfDestructToSelfPrefundedUnchanged(t *testing.T) {
 	// The contract address created by the sender's nonce-0 transaction; it is
 	// pre-funded in genesis (balance only: nonce 0, no code, no storage), which
-	// EIP-7610 permits as a deployment target.
+	// is a permitted deployment target.
 	key, _ := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	created := crypto.CreateAddress(crypto.PubkeyToAddress(key.PublicKey), 0)
 
@@ -1286,7 +1299,7 @@ func TestBALSelfDestructDelegatedBeneficiary(t *testing.T) {
 	victimCode = append(victimCode, 0xff) // SELFDESTRUCT
 	env := newBALTestEnv(types.GenesisAlloc{
 		victim:         {Code: victimCode, Balance: common.Big0},
-		authority:      {Code: types.AddressToDelegation(implementation), Balance: common.Big0},
+		authority:      {Code: types.AddressToEIP7702Delegation(implementation), Balance: common.Big0},
 		implementation: {Code: []byte{0x00}, Balance: common.Big0},
 	})
 
@@ -1853,7 +1866,7 @@ func TestBALAuthCodeOverwrittenFinalRecorded(t *testing.T) {
 	if len(aa.CodeChanges) != 1 {
 		t.Fatalf("expected exactly 1 code change (final), got %+v", aa.CodeChanges)
 	}
-	want := types.AddressToDelegation(delegateB)
+	want := types.AddressToEIP7702Delegation(delegateB)
 	if !bytes.Equal(aa.CodeChanges[0].NewCode, want) {
 		t.Fatalf("final code mismatch: want %x, got %x", want, aa.CodeChanges[0].NewCode)
 	}
@@ -1870,7 +1883,7 @@ func TestBALReapplyDelegation(t *testing.T) {
 	authority := crypto.PubkeyToAddress(authKey.PublicKey)
 	implementation := common.HexToAddress("0x1a11")
 	env := newBALTestEnv(types.GenesisAlloc{
-		authority:      {Nonce: 1, Code: types.AddressToDelegation(implementation), Balance: common.Big0},
+		authority:      {Nonce: 1, Code: types.AddressToEIP7702Delegation(implementation), Balance: common.Big0},
 		implementation: {Code: []byte{0x00}, Balance: common.Big0},
 	})
 	auth, err := types.SignSetCode(authKey, types.SetCodeAuthorization{
@@ -1925,7 +1938,7 @@ func TestBALSetCodeTxDelegatedRecipient(t *testing.T) {
 	if len(authorityAccess.NonceChanges) != 1 || authorityAccess.NonceChanges[0].PostNonce != 1 {
 		t.Fatalf("authority nonce after installation: %+v", authorityAccess.NonceChanges)
 	}
-	if len(authorityAccess.CodeChanges) != 1 || !bytes.Equal(authorityAccess.CodeChanges[0].NewCode, types.AddressToDelegation(implementation)) {
+	if len(authorityAccess.CodeChanges) != 1 || !bytes.Equal(authorityAccess.CodeChanges[0].NewCode, types.AddressToEIP7702Delegation(implementation)) {
 		t.Fatalf("authority delegation code after installation: %+v", authorityAccess.CodeChanges)
 	}
 	if !hasSlotIn(authorityAccess.StorageReads, slot) {
@@ -2142,7 +2155,7 @@ func TestBALDelegationInspection(t *testing.T) {
 			caller := common.HexToAddress("0xca11")
 			env := newBALTestEnv(types.GenesisAlloc{
 				caller:         {Code: makeDelegationProbe(tc.op, authority), Balance: common.Big0},
-				authority:      {Code: types.AddressToDelegation(implementation), Balance: common.Big0},
+				authority:      {Code: types.AddressToEIP7702Delegation(implementation), Balance: common.Big0},
 				implementation: {Code: []byte{0x00}, Balance: common.Big0},
 			})
 			b, _ := env.run(t, func(g *BlockGen) {
@@ -2163,7 +2176,7 @@ func TestBALDelegatedCallStorage(t *testing.T) {
 	slot := common.BigToHash(big.NewInt(0x07))
 	implCode := []byte{0x60, 0x07, 0x54, 0x50, 0x00} // SLOAD(7), POP, STOP
 	env := newBALTestEnv(types.GenesisAlloc{
-		authority:      {Code: types.AddressToDelegation(implementation), Balance: common.Big0},
+		authority:      {Code: types.AddressToEIP7702Delegation(implementation), Balance: common.Big0},
 		implementation: {Code: implCode, Balance: common.Big0},
 	})
 
@@ -2202,7 +2215,7 @@ func TestBALDelegatedCallFamilyStorage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newBALTestEnv(types.GenesisAlloc{
 				caller:         {Code: makeStubCaller(tc.op, authority), Balance: common.Big0},
-				authority:      {Code: types.AddressToDelegation(implementation), Balance: common.Big0},
+				authority:      {Code: types.AddressToEIP7702Delegation(implementation), Balance: common.Big0},
 				implementation: {Code: implCode, Balance: common.Big0},
 			})
 
@@ -2233,8 +2246,8 @@ func TestBALDelegationOneHop(t *testing.T) {
 	secondHop := common.HexToAddress("0xc7702")
 	env := newBALTestEnv(types.GenesisAlloc{
 		caller:    {Code: makeStubCaller(0xf1 /* CALL */, authority), Balance: common.Big0},
-		authority: {Code: types.AddressToDelegation(delegated), Balance: common.Big0},
-		delegated: {Code: types.AddressToDelegation(secondHop), Balance: common.Big0},
+		authority: {Code: types.AddressToEIP7702Delegation(delegated), Balance: common.Big0},
+		delegated: {Code: types.AddressToEIP7702Delegation(secondHop), Balance: common.Big0},
 		secondHop: {Code: []byte{0x00}, Balance: common.Big0},
 	})
 
@@ -2257,7 +2270,7 @@ func TestBALDelegatedSender(t *testing.T) {
 		implementation: {Code: []byte{0x00}, Balance: common.Big0},
 	})
 	sender := env.gspec.Alloc[env.from]
-	sender.Code = types.AddressToDelegation(implementation)
+	sender.Code = types.AddressToEIP7702Delegation(implementation)
 	env.gspec.Alloc[env.from] = sender
 
 	b, _ := env.run(t, func(g *BlockGen) {

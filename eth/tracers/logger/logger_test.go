@@ -24,7 +24,10 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/tracing"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/core/vm/runtime"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 )
@@ -63,6 +66,74 @@ func TestStoreCapture(t *testing.T) {
 	exp := common.BigToHash(big.NewInt(1))
 	if logger.storage[contract.Address()][index] != exp {
 		t.Errorf("expected %x, got %x", exp, logger.storage[contract.Address()][index])
+	}
+}
+
+func TestStructLoggerRefundBeforeOpcode(t *testing.T) {
+	const clearRefund = params.SstoreClearsScheduleRefundEIP3529
+	const restoreRefund = params.SstoreResetGasEIP2200 - params.ColdSloadCostEIP2929 - params.WarmStorageReadCostEIP2929
+
+	for _, tt := range []struct {
+		name  string
+		code  []byte
+		gas   uint64
+		err   error
+		wants []uint64
+	}{
+		{
+			name: "clear and restore",
+			code: []byte{
+				byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.SSTORE),
+				byte(vm.PUSH1), 1, byte(vm.PUSH1), 0, byte(vm.SSTORE),
+				byte(vm.STOP),
+			},
+			gas:   100_000,
+			wants: []uint64{0, 0, 0, clearRefund, clearRefund, clearRefund, restoreRefund},
+		},
+		{
+			name: "out of gas on second clear",
+			code: []byte{
+				byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.SSTORE),
+				byte(vm.PUSH1), 0, byte(vm.PUSH1), 1, byte(vm.SSTORE),
+			},
+			// The second clear passes the gas sentry and tentatively credits a
+			// refund, but cannot pay for the write to the second cold slot.
+			gas:   8_000,
+			err:   vm.ErrOutOfGas,
+			wants: []uint64{0, 0, 0, clearRefund, clearRefund, clearRefund},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			addr := common.HexToAddress("0xc0de")
+			statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+			if err != nil {
+				t.Fatal(err)
+			}
+			statedb.SetCode(addr, tt.code, tracing.CodeChangeUnspecified)
+			statedb.SetState(addr, common.Hash{}, common.Hash{31: 1})
+			statedb.SetState(addr, common.Hash{31: 1}, common.Hash{31: 1})
+			statedb.Finalise(params.Rules{})
+
+			logger := NewStructLogger(nil)
+			_, _, err = runtime.Call(addr, nil, &runtime.Config{
+				State:     statedb,
+				GasLimit:  tt.gas,
+				EVMConfig: vm.Config{Tracer: logger.Hooks()},
+			})
+			if !errors.Is(err, tt.err) {
+				t.Fatalf("execution error %v, want %v", err, tt.err)
+			}
+			logs := faultTestStructLogs(t, logger)
+			if len(logs) != len(tt.wants) {
+				t.Fatalf("got %d steps, want %d", len(logs), len(tt.wants))
+			}
+			for i, want := range tt.wants {
+				step := faultTestLog(t, logs[i])
+				if step.RefundCounter != want {
+					t.Errorf("step %d (%s): refund %d, want %d", i, step.Op, step.RefundCounter, want)
+				}
+			}
+		})
 	}
 }
 
@@ -132,10 +203,249 @@ func TestStructLogLegacyJSONSpecFormatting(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			have := string(tt.log.toLegacyJSON())
+			have := string(tt.log.toLegacyJSON(tt.log.Op.String()))
 			if have != tt.want {
 				t.Fatalf("mismatched results\n\thave: %v\n\twant: %v", have, tt.want)
 			}
 		})
+	}
+}
+
+// Tests that the op name comes from the opcode set of the fork: a byte that
+// the fork does not define has no name, and 0x44 is PREVRANDAO from Paris.
+func TestForkOpNames(t *testing.T) {
+	fork := func(modify func(*params.ChainConfig)) *params.ChainConfig {
+		config := *params.MergedTestChainConfig
+		modify(&config)
+		return &config
+	}
+	var (
+		paris = fork(func(c *params.ChainConfig) {
+			c.ShanghaiTime, c.CancunTime, c.PragueTime, c.OsakaTime = nil, nil, nil, nil
+		})
+		shanghai = fork(func(c *params.ChainConfig) { c.CancunTime, c.PragueTime, c.OsakaTime = nil, nil, nil })
+		prague   = fork(func(c *params.ChainConfig) { c.OsakaTime = nil })
+		osaka    = params.MergedTestChainConfig
+	)
+	tests := []struct {
+		name    string
+		config  *params.ChainConfig
+		code    []byte
+		step    int
+		wantOp  string
+		wantErr string
+	}{
+		{"difficulty before paris", params.TestChainConfig, []byte{byte(vm.DIFFICULTY)}, 0, "DIFFICULTY", ""},
+		{"prevrandao at paris", paris, []byte{byte(vm.DIFFICULTY)}, 0, "PREVRANDAO", ""},
+		{"prevrandao at osaka", osaka, []byte{byte(vm.DIFFICULTY)}, 0, "PREVRANDAO", ""},
+		{"push0 at paris", paris, []byte{byte(vm.PUSH0)}, 0, "opcode 0x5f not defined", "invalid opcode: PUSH0"},
+		{"push0 at shanghai", shanghai, []byte{byte(vm.PUSH0)}, 0, "PUSH0", ""},
+		{"clz at prague", prague, []byte{byte(vm.PUSH0), byte(vm.CLZ)}, 1, "opcode 0x1e not defined", "invalid opcode: CLZ"},
+		{"clz at osaka", osaka, []byte{byte(vm.PUSH0), byte(vm.CLZ)}, 1, "CLZ", ""},
+		{"never defined", osaka, []byte{0x0c}, 0, "opcode 0xc not defined", "invalid opcode: opcode 0xc not defined"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			blockCtx := vm.BlockContext{BlockNumber: new(big.Int), Difficulty: new(big.Int)}
+			if tt.config != params.TestChainConfig {
+				blockCtx.Random = new(common.Hash)
+			}
+			var (
+				logger   = NewStructLogger(nil)
+				evm      = vm.NewEVM(blockCtx, &dummyStatedb{}, tt.config, vm.Config{Tracer: logger.Hooks()})
+				contract = vm.NewContract(common.Address{}, common.Address{}, new(uint256.Int), vm.NewGasBudget(100000, 0), nil)
+			)
+			contract.Code = tt.code
+			logger.OnTxStart(evm.GetVMContext(), nil, common.Address{})
+			evm.Run(contract, []byte{}, false)
+
+			var have structLogLegacy
+			if err := json.Unmarshal(logger.logs[tt.step], &have); err != nil {
+				t.Fatal(err)
+			}
+			if have.Op != tt.wantOp {
+				t.Errorf("op mismatch: have %q, want %q", have.Op, tt.wantOp)
+			}
+			if have.Error != tt.wantErr {
+				t.Errorf("error mismatch: have %q, want %q", have.Error, tt.wantErr)
+			}
+		})
+	}
+}
+
+// Tests that a halted SSTORE records no storage on its step and that the
+// attempted value does not enter the storage snapshot of later steps.
+func TestHaltedStoreCapture(t *testing.T) {
+	var (
+		logger = NewStructLogger(nil)
+		addr   = common.HexToAddress("0xc0de")
+		code   = []byte{
+			// With calldata, attempt the SSTORE (inside the static call).
+			byte(vm.CALLDATASIZE), byte(vm.PUSH1), 0x15, byte(vm.JUMPI),
+			// Without calldata, STATICCALL self with one byte of calldata, then SLOAD another slot.
+			byte(vm.PUSH1), 0x0, byte(vm.PUSH1), 0x0, byte(vm.PUSH1), 0x1, byte(vm.PUSH1), 0x0,
+			byte(vm.ADDRESS), byte(vm.GAS), byte(vm.STATICCALL), byte(vm.POP),
+			byte(vm.PUSH1), 0x1, byte(vm.SLOAD), byte(vm.POP), byte(vm.STOP),
+			byte(vm.JUMPDEST), byte(vm.PUSH1), 0x1, byte(vm.PUSH1), 0x0, byte(vm.SSTORE), byte(vm.STOP),
+		}
+		statedb, _ = state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	)
+	statedb.SetCode(addr, code, tracing.CodeChangeUnspecified)
+	_, _, err := runtime.Call(addr, nil, &runtime.Config{
+		State:     statedb,
+		GasLimit:  1000000,
+		EVMConfig: vm.Config{Tracer: logger.Hooks()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sstore, sload map[string]json.RawMessage
+	for _, entry := range logger.logs {
+		var step map[string]json.RawMessage
+		if err := json.Unmarshal(entry, &step); err != nil {
+			t.Fatal(err)
+		}
+		switch string(step["op"]) {
+		case `"SSTORE"`:
+			sstore = step
+		case `"SLOAD"`:
+			sload = step
+		}
+	}
+	if sstore == nil || sload == nil {
+		t.Fatalf("missing SSTORE or SLOAD step: %s", logger.logs)
+	}
+	if sstore["error"] == nil {
+		t.Fatalf("expected SSTORE to halt, got %s", logger.logs)
+	}
+	if storage, ok := sstore["storage"]; ok {
+		t.Errorf("halted SSTORE must not record storage, got %s", storage)
+	}
+	want := `{"0x0000000000000000000000000000000000000000000000000000000000000001":"0x0000000000000000000000000000000000000000000000000000000000000000"}`
+	if have := string(sload["storage"]); have != want {
+		t.Errorf("SLOAD storage mismatch\n\thave: %v\n\twant: %v", have, want)
+	}
+}
+
+// Tests that after Amsterdam the struct logger reports the EIP-8037 state gas
+// charged or refilled by an opcode and the reservoir it draws from, and omits
+// both fields when they are zero.
+func TestStateGasCapture(t *testing.T) {
+	var (
+		logger = NewStructLogger(nil)
+		addr   = common.HexToAddress("0xc0de")
+		config = *params.MergedTestChainConfig
+		// Create slot 0, then clear it again: the second SSTORE refills the
+		// creation charge of the first.
+		code = []byte{
+			byte(vm.PUSH1), 0x1, byte(vm.PUSH1), 0x0, byte(vm.SSTORE),
+			byte(vm.PUSH1), 0x0, byte(vm.PUSH1), 0x0, byte(vm.SSTORE),
+			byte(vm.STOP),
+		}
+		gas     = params.MaxTxGas + 200_000 // reservoir covering the SSTORE state cost
+		statedb = state.NewDatabaseForTesting()
+	)
+	config.AmsterdamTime = new(uint64)
+	st, _ := state.New(types.EmptyRootHash, statedb)
+	st.SetCode(addr, code, tracing.CodeChangeUnspecified)
+	if _, _, err := runtime.Call(addr, nil, &runtime.Config{
+		ChainConfig: &config,
+		State:       st,
+		GasLimit:    gas,
+		EVMConfig:   vm.Config{Tracer: logger.Hooks()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var (
+		reservoir = gas - params.MaxTxGas
+		stateCost = int64(params.StorageCreationSize * params.CostPerStateByte)
+		want      = []struct {
+			cost      int64
+			reservoir uint64
+		}{
+			{0, reservoir},                              // PUSH1
+			{0, reservoir},                              // PUSH1
+			{stateCost, reservoir},                      // SSTORE, creates the slot
+			{0, reservoir - uint64(stateCost)},          // PUSH1
+			{0, reservoir - uint64(stateCost)},          // PUSH1
+			{-stateCost, reservoir - uint64(stateCost)}, // SSTORE, clears it again
+			{0, reservoir},                              // STOP
+		}
+	)
+	if len(logger.logs) != len(want) {
+		t.Fatalf("wrong number of steps: have %d, want %d", len(logger.logs), len(want))
+	}
+	for i, entry := range logger.logs {
+		var step struct {
+			StateGasCost      *int64  `json:"stateGasCost"`
+			StateGasReservoir *uint64 `json:"stateGasReservoir"`
+		}
+		if err := json.Unmarshal(entry, &step); err != nil {
+			t.Fatal(err)
+		}
+		if have := step.StateGasCost; (have == nil) != (want[i].cost == 0) || (have != nil && *have != want[i].cost) {
+			t.Errorf("step %d: stateGasCost mismatch, want %d: %s", i, want[i].cost, entry)
+		}
+		if have := step.StateGasReservoir; have == nil || *have != want[i].reservoir {
+			t.Errorf("step %d: stateGasReservoir mismatch, want %d: %s", i, want[i].reservoir, entry)
+		}
+	}
+}
+
+// Tests that after Amsterdam the struct logger reports the account creation a
+// CREATE charges on the CREATE step itself, although the charge is only made
+// once the opcode executes.
+func TestCreateStateGasCapture(t *testing.T) {
+	var (
+		logger  = NewStructLogger(nil)
+		addr    = common.HexToAddress("0xc0de")
+		config  = *params.MergedTestChainConfig
+		code    = []byte{byte(vm.PUSH1), 0x0, byte(vm.PUSH1), 0x0, byte(vm.PUSH1), 0x0, byte(vm.CREATE), byte(vm.STOP)}
+		gas     = params.MaxTxGas + 400_000 // reservoir covering the account creation
+		statedb = state.NewDatabaseForTesting()
+	)
+	config.AmsterdamTime = new(uint64)
+	st, _ := state.New(types.EmptyRootHash, statedb)
+	st.SetCode(addr, code, tracing.CodeChangeUnspecified)
+	st.SetBalance(addr, uint256.NewInt(1), tracing.BalanceChangeUnspecified)
+	if _, _, err := runtime.Call(addr, nil, &runtime.Config{
+		ChainConfig: &config,
+		State:       st,
+		GasLimit:    gas,
+		EVMConfig:   vm.Config{Tracer: logger.Hooks()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var (
+		reservoir = gas - params.MaxTxGas
+		stateCost = int64(params.AccountCreationSize * params.CostPerStateByte)
+		want      = []struct {
+			cost      int64
+			reservoir uint64
+		}{
+			{0, reservoir},                     // PUSH1
+			{0, reservoir},                     // PUSH1
+			{0, reservoir},                     // PUSH1
+			{stateCost, reservoir},             // CREATE, charges the account creation
+			{0, reservoir - uint64(stateCost)}, // STOP
+		}
+	)
+	if len(logger.logs) != len(want) {
+		t.Fatalf("wrong number of steps: have %d, want %d: %s", len(logger.logs), len(want), logger.logs)
+	}
+	for i, entry := range logger.logs {
+		var step struct {
+			StateGasCost      *int64  `json:"stateGasCost"`
+			StateGasReservoir *uint64 `json:"stateGasReservoir"`
+		}
+		if err := json.Unmarshal(entry, &step); err != nil {
+			t.Fatal(err)
+		}
+		if have := step.StateGasCost; (have == nil) != (want[i].cost == 0) || (have != nil && *have != want[i].cost) {
+			t.Errorf("step %d: stateGasCost mismatch, want %d: %s", i, want[i].cost, entry)
+		}
+		if have := step.StateGasReservoir; have == nil || *have != want[i].reservoir {
+			t.Errorf("step %d: stateGasReservoir mismatch, want %d: %s", i, want[i].reservoir, entry)
+		}
 	}
 }

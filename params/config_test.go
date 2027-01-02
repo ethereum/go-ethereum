@@ -110,6 +110,38 @@ func TestCheckCompatible(t *testing.T) {
 				RewindToTime: 9,
 			},
 		},
+		{
+			// Rescheduling Bogota at activation requires rewinding to the preceding second.
+			stored:        &ChainConfig{BogotaTime: newUint64(10)},
+			new:           &ChainConfig{BogotaTime: newUint64(20)},
+			headTimestamp: 10,
+			wantErr: &ConfigCompatError{
+				What:         "Bogota fork timestamp",
+				StoredTime:   newUint64(10),
+				NewTime:      newUint64(20),
+				RewindToTime: 9,
+			},
+		},
+		{
+			// Configs persisted before eip170Block existed activate EIP-170
+			// with EIP-158, so scheduling it explicitly at the same block is
+			// not a change.
+			stored:    &ChainConfig{EIP158Block: big.NewInt(10)},
+			new:       &ChainConfig{EIP158Block: big.NewInt(10), EIP170Block: big.NewInt(10)},
+			headBlock: 100,
+			wantErr:   nil,
+		},
+		{
+			stored:    &ChainConfig{EIP158Block: big.NewInt(10)},
+			new:       &ChainConfig{EIP158Block: big.NewInt(10), EIP170Block: big.NewInt(20)},
+			headBlock: 100,
+			wantErr: &ConfigCompatError{
+				What:          "EIP-170 fork block",
+				StoredBlock:   big.NewInt(10),
+				NewBlock:      big.NewInt(20),
+				RewindToBlock: 9,
+			},
+		},
 	}
 
 	for _, test := range tests {
@@ -154,4 +186,95 @@ func TestTimestampCompatError(t *testing.T) {
 
 	require.Equal(t, newTimestampCompatError(errWhat, newUint64(0), newUint64(1681338455)).Error(),
 		"mismatching Shanghai fork timestamp in database (have timestamp 0, want timestamp 1681338455, rewindto timestamp 0)")
+}
+
+func TestCheckConfigForkOrderBPO(t *testing.T) {
+	tests := []struct {
+		name                              string
+		osaka, amsterdam, bogota, bogota2 *uint64
+		bpo1, bpo2                        *uint64
+		wantErr                           bool
+	}{
+		{
+			name:      "bpo2 before amsterdam",
+			osaka:     newUint64(0),
+			bpo1:      newUint64(0),
+			bpo2:      newUint64(10),
+			amsterdam: newUint64(20),
+		},
+		{
+			// Bogota can coincide with Amsterdam.
+			name:      "bogota with amsterdam",
+			osaka:     newUint64(0),
+			amsterdam: newUint64(100),
+			bogota:    newUint64(100),
+		},
+		{
+			// Bogota cannot precede Amsterdam.
+			name:      "bogota before amsterdam",
+			osaka:     newUint64(0),
+			amsterdam: newUint64(100),
+			bogota:    newUint64(99),
+			wantErr:   true,
+		},
+		{
+			// Bogota2 can coincide with Bogota.
+			name:      "bogota2 with bogota",
+			osaka:     newUint64(0),
+			amsterdam: newUint64(0),
+			bogota:    newUint64(100),
+			bogota2:   newUint64(100),
+		},
+		{
+			// Bogota2 cannot precede Bogota.
+			name:      "bogota2 before bogota",
+			osaka:     newUint64(0),
+			amsterdam: newUint64(0),
+			bogota:    newUint64(100),
+			bogota2:   newUint64(99),
+			wantErr:   true,
+		},
+		{
+			name:    "bpo before osaka",
+			osaka:   newUint64(10),
+			bpo1:    newUint64(5),
+			wantErr: true,
+		},
+		{
+			// BPO2 cannot precede BPO1.
+			name:    "bpo out of order",
+			osaka:   newUint64(0),
+			bpo1:    newUint64(20),
+			bpo2:    newUint64(10),
+			wantErr: true,
+		},
+		{
+			name:      "amsterdam before osaka",
+			osaka:     newUint64(10),
+			amsterdam: newUint64(5),
+			wantErr:   true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config := *MergedTestChainConfig
+			config.OsakaTime = tt.osaka
+			config.AmsterdamTime = tt.amsterdam
+			config.BogotaTime = tt.bogota
+			config.Bogota2Time = tt.bogota2
+			config.BPO1Time, config.BPO2Time = tt.bpo1, tt.bpo2
+			config.BlobScheduleConfig = &BlobScheduleConfig{
+				Cancun: DefaultCancunBlobConfig,
+				Prague: DefaultPragueBlobConfig,
+				BPO1:   DefaultBPO1BlobConfig,
+				BPO2:   DefaultBPO2BlobConfig,
+			}
+			err := config.CheckConfigForkOrder()
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }

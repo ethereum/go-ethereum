@@ -18,11 +18,16 @@ package light
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"fmt"
+	"math/bits"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/beacon/merkle"
 	"github.com/ethereum/go-ethereum/beacon/params"
 	"github.com/ethereum/go-ethereum/beacon/types"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/mclock"
 	"github.com/ethereum/go-ethereum/ethdb/memorydb"
 )
@@ -128,6 +133,69 @@ func TestCommitteeChainCheckpointSync(t *testing.T) {
 	}
 }
 
+// TestCommitteeChainCheckpointInit initializes the chain from bootstraps of different
+// forks. Before Gloas the next committee is the current one's sibling in the state and
+// the bootstrap fixes it too; from Gloas on, the first update brings it.
+func TestCommitteeChainCheckpointInit(t *testing.T) {
+	config := newTestForks(testGenesis, params.Forks{
+		&params.Fork{Name: "ALTAIR", Epoch: 0, Version: []byte{1}},
+		&params.Fork{Name: "FULU", Epoch: 0x200, Version: []byte{2}},
+		&params.Fork{Name: "GLOAS", Epoch: 0x600, Version: []byte{3}},
+	})
+	// bootstrap returns the bootstrap of a period of a test chain in the given format.
+	bootstrap := func(tc *testCommitteeChain, period uint64, version string) types.BootstrapData {
+		slot := types.SyncPeriodStart(period) + 200
+		fork := config.ForkNameAtSlot(slot)
+		index, nextIndex := params.StateIndexSyncCommittee(fork), params.StateIndexNextSyncCommittee(fork)
+		committee := tc.periods[period].committee
+		root, branch := makeTestState(map[uint64]merkle.Value{
+			index:     merkle.Value(committee.Root()),
+			nextIndex: merkle.Value(tc.periods[period+1].committee.Root()),
+		}, index)
+		depth := bits.Len64(params.StateIndexSyncCommittee(version)) - 1
+		return types.BootstrapData{
+			Version:         version,
+			Header:          types.Header{Slot: slot, StateRoot: root},
+			Committee:       committee,
+			CommitteeRoot:   committee.Root(),
+			CommitteeBranch: append(make(merkle.Values, depth-len(branch)), branch...),
+		}
+	}
+	tc := newTestCommitteeChain(nil, config, true, 0, 10, 400, false)
+	for _, test := range []struct {
+		period  uint64
+		version string // the bootstrap's format
+	}{
+		{1, "altair"},
+		{4, "fulu"},
+		{4, "gloas"}, // a Fulu bootstrap in the Gloas format
+		{8, "gloas"},
+	} {
+		t.Run(fmt.Sprintf("%s/%d", test.version, test.period), func(t *testing.T) {
+			c := newCommitteeChainTest(t, config, 300, false)
+			if err := c.chain.CheckpointInit(bootstrap(tc, test.period, test.version)); err != nil {
+				t.Fatalf("CheckpointInit failed: %v", err)
+			}
+			c.insertUpdate(tc, test.period, true, nil)
+			c.verifyRange(tc, test.period, test.period+1)
+		})
+	}
+	// A checkpoint leaves the next committee to the first update, so it also drops
+	// the one fixed by an earlier checkpoint (here of another chain).
+	t.Run("gloas/reinit", func(t *testing.T) {
+		other := newTestCommitteeChain(tc, config, true, 8, 9, 400, false)
+		c := newCommitteeChainTest(t, config, 300, false)
+		if err := c.chain.CheckpointInit(bootstrap(other, 9, "gloas")); err != nil {
+			t.Fatalf("CheckpointInit failed: %v", err)
+		}
+		if err := c.chain.CheckpointInit(bootstrap(tc, 8, "gloas")); err != nil {
+			t.Fatalf("CheckpointInit failed: %v", err)
+		}
+		c.insertUpdate(tc, 8, true, nil)
+		c.verifyRange(tc, 8, 9)
+	})
+}
+
 func TestCommitteeChainReorg(t *testing.T) {
 	for _, reload := range []bool{false, true} {
 		for _, addBetterUpdates := range []bool{false, true} {
@@ -222,6 +290,31 @@ func TestCommitteeChainFork(t *testing.T) {
 	c.verifyRange(tcBase, 0, 10)
 }
 
+func TestCommitteeChainSignatureSlotFork(t *testing.T) {
+	config := newTestForks(testGenesis, params.Forks{
+		&params.Fork{Epoch: 0, Version: []byte{0}},
+		&params.Fork{Epoch: 1, Version: []byte{1}},
+	})
+	c := newCommitteeChainTest(t, config, 300, false)
+	c.addFixedCommitteeRoot(tcBase, 0, nil)
+	c.addCommittee(tcBase, 0, nil)
+
+	// The last header of epoch 0 is signed at the first slot of epoch 1 (the block
+	// of that slot is missing), under the domain of the fork of epoch 1.
+	header := types.Header{Slot: params.EpochLength - 1}
+	signedHead := GenerateTestSignedHeader(header, &config, tcBase.periods[0].committee, params.EpochLength+1, 400)
+	if ok, _, _ := c.chain.VerifySignedHeader(signedHead); !ok {
+		t.Errorf("Header signed under the fork of the signature slot rejected")
+	}
+	// A signature under the domain of the fork of the header is not valid.
+	signingRoot, _ := config.Forks.SigningRoot(header.Epoch(), header.Hash())
+	committee, _ := dummyVerifier{}.deserializeSyncCommittee(tcBase.periods[0].committee)
+	signedHead.Signature.Signature = makeDummySignature(committee.(dummySyncCommittee), signingRoot, signedHead.Signature.Signers)
+	if ok, _, _ := c.chain.VerifySignedHeader(signedHead); ok {
+		t.Errorf("Header signed under the fork of the header accepted")
+	}
+}
+
 type committeeChainTest struct {
 	t               *testing.T
 	db              *memorydb.Database
@@ -296,6 +389,28 @@ func (c *committeeChainTest) verifyRange(tc *testCommitteeChain, begin, end uint
 		c.verifySignedHeader(tc, float64(period)+0.5, true)
 	}
 	c.verifySignedHeader(tc, float64(end)+1.5, false)
+}
+
+// makeTestState returns the root of a state tree with the given leaves (all at the
+// same depth, the other leaves random) and the proof of the leaf at index.
+func makeTestState(leaves map[uint64]merkle.Value, index uint64) (common.Hash, merkle.Values) {
+	depth := bits.Len64(index) - 1
+	nodes := make([]merkle.Value, 2<<depth)
+	for i := 1 << depth; i < len(nodes); i++ {
+		if v, ok := leaves[uint64(i)]; ok {
+			nodes[i] = v
+		} else {
+			rand.Read(nodes[i][:])
+		}
+	}
+	for i := 1<<depth - 1; i > 0; i-- {
+		nodes[i] = sha256.Sum256(append(nodes[2*i][:], nodes[2*i+1][:]...))
+	}
+	var branch merkle.Values
+	for i := index; i > 1; i >>= 1 {
+		branch = append(branch, nodes[i^1])
+	}
+	return common.Hash(nodes[1]), branch
 }
 
 func newTestGenesis() params.ChainConfig {

@@ -84,8 +84,8 @@ func TestCreation(t *testing.T) {
 				{30000000, 1765290070, ID{Hash: checksumToBytes(0x5167e2a6), Next: 1765290071}}, // Last Osaka block
 				{30000000, 1765290071, ID{Hash: checksumToBytes(0xcba2a1c0), Next: 1767747671}}, // First BPO1 block
 				{30000000, 1767747670, ID{Hash: checksumToBytes(0xcba2a1c0), Next: 1767747671}}, // Last BPO1 block
-				{30000000, 1767747671, ID{Hash: checksumToBytes(0x07c9462e), Next: 0}},          // First BPO2 block
-				{50000000, 2000000000, ID{Hash: checksumToBytes(0x07c9462e), Next: 0}},          // Future BPO2 block
+				{30000000, 1767747671, ID{Hash: checksumToBytes(0x07c9462e), Next: 0x6b58b057}}, // First BPO2 block
+				{50000000, 2000000000, ID{Hash: checksumToBytes(0xb58019c7), Next: 0}},          // Future BPO2 block
 			},
 		},
 		// Sepolia test cases
@@ -107,29 +107,10 @@ func TestCreation(t *testing.T) {
 				{1735372, 1761017183, ID{Hash: checksumToBytes(0xe2ae4999), Next: 1761017184}}, // Last Osaka block
 				{1735372, 1761017184, ID{Hash: checksumToBytes(0x56078a1e), Next: 1761607008}}, // First BPO1 block
 				{1735372, 1761607007, ID{Hash: checksumToBytes(0x56078a1e), Next: 1761607008}}, // Last BPO1 block
-				{1735372, 1761607008, ID{Hash: checksumToBytes(0x268956b6), Next: 0}},          // First BPO2 block
-				{1735372, 2000000000, ID{Hash: checksumToBytes(0x268956b6), Next: 0}},          // Future BPO2 block
-			},
-		},
-		// Holesky test cases
-		{
-			params.HoleskyChainConfig,
-			core.DefaultHoleskyGenesisBlock().ToBlock(),
-			[]testcase{
-				{0, 0, ID{Hash: checksumToBytes(0xc61a6098), Next: 1696000704}},            // Unsynced, last Frontier, Homestead, Tangerine, Spurious, Byzantium, Constantinople, Petersburg, Istanbul, Berlin, London, Paris block
-				{123, 0, ID{Hash: checksumToBytes(0xc61a6098), Next: 1696000704}},          // First MergeNetsplit block
-				{123, 1696000704, ID{Hash: checksumToBytes(0xfd4f016b), Next: 1707305664}}, // First Shanghai block
-				{123, 1707305663, ID{Hash: checksumToBytes(0xfd4f016b), Next: 1707305664}}, // Last Shanghai block
-				{123, 1707305664, ID{Hash: checksumToBytes(0x9b192ad0), Next: 1740434112}}, // First Cancun block
-				{123, 1740434111, ID{Hash: checksumToBytes(0x9b192ad0), Next: 1740434112}}, // Last Cancun block
-				{123, 1740434112, ID{Hash: checksumToBytes(0xdfbd9bed), Next: 1759308480}}, // First Prague block
-				{123, 1759308479, ID{Hash: checksumToBytes(0xdfbd9bed), Next: 1759308480}}, // Last Prague block
-				{123, 1759308480, ID{Hash: checksumToBytes(0x783def52), Next: 1759800000}}, // First Osaka block
-				{123, 1759799999, ID{Hash: checksumToBytes(0x783def52), Next: 1759800000}}, // Last Osaka block
-				{123, 1759800000, ID{Hash: checksumToBytes(0xa280a45c), Next: 1760389824}}, // First BPO1 block
-				{123, 1760389823, ID{Hash: checksumToBytes(0xa280a45c), Next: 1760389824}}, // Last BPO1 block
-				{123, 1760389824, ID{Hash: checksumToBytes(0x9bc6cb31), Next: 0}},          // First BPO2 block
-				{123, 2000000000, ID{Hash: checksumToBytes(0x9bc6cb31), Next: 0}},          // Future BPO1 block
+				{1735372, 1761607008, ID{Hash: checksumToBytes(0x268956b6), Next: 1791294816}}, // First BPO2 block
+				{1735372, 1791294815, ID{Hash: checksumToBytes(0x268956b6), Next: 1791294816}}, // Last BPO2 block
+				{1735372, 1791294816, ID{Hash: checksumToBytes(0x6c1d9423), Next: 0}},          // First Amsterdam block
+				{1735372, 2000000000, ID{Hash: checksumToBytes(0x6c1d9423), Next: 0}},          // Future Amsterdam block
 			},
 		},
 		// Hoodi test cases
@@ -145,8 +126,10 @@ func TestCreation(t *testing.T) {
 				{123, 1762365719, ID{Hash: checksumToBytes(0xe7e0e7ff), Next: 1762365720}}, // Last Osaka block
 				{123, 1762365720, ID{Hash: checksumToBytes(0x3893353e), Next: 1762955544}}, // First BPO1 block
 				{123, 1762955543, ID{Hash: checksumToBytes(0x3893353e), Next: 1762955544}}, // Last BPO1 block
-				{123, 1762955544, ID{Hash: checksumToBytes(0x23aa1351), Next: 0}},          // First BPO2 block
-				{123, 2000000000, ID{Hash: checksumToBytes(0x23aa1351), Next: 0}},          // Future BPO2 block
+				{123, 1762955544, ID{Hash: checksumToBytes(0x23aa1351), Next: 1797361944}}, // First BPO2 block
+				{123, 1797361943, ID{Hash: checksumToBytes(0x23aa1351), Next: 1797361944}}, // Last BPO2 block
+				{123, 1797361944, ID{Hash: checksumToBytes(0x3ae0b2e6), Next: 0}},          // First Amsterdam block
+				{123, 2000000000, ID{Hash: checksumToBytes(0x3ae0b2e6), Next: 0}},          // Future Amsterdam block
 			},
 		},
 	}
@@ -171,6 +154,7 @@ func TestValidation(t *testing.T) {
 	legacyConfig.OsakaTime = nil
 	legacyConfig.BPO1Time = nil
 	legacyConfig.BPO2Time = nil
+	legacyConfig.AmsterdamTime = nil
 
 	tests := []struct {
 		config *params.ChainConfig
@@ -374,7 +358,7 @@ func TestValidation(t *testing.T) {
 		// at some future timestamp 8888888888, for itself, but past block for local. Local is incompatible.
 		//
 		// This case detects non-upgraded nodes with majority hash power (typical Ropsten mess).
-		{params.MainnetChainConfig, 88888888, 8888888888, ID{Hash: checksumToBytes(0x07c9462e), Next: 8888888888}, ErrLocalIncompatibleOrStale},
+		{params.MainnetChainConfig, 88888888, 8888888888, ID{Hash: checksumToBytes(0xb58019c7), Next: 8888888888}, ErrLocalIncompatibleOrStale},
 
 		// Local is mainnet Shanghai. Remote is also in Shanghai, but announces Gopherium (non existing
 		// fork) at timestamp 1668000000, before Cancun. Local is incompatible.

@@ -19,6 +19,7 @@ package bal
 import (
 	"bytes"
 	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -76,10 +77,46 @@ func (e *BlockAccessList) DecodeRLP(s *rlp.Stream) error {
 	return nil
 }
 
-// Validate returns an error if the contents of the access list are not ordered
-// according to the spec or any code changes are contained which exceed protocol
-// max code size.
-func (e *BlockAccessList) Validate(blockGasLimit uint64, blockTxCount int) error {
+// MarshalJSON encodes a missing BAL as null and empty lists as arrays.
+func (e *BlockAccessList) MarshalJSON() ([]byte, error) {
+	if e == nil {
+		return []byte("null"), nil
+	}
+	if len(*e) == 0 {
+		return []byte("[]"), nil
+	}
+	list := slices.Clone(*e)
+	for i := range list {
+		a := &list[i]
+		if a.StorageChanges == nil {
+			a.StorageChanges = []encodingSlotChanges{}
+		}
+		if a.StorageReads == nil {
+			a.StorageReads = []*uint256.Int{}
+		}
+		if a.BalanceChanges == nil {
+			a.BalanceChanges = []encodingBalanceChange{}
+		}
+		if a.NonceChanges == nil {
+			a.NonceChanges = []encodingAccountNonce{}
+		}
+		if a.CodeChanges == nil {
+			a.CodeChanges = []encodingCodeChange{}
+		}
+		// Copy the storage entries before changing their nested slice headers.
+		a.StorageChanges = slices.Clone(a.StorageChanges)
+		for j := range a.StorageChanges {
+			if a.StorageChanges[j].SlotChanges == nil {
+				a.StorageChanges[j].SlotChanges = []encodingStorageWrite{}
+			}
+		}
+	}
+	return json.Marshal([]AccountAccess(list))
+}
+
+// Validate checks the ordering, access indices, code sizes and item count
+// of the block access list.
+func (e *BlockAccessList) Validate(blockGasLimit uint64, blockTxCount int, isBogota bool) error {
 	if !isStrictlySortedFunc(*e, func(a, b AccountAccess) int {
 		return bytes.Compare(a.Address[:], b.Address[:])
 	}) {
@@ -90,7 +127,7 @@ func (e *BlockAccessList) Validate(blockGasLimit uint64, blockTxCount int) error
 			return err
 		}
 	}
-	return e.ValidateSize(blockGasLimit)
+	return e.ValidateSize(blockGasLimit, isBogota)
 }
 
 // itemCount returns the number of items in the BAL for EIP-7928 size-constraint
@@ -105,16 +142,19 @@ func (e *BlockAccessList) itemCount() uint64 {
 	return count
 }
 
-// ValidateSize returns an error if the BAL violates the EIP-7928 size
-// constraint for the given block gas limit:
-//
-//	itemCount() <= blockGasLimit / params.BALItemCost
-func (e *BlockAccessList) ValidateSize(blockGasLimit uint64) error {
-	items := e.itemCount()
-	limit := blockGasLimit / params.BALItemCost
+// ValidateSize checks the EIP-7928 item limit. From Bogota, EIP-8483 adds
+// a fixed allowance regardless of how many system accesses the block makes.
+func (e *BlockAccessList) ValidateSize(blockGasLimit uint64, isBogota bool) error {
+	var (
+		items = e.itemCount()
+		limit = blockGasLimit / params.BALItemCost
+	)
+	if isBogota {
+		limit += params.BALSystemItems
+	}
 	if items > limit {
-		return fmt.Errorf("block access list exceeds size constraint: items=%d, limit=%d (block gas limit %d / %d)",
-			items, limit, blockGasLimit, params.BALItemCost)
+		return fmt.Errorf("block access list exceeds size constraint: items=%d, limit=%d (block gas limit %d)",
+			items, limit, blockGasLimit)
 	}
 	return nil
 }
@@ -241,9 +281,10 @@ type accountAccessMarshaling struct {
 	StorageReads []*hexutil.U256
 }
 
-// validate converts the account accesses out of encoding format.
-// If any of the keys in the encoding object are not ordered according to the
-// spec, an error is returned.
+// validate checks that the account access is well-formed according to the
+// spec. It returns an error if any of its lists is unsorted or has duplicates,
+// a storage slot has no changes or is both read and written, or a change
+// exceeds the allowed index or code size.
 func (e *AccountAccess) validate(maxBALIndex int) error {
 	// Check the storage writes are sorted in order, and unique by slot
 	if !isStrictlySortedFunc(e.StorageChanges, func(a, b encodingSlotChanges) int {
@@ -266,21 +307,15 @@ func (e *AccountAccess) validate(maxBALIndex int) error {
 	}
 
 	// Check that the set of written storage slots does not intersect with the
-	// set of read slots.
-	var (
-		readKeys  = make(map[common.Hash]struct{}, len(e.StorageReads))
-		writeKeys = make(map[common.Hash]struct{}, len(e.StorageChanges))
-	)
-	for _, rk := range e.StorageReads {
-		readKey := common.BytesToHash(rk.Bytes())
-		readKeys[readKey] = struct{}{}
-	}
-	for _, write := range e.StorageChanges {
-		writeKey := common.BytesToHash(write.Slot.Bytes())
-		writeKeys[writeKey] = struct{}{}
-	}
-	for readKey := range readKeys {
-		if _, ok := writeKeys[readKey]; ok {
+	// set of read slots. Both lists were checked to be strictly sorted above,
+	// so a single merge walk over them is enough.
+	for i, j := 0, 0; i < len(e.StorageReads) && j < len(e.StorageChanges); {
+		switch e.StorageReads[i].Cmp(e.StorageChanges[j].Slot) {
+		case -1:
+			i++
+		case 1:
+			j++
+		default:
 			return errors.New("storage key reported in both read/write sets")
 		}
 	}

@@ -36,7 +36,7 @@ import (
 // programs to pin the normative edge cases independently.
 
 func transferLogs7708(sdb *state.StateDB) []*types.Log {
-	return sdb.GetLogs(common.Hash{}, 0, common.Hash{}, 0)
+	return sdb.GetLogs(common.Hash{})
 }
 
 func assertTransfer7708(t *testing.T, log *types.Log, from, to common.Address, value uint64) {
@@ -126,7 +126,7 @@ func TestEIP7708Transactions(t *testing.T) {
 
 	delegated := common.HexToAddress("0x7708000000000000000000000000000000000002")
 	sdb := mkState(senderAlloc(types.GenesisAlloc{
-		delegated:    {Code: types.AddressToDelegation(delegate8037)},
+		delegated:    {Code: types.AddressToEIP7702Delegation(delegate8037)},
 		delegate8037: {Code: []byte{0x00}},
 	}))
 	res, _, err := applyMsg(t, sdb, callTx(0, delegated, 1, 100_000, nil))
@@ -178,6 +178,34 @@ func TestEIP7708Special(t *testing.T) {
 			}
 			assertTransfer7708(t, logs[0], senderAddr, tc.to, 1)
 		})
+	}
+}
+
+// A call from the system address still follows the usual transfer rules
+// unless the protocol explicitly invokes SystemCall.
+func TestEIP7708SystemAddressCaller(t *testing.T) {
+	caller := params.SystemAddress
+	recipient := common.HexToAddress("0x7708")
+	sdb := mkState(types.GenesisAlloc{caller: {Balance: big.NewInt(1)}})
+	evm := amsterdamCoreEVM(sdb)
+	defer evm.Release()
+
+	gas := vm.NewGasBudget(100_000, 0)
+	value := uint256.NewInt(1)
+	if _, _, err := evm.Call(caller, recipient, nil, gas, value); err != nil {
+		t.Fatal(err)
+	}
+	if from, to := sdb.GetBalance(caller), sdb.GetBalance(recipient); !from.IsZero() || !to.Eq(value) {
+		t.Errorf("balances = (%v, %v), want (0, 1)", from, to)
+	}
+	logs := transferLogs7708(sdb)
+	if len(logs) != 1 {
+		t.Fatalf("got %d transfer logs, want 1", len(logs))
+	}
+	assertTransfer7708(t, logs[0], caller, recipient, 1)
+
+	if _, _, err := evm.Call(caller, recipient, nil, gas, value); err != vm.ErrInsufficientBalance {
+		t.Fatalf("second call returned %v, want %v", err, vm.ErrInsufficientBalance)
 	}
 }
 
