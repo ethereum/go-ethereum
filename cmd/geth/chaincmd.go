@@ -155,7 +155,8 @@ from Era archives.
 		Flags:     slices.Concat([]cli.Flag{utils.EraFormatFlag}, utils.DatabaseFlags),
 		Description: `
 The export-history command will export blocks and their corresponding receipts
-into Era archives. Eras are typically packaged in steps of 8192 blocks.
+into Era archives. Eras are typically packaged in steps of 8192 blocks, so the
+first block must be a multiple of 8192.
 `,
 	}
 	importPreimagesCommand = &cli.Command{

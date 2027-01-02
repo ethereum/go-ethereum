@@ -498,8 +498,11 @@ func exportChain(chain *core.BlockChain, writer io.Writer, first, last uint64) e
 }
 
 // ExportHistory exports blockchain history into the specified directory,
-// following the Era format.
+// following the Era format. The first block must be the start of an epoch.
 func ExportHistory(bc *core.BlockChain, dir string, first, last uint64, newBuilder func(io.Writer) era.Builder, filename func(network string, epoch int, lastBlockHash common.Hash) string) error {
+	if offset := first % uint64(era.MaxSize); offset != 0 {
+		return fmt.Errorf("first block %d is not the start of an epoch, closest are %d and %d", first, first-offset, first-offset+uint64(era.MaxSize))
+	}
 	log.Info("Exporting blockchain history", "dir", dir)
 	if head := bc.CurrentBlock().Number.Uint64(); head < last {
 		log.Warn("Last block beyond head, setting last = head", "head", head, "last", last)
