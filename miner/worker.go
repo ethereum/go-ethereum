@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -45,6 +46,7 @@ var (
 	errBlockInterruptedByNewHead  = errors.New("new head arrived while building block")
 	errBlockInterruptedByRecommit = errors.New("recommit interrupt while building block")
 	errBlockInterruptedByTimeout  = errors.New("timeout while building block")
+	errBlockInterruptedByResolve  = errors.New("payload resolved while building block")
 	errStateReadFailure           = errors.New("state read failed while building block")
 )
 
@@ -103,6 +105,7 @@ const (
 	commitInterruptNewHead
 	commitInterruptResubmit
 	commitInterruptTimeout
+	commitInterruptResolve
 )
 
 // Block size is capped by the protocol at params.MaxBlockSize. When producing blocks, we
@@ -139,10 +142,44 @@ type generateParams struct {
 	slotNum        *uint64           // The slot number (amsterdam field).
 	targetGasLimit *uint64           // The target gas limit requested by the CL (amsterdam field).
 	noTxs          bool              // Flag whether an empty block without any transaction is expected
+	stop           *fillStop         // Stops the fill from another goroutine, if set
 
 	forceOverrides    bool // Flag whether we should overwrite extraData and transactions
 	overrideExtraData []byte
 	overrideTxs       []*types.Transaction
+}
+
+// fillStop stops a fill in flight from another goroutine: once the fill sees the
+// stop, it starts no further transaction.
+type fillStop struct {
+	lock      sync.Mutex
+	stopped   bool
+	interrupt *atomic.Int32 // The latest fill's, nil before the first
+}
+
+// start registers a fill about to run, and stops it at once if stop came first.
+func (s *fillStop) start(interrupt *atomic.Int32) {
+	if s == nil {
+		return
+	}
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	s.interrupt = interrupt
+	if s.stopped {
+		s.interrupt.Store(commitInterruptResolve)
+	}
+}
+
+// stop stops the fill in flight and any fill that starts later.
+func (s *fillStop) stop() {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	s.stopped = true
+	if s.interrupt != nil {
+		s.interrupt.Store(commitInterruptResolve)
+	}
 }
 
 // generateWork generates a sealing block based on the given parameters.
@@ -192,10 +229,13 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 		} else {
 			interrupt := new(atomic.Int32)
 			timer := time.AfterFunc(miner.config.Recommit, func() {
-				interrupt.Store(commitInterruptTimeout)
+				// Keep a stop from Resolve, which the fill checks once more
+				// before each transaction starts.
+				interrupt.CompareAndSwap(commitInterruptNone, commitInterruptTimeout)
 			})
 			defer timer.Stop()
 
+			genParam.stop.start(interrupt)
 			err := miner.fillTransactions(ctx, interrupt, work)
 			if errors.Is(err, errBlockInterruptedByTimeout) {
 				log.Warn("Block building is interrupted", "allowance", common.PrettyDuration(miner.config.Recommit))
@@ -560,6 +600,11 @@ func (miner *Miner) commitTransactions(ctx context.Context, env *environment, pl
 			txs.Pop()
 			continue
 		}
+		// The payload may have been resolved while the transaction was pulled
+		// up: check again before starting it.
+		if interrupt != nil && interrupt.Load() == commitInterruptResolve {
+			return errBlockInterruptedByResolve
+		}
 		// Start executing the transaction
 		env.state.SetTxContext(tx.Hash(), env.tcount, uint32(env.tcount+1))
 
@@ -682,6 +727,8 @@ func signalToErr(signal int32) error {
 		return errBlockInterruptedByRecommit
 	case commitInterruptTimeout:
 		return errBlockInterruptedByTimeout
+	case commitInterruptResolve:
+		return errBlockInterruptedByResolve
 	default:
 		panic(fmt.Errorf("undefined signal %d", signal))
 	}
