@@ -423,6 +423,58 @@ func TestLogFilterCreation(t *testing.T) {
 	}
 }
 
+// TestLogFilterCreationFinalized tests that log filters accept the finalized tag
+// in their block range, as eth_getLogs does.
+func TestLogFilterCreationFinalized(t *testing.T) {
+	var (
+		db     = rawdb.NewMemoryDatabase()
+		_, sys = newTestFilterSystem(db, Config{})
+		api    = NewFilterAPI(sys)
+	)
+	// Head is block 10, the finalized block is block 5.
+	for i := int64(0); i <= 10; i++ {
+		header := &types.Header{Number: big.NewInt(i)}
+		rawdb.WriteHeader(db, header)
+		rawdb.WriteCanonicalHash(db, header.Hash(), header.Number.Uint64())
+		if i == 5 {
+			rawdb.WriteFinalizedBlockHash(db, header.Hash())
+		}
+		if i == 10 {
+			rawdb.WriteHeadBlockHash(db, header.Hash())
+		}
+	}
+	var (
+		finalized = big.NewInt(rpc.FinalizedBlockNumber.Int64())
+		safe      = big.NewInt(rpc.SafeBlockNumber.Int64())
+		latest    = big.NewInt(rpc.LatestBlockNumber.Int64())
+	)
+	testCases := []struct {
+		crit    FilterCriteria
+		success bool
+	}{
+		{FilterCriteria{FromBlock: finalized, ToBlock: latest}, true},
+		{FilterCriteria{FromBlock: finalized, ToBlock: finalized}, true},
+		{FilterCriteria{FromBlock: big.NewInt(0), ToBlock: finalized}, true},
+		{FilterCriteria{FromBlock: finalized, ToBlock: big.NewInt(5)}, true},
+		{FilterCriteria{FromBlock: finalized, ToBlock: big.NewInt(4)}, false},
+		{FilterCriteria{FromBlock: big.NewInt(6), ToBlock: finalized}, false},
+		// The test backend has no safe block.
+		{FilterCriteria{FromBlock: safe, ToBlock: latest}, false},
+	}
+	for i, test := range testCases {
+		id, err := api.NewFilter(test.crit)
+		if err != nil && test.success {
+			t.Errorf("case %d: expected filter creation to succeed, got %v", i, err)
+		}
+		if err == nil {
+			api.UninstallFilter(id)
+			if !test.success {
+				t.Errorf("case %d: expected filter creation to fail", i)
+			}
+		}
+	}
+}
+
 // TestInvalidLogFilterCreation tests whether invalid filter log criteria results in an error
 // when the filter is created.
 func TestInvalidLogFilterCreation(t *testing.T) {
