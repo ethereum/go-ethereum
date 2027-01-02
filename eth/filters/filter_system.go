@@ -176,6 +176,10 @@ const (
 	logsChanSize = 10
 	// chainEvChanSize is the size of channel listening to ChainEvent.
 	chainEvChanSize = 10
+	// subscriptionQueueSize is the buffer used by FilterAPI for eth_subscribe /
+	// polling filter channels. The event loop drops when a subscriber's queue
+	// is full so a slow WebSocket client cannot stall chainFeed.Send.
+	subscriptionQueueSize = 128
 )
 
 type subscription struct {
@@ -190,6 +194,11 @@ type subscription struct {
 	txHashes  map[common.Hash]struct{} // contains transaction hashes for transactionReceipts subscription filtering
 	installed chan struct{}            // closed when the filter is installed
 	err       chan error               // closed when the filter is uninstalled
+	dropped   bool                     // set by the event loop, before err is closed, when the subscriber was too slow
+	// reportDrop makes the event loop uninstall the subscription when its channel is
+	// full, instead of only skipping the event. Set by push subscriptions, which can tell
+	// their client; polled filters keep running and only miss the event.
+	reportDrop atomic.Bool
 }
 
 // EventSystem creates subscriptions, processes events and broadcasts them to the
@@ -259,6 +268,25 @@ func (sub *Subscription) Err() <-chan error {
 	return sub.f.err
 }
 
+// ReportDrops makes the event loop uninstall this subscription, and close Err, when
+// its channel is full. Without it a full channel only loses the event. Call it right
+// after subscribing, from the goroutine that owns the subscription and can tell its
+// client about the gap.
+func (sub *Subscription) ReportDrops() {
+	sub.f.reportDrop.Store(true)
+}
+
+// Dropped reports whether the event loop uninstalled the subscription because its
+// channel was full. It is only meaningful once Err is closed.
+func (sub *Subscription) Dropped() bool {
+	select {
+	case <-sub.f.err:
+		return sub.f.dropped
+	default:
+		return false
+	}
+}
+
 // Unsubscribe uninstalls the subscription from the event broadcast loop.
 func (sub *Subscription) Unsubscribe() {
 	sub.unsubOnce.Do(func() {
@@ -295,6 +323,8 @@ func (es *EventSystem) subscribe(sub *subscription) *Subscription {
 // SubscribeLogs creates a subscription that will write all logs matching the
 // given criteria to the given logs channel. Default value for the from and to
 // block is "latest". If the fromBlock > toBlock an error is returned.
+// The channel should be buffered; a full channel drops events for that
+// subscriber only and never blocks the shared event loop.
 func (es *EventSystem) SubscribeLogs(crit ethereum.FilterQuery, logs chan []*types.Log) (*Subscription, error) {
 	if len(crit.Topics) > maxTopics {
 		return nil, errExceedMaxTopics
@@ -374,7 +404,8 @@ func (es *EventSystem) subscribeLogs(crit ethereum.FilterQuery, logs chan []*typ
 }
 
 // SubscribeNewHeads creates a subscription that writes the header of a block that is
-// imported in the chain.
+// imported in the chain. The channel should be buffered; a full channel drops
+// events for that subscriber only and never blocks the shared event loop.
 func (es *EventSystem) SubscribeNewHeads(headers chan *types.Header) *Subscription {
 	sub := &subscription{
 		id:        rpc.NewID(),
@@ -391,7 +422,9 @@ func (es *EventSystem) SubscribeNewHeads(headers chan *types.Header) *Subscripti
 }
 
 // SubscribePendingTxs creates a subscription that writes transactions for
-// transactions that enter the transaction pool.
+// transactions that enter the transaction pool. The channel should be buffered;
+// a full channel drops events for that subscriber only and never blocks the
+// shared event loop.
 func (es *EventSystem) SubscribePendingTxs(txs chan []*types.Transaction) *Subscription {
 	sub := &subscription{
 		id:        rpc.NewID(),
@@ -409,7 +442,8 @@ func (es *EventSystem) SubscribePendingTxs(txs chan []*types.Transaction) *Subsc
 
 // SubscribeTransactionReceipts creates a subscription that writes transaction receipts for
 // transactions when they are included in blocks. If txHashes is provided, only receipts
-// for those specific transaction hashes will be delivered.
+// for those specific transaction hashes will be delivered. The channel should be buffered;
+// a full channel drops events for that subscriber only and never blocks the shared event loop.
 func (es *EventSystem) SubscribeTransactionReceipts(txHashes []common.Hash, receipts chan []*ReceiptWithTx) *Subscription {
 	hashSet := make(map[common.Hash]struct{}, len(txHashes))
 	for _, h := range txHashes {
@@ -438,30 +472,55 @@ func (es *EventSystem) handleLogs(filters filterIndex, ev []*types.Log) {
 	}
 	for _, f := range filters[LogsSubscription] {
 		matchedLogs := filterLogs(ev, f.logsCrit.FromBlock, f.logsCrit.ToBlock, f.logsCrit.Addresses, f.logsCrit.Topics)
-		if len(matchedLogs) > 0 {
-			f.logs <- matchedLogs
+		if len(matchedLogs) > 0 && !deliver(f.logs, matchedLogs) && f.reportDrop.Load() {
+			es.drop(filters, f)
 		}
 	}
 }
 
 func (es *EventSystem) handleTxsEvent(filters filterIndex, ev core.NewTxsEvent) {
 	for _, f := range filters[PendingTransactionsSubscription] {
-		f.txs <- ev.Txs
+		if !deliver(f.txs, ev.Txs) && f.reportDrop.Load() {
+			es.drop(filters, f)
+		}
 	}
 }
 
 func (es *EventSystem) handleChainEvent(filters filterIndex, ev core.ChainEvent) {
 	for _, f := range filters[BlocksSubscription] {
-		f.headers <- ev.Header
+		if !deliver(f.headers, ev.Header) && f.reportDrop.Load() {
+			es.drop(filters, f)
+		}
 	}
 
 	// Handle transaction receipts subscriptions when a new block is added
 	for _, f := range filters[TransactionReceiptsSubscription] {
 		matchedReceipts := filterReceipts(f.txHashes, ev)
-		if len(matchedReceipts) > 0 {
-			f.receipts <- matchedReceipts
+		if len(matchedReceipts) > 0 && !deliver(f.receipts, matchedReceipts) && f.reportDrop.Load() {
+			es.drop(filters, f)
 		}
 	}
+}
+
+// deliver sends v to ch without blocking and reports whether it was sent. A full or
+// unread channel means the subscriber is slow; not waiting for it keeps eventLoop
+// (and therefore chainFeed.Send / block import) moving for everyone else.
+func deliver[T any](ch chan<- T, v T) bool {
+	select {
+	case ch <- v:
+		return true
+	default:
+		return false
+	}
+}
+
+// drop uninstalls a subscriber that missed an event and closes its error channel, so
+// the owner of the subscription learns about the gap instead of continuing silently.
+// It must only be called from the event loop.
+func (es *EventSystem) drop(filters filterIndex, f *subscription) {
+	delete(filters[f.typ], f.id)
+	f.dropped = true
+	close(f.err)
 }
 
 // eventLoop (un)installs filters and processes mux events.
@@ -495,6 +554,9 @@ func (es *EventSystem) eventLoop() {
 			close(f.installed)
 
 		case f := <-es.uninstall:
+			if f.dropped {
+				break // already uninstalled and closed by drop
+			}
 			delete(index[f.typ], f.id)
 			close(f.err)
 

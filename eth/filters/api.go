@@ -31,6 +31,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/history"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/internal/ethapi"
+	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
@@ -141,6 +142,16 @@ func (api *FilterAPI) timeoutLoop(timeout time.Duration) {
 	}
 }
 
+// closeIfDropped closes the connection of a push subscription whose events were
+// dropped because the client was too slow. Notifications carry no way to say that
+// some were lost, and a client that silently misses blocks or logs cannot recover.
+func closeIfDropped(notifier *rpc.Notifier, sub *Subscription) {
+	if sub.Dropped() {
+		log.Warn("Closing connection of slow subscriber, events were dropped")
+		notifier.Close()
+	}
+}
+
 // NewPendingTransactionFilter creates a filter that fetches pending transactions
 // as transactions enter the pending state.
 //
@@ -148,7 +159,7 @@ func (api *FilterAPI) timeoutLoop(timeout time.Duration) {
 // `eth_getFilterChanges` polling method that is also used for log filters.
 func (api *FilterAPI) NewPendingTransactionFilter(fullTx *bool) rpc.ID {
 	var (
-		pendingTxs   = make(chan []*types.Transaction)
+		pendingTxs   = make(chan []*types.Transaction, subscriptionQueueSize)
 		pendingTxSub = api.events.SubscribePendingTxs(pendingTxs)
 	)
 
@@ -189,9 +200,10 @@ func (api *FilterAPI) NewPendingTransactions(ctx context.Context, fullTx *bool) 
 
 	var (
 		rpcSub       = notifier.CreateSubscription()
-		txs          = make(chan []*types.Transaction, 128)
+		txs          = make(chan []*types.Transaction, subscriptionQueueSize)
 		pendingTxSub = api.events.SubscribePendingTxs(txs)
 	)
+	pendingTxSub.ReportDrops()
 
 	go func() {
 		defer pendingTxSub.Unsubscribe()
@@ -214,6 +226,9 @@ func (api *FilterAPI) NewPendingTransactions(ctx context.Context, fullTx *bool) 
 				}
 			case <-rpcSub.Err():
 				return
+			case <-pendingTxSub.Err():
+				closeIfDropped(notifier, pendingTxSub)
+				return
 			}
 		}
 	}()
@@ -225,7 +240,7 @@ func (api *FilterAPI) NewPendingTransactions(ctx context.Context, fullTx *bool) 
 // It is part of the filter package since polling goes with eth_getFilterChanges.
 func (api *FilterAPI) NewBlockFilter() rpc.ID {
 	var (
-		headers   = make(chan *types.Header)
+		headers   = make(chan *types.Header, subscriptionQueueSize)
 		headerSub = api.events.SubscribeNewHeads(headers)
 	)
 
@@ -264,9 +279,10 @@ func (api *FilterAPI) NewHeads(ctx context.Context) (*rpc.Subscription, error) {
 
 	var (
 		rpcSub     = notifier.CreateSubscription()
-		headers    = make(chan *types.Header)
+		headers    = make(chan *types.Header, subscriptionQueueSize)
 		headersSub = api.events.SubscribeNewHeads(headers)
 	)
+	headersSub.ReportDrops()
 
 	go func() {
 		defer headersSub.Unsubscribe()
@@ -276,6 +292,9 @@ func (api *FilterAPI) NewHeads(ctx context.Context) (*rpc.Subscription, error) {
 			case h := <-headers:
 				notifier.Notify(rpcSub.ID, h)
 			case <-rpcSub.Err():
+				return
+			case <-headersSub.Err():
+				closeIfDropped(notifier, headersSub)
 				return
 			}
 		}
@@ -293,13 +312,15 @@ func (api *FilterAPI) Logs(ctx context.Context, crit FilterCriteria) (*rpc.Subsc
 
 	var (
 		rpcSub      = notifier.CreateSubscription()
-		matchedLogs = make(chan []*types.Log)
+		matchedLogs = make(chan []*types.Log, subscriptionQueueSize)
 	)
 
 	logsSub, err := api.events.SubscribeLogs(ethereum.FilterQuery(crit), matchedLogs)
 	if err != nil {
 		return nil, err
 	}
+
+	logsSub.ReportDrops()
 
 	go func() {
 		defer logsSub.Unsubscribe()
@@ -310,6 +331,9 @@ func (api *FilterAPI) Logs(ctx context.Context, crit FilterCriteria) (*rpc.Subsc
 					notifier.Notify(rpcSub.ID, &log)
 				}
 			case <-rpcSub.Err(): // client send an unsubscribe request
+				return
+			case <-logsSub.Err():
+				closeIfDropped(notifier, logsSub)
 				return
 			}
 		}
@@ -351,7 +375,7 @@ func (api *FilterAPI) TransactionReceipts(ctx context.Context, filter *Transacti
 
 	var (
 		rpcSub          = notifier.CreateSubscription()
-		matchedReceipts = make(chan []*ReceiptWithTx)
+		matchedReceipts = make(chan []*ReceiptWithTx, subscriptionQueueSize)
 		txHashes        []common.Hash
 	)
 
@@ -360,6 +384,7 @@ func (api *FilterAPI) TransactionReceipts(ctx context.Context, filter *Transacti
 	}
 
 	receiptsSub := api.events.SubscribeTransactionReceipts(txHashes, matchedReceipts)
+	receiptsSub.ReportDrops()
 
 	go func() {
 		defer receiptsSub.Unsubscribe()
@@ -388,6 +413,9 @@ func (api *FilterAPI) TransactionReceipts(ctx context.Context, filter *Transacti
 				}
 			case <-rpcSub.Err():
 				return
+			case <-receiptsSub.Err():
+				closeIfDropped(notifier, receiptsSub)
+				return
 			}
 		}
 	}()
@@ -411,7 +439,7 @@ type FilterCriteria ethereum.FilterQuery
 //
 // In case "fromBlock" > "toBlock" an error is returned.
 func (api *FilterAPI) NewFilter(crit FilterCriteria) (rpc.ID, error) {
-	logs := make(chan []*types.Log)
+	logs := make(chan []*types.Log, subscriptionQueueSize)
 	logsSub, err := api.events.SubscribeLogs(ethereum.FilterQuery(crit), logs)
 	if err != nil {
 		return "", err
