@@ -55,9 +55,29 @@ func TestIPTracker(t *testing.T) {
 			{opStatement, 2000, "127.0.0.1:8000", "127.0.0.3"},
 			{opStatement, 3000, "127.0.0.1:8000", "127.0.0.4"},
 			{opPredict, 10000, "127.0.0.1:8000", ""},
-			{opPredict, 10001, "", ""}, // first statement expired
+			{opPredict, 10001, "127.0.0.1:8000", ""}, // first statement expired
 			{opStatement, 10100, "127.0.0.1:8000", "127.0.0.2"},
 			{opPredict, 10200, "127.0.0.1:8000", ""},
+			{opPredict, 13001, "127.0.0.1:8000", ""}, // only the refreshed statement remains
+			{opPredict, 20101, "", ""},               // last statement expired
+			{opStatement, 20200, "127.0.0.1:8000", "127.0.0.2"},
+			{opPredict, 20200, "", ""}, // a new prediction needs the threshold again
+		},
+		"replacement": {
+			{opStatement, 0, "127.0.0.1:8000", "127.0.0.2"},
+			{opStatement, 0, "127.0.0.1:8000", "127.0.0.3"},
+			{opStatement, 0, "127.0.0.1:8000", "127.0.0.4"},
+			{opPredict, 0, "127.0.0.1:8000", ""},
+			{opStatement, 1, "127.0.0.1:9000", "127.0.0.3"},
+			{opStatement, 1, "127.0.0.1:9000", "127.0.0.4"},
+			{opPredict, 1, "127.0.0.1:8000", ""}, // challenger is below the threshold
+			{opStatement, 2, "127.0.0.1:9000", "127.0.0.5"},
+			{opPredict, 2, "127.0.0.1:9000", ""}, // challenger reaches the threshold
+			{opStatement, 3, "127.0.0.1:8000", "127.0.0.3"},
+			{opPredict, 3, "127.0.0.1:9000", ""},
+			{opStatement, 4, "127.0.0.1:8000", "127.0.0.4"},
+			{opStatement, 4, "127.0.0.1:8000", "127.0.0.5"},
+			{opPredict, 4, "127.0.0.1:8000", ""}, // previous prediction lost all support
 		},
 		"fullcone": {
 			{opContact, 0, "", "127.0.0.2"},
@@ -80,6 +100,30 @@ func TestIPTracker(t *testing.T) {
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) { runIPTrackerTest(t, test) })
+	}
+}
+
+func TestIPTrackerPredictionTie(t *testing.T) {
+	it := NewIPTracker(time.Minute, time.Minute, 3)
+	first := netip.MustParseAddrPort("127.0.0.1:8000")
+	second := netip.MustParseAddrPort("127.0.0.1:9000")
+	for i := byte(1); i <= 3; i++ {
+		it.AddStatement(netip.AddrFrom4([4]byte{192, 0, 2, i}), first)
+	}
+	if got := it.PredictEndpoint(); got != first {
+		t.Fatalf("initial prediction %v, want %v", got, first)
+	}
+	for i := byte(4); i <= 6; i++ {
+		it.AddStatement(netip.AddrFrom4([4]byte{192, 0, 2, i}), second)
+	}
+	for i := 0; i < 1000; i++ {
+		if got := it.PredictEndpoint(); got != first {
+			t.Fatalf("prediction changed on tie: got %v, want %v", got, first)
+		}
+	}
+	it.AddStatement(netip.MustParseAddr("192.0.2.7"), second)
+	if got := it.PredictEndpoint(); got != second {
+		t.Fatalf("prediction %v, want endpoint with more statements %v", got, second)
 	}
 }
 
