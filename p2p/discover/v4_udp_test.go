@@ -39,6 +39,7 @@ import (
 	"github.com/ethereum/go-ethereum/p2p/discover/v4wire"
 	"github.com/ethereum/go-ethereum/p2p/enode"
 	"github.com/ethereum/go-ethereum/p2p/enr"
+	"github.com/ethereum/go-ethereum/p2p/netutil"
 )
 
 // shared test variables
@@ -542,6 +543,91 @@ func TestUDPv4_EIP868(t *testing.T) {
 			t.Fatalf("wrong node in ENRResponse: %v", n)
 		}
 	})
+}
+
+// This test checks that RequestENR only accepts a response record if its endpoint
+// passes the same checks as nodes in a neighbors packet.
+func TestUDPv4_RequestENRRecordChecks(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name        string
+		netrestrict string
+		addr        netip.AddrPort
+		wantErr     string
+	}{
+		{
+			name:    "low port",
+			addr:    netip.MustParseAddrPort("10.0.1.99:1000"),
+			wantErr: "low port",
+		},
+		{
+			name:        "outside netrestrict",
+			netrestrict: "10.0.1.0/24",
+			addr:        netip.MustParseAddrPort("8.8.8.8:30303"),
+			wantErr:     "not contained in netrestrict list",
+		},
+		{
+			name:        "valid",
+			netrestrict: "10.0.1.0/24",
+			addr:        netip.MustParseAddrPort("10.0.1.99:30303"),
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			test := newUDPTest(t)
+			defer test.close()
+
+			if tt.netrestrict != "" {
+				list, err := netutil.ParseNetlist(tt.netrestrict)
+				if err != nil {
+					t.Fatal(err)
+				}
+				test.udp.netrestrict = list
+			}
+
+			// Create the node to request the record from. The ping timestamp is set
+			// so RequestENR doesn't try to bond first.
+			remote := enode.NewV4(&test.remotekey.PublicKey, test.remoteaddr.Addr().AsSlice(), 30303, int(test.remoteaddr.Port()))
+			test.db.UpdateLastPingReceived(remote.ID(), test.remoteaddr.Addr(), time.Now())
+
+			// Build the response record containing the endpoint under test. The sequence
+			// number must be higher than the one of remote for the record to be used.
+			var r enr.Record
+			r.Set(enr.IPv4Addr(tt.addr.Addr()))
+			r.Set(enr.UDP(tt.addr.Port()))
+			r.SetSeq(remote.Seq() + 1)
+			if err := enode.SignV4(&r, test.remotekey); err != nil {
+				t.Fatal(err)
+			}
+
+			type result struct {
+				n   *enode.Node
+				err error
+			}
+			ch := make(chan result, 1)
+			go func() {
+				n, err := test.udp.RequestENR(remote)
+				ch <- result{n, err}
+			}()
+			test.waitPacketOut(func(p *v4wire.ENRRequest, addr netip.AddrPort, hash []byte) {
+				test.packetIn(nil, &v4wire.ENRResponse{ReplyTok: hash, Record: r})
+			})
+
+			res := <-ch
+			if tt.wantErr != "" {
+				if res.err == nil || res.err.Error() != tt.wantErr {
+					t.Fatalf("RequestENR error mismatch: got %v, want %q", res.err, tt.wantErr)
+				}
+				return
+			}
+			if res.err != nil {
+				t.Fatalf("unexpected error: %v", res.err)
+			}
+			if ep, _ := res.n.UDPEndpoint(); ep != tt.addr {
+				t.Fatalf("wrong endpoint in returned record: got %v, want %v", ep, tt.addr)
+			}
+		})
+	}
 }
 
 // This test verifies that a small network of nodes can boot up into a healthy state.
