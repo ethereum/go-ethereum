@@ -39,6 +39,7 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/common/math"
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/beacon"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
@@ -1013,6 +1014,21 @@ func TestEstimateGas(t *testing.T) {
 			},
 			expectErr: core.ErrSetCodeTxCreate,
 		},
+		// MaxFeePerGas is below the overridden basefee, while the priority fee
+		// plus the basefee is 2^256 and wraps to 0.
+		{
+			blockNumber: rpc.LatestBlockNumber,
+			call: TransactionArgs{
+				From:                 &accounts[0].addr,
+				To:                   &accounts[1].addr,
+				MaxFeePerGas:         (*hexutil.Big)(big.NewInt(params.GWei)),
+				MaxPriorityFeePerGas: (*hexutil.Big)(big.NewInt(1)),
+			},
+			blockOverrides: override.BlockOverrides{
+				BaseFeePerGas: (*hexutil.Big)(new(big.Int).Set(math.MaxBig256)),
+			},
+			expectErr: core.ErrFeeCapTooLow,
+		},
 	}
 	for i, tc := range testSuite {
 		result, err := api.EstimateGas(context.Background(), tc.call, &rpc.BlockNumberOrHash{BlockNumber: &tc.blockNumber}, &tc.overrides, &tc.blockOverrides)
@@ -1355,6 +1371,37 @@ func TestCall(t *testing.T) {
 				BaseFeePerGas: (*hexutil.Big)(big.NewInt(10)),
 			},
 			want: "0x000000000000000000000000000000000000000000000000000000000000000c",
+		},
+		// The priority fee caps GASPRICE at MaxFeePerGas: 95 + 10 = 105 > 100.
+		{
+			name:        "basefee-override-gasprice-capped-at-maxfee",
+			blockNumber: rpc.LatestBlockNumber,
+			call: TransactionArgs{
+				From:                 &accounts[0].addr,
+				Input:                hex2Bytes("3a60005260206000f3"),
+				MaxFeePerGas:         (*hexutil.Big)(big.NewInt(100)),
+				MaxPriorityFeePerGas: (*hexutil.Big)(big.NewInt(10)),
+			},
+			blockOverrides: override.BlockOverrides{
+				BaseFeePerGas: (*hexutil.Big)(big.NewInt(95)),
+			},
+			want: "0x0000000000000000000000000000000000000000000000000000000000000064",
+		},
+		// MaxFeePerGas is below the overridden basefee, while the priority fee
+		// plus the basefee is 2^256 and wraps to 0.
+		{
+			name:        "basefee-override-plus-tip-wraps",
+			blockNumber: rpc.LatestBlockNumber,
+			call: TransactionArgs{
+				From:                 &accounts[0].addr,
+				Input:                hex2Bytes("3a60005260206000f3"),
+				MaxFeePerGas:         (*hexutil.Big)(big.NewInt(params.GWei)),
+				MaxPriorityFeePerGas: (*hexutil.Big)(big.NewInt(1)),
+			},
+			blockOverrides: override.BlockOverrides{
+				BaseFeePerGas: (*hexutil.Big)(new(big.Int).Set(math.MaxBig256)),
+			},
+			expectErr: core.ErrFeeCapTooLow,
 		},
 	}
 	for _, tc := range testSuite {
