@@ -170,7 +170,24 @@ func (p *LegacyHeaderProof) BlockHash() common.Hash {
 	return p.PayloadHeader.BlockHash()
 }
 
-func (p *LegacyHeaderProof) Validate(bodyRoot common.Hash, _ string) error {
+// Validate checks the payload header against the body root of a block of the given
+// fork. Headers of a later format carry blocks of earlier forks too (around the fork):
+// a Capella block proves its payload header in the Capella format, and a block before
+// Capella has an empty header and branch.
+func (p *LegacyHeaderProof) Validate(bodyRoot common.Hash, fork string) error {
+	switch fork {
+	case "genesis", "phase0", "altair", "bellatrix":
+		if !p.PayloadHeader.IsEmpty() || slices.ContainsFunc(p.Branch, func(v merkle.Value) bool { return v != merkle.Value{} }) {
+			return errors.New("execution payload header before Capella")
+		}
+		return nil
+	case "capella":
+		root, err := p.PayloadHeader.CapellaRoot()
+		if err != nil {
+			return err
+		}
+		return merkle.VerifyProof(bodyRoot, params.BodyIndexExecPayload, p.Branch, root)
+	}
 	return merkle.VerifyProof(bodyRoot, params.BodyIndexExecPayload, p.Branch, p.PayloadHeader.PayloadRoot())
 }
 

@@ -22,9 +22,12 @@ import (
 	"math/bits"
 	"testing"
 
+	"github.com/attestantio/go-eth2-client/spec/capella"
+	"github.com/attestantio/go-eth2-client/spec/deneb"
 	"github.com/ethereum/go-ethereum/beacon/merkle"
 	"github.com/ethereum/go-ethereum/beacon/params"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/holiman/uint256"
 )
 
 // testTree is a binary Merkle tree whose leaves are deterministic filler, except
@@ -77,6 +80,7 @@ func (t *testTree) branch(index uint64, depth int) merkle.Values {
 const (
 	testBellatrixSlot = 15*params.EpochLength + 1
 	testCapellaSlot   = 25*params.EpochLength + 2
+	testDenebSlot     = 35*params.EpochLength + 5
 	testFuluSlot      = 55*params.EpochLength + 3
 	testGloasSlot     = 105*params.EpochLength + 4
 )
@@ -211,5 +215,66 @@ func TestGloasUpdateTransition(t *testing.T) {
 	bootstrap.Header.Slot = testGloasSlot
 	if err := bootstrap.Validate(config); err == nil {
 		t.Fatal("Fulu committee proof accepted for a Gloas header")
+	}
+}
+
+// TestLegacyHeaderProofFork checks headers in the Deneb format whose block is from an
+// earlier fork: the payload header of a Capella block is proven in the Capella format,
+// and a block before Capella has an empty header and branch.
+func TestLegacyHeaderProofFork(t *testing.T) {
+	config := testChainConfig()
+	header := &deneb.ExecutionPayloadHeader{
+		BlockNumber:   7,
+		ExtraData:     []byte{1, 2},
+		BaseFeePerGas: uint256.NewInt(0x0102),
+		BlockHash:     [32]byte{8},
+	}
+	capellaRoot, err := (&capella.ExecutionPayloadHeader{
+		BlockNumber:   7,
+		ExtraData:     []byte{1, 2},
+		BaseFeePerGas: [32]byte{0x02, 0x01},
+		BlockHash:     [32]byte{8},
+	}).HashTreeRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	proven := func(slot uint64, root merkle.Value) *HeaderWithExecProof {
+		tree := newTestTree(map[uint64]merkle.Value{params.BodyIndexExecPayload: root})
+		return &HeaderWithExecProof{
+			Header: Header{Slot: slot, BodyRoot: tree.root()},
+			Proof:  &LegacyHeaderProof{PayloadHeader: NewExecutionHeader(header), Branch: tree.branch(params.BodyIndexExecPayload, 4)},
+		}
+	}
+	denebRoot := NewExecutionHeader(header).PayloadRoot()
+	if err := proven(testDenebSlot, denebRoot).Validate(config); err != nil {
+		t.Errorf("Deneb header: %v", err)
+	}
+	if err := proven(testCapellaSlot, capellaRoot).Validate(config); err != nil {
+		t.Errorf("Capella header in the Deneb format: %v", err)
+	}
+	if proven(testCapellaSlot, denebRoot).Validate(config) == nil {
+		t.Error("Capella block proven with the Deneb payload header root")
+	}
+	header.BlobGasUsed = 1
+	if proven(testCapellaSlot, capellaRoot).Validate(config) == nil {
+		t.Error("Capella header with blob gas accepted")
+	}
+
+	// Before Capella: empty payload header and branch.
+	h := HeaderWithExecProof{
+		Header: Header{Slot: testBellatrixSlot},
+		Proof:  &LegacyHeaderProof{PayloadHeader: NewExecutionHeader(new(deneb.ExecutionPayloadHeader)), Branch: make(merkle.Values, 4)},
+	}
+	if err := h.Validate(config); err != nil {
+		t.Errorf("empty Bellatrix header: %v", err)
+	}
+	h.Proof.(*LegacyHeaderProof).Branch[0][0] = 1
+	if err := h.Validate(config); err == nil {
+		t.Error("Bellatrix header with a non-empty branch accepted")
+	}
+	h.Proof.(*LegacyHeaderProof).Branch[0][0] = 0
+	h.Proof.(*LegacyHeaderProof).PayloadHeader = NewExecutionHeader(header)
+	if err := h.Validate(config); err == nil {
+		t.Error("Bellatrix header with a payload header accepted")
 	}
 }
