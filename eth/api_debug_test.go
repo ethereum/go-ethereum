@@ -18,6 +18,7 @@ package eth
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"fmt"
 	"math/big"
@@ -29,6 +30,7 @@ import (
 
 	"github.com/davecgh/go-spew/spew"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/consensus/beacon"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
@@ -267,7 +269,7 @@ func TestStorageRangeAt(t *testing.T) {
 		},
 	}
 	for _, test := range tests {
-		result, err := storageRangeAt(sdb, root, addr, test.start, test.limit)
+		result, err := storageRangeAt(sdb, addr, test.start, test.limit)
 		if err != nil {
 			t.Error(err)
 		}
@@ -275,6 +277,217 @@ func TestStorageRangeAt(t *testing.T) {
 			t.Fatalf("wrong result for range %#x.., limit %d:\ngot %s\nwant %s",
 				test.start, test.limit, dumper.Sdump(result), dumper.Sdump(&test.want))
 		}
+	}
+}
+
+func TestStorageRangeAtTxIndex(t *testing.T) {
+	t.Parallel()
+
+	// Contract bytecode: SSTORE(calldataload(0), calldataload(32))
+	// PUSH1 0x20, CALLDATALOAD, PUSH1 0x00, CALLDATALOAD, SSTORE, STOP
+	storeCode := []byte{0x60, 0x20, 0x35, 0x60, 0x00, 0x35, 0x55, 0x00}
+	// Self-destruct contract bytecode: PUSH1 0x00, SELFDESTRUCT
+	destructCode := []byte{0x60, 0x00, 0xff}
+	// Initcode that writes slot 0x01 = 0xaa and returns 1 byte runtime code (STOP):
+	// PUSH1 0xaa, PUSH1 0x01, SSTORE, PUSH1 0x01, PUSH1 0x00, RETURN
+	deployInitCode := []byte{0x60, 0xaa, 0x60, 0x01, 0x55, 0x60, 0x01, 0x60, 0x00, 0xf3}
+
+	var (
+		slot1   = common.HexToHash("0x01")
+		slot2   = common.HexToHash("0x02")
+		slot3   = common.HexToHash("0x03")
+		slot4   = common.HexToHash("0x04")
+		val1Old = common.HexToHash("0x11")
+		val1New = common.HexToHash("0x12")
+		val2Old = common.HexToHash("0x22")
+		val3    = common.HexToHash("0x33")
+		val4    = common.HexToHash("0x44")
+		valA    = common.HexToHash("0xaa")
+
+		storeAddr    = common.HexToAddress("0x0000000000000000000000000000000000001001")
+		destructAddr = common.HexToAddress("0x0000000000000000000000000000000000001002")
+	)
+
+	makeCalldata := func(slot, val common.Hash) []byte {
+		data := make([]byte, 64)
+		copy(data[:32], slot.Bytes())
+		copy(data[32:], val.Bytes())
+		return data
+	}
+
+	for _, scheme := range []string{rawdb.HashScheme, rawdb.PathScheme} {
+		t.Run(scheme, func(t *testing.T) {
+			t.Parallel()
+
+			sender := newAccounts(1)[0]
+			// Use Homestead-era chain config so SELFDESTRUCT clears storage across transactions.
+			cfg := new(params.ChainConfig)
+			*cfg = *params.TestChainConfig
+			cfg.CancunTime = nil
+			cfg.PragueTime = nil
+			cfg.OsakaTime = nil
+			cfg.BPO1Time = nil
+			cfg.BPO2Time = nil
+			cfg.BPO3Time = nil
+			cfg.BPO4Time = nil
+			cfg.BPO5Time = nil
+			cfg.AmsterdamTime = nil
+
+			genesis := &core.Genesis{
+				Config: cfg,
+				Alloc: types.GenesisAlloc{
+					sender.addr: {Balance: new(big.Int).Mul(big.NewInt(10), big.NewInt(params.Ether))},
+					storeAddr: {
+						Code: storeCode,
+						Storage: map[common.Hash]common.Hash{
+							slot1: val1Old,
+							slot2: val2Old,
+							slot3: val3,
+						},
+					},
+					destructAddr: {
+						Code: destructCode,
+						Storage: map[common.Hash]common.Hash{
+							slot1: val1Old,
+						},
+					},
+				},
+			}
+
+			signer := types.LatestSigner(cfg)
+			deployedAddr := crypto.CreateAddress(sender.addr, 3)
+
+			engine := ethash.NewFaker()
+			_, blocks, _ := core.GenerateChainWithGenesis(genesis, engine, 1, func(_ int, b *core.BlockGen) {
+				addCall := func(nonce uint64, to *common.Address, data []byte) {
+					tx, err := types.SignTx(types.NewTx(&types.LegacyTx{
+						Nonce:    nonce,
+						To:       to,
+						Value:    common.Big0,
+						Gas:      200_000,
+						GasPrice: b.BaseFee(),
+						Data:     data,
+					}), signer, sender.key)
+					if err != nil {
+						t.Fatalf("failed to sign tx %d: %v", nonce, err)
+					}
+					b.AddTx(tx)
+				}
+				// tx 0: overwrite slot1 = val1New
+				addCall(0, &storeAddr, makeCalldata(slot1, val1New))
+				// tx 1: delete slot2 = 0
+				addCall(1, &storeAddr, makeCalldata(slot2, common.Hash{}))
+				// tx 2: insert slot4 = val4
+				addCall(2, &storeAddr, makeCalldata(slot4, val4))
+				// tx 3: deploy new contract whose initcode sets slot1 = valA
+				addCall(3, nil, deployInitCode)
+				// tx 4: self-destruct destructAddr
+				addCall(4, &destructAddr, nil)
+				// tx 5: no-op transfer so txIndex=5 observes state after tx 3 and tx 4
+				addCall(5, &sender.addr, nil)
+			})
+
+			opts := &core.BlockChainConfig{
+				TrieCleanLimit: 256,
+				TrieDirtyLimit: 256,
+				TrieTimeLimit:  5 * time.Minute,
+				SnapshotLimit:  0,
+				Preimages:      true,
+				ArchiveMode:    true,
+				StateScheme:    scheme,
+			}
+			chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), genesis, engine, opts)
+			if err != nil {
+				t.Fatalf("failed to create chain (%s): %v", scheme, err)
+			}
+			defer chain.Stop()
+			if n, err := chain.InsertChain(blocks); err != nil {
+				t.Fatalf("block %d insert failed (%s): %v", n, scheme, err)
+			}
+
+			eth := &Ethereum{blockchain: chain}
+			eth.APIBackend = &EthAPIBackend{eth: eth}
+			api := NewDebugAPI(eth)
+
+			block := blocks[0]
+			blockRef := rpc.BlockNumberOrHashWithHash(block.Hash(), false)
+			ctx := context.Background()
+
+			checkSlots := func(txIdx int, addr common.Address, want map[common.Hash]common.Hash) {
+				t.Helper()
+				res, err := api.StorageRangeAt(ctx, blockRef, txIdx, addr, nil, 1024)
+				if err != nil {
+					t.Fatalf("StorageRangeAt(tx=%d, addr=%s) error: %v", txIdx, addr.Hex(), err)
+				}
+				if res.NextKey != nil {
+					t.Fatalf("StorageRangeAt(tx=%d, addr=%s) unexpected NextKey: %s", txIdx, addr.Hex(), res.NextKey.Hex())
+				}
+				if len(res.Storage) != len(want) {
+					t.Fatalf("StorageRangeAt(tx=%d, addr=%s) got %d entries (%v), want %d (%v)", txIdx, addr.Hex(), len(res.Storage), res.Storage, len(want), want)
+				}
+				for rawKey, wantVal := range want {
+					keyHash := crypto.Keccak256Hash(rawKey.Bytes())
+					entry, ok := res.Storage[keyHash]
+					if !ok {
+						t.Fatalf("StorageRangeAt(tx=%d, addr=%s) missing slot %s (hash %s)", txIdx, addr.Hex(), rawKey.Hex(), keyHash.Hex())
+					}
+					if entry.Value != wantVal {
+						t.Fatalf("StorageRangeAt(tx=%d, addr=%s) slot %s = %s, want %s", txIdx, addr.Hex(), rawKey.Hex(), entry.Value.Hex(), wantVal.Hex())
+					}
+					if entry.Key == nil || *entry.Key != rawKey {
+						t.Fatalf("StorageRangeAt(tx=%d, addr=%s) slot %s preimage = %v, want %s", txIdx, addr.Hex(), rawKey.Hex(), entry.Key, rawKey.Hex())
+					}
+				}
+			}
+
+			// txIndex 0: pre-block storage
+			checkSlots(0, storeAddr, map[common.Hash]common.Hash{slot1: val1Old, slot2: val2Old, slot3: val3})
+			// txIndex 1: after tx 0 overwrote slot1
+			checkSlots(1, storeAddr, map[common.Hash]common.Hash{slot1: val1New, slot2: val2Old, slot3: val3})
+			// txIndex 2: after tx 1 deleted slot2
+			checkSlots(2, storeAddr, map[common.Hash]common.Hash{slot1: val1New, slot3: val3})
+			// txIndex 3: after tx 2 inserted slot4
+			checkSlots(3, storeAddr, map[common.Hash]common.Hash{slot1: val1New, slot3: val3, slot4: val4})
+			// txIndex 4: newly deployed contract (from tx 3) has slot1 = valA even though parent storageRoot was empty
+			checkSlots(4, deployedAddr, map[common.Hash]common.Hash{slot1: valA})
+			// txIndex 5: self-destructed contract (from tx 4) has empty storage
+			checkSlots(5, destructAddr, map[common.Hash]common.Hash{})
+			// Missing account returns empty storage with nil NextKey
+			checkSlots(3, common.HexToAddress("0xdead"), map[common.Hash]common.Hash{})
+			// maxResult == 0 returns empty Storage map and non-nil NextKey pointing to first slot
+			zeroRes, err := api.StorageRangeAt(ctx, blockRef, 3, storeAddr, nil, 0)
+			if err != nil {
+				t.Fatalf("StorageRangeAt(maxResult=0) failed: %v", err)
+			}
+			if len(zeroRes.Storage) != 0 || zeroRes.NextKey == nil {
+				t.Fatalf("StorageRangeAt(maxResult=0) got storage=%v nextKey=%v, want empty storage and non-nil nextKey", zeroRes.Storage, zeroRes.NextKey)
+			}
+
+			// Verify pagination across mixed persisted + in-memory mutated slots at txIndex=3.
+			collected := make(storageMap)
+			var start hexutil.Bytes
+			for pages := 0; pages < 10; pages++ {
+				res, err := api.StorageRangeAt(ctx, blockRef, 3, storeAddr, start, 1)
+				if err != nil {
+					t.Fatalf("paginated StorageRangeAt page %d failed: %v", pages, err)
+				}
+				for k, v := range res.Storage {
+					collected[k] = v
+				}
+				if res.NextKey == nil {
+					break
+				}
+				start = res.NextKey.Bytes()
+			}
+			if len(collected) != 3 {
+				t.Fatalf("paginated StorageRangeAt collected %d slots, want 3", len(collected))
+			}
+			for rawKey, wantVal := range map[common.Hash]common.Hash{slot1: val1New, slot3: val3, slot4: val4} {
+				if got := collected[crypto.Keccak256Hash(rawKey.Bytes())].Value; got != wantVal {
+					t.Fatalf("paginated slot %s = %s, want %s", rawKey.Hex(), got.Hex(), wantVal.Hex())
+				}
+			}
+		})
 	}
 }
 
