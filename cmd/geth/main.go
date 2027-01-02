@@ -101,6 +101,8 @@ var (
 		utils.CacheNoPrecompileFlag,
 		utils.CachePreimagesFlag,
 		utils.CacheLogSizeFlag,
+		utils.MIP16Flag,
+		utils.MIP16DirFlag,
 		utils.FDLimitFlag,
 		utils.MemoryLimitFlag,
 		utils.GOGCFlag,

@@ -956,3 +956,9 @@ func TestAuthorityCreation(t *testing.T) {
 		}
 	}
 }
+
+func TestBlockAllNotExposedOnRPCAPI(t *testing.T) {
+	if _, ok := reflect.TypeOf(&API{}).MethodByName("BlockAll"); ok {
+		t.Fatalf("traceapi.API must not expose BlockAll as an RPC method (trace_blockAll)")
+	}
+}

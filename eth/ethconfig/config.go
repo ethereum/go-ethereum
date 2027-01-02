@@ -189,6 +189,11 @@ type Config struct {
 	// RPCGasCap is the global gas cap for eth-call variants.
 	RPCGasCap uint64
 
+	// EnableMIP16 enables the standalone HIST0003/LVWL0003 index for eth_query* RPCs.
+	EnableMIP16 bool
+	// MIP16Dir optionally overrides the directory storing the MIP-16 index.
+	MIP16Dir string
+
 	// RPCEVMTimeout is the global timeout for eth-call.
 	RPCEVMTimeout time.Duration
 

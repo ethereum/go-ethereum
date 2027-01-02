@@ -32,12 +32,13 @@ type Result struct {
 // Frame is one preorder call-tree record. Location identifies its block and
 // transaction, when the frame was recorded in one.
 type Frame struct {
-	Action       any      `json:"action"`
-	Result       any      `json:"result"`
-	Error        string   `json:"error,omitempty"`
-	Subtraces    uint64   `json:"subtraces"`
-	TraceAddress []uint64 `json:"traceAddress"`
-	Type         string   `json:"type"`
+	Action         any      `json:"action"`
+	Result         any      `json:"result"`
+	Error          string   `json:"error,omitempty"`
+	Subtraces      uint64   `json:"subtraces"`
+	TraceAddress   []uint64 `json:"traceAddress"`
+	Type           string   `json:"type"`
+	GasUsedOnError uint64   `json:"-"`
 	*Location
 }
 

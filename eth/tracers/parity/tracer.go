@@ -48,9 +48,10 @@ const (
 
 // Config selects the output families of a Tracer.
 type Config struct {
-	Trace     bool `json:"trace"`
-	VMTrace   bool `json:"vmTrace"`
-	StateDiff bool `json:"stateDiff"`
+	Trace              bool `json:"trace"`
+	VMTrace            bool `json:"vmTrace"`
+	StateDiff          bool `json:"stateDiff"`
+	IncludePrecompiles bool `json:"includePrecompiles,omitempty"`
 }
 
 // Tracer derives all output families from the same execution of one
@@ -263,13 +264,13 @@ func (t *Tracer) enter(depth int, typ byte, from, to common.Address, input []byt
 			}
 		}
 	}
-	// Parity clients omit nested zero-value precompiles from the call tree.
+	// Parity clients omit nested zero-value precompiles from the call tree unless requested.
 	// Keep the execution scope: its return bytes still feed the caller's VM delta.
 	hidden := false
 	switch vm.OpCode(typ) {
 	case vm.CALL, vm.CALLCODE, vm.DELEGATECALL, vm.STATICCALL:
 		_, precompile := t.precompiles[to]
-		hidden = len(t.scopes) > 0 && (value == nil || value.Sign() == 0) && precompile
+		hidden = !t.config.IncludePrecompiles && len(t.scopes) > 0 && (value == nil || value.Sign() == 0) && precompile
 	}
 	path := []uint64{}
 	if len(t.scopes) > 0 {
@@ -359,6 +360,7 @@ func (t *Tracer) exit(depth int, output []byte, gasLeft tracing.Gas, usage traci
 	if err != nil && reverted {
 		_, precompile := t.precompiles[scope.target]
 		frame.Error = errorLabel(err, precompile && frame.Type == "call")
+		frame.GasUsedOnError = gasUsed
 		if frame.Error == "Reverted" {
 			frame.Result = CallResult{hexutil.Uint64(gasUsed), stateGasUsed, common.CopyBytes(output)}
 		}

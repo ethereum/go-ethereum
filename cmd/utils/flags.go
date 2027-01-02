@@ -538,6 +538,16 @@ var (
 		Category: flags.PerfCategory,
 		Value:    ethconfig.Defaults.FilterLogCacheSize,
 	}
+	MIP16Flag = &cli.BoolFlag{
+		Name:     "mip16",
+		Usage:    "Enable the standalone HIST0003/LVWL0003 index for MIP-16 eth_query* RPCs",
+		Category: flags.EthCategory,
+	}
+	MIP16DirFlag = &cli.StringFlag{
+		Name:     "mip16.dir",
+		Usage:    "Directory for the MIP-16 index (default: <datadir>/geth/mip16index)",
+		Category: flags.EthCategory,
+	}
 	FDLimitFlag = &cli.IntFlag{
 		Name:        "fdlimit",
 		Usage:       "Raise the open file descriptor resource limit",
@@ -1974,6 +1984,12 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
 
 	if ctx.IsSet(RPCGlobalGasCapFlag.Name) {
 		cfg.RPCGasCap = ctx.Uint64(RPCGlobalGasCapFlag.Name)
+	}
+	if ctx.IsSet(MIP16Flag.Name) {
+		cfg.EnableMIP16 = ctx.Bool(MIP16Flag.Name)
+	}
+	if ctx.IsSet(MIP16DirFlag.Name) {
+		cfg.MIP16Dir = ctx.String(MIP16DirFlag.Name)
 	}
 	if cfg.RPCGasCap != 0 {
 		log.Info("Set global gas cap", "cap", cfg.RPCGasCap)

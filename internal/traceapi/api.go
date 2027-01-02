@@ -261,6 +261,16 @@ func (api *API) Block(ctx context.Context, number rpc.BlockNumber) ([]*parity.Fr
 	return api.blockTraces(ctx, block)
 }
 
+// BlockAll returns localized transaction traces including nested zero-value precompile calls.
+// Kept as a package-level function so it is not exposed as a trace_blockAll RPC method.
+func BlockAll(ctx context.Context, api *API, number rpc.BlockNumber) ([]*parity.Frame, error) {
+	block, err := api.block(ctx, number)
+	if err != nil {
+		return nil, err
+	}
+	return api.blockTracesWith(ctx, block, true)
+}
+
 // Filter scans a bounded canonical snapshot, applying pagination after matching.
 func (api *API) Filter(ctx context.Context, filter FilterArgs) ([]*parity.Frame, error) {
 	ctx, cancel := context.WithTimeout(ctx, batchTimeout)
@@ -660,6 +670,10 @@ func (api *API) transaction(ctx context.Context, hash common.Hash, kinds Outputs
 }
 
 func (api *API) replayBlock(ctx context.Context, block *types.Block, kinds Outputs) ([]*Execution, error) {
+	return api.replayBlockWith(ctx, block, kinds, false)
+}
+
+func (api *API) replayBlockWith(ctx context.Context, block *types.Block, kinds Outputs, includePrecompiles bool) ([]*Execution, error) {
 	ctx, cancel := context.WithTimeout(ctx, batchTimeout)
 	defer cancel()
 	results := make([]*Execution, 0, len(block.Transactions()))
@@ -676,7 +690,7 @@ func (api *API) replayBlock(ctx context.Context, block *types.Block, kinds Outpu
 		if err != nil {
 			return nil, err
 		}
-		result, err := api.execute(ctx, replayTimeout, tx, msg, kinds, vmctx, st, nil, block.Hash(), i, false, replayRejection)
+		result, err := api.executeWith(ctx, replayTimeout, tx, msg, kinds, vmctx, st, nil, block.Hash(), i, false, includePrecompiles, replayRejection)
 		if err != nil {
 			return nil, err
 		}
@@ -691,6 +705,10 @@ func (api *API) replayBlock(ctx context.Context, block *types.Block, kinds Outpu
 // Precompiles replace the active set when not nil; reject maps a validation
 // failure, which leaves the message unexecuted, to its RPC error.
 func (api *API) execute(ctx context.Context, timeout time.Duration, tx *types.Transaction, msg *core.Message, kinds Outputs, vmctx vm.BlockContext, st *state.StateDB, precompiles vm.PrecompiledContracts, blockHash common.Hash, index int, unsigned bool, reject func(error) error) (*Execution, error) {
+	return api.executeWith(ctx, timeout, tx, msg, kinds, vmctx, st, precompiles, blockHash, index, unsigned, false, reject)
+}
+
+func (api *API) executeWith(ctx context.Context, timeout time.Duration, tx *types.Transaction, msg *core.Message, kinds Outputs, vmctx vm.BlockContext, st *state.StateDB, precompiles vm.PrecompiledContracts, blockHash common.Hash, index int, unsigned, includePrecompiles bool, reject func(error) error) (*Execution, error) {
 	if timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
@@ -699,7 +717,7 @@ func (api *API) execute(ctx context.Context, timeout time.Duration, tx *types.Tr
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	tracer := parity.New(parity.Config{Trace: kinds.has("trace"), VMTrace: kinds.has("vmTrace"), StateDiff: kinds.has("stateDiff")}, api.backend.ChainConfig(), precompiles)
+	tracer := parity.New(parity.Config{Trace: kinds.has("trace"), VMTrace: kinds.has("vmTrace"), StateDiff: kinds.has("stateDiff"), IncludePrecompiles: includePrecompiles}, api.backend.ChainConfig(), precompiles)
 	hooks := tracer.Hooks()
 	evm := vm.NewEVM(vmctx, state.NewHookedState(st, hooks), api.backend.ChainConfig(), vm.Config{Tracer: hooks, NoBaseFee: unsigned})
 	defer evm.Release()
@@ -740,7 +758,11 @@ func (api *API) execute(ctx context.Context, timeout time.Duration, tx *types.Tr
 }
 
 func (api *API) blockTraces(ctx context.Context, block *types.Block) ([]*parity.Frame, error) {
-	replays, err := api.replayBlock(ctx, block, Outputs{"trace"})
+	return api.blockTracesWith(ctx, block, false)
+}
+
+func (api *API) blockTracesWith(ctx context.Context, block *types.Block, includePrecompiles bool) ([]*parity.Frame, error) {
+	replays, err := api.replayBlockWith(ctx, block, Outputs{"trace"}, includePrecompiles)
 	if err != nil {
 		return nil, err
 	}
