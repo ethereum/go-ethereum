@@ -21,7 +21,33 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/ethdb"
 )
+
+type blockingReadDB struct {
+	ethdb.Database
+	release <-chan struct{}
+}
+
+func (db *blockingReadDB) Get(key []byte) ([]byte, error) {
+	<-db.release
+	return db.Database.Get(key)
+}
+
+// TestIniterStateNoWait checks that the first heartbeat can see the synced
+// state even if reading the chain head would block.
+func TestIniterStateNoWait(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+
+	db := &blockingReadDB{rawdb.NewMemoryDatabase(), release}
+	s := newIniterState(db, true)
+	defer s.close()
+
+	if !s.is(stateSynced) {
+		t.Fatal("expected synced state on return with history index delay disabled")
+	}
+}
 
 // TestHistoryIndexerShortenDeadlock tests that a call to shorten does not
 // deadlock when the indexer is active. This specifically targets the case where

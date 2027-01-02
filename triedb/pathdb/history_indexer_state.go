@@ -73,7 +73,13 @@ func newIniterState(disk ethdb.Database, noWait bool) *initerState {
 		disk:  disk,
 		term:  make(chan struct{}),
 	}
-	go s.update(noWait)
+	// The first indexing heartbeat must see the synced state if the delay is disabled.
+	if noWait {
+		s.state = stateSynced
+		log.Info("Marked indexing initer as synced forcibly")
+		return s
+	}
+	go s.update()
 	return s
 }
 
@@ -95,7 +101,7 @@ func (s *initerState) set(state state) {
 	s.state = state
 }
 
-func (s *initerState) update(noWait bool) {
+func (s *initerState) update() {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 
@@ -103,9 +109,6 @@ func (s *initerState) update(noWait bool) {
 	if headBlock != nil && time.Since(time.Unix(int64(headBlock.Time), 0)) < syncStateTimeWindow {
 		s.set(stateSynced)
 		log.Info("Marked indexing initer as synced")
-	} else if noWait {
-		s.set(stateSynced)
-		log.Info("Marked indexing initer as synced forcibly")
 	} else {
 		s.set(stateSyncing)
 	}
