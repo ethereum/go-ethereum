@@ -141,6 +141,29 @@ func TestWebsocketOrigins(t *testing.T) {
 				"http://test:8541", "https://test:8541", // wrong port
 				"http://bad", "https://bad", "http://bad:8540", "https://bad:8540"},
 		},
+		// ip and port without scheme
+		{
+			spec:  "127.0.0.1:8540",
+			expOk: []string{"http://127.0.0.1:8540", "https://127.0.0.1:8540"},
+			expFail: []string{
+				"http://127.0.0.1", "https://127.0.0.1", // spec says port required
+				"http://127.0.0.1:8541", // wrong port
+				"http://12.34.56.78:8540"},
+		},
+		// ipv6 without scheme, with and without port
+		{
+			spec:  "[::1]:8540,[::2]",
+			expOk: []string{"http://[::1]:8540", "https://[::1]:8540", "http://[::2]", "https://[::2]:8541"},
+			expFail: []string{
+				"http://[::1]", "http://[::1]:8541", // spec says port 8540
+				"http://[::3]", "http://127.0.0.1:8540"},
+		},
+		// upper case host without scheme
+		{
+			spec:    "LocalHost",
+			expOk:   []string{"http://localhost", "https://localhost:8443"},
+			expFail: []string{"http://bad", "http://localhost.bad"},
+		},
 		// several allowed origins
 		{
 			spec: "localhost,http://127.0.0.1",
