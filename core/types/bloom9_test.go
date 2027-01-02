@@ -186,3 +186,35 @@ func BenchmarkCreateBloom(b *testing.B) {
 		}
 	})
 }
+
+func TestBloomCache(t *testing.T) {
+	var cache BloomCache
+	var got, want Bloom
+	check := func(key []byte) {
+		t.Helper()
+		// Check a fresh bloom too. A previous insertion can hide a wrong hit.
+		var single, expected Bloom
+		cache.Add(&single, key)
+		expected.Add(key)
+		if single != expected {
+			t.Fatalf("wrong bloom for %x", key)
+		}
+		cache.Add(&got, key)
+		want.Add(key)
+		if got != want {
+			t.Fatalf("wrong cumulative bloom after %x", key)
+		}
+	}
+	// All keys map to the same slot. Reuse the backing array to check
+	// that the cache owns its keys, including an all-zero address and topic.
+	var key [32]byte
+	for i := 0; i < 256; i++ {
+		key[0] = byte(i)
+		check(key[:20])
+		check(key[:])
+		check(key[:20])
+	}
+	for _, size := range []int{0, 1, 19, 21, 31, 33, 64} {
+		check(make([]byte, size))
+	}
+}

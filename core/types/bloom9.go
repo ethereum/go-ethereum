@@ -17,6 +17,7 @@
 package types
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math/big"
@@ -66,7 +67,12 @@ func (b *Bloom) Add(d []byte) {
 
 // add is internal version of Add, which takes a scratch buffer for reuse (needs to be at least 6 bytes)
 func (b *Bloom) AddWithBuffer(d []byte, buf *[6]byte) {
-	i1, v1, i2, v2, i3, v3 := bloomValues(d, buf)
+	bloomHash(d, buf)
+	b.addHash(buf)
+}
+
+func (b *Bloom) addHash(buf *[6]byte) {
+	i1, v1, i2, v2, i3, v3 := bloomBits(buf)
 	b[i1] |= v1
 	b[i2] |= v2
 	b[i3] |= v3
@@ -87,7 +93,8 @@ func (b Bloom) Bytes() []byte {
 // Test checks if the given topic is present in the bloom filter
 func (b Bloom) Test(topic []byte) bool {
 	var buf [6]byte
-	i1, v1, i2, v2, i3, v3 := bloomValues(topic, &buf)
+	bloomHash(topic, &buf)
+	i1, v1, i2, v2, i3, v3 := bloomBits(&buf)
 	return v1 == v1&b[i1] &&
 		v2 == v2&b[i2] &&
 		v3 == v3&b[i3]
@@ -132,13 +139,48 @@ func MergeBloom(receipts Receipts) Bloom {
 	return bin
 }
 
-// bloomValues returns the bytes (index-value pairs) to set for the given data
-func bloomValues(data []byte, hashbuf *[6]byte) (uint, byte, uint, byte, uint, byte) {
+// BloomCache reuses the first six bytes of the Keccak digest for recurring
+// addresses and topics in a batch of receipts. Its zero value is ready to use.
+// A cache must not be shared by concurrent readers.
+type BloomCache struct {
+	entries *[64]bloomEntry
+	buf     [6]byte
+}
+
+type bloomEntry struct {
+	key  [32]byte
+	size byte
+	hash [6]byte
+}
+
+// Add adds data to b. The index only selects a candidate. A hit requires
+// matching both the length and the complete address or topic.
+func (c *BloomCache) Add(b *Bloom, data []byte) {
+	if len(data) != 20 && len(data) != 32 {
+		b.AddWithBuffer(data, &c.buf)
+		return
+	}
+	if c.entries == nil {
+		c.entries = new([64]bloomEntry)
+	}
+	e := &c.entries[int(data[len(data)-1])%len(c.entries)]
+	if int(e.size) != len(data) || !bytes.Equal(data, e.key[:len(data)]) {
+		bloomHash(data, &e.hash)
+		e.size = byte(len(data))
+		copy(e.key[:], data)
+	}
+	b.addHash(&e.hash)
+}
+
+func bloomHash(data []byte, hashbuf *[6]byte) {
 	sha := hasherPool.Get().(crypto.KeccakState)
 	sha.Reset()
 	sha.Write(data)
 	sha.Read(hashbuf[:])
 	hasherPool.Put(sha)
+}
+
+func bloomBits(hashbuf *[6]byte) (uint, byte, uint, byte, uint, byte) {
 	// The actual bits to flip
 	v1 := byte(1 << (hashbuf[1] & 0x7))
 	v2 := byte(1 << (hashbuf[3] & 0x7))
