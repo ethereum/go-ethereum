@@ -73,6 +73,8 @@ func AddressToEIP7851Delegation(addr common.Address) []byte {
 	return append(EIP7851DelegationPrefix, addr.Bytes()...)
 }
 
+//go:generate go run ../../rlp/rlpgen -type SetCodeTx -decoder -out gen_tx_setcode_rlp.go
+
 // SetCodeTx implements the EIP-7702 transaction type which temporarily installs
 // the code at the signer's address.
 type SetCodeTx struct {

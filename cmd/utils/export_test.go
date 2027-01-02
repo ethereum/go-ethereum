@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"math/big"
 	"os"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -54,7 +53,9 @@ func TestExportBlockAccessList(t *testing.T) {
 	if err := rlp.DecodeBytes(encoded, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if got := decoded.block().AccessList(); !reflect.DeepEqual(got, accessList) {
+	// Decoding yields empty slices where the original has nil ones, so the
+	// lists are compared by hash.
+	if got := decoded.block().AccessList(); got.Hash() != accessList.Hash() {
 		t.Fatalf("access list = %#v, want %#v", got, accessList)
 	}
 }
