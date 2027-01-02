@@ -1138,8 +1138,12 @@ func makeSidecar(data ...byte) *types.BlobTxSidecar {
 	return types.NewBlobTxSidecar(types.BlobSidecarVersion1, blobs, commitments, proofs)
 }
 
-func (s *Suite) makeBlobTxs(txCount, blobCount int, discriminator byte) (txs types.Transactions, blobs [][]kzg4844.Blob) {
-	from, nonce := s.chain.GetSender(5)
+// makeBlobTxs creates count blob transactions from the pre-funded account
+// at senderIdx. Each caller should use its own sender so that tests don't
+// collide on the same nonce in the peer's transaction pool. The testdata
+// chain has 20 pre-funded accounts, so senderIdx must be below 20.
+func (s *Suite) makeBlobTxs(senderIdx, txCount, blobCount int, discriminator byte) (txs types.Transactions, blobs [][]kzg4844.Blob) {
+	from, nonce := s.chain.GetSender(senderIdx)
 	for i := 0; i < txCount; i++ {
 		blobdata := make([]byte, blobCount)
 		for i := range blobdata {
@@ -1170,6 +1174,11 @@ func (s *Suite) makeBlobTxs(txCount, blobCount int, discriminator byte) (txs typ
 // of a blob transaction on the eth72 partial fetch
 const blobAvailabilityPeers = 2
 
+// blobRequestTimeout bounds how long a test waits for a peer to send a blob
+// related request, so a peer that ignores the test fails it instead of
+// keeping the whole suite stuck.
+const blobRequestTimeout = 12 * time.Second
+
 func blobTxForProtocol(tx *types.Transaction, version uint) *types.Transaction {
 	sidecar := tx.BlobTxSidecar()
 	if version < eth.ETH72 || sidecar == nil {
@@ -1188,8 +1197,8 @@ func (s *Suite) TestBlobViolations(t *utesting.T) {
 	}
 	// Create blob txs for each tests with unique tx hashes.
 	var (
-		t1, _ = s.makeBlobTxs(2, 3, 0x1)
-		t2, _ = s.makeBlobTxs(2, 3, 0x2)
+		t1, _ = s.makeBlobTxs(5, 2, 3, 0x1)
+		t2, _ = s.makeBlobTxs(6, 2, 3, 0x2)
 	)
 	for _, test := range []struct {
 		ann  eth.NewPooledTransactionHashesPacket72
@@ -1230,7 +1239,7 @@ func (s *Suite) TestBlobViolations(t *utesting.T) {
 				t.Fatalf("sending announcement failed: %v", err)
 			}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), blobRequestTimeout)
 		req, conn, err := readAnyFrom[eth.GetPooledTransactionsPacket](ctx, conns...)
 		cancel()
 		if err != nil {
@@ -1278,14 +1287,14 @@ func mangleSidecar(tx *types.Transaction) *types.Transaction {
 
 func (s *Suite) TestBlobTxWithoutSidecar(t *utesting.T) {
 	t.Log(`This test checks that a blob transaction first advertised/transmitted without blobs will result in the sending peer being disconnected, and the full transaction should be successfully retrieved from another peer.`)
-	tx, _ := s.makeBlobTxs(1, 2, 42)
+	tx, _ := s.makeBlobTxs(7, 1, 2, 42)
 	badTx := tx[0].WithoutBlobTxSidecar()
 	s.testBadBlobTx(t, tx[0], badTx)
 }
 
 func (s *Suite) TestBlobTxWithMismatchedSidecar(t *utesting.T) {
 	t.Log(`This test checks that a blob transaction first advertised/transmitted without blobs, whose commitment don't correspond to the blob_versioned_hashes in the transaction, will result in the sending peer being disconnected, and the full transaction should be successfully retrieved from another peer.`)
-	tx, _ := s.makeBlobTxs(1, 2, 43)
+	tx, _ := s.makeBlobTxs(8, 1, 2, 43)
 	badTx := mangleSidecar(tx[0])
 	s.testBadBlobTx(t, tx[0], badTx)
 }
@@ -1357,7 +1366,7 @@ func (s *Suite) testBadBlobTx(t *utesting.T, tx *types.Transaction, badTx *types
 	}
 
 	// The first requested peer serves the bad transaction and must be dropped.
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), blobRequestTimeout)
 	defer cancel()
 	req, badPeer, err := readAnyFrom[eth.GetPooledTransactionsPacket](ctx, conns...)
 	if err != nil {
@@ -1419,7 +1428,7 @@ partial fetch GetCells should never arrive. Any GetCells that does arrive must b
 		t.Fatalf("send fcu failed: %v", err)
 	}
 
-	txs, _ := s.makeBlobTxs(10, 2, 0x30)
+	txs, _ := s.makeBlobTxs(9, 10, 2, 0x30)
 	txsByHash := make(map[common.Hash]*types.Transaction, len(txs))
 	for i, tx := range txs {
 		tx = blobTxForProtocol(tx, eth.ETH72)
@@ -1586,7 +1595,7 @@ and that providing valid cells causes the tx to enter the pool.`)
 		t.Fatalf("send fcu failed: %v", err)
 	}
 
-	txs, blobs := s.makeBlobTxs(1, 1, 0x31)
+	txs, blobs := s.makeBlobTxs(10, 1, 1, 0x31)
 	tx := blobTxForProtocol(txs[0], eth.ETH72)
 	blob := blobs[0]
 
@@ -1623,7 +1632,9 @@ and that providing valid cells causes the tx to enter the pool.`)
 	}
 
 	// Wait for GetPooledTransactions on either conn, respond with tx (without blobs).
-	pooledReq, pc, err := readAnyFrom[eth.GetPooledTransactionsPacket](context.Background(), conn1, conn2)
+	ctx, cancel := context.WithTimeout(context.Background(), blobRequestTimeout)
+	pooledReq, pc, err := readAnyFrom[eth.GetPooledTransactionsPacket](ctx, conn1, conn2)
+	cancel()
 	if err != nil {
 		t.Fatalf("failed to read GetPooledTransactions: %v", err)
 	}
@@ -1634,7 +1645,9 @@ and that providing valid cells causes the tx to enter the pool.`)
 	}
 
 	// Wait for GetCells request on either conn.
-	cellsReq, cc, err := readAnyFrom[eth.GetCellsRequestPacket](context.Background(), conn1, conn2)
+	ctx, cancel = context.WithTimeout(context.Background(), blobRequestTimeout)
+	cellsReq, cc, err := readAnyFrom[eth.GetCellsRequestPacket](ctx, conn1, conn2)
+	cancel()
 	if err != nil {
 		t.Fatalf("failed to read GetCells: %v", err)
 	}
@@ -1673,7 +1686,7 @@ while the other peer is not.`)
 		t.Fatalf("send fcu failed: %v", err)
 	}
 
-	txs, blobs := s.makeBlobTxs(1, 1, 0x32)
+	txs, blobs := s.makeBlobTxs(11, 1, 1, 0x32)
 	tx := blobTxForProtocol(txs[0], eth.ETH72)
 	blob := blobs[0]
 
@@ -1708,7 +1721,9 @@ while the other peer is not.`)
 		t.Fatalf("conn2 announce failed: %v", err)
 	}
 
-	pooledReq, pc, err := readAnyFrom[eth.GetPooledTransactionsPacket](context.Background(), conn1, conn2)
+	ctx, cancel := context.WithTimeout(context.Background(), blobRequestTimeout)
+	pooledReq, pc, err := readAnyFrom[eth.GetPooledTransactionsPacket](ctx, conn1, conn2)
+	cancel()
 	if err != nil {
 		t.Fatalf("failed to read GetPooledTransactions: %v", err)
 	}
@@ -1718,7 +1733,9 @@ while the other peer is not.`)
 		t.Fatalf("writing pooled tx response failed: %v", err)
 	}
 
-	cellsReq, cc, err := readAnyFrom[eth.GetCellsRequestPacket](context.Background(), conn1, conn2)
+	ctx, cancel = context.WithTimeout(context.Background(), blobRequestTimeout)
+	cellsReq, cc, err := readAnyFrom[eth.GetCellsRequestPacket](ctx, conn1, conn2)
+	cancel()
 	if err != nil {
 		t.Fatalf("failed to read GetCells: %v", err)
 	}
