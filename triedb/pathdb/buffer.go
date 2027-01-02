@@ -763,11 +763,16 @@ func (b *buffer) flush(root common.Hash, db ethdb.KeyValueStore, syncHistory fun
 		commitAccountedMeter.Mark(int64(accounted))
 		commitFlattenedMeter.Mark(int64(nodes.size + states.size))
 
-		// Terminate the state snapshot generation if it's active
-		var (
-			start = time.Now()
-			batch = db.NewBatchWithSize((nodes.dbsize() + states.dbsize()) * 11 / 10) // extra 10% for potential pebble internal stuff
-		)
+		start := time.Now()
+		sizeHint := (nodes.dbsize() + states.dbsize()) * 11 / 10 // extra 10% for potential Pebble overhead
+		ingester, ingest := rawdb.KeyValueStore(db).(ethdb.Ingester)
+		var batch ethdb.Batch
+		if ingest {
+			batch = ingester.NewIngestBatch(sizeHint)
+		} else {
+			batch = db.NewBatchWithSize(sizeHint)
+		}
+		defer batch.Close()
 		// Wait for the scheduled history writes and explicitly sync the history
 		// freezers to ensure all written data is persisted to disk before
 		// updating the key-value store.
@@ -783,13 +788,20 @@ func (b *buffer) flush(root common.Hash, db ethdb.KeyValueStore, syncHistory fun
 		rawdb.WritePersistentStateID(batch, id)
 		rawdb.WriteSnapshotRoot(batch, root)
 
-		// Flush all mutations in a single batch
+		// Ingestion bypasses the WAL. Make preceding ordinary writes durable
+		// before advancing the persisted state with the ingested batch.
+		if ingest {
+			if err := db.SyncKeyValue(); err != nil {
+				b.flushErr = err
+				return
+			}
+		}
+		// Flush all mutations in a single batch.
 		size := batch.ValueSize()
 		if err := batch.Write(); err != nil {
 			b.flushErr = err
 			return
 		}
-		batch.Close()
 
 		commitBytesMeter.Mark(int64(size))
 		commitNodesMeter.Mark(int64(nodeCount))
