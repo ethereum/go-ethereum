@@ -257,10 +257,8 @@ func validatePoolInternals(pool *LegacyPool) error {
 	if total := pool.all.Count(); total != pending+queued {
 		return fmt.Errorf("total transaction count %d != %d pending + %d queued", total, pending, queued)
 	}
-	pool.priced.Reheap()
-	priced, remote := pool.priced.urgent.Len()+pool.priced.floating.Len(), pool.all.Count()
-	if priced != remote {
-		return fmt.Errorf("total priced transaction count %d != %d", priced, remote)
+	if err := checkPricedList(pool.priced); err != nil {
+		return fmt.Errorf("price list: %v", err)
 	}
 	// Ensure the pending count kept by the lists is right
 	if pool.size.total != pending {
@@ -628,7 +626,7 @@ func TestChainFork(t *testing.T) {
 	if _, err := pool.add(tx); err != nil {
 		t.Error("didn't expect error", err)
 	}
-	pool.removeTx(tx.Hash(), true, true)
+	pool.removeTx(tx.Hash(), true)
 
 	// reset the pool's internal state
 	resetState()

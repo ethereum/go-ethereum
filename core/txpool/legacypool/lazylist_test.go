@@ -199,7 +199,7 @@ func TestPendingCached(t *testing.T) {
 			txs := append(pending, queued...)
 			if len(txs) > 0 {
 				pool.mu.Lock()
-				pool.removeTx(txs[rng.Intn(len(txs))].Hash(), true, true)
+				pool.removeTx(txs[rng.Intn(len(txs))].Hash(), true)
 				pool.mu.Unlock()
 			}
 		case op < 17: // a new head that includes a sender's leading transactions
@@ -332,7 +332,7 @@ func TestPendingSnapshot(t *testing.T) {
 
 	pool.mu.Lock()
 	pool.pending[addrs[2]].Cap(2)
-	pool.removeTx(want[addrs[3]][2].hash, true, true)
+	pool.removeTx(want[addrs[3]][2].hash, true)
 	pool.mu.Unlock()
 	check("a cap and a removal")
 
