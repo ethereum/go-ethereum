@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -33,12 +34,52 @@ import (
 	"github.com/ethereum/go-ethereum/internal/jsre"
 	"github.com/ethereum/go-ethereum/miner"
 	"github.com/ethereum/go-ethereum/node"
+	"github.com/ethereum/go-ethereum/rpc"
+	"go.uber.org/goleak"
 )
 
 const (
 	testInstance = "console-tester"
 	testAddress  = "0x8605cdbbdb6d264aa742e77020dcbc58fcdce182"
 )
+
+// TestNewFailure checks that a failed constructor leaves no JS event loop
+// running when there is no Console for the caller to stop.
+func TestNewFailure(t *testing.T) {
+	t.Run("datadir", func(t *testing.T) {
+		defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+		file := filepath.Join(t.TempDir(), "file")
+		if err := os.WriteFile(file, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if c, err := New(Config{DataDir: file}); err == nil {
+			c.Stop(false)
+			t.Fatal("expected a data directory error")
+		}
+	})
+	t.Run("preload", func(t *testing.T) {
+		defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+		srv := rpc.NewServer()
+		defer srv.Stop()
+		client := rpc.DialInProc(srv)
+		defer client.Close()
+
+		dir := t.TempDir()
+		c, err := New(Config{
+			DataDir: dir,
+			DocRoot: dir,
+			Client:  client,
+			Preload: []string{"missing.js"},
+		})
+		if err == nil {
+			c.Stop(false)
+			t.Fatal("expected a preload error")
+		}
+		if !strings.Contains(err.Error(), "missing.js") {
+			t.Fatalf("unexpected console error: %v", err)
+		}
+	})
+}
 
 // hookedPrompter implements UserPrompter to simulate use input via channels.
 type hookedPrompter struct {

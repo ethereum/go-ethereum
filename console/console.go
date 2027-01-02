@@ -99,6 +99,10 @@ func New(config Config) (*Console, error) {
 		config.Printer = colorable.NewColorableStdout()
 	}
 
+	if err := os.MkdirAll(config.DataDir, 0700); err != nil {
+		return nil, err
+	}
+
 	// Initialize the console and return
 	console := &Console{
 		client:             config.Client,
@@ -112,10 +116,8 @@ func New(config Config) (*Console, error) {
 		signalReceived:     make(chan struct{}, 1),
 		stopped:            make(chan struct{}),
 	}
-	if err := os.MkdirAll(config.DataDir, 0700); err != nil {
-		return nil, err
-	}
 	if err := console.init(config.Preload); err != nil {
+		console.jsre.Stop(false)
 		return nil, err
 	}
 
