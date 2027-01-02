@@ -660,11 +660,21 @@ func parseInteger(encType string, encValue interface{}) (*big.Int, error) {
 	if b == nil {
 		return nil, fmt.Errorf("invalid integer value %v/%v for type %v", encValue, reflect.TypeOf(encValue), encType)
 	}
-	if b.BitLen() > length {
-		return nil, fmt.Errorf("integer larger than '%v'", encType)
-	}
 	if !signed && b.Sign() == -1 {
 		return nil, fmt.Errorf("invalid negative value for unsigned type %v", encType)
+	}
+	if signed {
+		var bitLen int
+		if b.Sign() < 0 {
+			bitLen = new(big.Int).Add(b, common.Big1).BitLen()
+		} else {
+			bitLen = b.BitLen()
+		}
+		if bitLen > length-1 {
+			return nil, fmt.Errorf("integer larger than '%v'", encType)
+		}
+	} else if b.BitLen() > length {
+		return nil, fmt.Errorf("integer larger than '%v'", encType)
 	}
 	return b, nil
 }

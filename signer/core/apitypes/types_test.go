@@ -473,3 +473,33 @@ func TestValidateTxSidecar(t *testing.T) {
 		})
 	}
 }
+
+func TestParseIntegerSignedBounds(t *testing.T) {
+	t.Parallel()
+	// int8 valid range is -128..127
+	for _, invalid := range []string{"128", "255", "-129", "-255"} {
+		if v, err := parseInteger("int8", invalid); err == nil {
+			t.Errorf("expected error for int8 value %s, got %v", invalid, v)
+		}
+	}
+	for _, valid := range []string{"-128", "-1", "0", "127"} {
+		if _, err := parseInteger("int8", valid); err != nil {
+			t.Errorf("unexpected error for int8 value %s: %v", valid, err)
+		}
+	}
+	// int256 valid range is -2^255..2^255-1
+	maxInt256 := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 255), big.NewInt(1))
+	minInt256 := new(big.Int).Neg(new(big.Int).Lsh(big.NewInt(1), 255))
+	if _, err := parseInteger("int256", maxInt256); err != nil {
+		t.Errorf("unexpected error for max int256: %v", err)
+	}
+	if _, err := parseInteger("int256", minInt256); err != nil {
+		t.Errorf("unexpected error for min int256: %v", err)
+	}
+	if v, err := parseInteger("int256", new(big.Int).Add(maxInt256, big.NewInt(1))); err == nil {
+		t.Errorf("expected error for int256 overflow, got %v", v)
+	}
+	if v, err := parseInteger("int256", new(big.Int).Sub(minInt256, big.NewInt(1))); err == nil {
+		t.Errorf("expected error for int256 underflow, got %v", v)
+	}
+}
