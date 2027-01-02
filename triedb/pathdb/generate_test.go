@@ -19,6 +19,7 @@ package pathdb
 import (
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -132,6 +133,56 @@ func (t *genTester) CommitAndGenerate() (common.Hash, *diskLayer) {
 	root := t.Commit()
 	dl := generateSnapshot(t.db, root, false)
 	return root, dl
+}
+
+type blockingReleaseDB struct {
+	ethdb.KeyValueStore
+	release chan struct{}
+}
+
+func (db *blockingReleaseDB) NewIterator(prefix, start []byte) ethdb.Iterator {
+	return &blockingReleaseIterator{db.KeyValueStore.NewIterator(prefix, start), db.release}
+}
+
+type blockingReleaseIterator struct {
+	ethdb.Iterator
+	release <-chan struct{}
+}
+
+func (it *blockingReleaseIterator) Release() {
+	<-it.release
+	it.Iterator.Release()
+}
+
+// TestGeneratorStopWaitsForIterators checks that the database can be closed
+// as soon as stop returns, even if snapshot generation has already completed.
+func TestGeneratorStopWaitsForIterators(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		db := &blockingReleaseDB{rawdb.NewMemoryDatabase(), make(chan struct{})}
+		g := newGenerator(db, false, []byte{}, nil)
+		g.run(types.EmptyRootHash)
+		<-g.done
+
+		stopped := make(chan struct{})
+		go func() {
+			g.stop()
+			close(stopped)
+		}()
+		// Allow the account and storage iterators to be released one at a time.
+		for range 2 {
+			synctest.Wait()
+			select {
+			case <-stopped:
+				t.Error("stop returned before all snapshot iterators were released")
+			default:
+			}
+			db.release <- struct{}{}
+		}
+		<-stopped
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // Tests that snapshot generation from an empty database.
