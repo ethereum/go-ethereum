@@ -362,6 +362,24 @@ func testFilters(t *testing.T, history uint64, noHistory bool) {
 			err: errInvalidBlockRange.Error(),
 		},
 		{
+			// latest block to the number of the head block
+			f:    sys.NewRangeFilter(int64(rpc.LatestBlockNumber), 1000, nil, nil, 0),
+			want: `[{"address":"0xfe00000000000000000000000000000000000000","topics":["0x0000000000000000000000000000000000000000000000000000746f70696334"],"data":"0x","blockNumber":"0x3e8","transactionHash":"0x9a87842100a638dfa5da8842b4beda691d2fd77b0c84b57f24ecfa9fb208f747","transactionIndex":"0x0","blockHash":"0xb360bad5265261c075ece02d3bf0e39498a6a76310482cdfd90588748e6c5ee0","blockTimestamp":"0x2710","logIndex":"0x0","removed":false}]`,
+		},
+		{
+			// same with a range limit
+			f:    sys.NewRangeFilter(int64(rpc.LatestBlockNumber), 1000, nil, nil, 5),
+			want: `[{"address":"0xfe00000000000000000000000000000000000000","topics":["0x0000000000000000000000000000000000000000000000000000746f70696334"],"data":"0x","blockNumber":"0x3e8","transactionHash":"0x9a87842100a638dfa5da8842b4beda691d2fd77b0c84b57f24ecfa9fb208f747","transactionIndex":"0x0","blockHash":"0xb360bad5265261c075ece02d3bf0e39498a6a76310482cdfd90588748e6c5ee0","blockTimestamp":"0x2710","logIndex":"0x0","removed":false}]`,
+		},
+		{
+			f:   sys.NewRangeFilter(int64(rpc.LatestBlockNumber), 999, nil, nil, 0),
+			err: errInvalidBlockRange.Error(),
+		},
+		{
+			f:   sys.NewRangeFilter(int64(rpc.LatestBlockNumber), 1001, nil, nil, 0),
+			err: errBlockRangeIntoFuture.Error(),
+		},
+		{
 			f:   sys.NewRangeFilter(int64(rpc.SafeBlockNumber), int64(rpc.LatestBlockNumber), nil, nil, 0),
 			err: "safe header not found",
 		},
@@ -601,6 +619,23 @@ func TestRangeLogs(t *testing.T) {
 	updateHead()
 	expEvent(rangeLogsTestResults, 400, 1001)
 	expEvent(rangeLogsTestReorg, 400, 901)
+	expEvent(rangeLogsTestDone, 0, 0)
+
+	// test case #6: latest to the current head number, new head added during search
+	newFilter(int64(rpc.LatestBlockNumber), 900)
+	expEvent(rangeLogsTestIndexed, 900, 901)
+	if _, err := bc.InsertChain(chain[900:950]); err != nil {
+		t.Fatal(err)
+	}
+	updateHead()
+	expEvent(rangeLogsTestSync, 0, 0)
+	expEvent(rangeLogsTestSynced, 751, 899)
+	expEvent(rangeLogsTestResults, 0, 0)
+	// still searching block 900, not the new head
+	expEvent(rangeLogsTestIndexed, 900, 901)
+	expEvent(rangeLogsTestSync, 0, 0)
+	expEvent(rangeLogsTestSynced, 751, 951)
+	expEvent(rangeLogsTestResults, 900, 901)
 	expEvent(rangeLogsTestDone, 0, 0)
 }
 
