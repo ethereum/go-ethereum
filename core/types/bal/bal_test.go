@@ -360,8 +360,7 @@ func TestBlockAccessListValidateSize(t *testing.T) {
 		t.Fatalf("setup: item count = %d, want 30", got)
 	}
 
-	// limit = blockGasLimit / BALItemCost.
-	// 30 items requires limit >= 30, i.e. gasLimit >= 30 * 2000 = 60_000.
+	// Before Bogota, 30 items require a gas limit of at least 60,000.
 	tests := []struct {
 		name        string
 		gasLimit    uint64
@@ -373,14 +372,19 @@ func TestBlockAccessListValidateSize(t *testing.T) {
 		{"zero gas limit", 0, true},
 	}
 	for _, tc := range tests {
-		err := bal.ValidateSize(tc.gasLimit)
+		err := bal.ValidateSize(tc.gasLimit, false)
 		if (err != nil) != tc.expectError {
 			t.Errorf("%s: got err=%v, expectError=%v", tc.name, err, tc.expectError)
 		}
 	}
 
+	// From Bogota, the system allowance alone covers all 30 items.
+	if err := bal.ValidateSize(0, true); err != nil {
+		t.Fatalf("BAL within the system allowance: %v", err)
+	}
+
 	// Empty BAL is always valid (even with 0 gas limit).
-	if err := (&BlockAccessList{}).ValidateSize(0); err != nil {
+	if err := (&BlockAccessList{}).ValidateSize(0, false); err != nil {
 		t.Fatalf("empty BAL must pass any limit: %v", err)
 	}
 }
@@ -388,7 +392,7 @@ func TestBlockAccessListValidateSize(t *testing.T) {
 func TestBlockAccessListValidation(t *testing.T) {
 	// Validate the block access list after RLP decoding
 	enc := makeTestBAL(true)
-	if err := enc.Validate(math.MaxUint64, 10000); err != nil {
+	if err := enc.Validate(math.MaxUint64, 10000, false); err != nil {
 		t.Fatalf("Unexpected validation error: %v", err)
 	}
 	var buf bytes.Buffer
@@ -400,14 +404,14 @@ func TestBlockAccessListValidation(t *testing.T) {
 	if err := dec.DecodeRLP(rlp.NewStream(bytes.NewReader(buf.Bytes()), 0)); err != nil {
 		t.Fatalf("Unexpected RLP-decode error: %v", err)
 	}
-	if err := dec.Validate(math.MaxUint64, 10000); err != nil {
+	if err := dec.Validate(math.MaxUint64, 10000, false); err != nil {
 		t.Fatalf("Unexpected validation error: %v", err)
 	}
 
 	// Validate the derived block access list
 	cBAL := makeTestConstructionBAL()
 	listB := cBAL.ToEncodingObj()
-	if err := listB.Validate(math.MaxUint64, 10000); err != nil {
+	if err := listB.Validate(math.MaxUint64, 10000, false); err != nil {
 		t.Fatalf("Unexpected validation error: %v", err)
 	}
 }
@@ -453,7 +457,7 @@ func TestBlockAccessListValidationErrors(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// Two transactions, so block access indices 0 to 3 are allowed.
-			err := tt.bal.Validate(math.MaxUint64, 2)
+			err := tt.bal.Validate(math.MaxUint64, 2, false)
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("have error %v, want %q", err, tt.want)
 			}
@@ -461,7 +465,7 @@ func TestBlockAccessListValidationErrors(t *testing.T) {
 	}
 	// Interleaved, disjoint read and write sets are valid.
 	valid := BlockAccessList{{Address: addr1, StorageChanges: []encodingSlotChanges{write(2, 0, 3), write(4, 1)}, StorageReads: []*uint256.Int{u(1), u(3), u(5)}}}
-	if err := valid.Validate(math.MaxUint64, 2); err != nil {
+	if err := valid.Validate(math.MaxUint64, 2, false); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
@@ -481,7 +485,7 @@ func BenchmarkBlockAccessListValidate(b *testing.B) {
 
 	b.ReportAllocs()
 	for b.Loop() {
-		if err := list.Validate(math.MaxUint64, 100); err != nil {
+		if err := list.Validate(math.MaxUint64, 100, false); err != nil {
 			b.Fatal(err)
 		}
 	}

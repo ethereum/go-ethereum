@@ -29,9 +29,77 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/stretchr/testify/require"
 )
+
+// TestEIP8483BALItemLimit checks that attached and locally computed access
+// lists get the same item limit across the Bogota fork.
+func TestEIP8483BALItemLimit(t *testing.T) {
+	var (
+		bogotaTime  = uint64(12)
+		bogota2Time = uint64(24)
+		config      = balChainConfig()
+	)
+	config.BogotaTime = &bogotaTime
+	config.Bogota2Time = &bogota2Time
+
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), &Genesis{Config: config}, beacon.New(ethash.NewFaker()), nil)
+	require.NoError(t, err)
+	defer chain.Stop()
+
+	validate := func(timestamp uint64, items int) (error, error) {
+		// One account and a distinct storage key for each remaining item.
+		list := bal.NewConstructionBlockAccessList()
+		for i := 1; i < items; i++ {
+			list.StorageRead(common.Address{1}, common.BigToHash(big.NewInt(int64(i))))
+		}
+		res := &ProcessResult{
+			pipeline: newDigestPipeline(0, false),
+		}
+		res.pipeline.feedBAL(list)
+
+		enc, hash := res.encodedAccessList()
+		block := types.NewBlock(&types.Header{
+			ParentHash:          chain.Genesis().Hash(),
+			Number:              big.NewInt(1),
+			Time:                timestamp,
+			GasLimit:            60_000,
+			Root:                types.EmptyRootHash,
+			BlockAccessListHash: &hash,
+		}, nil, nil, nil)
+
+		var (
+			bodyErr  = chain.Validator().ValidateBody(block.WithAccessList(enc))
+			stateErr = chain.Validator().ValidateState(block, mkState(nil), res, false, nil)
+		)
+		return bodyErr, stateErr
+	}
+
+	checkLimit := func(fork string, timestamp uint64, limit int) {
+		t.Run(fork+" at limit", func(t *testing.T) {
+			bodyErr, stateErr := validate(timestamp, limit)
+			require.NoError(t, bodyErr)
+			require.NoError(t, stateErr)
+		})
+		t.Run(fork+" over limit", func(t *testing.T) {
+			bodyErr, stateErr := validate(timestamp, limit+1)
+			require.ErrorContains(t, bodyErr, "block access list exceeds size constraint")
+			require.ErrorContains(t, stateErr, "block access list exceeds size constraint")
+		})
+	}
+
+	// Before Bogota, 60,000 gas allows exactly 30 items.
+	checkLimit("amsterdam", bogotaTime-1, 30)
+
+	// The first Bogota block gets the full 12,000-item allowance.
+	checkLimit("bogota", bogotaTime, 12_030)
+
+	// Bogota2 keeps the same allowance.
+	checkLimit("bogota2", bogota2Time, 12_030)
+}
 
 // Tests that simple header verification works, for both good and bad blocks.
 func TestHeaderVerification(t *testing.T) {

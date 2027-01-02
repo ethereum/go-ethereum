@@ -77,6 +77,7 @@ func preAmsterdamConfig() *params.ChainConfig {
 	config := *params.AllDevChainProtocolChanges
 	config.AmsterdamTime = nil
 	config.BogotaTime = nil
+	config.Bogota2Time = nil
 	return &config
 }
 
@@ -718,6 +719,7 @@ func TestPrecheckFailureCost(t *testing.T) {
 	config.OsakaTime = nil
 	config.AmsterdamTime = nil
 	config.BogotaTime = nil
+	config.Bogota2Time = nil
 	backend := newTestBackend(t, 0, &core.Genesis{Config: &config, GasLimit: 30_000_000, Difficulty: big.NewInt(0), BaseFee: big.NewInt(params.InitialBaseFee), Alloc: types.GenesisAlloc{
 		testSender: {Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(24), nil)}, testTarget: {Code: code, Balance: big.NewInt(1)},
 	}}, nil)
@@ -786,6 +788,7 @@ func TestCreateCost(t *testing.T) {
 	config.OsakaTime = nil
 	config.AmsterdamTime = nil
 	config.BogotaTime = nil
+	config.Bogota2Time = nil
 	backend := newTestBackend(t, 0, &core.Genesis{Config: &config, GasLimit: 30_000_000, Difficulty: big.NewInt(0), BaseFee: big.NewInt(params.InitialBaseFee), Alloc: types.GenesisAlloc{
 		testSender: {Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(24), nil)}, testTarget: {Code: code},
 	}}, nil)

@@ -283,6 +283,9 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 	if config.OverrideBogota != nil {
 		overrides.OverrideBogota = config.OverrideBogota
 	}
+	if config.OverrideBogota2 != nil {
+		overrides.OverrideBogota2 = config.OverrideBogota2
+	}
 	options.Overrides = &overrides
 
 	eth.blockchain, err = core.NewBlockChain(chainDb, config.Genesis, eth.engine, options)

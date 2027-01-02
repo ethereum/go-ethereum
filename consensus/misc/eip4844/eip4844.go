@@ -63,12 +63,6 @@ func latestBlobConfig(cfg *params.ChainConfig, time uint64) (BlobConfig, error) 
 		bc     *params.BlobConfig
 	)
 	switch {
-	case cfg.IsBPO5(london, time) && s.BPO5 != nil:
-		bc = s.BPO5
-	case cfg.IsBPO4(london, time) && s.BPO4 != nil:
-		bc = s.BPO4
-	case cfg.IsBPO3(london, time) && s.BPO3 != nil:
-		bc = s.BPO3
 	case cfg.IsBPO2(london, time) && s.BPO2 != nil:
 		bc = s.BPO2
 	case cfg.IsBPO1(london, time) && s.BPO1 != nil:

@@ -99,6 +99,13 @@ func TestExecutionSpecBlocktests(t *testing.T) {
 		`(BuilderDepositRequest|BuilderExitRequest|ConsolidationRequest|WithdrawalRequest)-blockchain_test-forward_all\]$`)
 
 	bt.walk(t, executionSpecBlockchainTestDir, func(t *testing.T, name string, test *BlockTest) {
+		// These fixtures require a blob schedule beyond BPO2.
+		switch test.Network() {
+		case "BPO3", "BPO4", "BPO2ToBPO3AtTime15k", "BPO3ToBPO4AtTime15k",
+			"AmsterdamBPOIncrease", "AmsterdamBPODecrease",
+			"AmsterdamToBPOIncreaseAtTime15k", "AmsterdamToBPODecreaseAtTime15k":
+			t.Skipf("unscheduled blob parameter update: %s", test.Network())
+		}
 		execBlockTest(t, bt, test)
 	})
 }

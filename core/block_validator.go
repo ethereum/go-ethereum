@@ -114,8 +114,8 @@ func (v *BlockValidator) ValidateBody(block *types.Block) error {
 
 	// Block access list hash must be present in header after the
 	// Amsterdam hard fork.
-	if v.config.IsAmsterdam(block.Number(), block.Time()) {
-		if block.Header().BlockAccessListHash == nil {
+	if v.config.IsAmsterdam(header.Number, header.Time) {
+		if header.BlockAccessListHash == nil {
 			return errors.New("block access list hash not set in header")
 		}
 		// If the block does not include an access list, compute it locally during
@@ -124,13 +124,15 @@ func (v *BlockValidator) ValidateBody(block *types.Block) error {
 		// If the block includes an attached access list, validate it directly here.
 		if block.AccessList() != nil {
 			computed := block.AccessList().Hash()
-			if *block.Header().BlockAccessListHash != computed {
-				return fmt.Errorf("access list hash mismatch, computed: %x, remote: %x", computed, *block.Header().BlockAccessListHash)
-			} else if err := block.AccessList().Validate(block.GasLimit(), len(block.Transactions())); err != nil {
+			if *header.BlockAccessListHash != computed {
+				return fmt.Errorf("access list hash mismatch, computed: %x, remote: %x", computed, *header.BlockAccessListHash)
+			}
+			isBogota := v.config.IsBogota(header.Number, header.Time)
+			if err := block.AccessList().Validate(header.GasLimit, len(block.Transactions()), isBogota); err != nil {
 				return fmt.Errorf("invalid block access list: %v", err)
 			}
 		}
-	} else if block.Header().BlockAccessListHash != nil || block.AccessList() != nil {
+	} else if header.BlockAccessListHash != nil || block.AccessList() != nil {
 		return errors.New("block had access list before Amsterdam")
 	}
 
@@ -181,7 +183,7 @@ func (v *BlockValidator) ValidateState(block *types.Block, statedb *state.StateD
 		return errors.New("block has requests before prague fork")
 	}
 	// Verify Block-level accessList once Amsterdam is enabled
-	if v.config.IsAmsterdam(block.Number(), block.Time()) {
+	if v.config.IsAmsterdam(header.Number, header.Time) {
 		enc, local := res.encodedAccessList()
 		if enc == nil {
 			return errors.New("block access list is not available in amsterdam")
@@ -192,7 +194,8 @@ func (v *BlockValidator) ValidateState(block *types.Block, statedb *state.StateD
 		if remote := *header.BlockAccessListHash; local != remote {
 			return fmt.Errorf("access list hash mismatch, local: %x, remote: %x", local, remote)
 		}
-		if err := enc.Validate(block.GasLimit(), len(block.Transactions())); err != nil {
+		isBogota := v.config.IsBogota(header.Number, header.Time)
+		if err := enc.Validate(header.GasLimit, len(block.Transactions()), isBogota); err != nil {
 			return fmt.Errorf("invalid block access list: %v", err)
 		}
 	}

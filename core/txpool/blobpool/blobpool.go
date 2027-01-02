@@ -1482,7 +1482,7 @@ func (p *BlobPool) reorg(oldHead, newHead *types.Header) (map[common.Address]str
 			included[from] = append(included[from], tx)
 			inclusions[tx.Hash()] = add.NumberU64()
 		}
-		if !markCodeChanges(add, rechecks) && config.IsBogota(add.Number(), add.Time()) {
+		if !markCodeChanges(add, rechecks) && config.IsBogota2(add.Number(), add.Time()) {
 			missingAccessList = true
 		}
 		if add = p.chain.GetBlock(add.ParentHash(), add.NumberU64()-1); add == nil {
@@ -1506,7 +1506,7 @@ func (p *BlobPool) reorg(oldHead, newHead *types.Header) (map[common.Address]str
 			included[from] = append(included[from], tx)
 			inclusions[tx.Hash()] = add.NumberU64()
 		}
-		if !markCodeChanges(add, rechecks) && config.IsBogota(add.Number(), add.Time()) {
+		if !markCodeChanges(add, rechecks) && config.IsBogota2(add.Number(), add.Time()) {
 			missingAccessList = true
 		}
 		if add = p.chain.GetBlock(add.ParentHash(), add.NumberU64()-1); add == nil {
