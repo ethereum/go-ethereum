@@ -20,10 +20,10 @@ import (
 	"context"
 	"errors"
 	"math"
-	"math/big"
 	"slices"
 	"time"
 
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/filtermaps"
@@ -419,7 +419,7 @@ func (f *Filter) rangeLogs(ctx context.Context, firstBlock, lastBlock uint64) ([
 func (f *Filter) indexedLogs(ctx context.Context, mb filtermaps.MatcherBackend, begin, end uint64) ([]*types.Log, error) {
 	start := time.Now()
 	potentialMatches, err := filtermaps.GetPotentialMatches(ctx, mb, begin, end, f.addresses, f.topics)
-	matches := filterLogs(potentialMatches, nil, nil, f.addresses, f.topics)
+	matches := filterLogs(potentialMatches, ethereum.FilterQuery{Addresses: f.addresses, Topics: f.topics})
 	log.Trace("Performed indexed log search", "begin", begin, "end", end, "true matches", len(matches), "false positives", len(potentialMatches)-len(matches), "elapsed", common.PrettyDuration(time.Since(start)))
 	return matches, err
 }
@@ -475,7 +475,7 @@ func (f *Filter) checkMatches(ctx context.Context, header *types.Header) ([]*typ
 	if err != nil {
 		return nil, err
 	}
-	logs := filterLogs(cached.logs, nil, nil, f.addresses, f.topics)
+	logs := filterLogs(cached.logs, ethereum.FilterQuery{Addresses: f.addresses, Topics: f.topics})
 	if len(logs) == 0 {
 		return nil, nil
 	}
@@ -498,8 +498,13 @@ func (f *Filter) checkMatches(ctx context.Context, header *types.Header) ([]*typ
 }
 
 // filterLogs creates a slice of logs matching the given criteria.
-func filterLogs(logs []*types.Log, fromBlock, toBlock *big.Int, addresses []common.Address, topics [][]common.Hash) []*types.Log {
+func filterLogs(logs []*types.Log, crit ethereum.FilterQuery) []*types.Log {
+	fromBlock, toBlock := crit.FromBlock, crit.ToBlock
+	addresses, topics := crit.Addresses, crit.Topics
 	check := func(log *types.Log) bool {
+		if crit.BlockHash != nil && *crit.BlockHash != log.BlockHash {
+			return false
+		}
 		if fromBlock != nil && fromBlock.Int64() >= 0 && fromBlock.Uint64() > log.BlockNumber {
 			return false
 		}
