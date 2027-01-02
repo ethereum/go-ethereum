@@ -276,6 +276,10 @@ type CallFrame struct {
 	Calls        []CallFrame     `json:"calls,omitempty"`
 	Logs         []CallLog       `json:"logs,omitempty"`
 	Value        *big.Int        `json:"value,omitempty"`
+	RegularGasUsed *uint64 `json:"regularGasUsed,omitempty"`
+	StateGasUsed *uint64 `json:"stateGasUsed,omitempty"`
+	GasRefund *uint64 `json:"gasRefund,omitempty"`
+	StateGasReservoir *uint64 `json:"stateGasReservoir,omitempty"`
 }
 
 type callFrameMarshaling struct {
@@ -284,6 +288,10 @@ type callFrameMarshaling struct {
 	Input   hexutil.Bytes
 	Output  hexutil.Bytes
 	Value   *hexutil.Big
+	RegularGasUsed *hexutil.Uint64
+	StateGasUsed *hexutil.Uint64
+	GasRefund *hexutil.Uint64
+	StateGasReservoir *hexutil.Uint64
 }
 
 // TraceTransactionWithCallTracer traces a transaction with the call tracer
