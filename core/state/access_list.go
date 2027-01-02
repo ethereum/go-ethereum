@@ -17,23 +17,53 @@
 package state
 
 import (
+	"encoding/binary"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/ethereum/go-ethereum/common"
 )
 
 type accessList struct {
+	// addresses holds the addresses added on top of base, mapped to the index of
+	// their slots, or -1 if they have none. An address of base is only present
+	// here while it has at least one slot.
 	addresses map[common.Address]int
 	slots     []map[common.Hash]struct{}
+
+	// base holds the addresses that are warm in every transaction (the
+	// precompiles). It is shared between access lists and must not be modified.
+	base map[common.Address]struct{}
+
+	// baseShort is true if every address of base is a short one (see
+	// isShortAddress), which lets inBase skip the lookup for all other addresses.
+	baseShort bool
+}
+
+// inBase reports whether the address is warm from the start of the transaction.
+func (al *accessList) inBase(address common.Address) bool {
+	if al.baseShort && !isShortAddress(address) {
+		return false
+	}
+	_, ok := al.base[address]
+	return ok
+}
+
+// isShortAddress reports whether the address fits in 16 bits, as the precompiles
+// do. Almost every other address is rejected by this check alone.
+func isShortAddress(address common.Address) bool {
+	return binary.BigEndian.Uint64(address[0:8])|binary.BigEndian.Uint64(address[8:16])|uint64(binary.BigEndian.Uint16(address[16:18])) == 0
 }
 
 // ContainsAddress returns true if the address is in the access list.
 func (al *accessList) ContainsAddress(address common.Address) bool {
-	_, ok := al.addresses[address]
-	return ok
+	if _, ok := al.addresses[address]; ok {
+		return true
+	}
+	return al.inBase(address)
 }
 
 // Contains checks if a slot within an account is present in the access list, returning
@@ -41,8 +71,8 @@ func (al *accessList) ContainsAddress(address common.Address) bool {
 func (al *accessList) Contains(address common.Address, slot common.Hash) (addressPresent bool, slotPresent bool) {
 	idx, ok := al.addresses[address]
 	if !ok {
-		// no such address (and hence zero slots)
-		return false, false
+		// no such address, or a base address, and hence zero slots
+		return al.inBase(address), false
 	}
 	if idx == -1 {
 		// address yes, but no slots
@@ -64,6 +94,8 @@ func (al *accessList) Copy() *accessList {
 	cp := &accessList{
 		addresses: maps.Clone(al.addresses),
 		slots:     make([]map[common.Hash]struct{}, len(al.slots)),
+		base:      al.base,
+		baseShort: al.baseShort,
 	}
 	for i, slotMap := range al.slots {
 		cp.slots[i] = maps.Clone(slotMap)
@@ -74,7 +106,7 @@ func (al *accessList) Copy() *accessList {
 // AddAddress adds an address to the access list, and returns 'true' if the operation
 // caused a change (addr was not previously in the list).
 func (al *accessList) AddAddress(address common.Address) bool {
-	if _, present := al.addresses[address]; present {
+	if _, present := al.addresses[address]; present || al.inBase(address) {
 		return false
 	}
 	al.addresses[address] = -1
@@ -90,10 +122,11 @@ func (al *accessList) AddSlot(address common.Address, slot common.Hash) (addrCha
 	idx, addrPresent := al.addresses[address]
 	if !addrPresent || idx == -1 {
 		// Address not present, or addr present but no slots there
+		addrChange = !addrPresent && !al.inBase(address)
 		al.addresses[address] = len(al.slots)
 		slotmap := map[common.Hash]struct{}{slot: {}}
 		al.slots = append(al.slots, slotmap)
-		return !addrPresent, true
+		return addrChange, true
 	}
 	// There is already an (address,slot) mapping
 	slotmap := al.slots[idx]
@@ -123,7 +156,11 @@ func (al *accessList) DeleteSlot(address common.Address, slot common.Hash) {
 	// we can delete the item without worrying about screwing up later indices
 	if len(slotmap) == 0 {
 		al.slots = al.slots[:idx]
-		al.addresses[address] = -1
+		if al.inBase(address) {
+			delete(al.addresses, address)
+		} else {
+			al.addresses[address] = -1
+		}
 	}
 }
 
@@ -137,7 +174,7 @@ func (al *accessList) DeleteAddress(address common.Address) {
 
 // Equal returns true if the two access lists are identical
 func (al *accessList) Equal(other *accessList) bool {
-	if !maps.Equal(al.addresses, other.addresses) {
+	if !maps.Equal(al.base, other.base) || !maps.Equal(al.addresses, other.addresses) {
 		return false
 	}
 	return slices.EqualFunc(al.slots, other.slots, maps.Equal)
@@ -147,9 +184,17 @@ func (al *accessList) Equal(other *accessList) bool {
 func (al *accessList) PrettyPrint() string {
 	out := new(strings.Builder)
 	sortedAddrs := slices.Collect(maps.Keys(al.addresses))
+	for addr := range al.base {
+		if _, ok := al.addresses[addr]; !ok {
+			sortedAddrs = append(sortedAddrs, addr)
+		}
+	}
 	slices.SortFunc(sortedAddrs, common.Address.Cmp)
 	for _, addr := range sortedAddrs {
-		idx := al.addresses[addr]
+		idx, ok := al.addresses[addr]
+		if !ok {
+			idx = -1
+		}
 		fmt.Fprintf(out, "%#x : (idx %d)\n", addr, idx)
 		if idx >= 0 {
 			slotmap := al.slots[idx]
@@ -159,4 +204,38 @@ func (al *accessList) PrettyPrint() string {
 		}
 	}
 	return out.String()
+}
+
+// precompileEntry is a list of precompile addresses and the set built from it.
+// An entry is never modified after it is published.
+type precompileEntry struct {
+	list  []common.Address
+	set   map[common.Address]struct{}
+	short bool // all addresses are short
+}
+
+// lastPrecompiles is the entry built for the most recent precompile list.
+var lastPrecompiles atomic.Pointer[precompileEntry]
+
+// sharedPrecompileSet returns the set of the given precompile addresses. The set
+// is shared by every state and reused for as long as the list is the same, which
+// saves inserting every precompile into a new map for each transaction. The list
+// is compared by content, so a caller changing its slice in place gets a new set.
+func sharedPrecompileSet(precompiles []common.Address) (map[common.Address]struct{}, bool) {
+	if len(precompiles) == 0 {
+		return nil, false
+	}
+	if e := lastPrecompiles.Load(); e != nil && slices.Equal(e.list, precompiles) {
+		return e.set, e.short
+	}
+	var (
+		set   = make(map[common.Address]struct{}, len(precompiles))
+		short = true
+	)
+	for _, addr := range precompiles {
+		set[addr] = struct{}{}
+		short = short && isShortAddress(addr)
+	}
+	lastPrecompiles.Store(&precompileEntry{list: slices.Clone(precompiles), set: set, short: short})
+	return set, short
 }
