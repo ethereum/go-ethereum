@@ -581,6 +581,12 @@ func TestBlockOverridesMarshal(t *testing.T) {
 			},
 			want: `{"number":"0x1","difficulty":"0x2","time":"0x3","gasLimit":"0x4","baseFeePerGas":"0x5"}`,
 		},
+		{
+			bo: BlockOverrides{
+				BlobBaseFee: big.NewInt(6),
+			},
+			want: `{"blobBaseFee":"0x6"}`,
+		},
 	} {
 		marshalled, err := json.Marshal(&tt.bo)
 		if err != nil {
