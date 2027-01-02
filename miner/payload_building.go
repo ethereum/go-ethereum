@@ -263,6 +263,8 @@ func (miner *Miner) runBuildIteration(ctx context.Context, start time.Time, iter
 
 // buildPayload builds the payload according to the provided parameters.
 func (miner *Miner) buildPayload(ctx context.Context, args *BuildPayloadArgs, witness bool) (result *Payload, err error) {
+	parent := args.Parent
+	miner.payloadParent.Store(&parent)
 	payloadID := args.Id()
 	ctx, _, spanEnd := telemetry.StartSpan(ctx, "miner.buildPayload",
 		telemetry.StringAttribute("payload.id", payloadID.String()),
@@ -289,6 +291,9 @@ func (miner *Miner) buildPayload(ctx context.Context, args *BuildPayloadArgs, wi
 	empty := miner.generateWork(ctx, emptyParams, witness)
 	if empty.err != nil {
 		return nil, empty.err
+	}
+	if miner.config.Prewarm {
+		miner.notePayload(args)
 	}
 	// Construct a payload object for return.
 	payload := newPayload(empty.block, empty.requests, empty.witness, payloadID)
