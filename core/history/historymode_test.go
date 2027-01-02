@@ -238,7 +238,7 @@ func TestHistoryPolicyText(t *testing.T) {
 // through the same paths a node uses.
 func TestStaticPrunePoints(t *testing.T) {
 	for mode := KeepPostMerge; mode <= KeepPostOsaka; mode++ {
-		networks := staticPrunePoints[mode]
+		networks := staticPrunePoints()[mode]
 		if len(networks) == 0 {
 			t.Errorf("%s has no prune points for any network", mode)
 		}
