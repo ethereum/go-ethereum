@@ -19,6 +19,7 @@ package ethclient_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -29,6 +30,7 @@ import (
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/consensus/beacon"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
@@ -1076,14 +1078,12 @@ func genesisAlloc() types.GenesisAlloc {
 	return alloc
 }
 
-// blockAccessListTestService serves a core/types/bal block access list, the
-// exact type the real eth_getBlockAccessList endpoint marshals, so the
-// client's decoding is verified against the server-side JSON tags.
+// blockAccessListTestService serves either a Geth access list or a raw RPC response.
 type blockAccessListTestService struct {
-	response *bal.BlockAccessList
+	response any
 }
 
-func (s *blockAccessListTestService) GetBlockAccessList(ctx context.Context, block rpc.BlockNumberOrHash) (*bal.BlockAccessList, error) {
+func (s *blockAccessListTestService) GetBlockAccessList(ctx context.Context, block rpc.BlockNumberOrHash) (any, error) {
 	return s.response, nil
 }
 
@@ -1163,5 +1163,66 @@ func TestGetBlockAccessList(t *testing.T) {
 	got, err := ec.GetBlockAccessList(context.Background(), ref)
 	if err != nil || got == nil || len(got) != 0 {
 		t.Fatalf("expected empty list, got %v err=%v", got, err)
+	}
+}
+
+func TestGetBlockAccessListExecutionAPI(t *testing.T) {
+	srv := rpc.NewServer()
+	defer srv.Stop()
+	service := new(blockAccessListTestService)
+	if err := srv.RegisterName("eth", service); err != nil {
+		t.Fatal(err)
+	}
+	ec := ethclient.NewClient(rpc.DialInProc(srv))
+	defer ec.Close()
+	ref := rpc.BlockNumberOrHashWithNumber(1)
+
+	// The execution-apis schema uses index/value and key/changes. Storage
+	// words are 32-byte data, though some clients return quantities.
+	for _, tc := range []struct {
+		name  string
+		width int
+	}{
+		{"quantity", 1},
+		{"padded", 64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			word := func(n int) string { return fmt.Sprintf("0x%0*x", tc.width, n) }
+			service.response = json.RawMessage(fmt.Sprintf(`[{
+				"address":"0x0000000000000000000000000000000000000001",
+				"storageChanges":[{"key":"%s","changes":[{"index":"0x2","value":"%s"}]}],
+				"storageReads":["%s"],
+				"balanceChanges":[{"index":"0x3","value":"0x4"}],
+				"nonceChanges":[{"index":"0x0","value":"0x5"}],
+				"codeChanges":[{"index":"0x6","code":"0x6000"}]
+			}]`, word(1), word(2), word(3)))
+			got, err := ec.GetBlockAccessList(t.Context(), ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []ethclient.BlockAccessListEntry{{
+				Address: common.HexToAddress("0x1"),
+				StorageChanges: []ethclient.StorageChangesEntry{{
+					Slot:        &hexutil.U256{1},
+					SlotChanges: []ethclient.StorageChangeEntry{{BlockAccessIndex: 2, PostValue: &hexutil.U256{2}}},
+				}},
+				StorageReads:   []hexutil.U256{{3}},
+				BalanceChanges: []ethclient.BalanceChangeEntry{{BlockAccessIndex: 3, PostBalance: &hexutil.U256{4}}},
+				NonceChanges:   []ethclient.NonceChangeEntry{{BlockAccessIndex: 0, PostNonce: 5}},
+				CodeChanges:    []ethclient.CodeChangeEntry{{BlockAccessIndex: 6, NewCode: hexutil.Bytes{0x60, 0}}},
+			}}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("access list mismatch: got %+v, want %+v", got, want)
+			}
+		})
+	}
+
+	// Only full 32-byte data may have leading zeroes. Other inputs should
+	// retain the quantity decoder's validation.
+	for _, invalid := range []string{`"0x01"`, `null`, `"0x000000000000000000000000000000000000000000000000000000000000000g"`} {
+		service.response = json.RawMessage(fmt.Sprintf(`[{"storageReads":[%s]}]`, invalid))
+		if _, err := ec.GetBlockAccessList(t.Context(), ref); err == nil {
+			t.Errorf("accepted invalid storage read %s", invalid)
+		}
 	}
 }
