@@ -31,6 +31,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/rlp"
+	"github.com/ethereum/go-ethereum/trie/trienode"
 )
 
 const tempJournalSuffix = ".tmp"
@@ -253,7 +254,45 @@ func (db *Database) loadDiffLayer(parent layer, r *rlp.Stream) (layer, error) {
 	if err := stateSet.decode(r); err != nil {
 		return nil, err
 	}
+
+	// Journals written with trienode history disabled omit node origins.
+	if !db.isPBT && db.config.TrienodeHistory >= 0 && len(nodes.nodeOrigin) == 0 {
+		if err := restoreNodeOrigins(parent, &nodes); err != nil {
+			return nil, err
+		}
+	}
+
 	return db.loadDiffLayer(newDiffLayer(parent, root, parent.stateID()+1, block, &nodes, &stateSet), r)
+}
+
+// restoreNodeOrigins reads the previous value of each changed node from the parent.
+func restoreNodeOrigins(parent layer, nodes *nodeSetWithOrigin) error {
+	restore := func(owner common.Hash, subset map[string]*trienode.Node) error {
+		if len(subset) == 0 {
+			return nil
+		}
+		origins := make(map[string][]byte, len(subset))
+		for path := range subset {
+			blob, _, _, err := parent.node(owner, []byte(path), 0)
+			if err != nil {
+				return fmt.Errorf("restore node origin %x-%x: %w", owner, path, err)
+			}
+			// A nil blob records that the node did not exist in the parent.
+			origins[path] = blob
+		}
+		nodes.nodeOrigin[owner] = origins
+		return nil
+	}
+	if err := restore(common.Hash{}, nodes.accountNodes); err != nil {
+		return err
+	}
+	for owner, subset := range nodes.storageNodes {
+		if err := restore(owner, subset); err != nil {
+			return err
+		}
+	}
+	nodes.computeSize()
+	return nil
 }
 
 // journal implements the layer interface, marshaling the un-flushed trie nodes
