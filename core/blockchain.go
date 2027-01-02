@@ -2052,7 +2052,9 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, opts 
 	// still need re-execution to generate snapshots that are missing
 	case err != nil && !errors.Is(err, ErrKnownBlock):
 		stats.ignored += len(it.chain)
-		bc.reportBadBlock(block, nil, err)
+		if !errors.Is(err, consensus.ErrUnknownAncestor) {
+			bc.reportBadBlock(block, nil, err)
+		}
 		return insertResult{index: it.index}, err
 	}
 

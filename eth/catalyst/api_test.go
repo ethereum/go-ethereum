@@ -25,11 +25,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"math/rand"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -49,6 +51,7 @@ import (
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/internal/testrand"
 	"github.com/ethereum/go-ethereum/internal/version"
+	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/miner"
 	"github.com/ethereum/go-ethereum/node"
 	"github.com/ethereum/go-ethereum/p2p"
@@ -628,6 +631,120 @@ func TestForkchoiceUpdatedAncestry(t *testing.T) {
 		t.Fatalf("valid forkchoice update: status %s, error %v", resp.PayloadStatus.Status, err)
 	}
 	checkState(valid)
+}
+
+// setHeadOnTraceHandler intercepts the trace log emitted immediately before
+// newPayload inserts the block, simulating a concurrent debug_setHead
+// completing while newPayload waits for chainmu.
+type setHeadOnTraceHandler struct {
+	base      slog.Handler
+	chain     *core.BlockChain
+	rewindTo  uint64
+	triggered atomic.Bool
+	rewound   atomic.Bool
+	rewindErr atomic.Pointer[error]
+}
+
+func (h *setHeadOnTraceHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return (level == log.LevelTrace && !h.triggered.Load()) || h.base.Enabled(ctx, level)
+}
+
+func (h *setHeadOnTraceHandler) Handle(ctx context.Context, r slog.Record) error {
+	if r.Message == "Inserting block without sethead" && h.triggered.CompareAndSwap(false, true) {
+		if err := h.chain.SetHead(h.rewindTo); err != nil {
+			h.rewindErr.Store(&err)
+		}
+		h.rewound.Store(true)
+	}
+	if h.base.Enabled(ctx, r.Level) {
+		return h.base.Handle(ctx, r)
+	}
+	return nil
+}
+
+func (h *setHeadOnTraceHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return h.base.WithAttrs(attrs)
+}
+
+func (h *setHeadOnTraceHandler) WithGroup(name string) slog.Handler {
+	return h.base.WithGroup(name)
+}
+
+// TestNewPayloadDuringSetHead verifies that a concurrent SetHead rewinding past
+// a payload's parent while newPayload is about to insert it does not mark the
+// payload as INVALID or poison the bad-block caches, and instead defers import
+// as SYNCING so the payload succeeds once the chain catches up.
+func TestNewPayloadDuringSetHead(t *testing.T) {
+	genesis, blocks := generateMergeChain(10, true)
+	n, ethservice := startEthService(t, genesis, blocks)
+	defer n.Close()
+
+	// Build a valid child payload on top of block 10 without importing it.
+	api := newConsensusAPIWithoutHeartbeat(ethservice)
+	parent := ethservice.BlockChain().CurrentBlock()
+	payload, err := assembleBlock(api, parent.Hash(), &engine.PayloadAttributes{
+		Timestamp:             parent.Time + 1,
+		Random:                common.Hash{1},
+		SuggestedFeeRecipient: parent.Coinbase,
+	})
+	if err != nil {
+		t.Fatalf("failed to assemble payload: %v", err)
+	}
+
+	// Rewind to block 5 right after newPayload's parent/state pre-checks pass
+	// and right before inserting the block.
+	prevLogger := log.Root()
+	handler := &setHeadOnTraceHandler{
+		base:     prevLogger.Handler(),
+		chain:    ethservice.BlockChain(),
+		rewindTo: 5,
+	}
+	log.SetDefault(log.NewLogger(handler))
+	defer log.SetDefault(prevLogger)
+
+	resp, err := api.NewPayloadV1(context.Background(), *payload)
+	log.SetDefault(prevLogger)
+	if err != nil {
+		t.Fatalf("NewPayloadV1 returned unexpected error: %v", err)
+	}
+	if !handler.rewound.Load() {
+		t.Fatal("expected SetHead hook to trigger before block insertion")
+	}
+	if errPtr := handler.rewindErr.Load(); errPtr != nil {
+		t.Fatalf("SetHead failed: %v", *errPtr)
+	}
+	if resp.Status != engine.SYNCING {
+		var valErr string
+		if resp.ValidationError != nil {
+			valErr = *resp.ValidationError
+		}
+		t.Fatalf("unexpected payload status after concurrent SetHead: have %v (err=%q), want %v", resp.Status, valErr, engine.SYNCING)
+	}
+	if res := api.checkInvalidAncestor(payload.BlockHash, payload.BlockHash); res != nil {
+		t.Fatalf("payload was erroneously marked invalid: %+v", res)
+	}
+	if api.remoteBlocks.get(payload.BlockHash) == nil {
+		t.Fatal("expected deferred payload to be stashed in remoteBlocks")
+	}
+	if bad := rawdb.ReadBadBlock(ethservice.ChainDb(), payload.BlockHash); bad != nil {
+		t.Fatalf("payload with unknown ancestor was erroneously recorded as a bad block: #%d %x", bad.NumberU64(), bad.Hash())
+	}
+
+	// Once the chain catches back up to block 10, the same payload must import cleanly.
+	if _, err := ethservice.BlockChain().InsertChain(blocks[5:]); err != nil {
+		t.Fatalf("failed to re-import rewound blocks: %v", err)
+	}
+	resp, err = api.NewPayloadV1(context.Background(), *payload)
+	if err != nil {
+		t.Fatalf("NewPayloadV1 retry returned unexpected error: %v", err)
+	}
+	if resp.Status != engine.VALID {
+		var valErr string
+		if resp.ValidationError != nil {
+			valErr = *resp.ValidationError
+		}
+		t.Fatalf("unexpected payload status after chain catch-up: have %v (err=%q), want %v", resp.Status, valErr, engine.VALID)
+	}
 }
 
 func TestFullAPI(t *testing.T) {
