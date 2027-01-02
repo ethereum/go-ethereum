@@ -22,7 +22,11 @@ import (
 	"math/big"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/ethereum/go-ethereum/trie"
 )
 
 func TestFeeHistory(t *testing.T) {
@@ -103,5 +107,34 @@ func TestFeeHistory(t *testing.T) {
 		if err != c.expErr && !errors.Is(err, c.expErr) {
 			t.Fatalf("Test case %d: error mismatch, want %v, got %v", i, c.expErr, err)
 		}
+	}
+}
+
+// TestFeeHistoryRewardReceiptGas checks that the reward percentiles are shares of the gas
+// that the receipts record, not of the header's gas used, which counts gas before refunds
+// since EIP-7778.
+func TestFeeHistoryRewardReceiptGas(t *testing.T) {
+	backend := newTestBackend(t, big.NewInt(0), nil, false)
+	oracle := NewOracle(backend, Config{}, nil)
+
+	baseFee := big.NewInt(params.InitialBaseFee)
+	to := common.Address{0x01}
+	txs := []*types.Transaction{
+		types.NewTx(&types.DynamicFeeTx{GasTipCap: big.NewInt(1), GasFeeCap: new(big.Int).Add(baseFee, big.NewInt(1)), Gas: 100000, To: &to}),
+		types.NewTx(&types.DynamicFeeTx{Nonce: 1, GasTipCap: big.NewInt(2), GasFeeCap: new(big.Int).Add(baseFee, big.NewInt(2)), Gas: 100000, To: &to}),
+	}
+	receipts := types.Receipts{
+		{Status: types.ReceiptStatusSuccessful, GasUsed: 50000, CumulativeGasUsed: 50000},
+		{Status: types.ReceiptStatusSuccessful, GasUsed: 50000, CumulativeGasUsed: 100000},
+	}
+	// The header counts 30000 more gas than the receipts, as refunds do under EIP-7778.
+	header := &types.Header{Number: big.NewInt(1), GasLimit: 30000000, GasUsed: 130000, BaseFee: baseFee}
+	block := types.NewBlock(header, &types.Body{Transactions: txs}, receipts, trie.NewStackTrie(nil))
+
+	// 45% of the receipt gas is 45000, reached by the first transaction, whose tip is 1.
+	fees := &blockFees{blockNumber: 1, header: block.Header(), block: block, receipts: receipts}
+	oracle.processBlock(fees, []float64{45})
+	if have := fees.results.reward[0]; have.Cmp(big.NewInt(1)) != 0 {
+		t.Fatalf("reward at 45%%: have %v, want 1", have)
 	}
 }
