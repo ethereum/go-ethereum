@@ -143,7 +143,7 @@ func (s *historyTestSuite) testGetBlockTransactionCountByHash(t *utesting.T) {
 		}
 		expectedCount := uint64(s.tests.TxCounts[i])
 		if count != expectedCount {
-			t.Errorf("block %d (hash %v): wrong txcount %d, want %d", count, expectedCount)
+			t.Errorf("block %d (hash %v): wrong txcount %d, want %d", num, bhash, count, expectedCount)
 		}
 	}
 }
@@ -162,7 +162,7 @@ func (s *historyTestSuite) testGetBlockTransactionCountByNumber(t *utesting.T) {
 		}
 		expectedCount := uint64(s.tests.TxCounts[i])
 		if count != expectedCount {
-			t.Errorf("block %d (hash %v): wrong txcount %d, want %d", count, expectedCount)
+			t.Errorf("block %d (hash %v): wrong txcount %d, want %d", num, bhash, count, expectedCount)
 		}
 	}
 }
