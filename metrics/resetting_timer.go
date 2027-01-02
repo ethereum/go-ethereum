@@ -8,6 +8,9 @@ import (
 // GetOrRegisterResettingTimer returns an existing ResettingTimer or constructs and registers a
 // new ResettingTimer.
 func GetOrRegisterResettingTimer(name string, r Registry) *ResettingTimer {
+	if guest {
+		return guestResettingTimer
+	}
 	if r == nil {
 		r = DefaultRegistry
 	}
@@ -16,6 +19,9 @@ func GetOrRegisterResettingTimer(name string, r Registry) *ResettingTimer {
 
 // NewRegisteredResettingTimer constructs and registers a new ResettingTimer.
 func NewRegisteredResettingTimer(name string, r Registry) *ResettingTimer {
+	if guest {
+		return guestResettingTimer
+	}
 	c := NewResettingTimer()
 	if nil == r {
 		r = DefaultRegistry

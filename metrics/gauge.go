@@ -11,6 +11,9 @@ func (g GaugeSnapshot) Value() int64 { return int64(g) }
 // GetOrRegisterGauge returns an existing Gauge or constructs and registers a
 // new Gauge.
 func GetOrRegisterGauge(name string, r Registry) *Gauge {
+	if guest {
+		return guestGauge
+	}
 	if r == nil {
 		r = DefaultRegistry
 	}
@@ -24,6 +27,9 @@ func NewGauge() *Gauge {
 
 // NewRegisteredGauge constructs and registers a new Gauge.
 func NewRegisteredGauge(name string, r Registry) *Gauge {
+	if guest {
+		return guestGauge
+	}
 	c := NewGauge()
 	if r == nil {
 		r = DefaultRegistry
