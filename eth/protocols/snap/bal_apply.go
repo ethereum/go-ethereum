@@ -179,6 +179,18 @@ func (t *stateTrie) commit(tr *trie.Trie) common.Hash {
 func (s *syncerV2) applyAccessList(b *bal.BlockAccessList, batch ethdb.Batch, tr *stateTrie) (common.Hash, error) {
 	// Iterate over all accounts in the access list
 	for _, access := range *b {
+		var hasStorageChange bool
+		for _, slotWrites := range access.StorageChanges {
+			if len(slotWrites.SlotChanges) > 0 {
+				hasStorageChange = true
+				break
+			}
+		}
+		// Skip read-only accounts, matching StateDB.applyBlockAccessList.
+		if !hasStorageChange && len(access.BalanceChanges) == 0 && len(access.NonceChanges) == 0 && len(access.CodeChanges) == 0 {
+			continue
+		}
+
 		addr := access.Address
 		accountHash := crypto.Keccak256Hash(addr[:])
 
@@ -203,7 +215,7 @@ func (s *syncerV2) applyAccessList(b *bal.BlockAccessList, batch ethdb.Batch, tr
 
 		// Apply the storage writes to the storage trie as well
 		var storageTrie *trie.Trie
-		if tr != nil && len(access.StorageChanges) > 0 {
+		if tr != nil && hasStorageChange {
 			tr, err := tr.openStorage(accountHash, account.Root)
 			if err != nil {
 				return common.Hash{}, err

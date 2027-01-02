@@ -587,3 +587,111 @@ func TestAccessListApplicationDestroyExisting(t *testing.T) {
 			account.Balance, account.Nonce, account.CodeHash)
 	}
 }
+
+// TestAccessListApplicationSkipsReadOnly verifies that read-only BAL entries
+// (accounts with only reads and no balance, nonce, code, or storage writes)
+// do not write redundant snapshot or trie updates and do not delete or panic on
+// pre-existing empty accounts.
+func TestAccessListApplicationSkipsReadOnly(t *testing.T) {
+	t.Parallel()
+
+	nonEmptyAddr := common.HexToAddress("0x10")
+	nonEmptyHash := crypto.Keccak256Hash(nonEmptyAddr[:])
+	nonEmptyAcct := types.StateAccount{
+		Nonce:    3,
+		Balance:  uint256.NewInt(500),
+		Root:     types.EmptyRootHash,
+		CodeHash: types.EmptyCodeHash[:],
+	}
+
+	emptyAddr := common.HexToAddress("0x11")
+	emptyHash := crypto.Keccak256Hash(emptyAddr[:])
+	emptyAcct := types.StateAccount{
+		Nonce:    0,
+		Balance:  new(uint256.Int),
+		Root:     common.HexToHash("0xbeef"),
+		CodeHash: types.EmptyCodeHash[:],
+	}
+
+	absentAddr := common.HexToAddress("0x12")
+	absentHash := crypto.Keccak256Hash(absentAddr[:])
+
+	cb := bal.NewConstructionBlockAccessList()
+	cb.AccountRead(nonEmptyAddr)
+	cb.StorageRead(nonEmptyAddr, common.HexToHash("0x01"))
+	cb.AccountRead(emptyAddr)
+	cb.StorageRead(emptyAddr, common.HexToHash("0x02"))
+	cb.AccountRead(absentAddr)
+	b := buildTestBAL(t, cb)
+
+	for _, withTrie := range []bool{false, true} {
+		name := "flat_only"
+		if withTrie {
+			name = "with_trie"
+		}
+		t.Run(name, func(t *testing.T) {
+			db := rawdb.NewMemoryDatabase()
+			syncer := newSyncerV2(db, rawdb.HashScheme)
+
+			nonEmptySlim := types.SlimAccountRLP(nonEmptyAcct)
+			emptySlim := types.SlimAccountRLP(emptyAcct)
+			rawdb.WriteAccountSnapshot(db, nonEmptyHash, nonEmptySlim)
+			rawdb.WriteAccountSnapshot(db, emptyHash, emptySlim)
+
+			var (
+				tr       *stateTrie
+				initRoot common.Hash
+			)
+			if withTrie {
+				seedBatch := db.NewBatch()
+				seedTrie, err := syncer.openStateTrie(types.EmptyRootHash, seedBatch)
+				if err != nil {
+					t.Fatalf("openStateTrie failed: %v", err)
+				}
+				blobA, _ := rlp.EncodeToBytes(&nonEmptyAcct)
+				blobB, _ := rlp.EncodeToBytes(&emptyAcct)
+				if err := seedTrie.account.Update(nonEmptyHash[:], blobA); err != nil {
+					t.Fatalf("trie update failed: %v", err)
+				}
+				if err := seedTrie.account.Update(emptyHash[:], blobB); err != nil {
+					t.Fatalf("trie update failed: %v", err)
+				}
+				initRoot = seedTrie.commit(seedTrie.account)
+				if err := seedBatch.Write(); err != nil {
+					t.Fatalf("seed batch write failed: %v", err)
+				}
+			}
+
+			batch := db.NewBatch()
+			if withTrie {
+				var err error
+				tr, err = syncer.openStateTrie(initRoot, batch)
+				if err != nil {
+					t.Fatalf("openStateTrie failed: %v", err)
+				}
+			}
+			gotRoot, err := syncer.applyAccessList(b, batch, tr)
+			if err != nil {
+				t.Fatalf("applyAccessList failed: %v", err)
+			}
+			if batch.ValueSize() != 0 {
+				t.Errorf("read-only BAL wrote %d bytes to batch, want 0", batch.ValueSize())
+			}
+			if err := batch.Write(); err != nil {
+				t.Fatalf("batch write failed: %v", err)
+			}
+			if withTrie && gotRoot != initRoot {
+				t.Errorf("state root changed on read-only BAL: got %v, want %v", gotRoot, initRoot)
+			}
+			if got := rawdb.ReadAccountSnapshot(db, nonEmptyHash); !bytes.Equal(got, nonEmptySlim) {
+				t.Errorf("non-empty account snapshot changed: got %x, want %x", got, nonEmptySlim)
+			}
+			if got := rawdb.ReadAccountSnapshot(db, emptyHash); !bytes.Equal(got, emptySlim) {
+				t.Errorf("pre-existing empty account snapshot modified on read-only access: got %x, want %x", got, emptySlim)
+			}
+			if got := rawdb.ReadAccountSnapshot(db, absentHash); len(got) != 0 {
+				t.Errorf("absent account should not be created on read-only access, got %x", got)
+			}
+		})
+	}
+}
