@@ -39,6 +39,7 @@ import (
 	"github.com/ethereum/go-ethereum/p2p/discover/v4wire"
 	"github.com/ethereum/go-ethereum/p2p/enode"
 	"github.com/ethereum/go-ethereum/p2p/enr"
+	"github.com/ethereum/go-ethereum/p2p/netutil"
 )
 
 // shared test variables
@@ -469,6 +470,44 @@ func TestUDPv4_successfulPing(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Errorf("node was not added within 2 seconds")
 	}
+}
+
+// This test checks that pings are ignored if the sender endpoint fails the
+// same checks as nodes in NEIGHBORS responses.
+func TestUDPv4_pingSenderChecks(t *testing.T) {
+	test := newUDPTest(t)
+	defer test.close()
+
+	test.udp.netrestrict = new(netutil.Netlist)
+	test.udp.netrestrict.Add("10.0.0.0/8")
+	for _, tt := range []struct {
+		addr    netip.AddrPort
+		wantErr error
+	}{
+		{netip.MustParseAddrPort("8.8.8.8:30303"), errNotInNetRestrict}, // outside netrestrict
+		{netip.MustParseAddrPort("10.0.1.99:53"), errLowPort},           // low port
+	} {
+		key := newkey()
+		id := enode.PubkeyToIDV4(&key.PublicKey)
+		test.packetInFrom(tt.wantErr, key, tt.addr, &v4wire.Ping{From: testRemote, To: testLocalAnnounced, Version: 4, Expiration: futureExp})
+
+		test.pipe.mu.Lock()
+		sent := len(test.pipe.queue)
+		test.pipe.mu.Unlock()
+		if sent > 0 {
+			t.Errorf("ping from %v: sent %d packets, want none", tt.addr, sent)
+		}
+		if test.table.getNode(id) != nil {
+			t.Errorf("ping from %v: node added to table", tt.addr)
+		}
+		if test.db.LastPingReceived(id, tt.addr.Addr()).Unix() != 0 {
+			t.Errorf("ping from %v: last ping time recorded", tt.addr)
+		}
+	}
+
+	// A ping from inside the netrestrict list is still answered.
+	test.packetIn(nil, &v4wire.Ping{From: testRemote, To: testLocalAnnounced, Version: 4, Expiration: futureExp})
+	test.waitPacketOut(func(*v4wire.Pong, netip.AddrPort, []byte) {})
 }
 
 // This test checks that pings from unbonded nodes do not feed the endpoint predictor.

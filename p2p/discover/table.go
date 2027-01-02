@@ -498,6 +498,9 @@ func (tab *Table) loadSeedNodes() {
 	seeds = append(seeds, tab.nursery...)
 	for i := range seeds {
 		seed := seeds[i]
+		if tab.cfg.NetRestrict != nil && !tab.cfg.NetRestrict.ContainsAddr(seed.IPAddr()) {
+			continue
+		}
 		if tab.log.Enabled(context.Background(), log.LevelTrace) {
 			age := time.Since(tab.db.LastPongReceived(seed.ID(), seed.IPAddr()))
 			addr, _ := seed.UDPEndpoint()

@@ -306,6 +306,32 @@ func TestTable_addInboundNode(t *testing.T) {
 	checkBucketContent(t, tab, []*enode.Node{n1, n2v3})
 }
 
+// This test checks that seed nodes loaded from the database are filtered by netrestrict.
+func TestTable_loadSeedNodesNetRestrict(t *testing.T) {
+	db, _ := enode.OpenDB("")
+	defer db.Close()
+
+	inside := nodeAtDistance(enode.ID{}, 256, net.IP{10, 0, 0, 1})
+	outside := nodeAtDistance(enode.ID{}, 256, net.IP{8, 8, 8, 8})
+	for _, n := range []*enode.Node{inside, outside} {
+		db.UpdateNode(n)
+		db.UpdateLastPongReceived(n.ID(), n.IPAddr(), time.Now())
+	}
+
+	restrict := new(netutil.Netlist)
+	restrict.Add("10.0.0.0/8")
+	tab, err := newTable(newPingRecorder(), db, Config{NetRestrict: restrict, Log: testlog.Logger(t, log.LvlTrace)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tab.getNode(inside.ID()) == nil {
+		t.Errorf("seed node inside netrestrict not loaded")
+	}
+	if tab.getNode(outside.ID()) != nil {
+		t.Errorf("seed node outside netrestrict loaded")
+	}
+}
+
 func TestTable_addFoundNode(t *testing.T) {
 	tab, db := newTestTable(newPingRecorder(), Config{})
 	<-tab.initDone
