@@ -160,9 +160,11 @@ func (abi *ABI) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
 	}
-	abi.Methods = make(map[string]Method)
-	abi.Events = make(map[string]Event)
-	abi.Errors = make(map[string]Error)
+	*abi = ABI{
+		Methods: make(map[string]Method),
+		Events:  make(map[string]Event),
+		Errors:  make(map[string]Error),
+	}
 	for _, field := range fields {
 		switch field.Type {
 		case "constructor":
