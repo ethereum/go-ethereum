@@ -43,7 +43,7 @@ type stun struct {
 func newSTUN(serverAddr string) (Interface, error) {
 	s := new(stun)
 	if serverAddr == "" {
-		s.serverList = strings.Split(stunDefaultServers, "\n")
+		s.serverList = strings.Fields(stunDefaultServers)
 	} else {
 		_, err := net.ResolveUDPAddr("udp", serverAddr)
 		if err != nil {
