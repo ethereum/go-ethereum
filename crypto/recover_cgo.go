@@ -21,17 +21,18 @@ package crypto
 
 import (
 	"crypto/ecdsa"
+	"math/big"
 
 	"github.com/ethereum/go-ethereum/crypto/secp256k1"
 )
 
 // Ecrecover returns the uncompressed public key that created the given signature.
-func Ecrecover(hash, sig []byte) ([]byte, error) {
+func ecrecoverRaw(hash, sig []byte) ([]byte, error) {
 	return secp256k1.RecoverPubkey(hash, sig)
 }
 
 // SigToPub returns the public key that created the given signature.
-func SigToPub(hash, sig []byte) (*ecdsa.PublicKey, error) {
+func sigToPubRaw(hash, sig []byte) (*ecdsa.PublicKey, error) {
 	s, err := Ecrecover(hash, sig)
 	if err != nil {
 		return nil, err
@@ -44,4 +45,28 @@ func SigToPub(hash, sig []byte) (*ecdsa.PublicKey, error) {
 // The signature should have the 64 byte [R || S] format.
 func VerifySignature(pubkey, digestHash, signature []byte) bool {
 	return secp256k1.VerifySignature(pubkey, digestHash, signature)
+}
+
+func SigToPub(hash, sig []byte) (*ecdsa.PublicKey, error) {
+	pub, err := sigToPubRaw(hash, sig)
+	if err != nil {
+		if !infinitySignature(hash, sig) {
+			return nil, err
+		}
+		// Recovered key is the point at infinity: it has no coordinates.
+		return &ecdsa.PublicKey{Curve: S256(), X: new(big.Int), Y: new(big.Int)}, nil
+	}
+	return pub, nil
+}
+
+func Ecrecover(hash, sig []byte) ([]byte, error) {
+	b, err := ecrecoverRaw(hash, sig)
+	if err != nil {
+		if !infinitySignature(hash, sig) {
+			return nil, err
+		}
+		// Uncompressed encoding of the point at infinity: 0x04 || 64 zeros.
+		return append([]byte{4}, make([]byte, 64)...), nil
+	}
+	return b, nil
 }
