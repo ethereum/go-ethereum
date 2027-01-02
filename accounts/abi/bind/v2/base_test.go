@@ -32,6 +32,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rlp"
+	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -136,6 +137,40 @@ func (mc *mockBlockHashCaller) CodeAtHash(ctx context.Context, contract common.A
 func (mc *mockBlockHashCaller) CallContractAtHash(ctx context.Context, call ethereum.CallMsg, hash common.Hash) ([]byte, error) {
 	mc.callContractAtHashCalled = true
 	return mc.callContractAtHashBytes, mc.callContractAtHashErr
+}
+
+type mockLogFilterer struct {
+	bind.ContractFilterer
+	fromBlock *big.Int
+}
+
+func (m *mockLogFilterer) SubscribeFilterLogs(_ context.Context, q ethereum.FilterQuery, _ chan<- types.Log) (ethereum.Subscription, error) {
+	m.fromBlock = q.FromBlock
+	return nil, nil
+}
+
+func TestWatchLogsStart(t *testing.T) {
+	zero, start := uint64(0), uint64(42)
+	latest := big.NewInt(rpc.LatestBlockNumber.Int64())
+	for _, tc := range []struct {
+		name string
+		opts *bind.WatchOpts
+		want *big.Int
+	}{
+		{"nil options", nil, latest},
+		{"default start", &bind.WatchOpts{}, latest},
+		{"genesis", &bind.WatchOpts{Start: &zero}, new(big.Int)},
+		{"explicit start", &bind.WatchOpts{Start: &start}, big.NewInt(42)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filterer := new(mockLogFilterer)
+			contract := bind.NewBoundContract(common.Address{}, abi.ABI{}, nil, nil, filterer)
+			if _, _, err := contract.WatchLogs(tc.opts, "Event"); err != nil {
+				t.Fatal(err)
+			}
+			assert.Equal(t, tc.want, filterer.fromBlock)
+		})
+	}
 }
 
 func TestPassingBlockNumber(t *testing.T) {
