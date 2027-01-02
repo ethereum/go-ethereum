@@ -190,6 +190,36 @@ func TestMethodPack(t *testing.T) {
 	}
 }
 
+// TestPackNilPointer checks that a typed nil pointer is rejected with an error
+// instead of panicking while being dereferenced.
+func TestPackNilPointer(t *testing.T) {
+	t.Parallel()
+
+	abi, err := JSON(strings.NewReader(`[
+		{"type":"function","name":"u","inputs":[{"name":"x","type":"uint256"}]},
+		{"type":"function","name":"i","inputs":[{"name":"x","type":"int256"}]},
+		{"type":"function","name":"a","inputs":[{"name":"x","type":"uint256[]"}]}
+	]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nilInt *big.Int
+	tests := []struct {
+		name   string
+		method string
+		arg    any
+	}{
+		{"uint256", "u", nilInt},
+		{"int256", "i", nilInt},
+		{"uint256[]", "a", []*big.Int{nil}},
+	}
+	for _, test := range tests {
+		if _, err := abi.Pack(test.method, test.arg); err == nil {
+			t.Errorf("%s: expected error packing a nil pointer", test.name)
+		}
+	}
+}
+
 func TestPackNumber(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
