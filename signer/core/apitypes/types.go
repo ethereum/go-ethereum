@@ -40,7 +40,15 @@ import (
 	"github.com/holiman/uint256"
 )
 
-var typedDataReferenceTypeRegexp = regexp.MustCompile(`^[A-Za-z](\w*)(\[\d*\])*$`)
+var (
+	typedDataReferenceTypeRegexp = regexp.MustCompile(`^[A-Za-z](\w*)(\[\d*\])*$`)
+
+	// typedDataIdentifierRegexp matches the identifier grammar EIP-712 requires for
+	// struct names and member names. EncodeType separates them with "(", ")", ","
+	// and " ", so a name holding any of those characters makes the type encoding
+	// ambiguous.
+	typedDataIdentifierRegexp = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
+)
 
 type ValidationInfo struct {
 	Typ     string `json:"type"`
@@ -895,6 +903,9 @@ func (t Types) validate() error {
 		if len(typeKey) == 0 {
 			return errors.New("empty type key")
 		}
+		if !typedDataIdentifierRegexp.MatchString(typeKey) {
+			return fmt.Errorf("type %q is not a valid identifier", typeKey)
+		}
 		for i, typeObj := range typeArr {
 			if len(typeObj.Type) == 0 {
 				return fmt.Errorf("type %q:%d: empty Type", typeKey, i)
@@ -902,8 +913,18 @@ func (t Types) validate() error {
 			if len(typeObj.Name) == 0 {
 				return fmt.Errorf("type %q:%d: empty Name", typeKey, i)
 			}
+			if !typedDataIdentifierRegexp.MatchString(typeObj.Name) {
+				return fmt.Errorf("type %q:%d: member name %q is not a valid identifier", typeKey, i, typeObj.Name)
+			}
 			if typeKey == typeObj.Type {
 				return fmt.Errorf("type %q cannot reference itself", typeObj.Type)
+			}
+			// isPrimitiveTypeValid only inspects the part before the first "[", so the
+			// grammar has to be enforced for every member type rather than for reference
+			// types alone: "address[] a)Other(address[]" passes the primitive check and
+			// would otherwise reach EncodeType with its separators intact.
+			if !typedDataReferenceTypeRegexp.MatchString(typeObj.Type) {
+				return fmt.Errorf("type %q:%d: member type %q is malformed", typeKey, i, typeObj.Type)
 			}
 			if isPrimitiveTypeValid(typeObj.Type) {
 				continue
@@ -911,9 +932,6 @@ func (t Types) validate() error {
 			// Must be reference type
 			if _, exist := t[typeObj.typeName()]; !exist {
 				return fmt.Errorf("reference type %q is undefined", typeObj.Type)
-			}
-			if !typedDataReferenceTypeRegexp.MatchString(typeObj.Type) {
-				return fmt.Errorf("unknown reference type %q", typeObj.Type)
 			}
 		}
 	}
