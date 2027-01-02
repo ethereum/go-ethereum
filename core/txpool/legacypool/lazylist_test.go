@@ -66,6 +66,7 @@ func uncachedPending(pool *LegacyPool, filter txpool.PendingFilter) map[common.A
 				GasTipCap: uint256.MustFromBig(tx.GasTipCap()),
 				Gas:       tx.Gas(),
 				BlobGas:   tx.BlobGas(),
+				Nonce:     tx.Nonce(),
 			})
 		}
 	}
@@ -85,7 +86,7 @@ func comparePending(got map[common.Address][]*txpool.LazyTransaction, count int,
 		for i, w := range wantTxs {
 			g := gotTxs[i]
 			if g.Pool != w.Pool || g.Hash != w.Hash || g.Tx != w.Tx || !g.Time.Equal(w.Time) || !g.GasFeeCap.Eq(w.GasFeeCap) ||
-				!g.GasTipCap.Eq(w.GasTipCap) || g.Gas != w.Gas || g.BlobGas != w.BlobGas {
+				!g.GasTipCap.Eq(w.GasTipCap) || g.Gas != w.Gas || g.BlobGas != w.BlobGas || g.Nonce != w.Nonce {
 				return fmt.Errorf("account %x, transaction %d: %+v, want %+v", addr, i, g, w)
 			}
 		}

@@ -1578,6 +1578,11 @@ func TestAdd(t *testing.T) {
 					from: "bob",
 					tx:   makeUnsignedTx(1, 1, 1, 1),
 					err:  nil,
+					check: func(pool *BlobPool, tx *types.Transaction) bool {
+						from, _ := types.Sender(pool.signer, tx)
+						pending, _ := pool.Pending(txpool.PendingFilter{BlobTxs: true, BlobVersion: tx.BlobTxSidecar().Version})
+						return len(pending[from]) == 1 && pending[from][0].Nonce == tx.Nonce()
+					},
 				},
 				{ // New account, no previous txs: reject nonce 1
 					from: "claire",
