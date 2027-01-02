@@ -99,10 +99,16 @@ func comparePending(got map[common.Address][]*txpool.LazyTransaction, count int,
 
 // TestPendingCached compares Pending with an uncached reference through random
 // pool changes, filtered reads first, and checks that an unchanged account read
-// whole is served from the cache.
+// whole is served from the cache. Wide fees put many fee caps in the base fee's
+// bucket of the index.
 func TestPendingCached(t *testing.T) {
 	t.Parallel()
 
+	t.Run("small", func(t *testing.T) { t.Parallel(); testPendingCached(t, 1) })
+	t.Run("wide", func(t *testing.T) { t.Parallel(); testPendingCached(t, 1e7) })
+}
+
+func testPendingCached(t *testing.T, scale int64) {
 	config := testTxPoolConfig
 	config.AccountSlots = 2
 	config.GlobalSlots = 16
@@ -125,14 +131,23 @@ func TestPendingCached(t *testing.T) {
 		addrs[i] = crypto.PubkeyToAddress(keys[i].PublicKey)
 		testAddBalance(pool, addrs[i], big.NewInt(1e18))
 	}
+	// fee scales v, adding noise below the scale
+	fee := func(v int64) int64 {
+		if scale == 1 {
+			return v
+		}
+		return v*scale + rng.Int63n(scale)
+	}
+	// the fee caps start at 30 and the filters' base fees go up to 69, on both
+	// sides of them
+	lowestFeeCap, baseFeeEnd := int64(30), 70
 	randomFilter := func() txpool.PendingFilter {
 		var f txpool.PendingFilter
 		if rng.Intn(4) > 0 {
-			f.MinTip = uint256.NewInt(uint64(rng.Intn(12)))
+			f.MinTip = uint256.NewInt(uint64(fee(int64(rng.Intn(12)))))
 		}
 		if rng.Intn(4) > 0 {
-			// on both sides of the fee caps (30 to 59)
-			f.BaseFee = uint256.NewInt(uint64(rng.Intn(70)))
+			f.BaseFee = uint256.NewInt(uint64(fee(int64(rng.Intn(baseFeeEnd)))))
 		}
 		if rng.Intn(3) == 0 {
 			f.GasLimitCap = uint64(21000 + rng.Intn(30000))
@@ -143,7 +158,7 @@ func TestPendingCached(t *testing.T) {
 		t.Helper()
 		filters := []txpool.PendingFilter{
 			{MinTip: uint256.NewInt(1)},
-			{MinTip: uint256.NewInt(1), BaseFee: uint256.NewInt(45)}, // some fee caps below the base fee
+			{MinTip: uint256.NewInt(1), BaseFee: uint256.NewInt(uint64(fee(45)))}, // above some fee caps
 			randomFilter(), randomFilter(), randomFilter(), {},
 		}
 		for _, f := range filters {
@@ -188,10 +203,11 @@ func TestPendingCached(t *testing.T) {
 			gas := uint64(21000 + rng.Intn(3)*10000)
 			var tx *types.Transaction
 			if rng.Intn(4) == 0 {
-				tx = pricedTransaction(nonce, gas, big.NewInt(int64(30+rng.Intn(30))), keys[k])
+				tx = pricedTransaction(nonce, gas, big.NewInt(fee(lowestFeeCap+int64(rng.Intn(30)))), keys[k])
 			} else {
-				tip := int64(1 + rng.Intn(15))
-				tx = dynamicFeeTx(nonce, gas, big.NewInt(int64(30+rng.Intn(20))), big.NewInt(tip), keys[k])
+				tip := fee(int64(1 + rng.Intn(15)))
+				feeCap := max(fee(lowestFeeCap+int64(rng.Intn(20))), tip)
+				tx = dynamicFeeTx(nonce, gas, big.NewInt(feeCap), big.NewInt(tip), keys[k])
 			}
 			pool.addRemotesSync([]*types.Transaction{tx})
 		case op < 13: // removal of a pending or queued transaction
@@ -207,7 +223,7 @@ func TestPendingCached(t *testing.T) {
 			<-pool.requestReset(nil, nil)
 		case op < 19: // a balance drop that makes some transactions unaffordable
 			pool.mu.Lock()
-			pool.currentState.SetBalance(addr, uint256.NewInt(uint64(rng.Intn(4))*600000), tracing.BalanceChangeUnspecified)
+			pool.currentState.SetBalance(addr, uint256.NewInt(uint64(rng.Intn(4))*600000*uint64(scale)), tracing.BalanceChangeUnspecified)
 			pool.mu.Unlock()
 			<-pool.requestReset(nil, nil)
 		default: // the balance back
@@ -219,7 +235,8 @@ func TestPendingCached(t *testing.T) {
 }
 
 // TestPendingCachedConcurrent reads the pool from several goroutines while it
-// changes, for the race detector.
+// changes, through the fee cap index and visiting every account, for the race
+// detector.
 func TestPendingCachedConcurrent(t *testing.T) {
 	t.Parallel()
 
@@ -235,11 +252,14 @@ func TestPendingCachedConcurrent(t *testing.T) {
 		wg   sync.WaitGroup
 		stop = make(chan struct{})
 	)
-	for range 4 {
+	for i := range 4 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			filter := txpool.PendingFilter{MinTip: uint256.NewInt(1), BaseFee: uint256.NewInt(2)}
+			if i%2 == 1 {
+				filter.BaseFee = nil // visits every account
+			}
 			for {
 				select {
 				case <-stop:
@@ -409,7 +429,11 @@ func TestLazyPendingCaching(t *testing.T) {
 	addr := crypto.PubkeyToAddress(key.PublicKey)
 	pool.mu.Lock()
 	for nonce, feeCap := range []int64{100, 100, 50, 100} {
-		tx := dynamicFeeTx(uint64(nonce), 21000, big.NewInt(feeCap), big.NewInt(10), key)
+		gas := uint64(21000)
+		if nonce == 2 {
+			gas = 30000
+		}
+		tx := dynamicFeeTx(uint64(nonce), gas, big.NewInt(feeCap), big.NewInt(10), key)
 		pool.promoteTx(addr, tx.Hash(), tx)
 	}
 	m := pool.pending[addr].txs
@@ -438,6 +462,11 @@ func TestLazyPendingCaching(t *testing.T) {
 		if cached := m.lazy != nil; cached != tt.cached {
 			t.Errorf("base fee %d: cached %v, want %v", tt.baseFee, cached, tt.cached)
 		}
+	}
+	// Without a base fee Pending reads every list, not the head index.
+	m.lazy = nil
+	if pending, _ := pool.Pending(txpool.PendingFilter{GasLimitCap: 25000}); len(pending[addr]) != 2 || m.lazy != nil {
+		t.Errorf("gas limit cap: %d transactions, cached %v; want 2, false", len(pending[addr]), m.lazy != nil)
 	}
 	// A list cut short builds only what it returns: 10 reads of a 1,024
 	// transaction list passing only its first would allocate about 1.9 MB if
