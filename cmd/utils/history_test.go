@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"io"
+	"maps"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -46,6 +47,23 @@ var (
 )
 
 func TestHistoryImportAndExport(t *testing.T) {
+	readFiles := func(t *testing.T, dir string) map[string]string {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files := make(map[string]string)
+		for _, entry := range entries {
+			b, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			files[entry.Name()] = string(b)
+		}
+		return files
+	}
+
 	for _, tt := range []struct {
 		name     string
 		builder  func(io.Writer) era.Builder
@@ -100,9 +118,73 @@ func TestHistoryImportAndExport(t *testing.T) {
 			// Make temp directory for era files.
 			dir := t.TempDir()
 
+			// Unrelated files do not prevent export and must be preserved.
+			if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("keep me"), 0644); err != nil {
+				t.Fatal(err)
+			}
+
 			// Export history to temp directory.
 			if err := ExportHistory(chain, dir, 0, count, tt.builder, tt.filename); err != nil {
 				t.Fatalf("error exporting history: %v", err)
+			}
+
+			if b, err := os.ReadFile(filepath.Join(dir, "notes.txt")); err != nil || string(b) != "keep me" {
+				t.Fatalf("unrelated file changed: %q, %v", b, err)
+			}
+
+			for _, removeChecksums := range []bool{false, true} {
+				name := "repeat-in-place"
+				if removeChecksums {
+					name = "repeat-without-checksums"
+				}
+				t.Run(name, func(t *testing.T) {
+					dir := t.TempDir()
+					if err := ExportHistory(chain, dir, 0, count/2, tt.builder, tt.filename); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := era.ReadDir(dir, "mainnet"); err != nil {
+						t.Fatalf("first export cannot be read: %v", err)
+					}
+					if removeChecksums {
+						if err := os.Remove(filepath.Join(dir, "checksums.txt")); err != nil {
+							t.Fatal(err)
+						}
+					}
+					before := readFiles(t, dir)
+					if err := ExportHistory(chain, dir, 0, count, tt.builder, tt.filename); err == nil {
+						t.Error("export into an existing archive directory succeeded")
+					}
+					if !maps.Equal(before, readFiles(t, dir)) {
+						t.Fatal("failed export changed existing files or created new files")
+					}
+					if _, err := era.ReadDir(dir, "mainnet"); err != nil {
+						t.Fatalf("original export can no longer be read: %v", err)
+					}
+				})
+			}
+
+			// Disjoint epochs and the other archive format are also unsafe:
+			// exporting would replace the directory's checksum list.
+			for _, name := range []string{
+				"checksums.txt",
+				onedb.Filename("mainnet", 1, common.Hash{1}),
+				execdb.Filename("mainnet", 1, common.Hash{1}),
+			} {
+				t.Run(name, func(t *testing.T) {
+					dir := t.TempDir()
+					if err := os.WriteFile(filepath.Join(dir, name), []byte("keep me"), 0644); err != nil {
+						t.Fatal(err)
+					}
+					before := readFiles(t, dir)
+					if err := ExportHistory(chain, dir, 0, count, tt.builder, tt.filename); err == nil {
+						t.Error("export with existing history files succeeded")
+					} else if !strings.Contains(err.Error(), name) {
+						t.Errorf("error %q does not identify existing file %q", err, name)
+					}
+					if !maps.Equal(before, readFiles(t, dir)) {
+						t.Fatal("failed export changed existing files or created new files")
+					}
+				})
 			}
 
 			// Read checksums.
