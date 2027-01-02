@@ -718,8 +718,9 @@ func (f *BlobFetcher) loop() {
 						delete(f.alternates, hash)
 					}
 					// Forget the tx if it is not being fetched and nobody
-					// announces it any more.
-					if f.fetches[hash] == nil && !f.announced(hash) {
+					// announces it any more, or if an active fetch can no
+					// longer recover the required cells.
+					if (f.fetches[hash] == nil && !f.announced(hash)) || (f.fetches[hash] != nil && !f.recoverable(hash)) {
 						f.discard(hash)
 					}
 				}

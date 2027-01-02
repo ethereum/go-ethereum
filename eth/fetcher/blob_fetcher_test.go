@@ -1178,3 +1178,131 @@ func TestPeerCellDeliveryMerge(t *testing.T) {
 		}
 	}
 }
+
+// TestBlobFetcherPartialUnrecoverableOnAlternateDrop checks that dropping a
+// peer whose announcement was the last source for remaining custody columns
+// discards an in-flight partial fetch, even when that peer had no active
+// request for the hash.
+func TestBlobFetcherPartialUnrecoverableOnAlternateDrop(t *testing.T) {
+	sidecar := testBlobSidecars[0]
+	frontMask := frontCustody.Intersection(custody)
+
+	testBlobFetcher(t, blobFetcherTest{
+		init: func() *BlobFetcher {
+			return NewBlobFetcher(
+				BlobFetcherFunctions{
+					HasPayload:    func(common.Hash) bool { return false },
+					AddCells:      func(common.Hash, map[string]*PeerCellDelivery, types.CustodyBitmap) {},
+					FetchPayloads: func(string, []common.Hash, types.CustodyBitmap) error { return nil },
+					DropPeer:      func(string) {},
+				},
+				custody,
+				&mockRand{value: 60}, // Force partial requests
+				15,
+			)
+		},
+		steps: []interface{}{
+			// Make peer B busy with an in-flight request on hash[1].
+			doBlobNotify{peer: "B", hashes: []common.Hash{testBlobTxHashes[1]}, custody: fullCustody},
+			doBlobNotify{peer: "A", hashes: []common.Hash{testBlobTxHashes[1]}, custody: fullCustody},
+			doDrop("A"),
+
+			// Pass availability for hash[0] with A and B; B is busy on hash[1]
+			// so A gets the request for hash[0] while B only holds an announce.
+			doBlobNotify{peer: "A", hashes: []common.Hash{testBlobTxHashes[0]}, custody: fullCustody},
+			doBlobNotify{peer: "B", hashes: []common.Hash{testBlobTxHashes[0]}, custody: fullCustody},
+
+			// Peer C announces frontCustody for hash[0]; dropping A frees
+			// hash[0] so C is requested for frontMask while B stays busy on hash[1].
+			doBlobNotify{peer: "C", hashes: []common.Hash{testBlobTxHashes[0]}, custody: frontCustody},
+			doDrop("A"),
+
+			// Peer C delivers frontMask. hash[0] now sits in f.fetches with C's
+			// cells, C is gone from announces/requests, and B is still only an
+			// alternate announcer for hash[0] (not in f.requests["B"]).
+			doBlobEnqueue{
+				peer:    "C",
+				hashes:  []common.Hash{testBlobTxHashes[0]},
+				cells:   [][]kzg4844.Cell{selectCells(sidecar.Cells, frontMask)},
+				custody: frontMask,
+			},
+
+			// Dropping B leaves no peer capable of supplying the remaining
+			// columns for hash[0]. All fetch and decision state must be freed.
+			doDrop("B"),
+			isBlobScheduled{announces: nil, fetching: nil},
+			isFetching{hashes: nil},
+			isDecidedPartial{},
+		},
+	})
+}
+
+// TestBlobFetcherPartialRecoverableOnAlternateDrop checks that dropping a
+// redundant alternate peer does not discard an in-flight partial fetch when
+// another peer can still supply the missing columns.
+func TestBlobFetcherPartialRecoverableOnAlternateDrop(t *testing.T) {
+	sidecar := testBlobSidecars[0]
+	frontMask := frontCustody.Intersection(custody)
+	backMask := backCustody.Intersection(custody)
+
+	var completed bool
+	testBlobFetcher(t, blobFetcherTest{
+		init: func() *BlobFetcher {
+			return NewBlobFetcher(
+				BlobFetcherFunctions{
+					HasPayload: func(common.Hash) bool { return false },
+					AddCells: func(h common.Hash, deliveries map[string]*PeerCellDelivery, c types.CustodyBitmap) {
+						if h == testBlobTxHashes[0] && c == custody {
+							completed = true
+						}
+					},
+					FetchPayloads: func(string, []common.Hash, types.CustodyBitmap) error { return nil },
+					DropPeer:      func(string) {},
+				},
+				custody,
+				&mockRand{value: 60}, // Force partial requests
+				15,
+			)
+		},
+		steps: []interface{}{
+			// Make peer B busy with an in-flight request on hash[1].
+			doBlobNotify{peer: "B", hashes: []common.Hash{testBlobTxHashes[1]}, custody: fullCustody},
+			doBlobNotify{peer: "A", hashes: []common.Hash{testBlobTxHashes[1]}, custody: fullCustody},
+			doDrop("A"),
+
+			// Pass availability for hash[0] with A and B.
+			doBlobNotify{peer: "A", hashes: []common.Hash{testBlobTxHashes[0]}, custody: fullCustody},
+			doBlobNotify{peer: "B", hashes: []common.Hash{testBlobTxHashes[0]}, custody: fullCustody},
+
+			// C announces frontCustody, D announces backCustody; drop A.
+			doBlobNotify{peer: "C", hashes: []common.Hash{testBlobTxHashes[0]}, custody: frontCustody},
+			doBlobNotify{peer: "D", hashes: []common.Hash{testBlobTxHashes[0]}, custody: backCustody},
+			doDrop("A"),
+
+			// C delivers frontMask; D is already fetching backMask.
+			doBlobEnqueue{
+				peer:    "C",
+				hashes:  []common.Hash{testBlobTxHashes[0]},
+				cells:   [][]kzg4844.Cell{selectCells(sidecar.Cells, frontMask)},
+				custody: frontMask,
+			},
+
+			// Drop B: D still covers backMask, so hash[0] stays active.
+			doDrop("B"),
+
+			// D delivers backMask and completes the fetch.
+			doBlobEnqueue{
+				peer:    "D",
+				hashes:  []common.Hash{testBlobTxHashes[0]},
+				cells:   [][]kzg4844.Cell{selectCells(sidecar.Cells, backMask)},
+				custody: backMask,
+			},
+			isCompleted{testBlobTxHashes[0]},
+			isFetching{hashes: nil},
+			isDecidedPartial{},
+		},
+	})
+	if !completed {
+		t.Fatal("expected AddCells to be called once D delivered the remaining custody columns")
+	}
+}
